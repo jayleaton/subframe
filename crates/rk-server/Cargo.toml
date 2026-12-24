@@ -3,15 +3,22 @@ name = "rk-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "OpenAI-compatible HTTP/SSE serving shell configuration and route surface for recipe-kit"
+description = "Tokio + Axum OpenAI-compatible HTTP/SSE serving shell for recipe-kit"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+futures-core = "0.3"
 rk-abi = { path = "../rk-abi" }
 rk-scheduler = { path = "../rk-scheduler" }
 rk-telemetry = { path = "../rk-telemetry" }
+rk-tokenizer = { path = "../rk-tokenizer" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
 
 [dev-dependencies]
 rk-kv = { path = "../rk-kv" }
+rk-mock-core = { path = "../rk-mock-core" }
 
 [lints]
 workspace = true

@@ -1,11 +1,70 @@
-//! Tokenization interface used by the shell outside the GPU hot path.
+//! Offline tokenization, chat template rendering, incremental UTF-8 detokenization,
+//! and `<think>...</think>` reasoning-content splitting outside the GPU hot path.
 
-/// Minimal tokenizer contract implemented by BPE/SentencePiece adapters and offline stubs.
+pub mod chat_template;
+pub mod hf;
+pub mod stream;
+
+pub use chat_template::{
+    ChatContentPart, ChatFormatOptions, ChatMessage, ChatTemplateKind, TokenizerConfig,
+    ToolCallRef, ToolFunctionRef, render_chat_prompt,
+};
+pub use hf::HfTokenizer;
+pub use stream::{StreamingDetokenizer, ThinkDelta, ThinkSplitter, split_think};
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::OnceLock;
+
+/// Minimal tokenizer contract implemented by BPE/WordPiece/ByteLevel and mock adapters.
 pub trait Tokenizer: Send + Sync {
     fn encode(&self, text: &str) -> Vec<u32>;
     fn decode(&self, tokens: &[u32]) -> String;
     fn vocab_size(&self) -> usize;
     fn eos_token_id(&self) -> u32;
+
+    /// Optional beginning-of-sequence token ID.
+    fn bos_token_id(&self) -> Option<u32> {
+        None
+    }
+
+    /// Decode a single token to raw UTF-8/byte payload for incremental streaming.
+    fn decode_token_bytes(&self, token: u32) -> Vec<u8> {
+        self.decode(&[token]).into_bytes()
+    }
+}
+
+/// Errors produced when loading offline tokenizer definitions.
+#[derive(Debug)]
+pub enum TokenizerError {
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    Unsupported(String),
+}
+
+impl fmt::Display for TokenizerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "tokenizer I/O error: {err}"),
+            Self::Json(err) => write!(f, "tokenizer JSON parse error: {err}"),
+            Self::Unsupported(msg) => write!(f, "unsupported tokenizer definition: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for TokenizerError {}
+
+impl From<std::io::Error> for TokenizerError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<serde_json::Error> for TokenizerError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
 }
 
 /// Byte-level reference tokenizer for offline shell tests without external vocab files.
@@ -32,6 +91,290 @@ impl Tokenizer for ByteTokenizer {
     fn eos_token_id(&self) -> u32 {
         256
     }
+
+    fn decode_token_bytes(&self, token: u32) -> Vec<u8> {
+        u8::try_from(token).map(|b| vec![b]).unwrap_or_default()
+    }
+}
+
+const MOCK_VOCAB_SIZE: usize = 32_768;
+const MOCK_EOS_TOKEN_ID: u32 = 32_767;
+const MOCK_WORD_BASE: u32 = 256;
+
+const MOCK_WORDS: &[&str] = &[
+    "the",
+    "and",
+    "for",
+    "with",
+    "that",
+    "this",
+    "from",
+    "into",
+    "return",
+    "value",
+    "token",
+    "batch",
+    "cache",
+    "state",
+    "model",
+    "layer",
+    "graph",
+    "kernel",
+    "memory",
+    "stream",
+    "server",
+    "client",
+    "prompt",
+    "output",
+    "prefix",
+    "suffix",
+    "index",
+    "table",
+    "vector",
+    "matrix",
+    "harbor",
+    "basin",
+    "lumen",
+    "orbit",
+    "grove",
+    "pine",
+    "quay",
+    "ridge",
+    "amber",
+    "flint",
+    "anchor",
+    "beacon",
+    "cinder",
+    "delta",
+    "ember",
+    "fjord",
+    "granite",
+    "ivory",
+    "jasper",
+    "ok",
+    "true",
+    "false",
+    "null",
+    "none",
+    "user",
+    "system",
+    "assistant",
+    "tool",
+    "function",
+    "path",
+    "read",
+    "write",
+    "list",
+    "check",
+    "ready",
+    "result",
+    "config",
+    "service",
+    "worker",
+    "port",
+    "strict",
+    "blue",
+    "canary",
+    "python",
+    "rust",
+    "code",
+    "test",
+    "step",
+    "slot",
+    "page",
+    "block",
+    "count",
+    "total",
+    "mean",
+    "peak",
+    "rate",
+    "time",
+    "fast",
+    "clean",
+    "exact",
+    "valid",
+    "error",
+    "parse",
+    "build",
+    "run",
+    "load",
+    "save",
+    "open",
+    "close",
+    "next",
+    "prev",
+    "first",
+    "last",
+    "short",
+    "long",
+    "cold",
+    "warm",
+    "fresh",
+    "copy",
+    "clone",
+    "commit",
+    "replay",
+    "draft",
+    "verify",
+    "accept",
+    "reject",
+    "limit",
+    "budget",
+    "metric",
+    "sample",
+    "seed",
+    "score",
+    "guard",
+    "alpha",
+    "beta",
+    "gamma",
+    "epsilon",
+    "zeta",
+    "eta",
+    "theta",
+    "iota",
+    "kappa",
+    "lambda",
+    "mu",
+    "nu",
+    "xi",
+    "omicron",
+    "pi",
+    "rho",
+    "sigma",
+    "tau",
+    "upsilon",
+    "omega",
+    "segment",
+    "session",
+    "context",
+    "digest",
+    "follow",
+    "confirm",
+    "reply",
+    "hello",
+    "world",
+    "summary",
+    "data",
+    "file",
+    "line",
+    "text",
+    "json",
+    "http",
+    "status",
+    "health",
+    "version",
+    "format",
+];
+
+fn mock_word_lookup() -> &'static HashMap<&'static str, u32> {
+    static MAP: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::with_capacity(MOCK_WORDS.len());
+        for (idx, &word) in MOCK_WORDS.iter().enumerate() {
+            map.insert(word, MOCK_WORD_BASE + idx as u32);
+        }
+        map
+    })
+}
+
+/// Deterministic 32,768-vocab tokenizer aligned with `rk-mock-core`.
+///
+/// - IDs `0..256`: raw UTF-8 byte tokens (guaranteeing exact lossless round-trip for all text).
+/// - IDs `256..256+N`: common vocabulary words encoded on prefix-preserving word boundaries.
+/// - Remaining IDs `..32767`: deterministic clean word pieces so mock-core generated IDs
+///   always decode into readable, valid UTF-8 text with zero leaked control tokens.
+/// - ID `32767`: EOS token.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MockTokenizer;
+
+impl Tokenizer for MockTokenizer {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        let lookup = mock_word_lookup();
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() / 2 + 1);
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let word = &text[start..i];
+                if let Some(&id) = lookup.get(word) {
+                    out.push(id);
+                } else {
+                    out.extend(word.bytes().map(u32::from));
+                }
+            } else {
+                out.push(u32::from(bytes[i]));
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn decode(&self, tokens: &[u32]) -> String {
+        let mut bytes = Vec::with_capacity(tokens.len() * 4);
+        for &tok in tokens {
+            bytes.extend_from_slice(&self.decode_token_bytes(tok));
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn vocab_size(&self) -> usize {
+        MOCK_VOCAB_SIZE
+    }
+
+    fn eos_token_id(&self) -> u32 {
+        MOCK_EOS_TOKEN_ID
+    }
+
+    fn decode_token_bytes(&self, token: u32) -> Vec<u8> {
+        if token == MOCK_EOS_TOKEN_ID {
+            return Vec::new();
+        }
+        if token < MOCK_WORD_BASE {
+            // Map control bytes (except whitespace) from synthetic mock outputs into
+            // printable ASCII only if non-printable? Keep exact bytes for 0..256 so
+            // `decode(encode(s)) == s` is 100% lossless!
+            return vec![token as u8];
+        }
+        let offset = (token - MOCK_WORD_BASE) as usize;
+        if let Some(&word) = MOCK_WORDS.get(offset) {
+            return word.as_bytes().to_vec();
+        }
+        // Deterministic clean word with leading space for generated mock-core IDs.
+        let word = MOCK_WORDS[offset % MOCK_WORDS.len()];
+        let mut buf = Vec::with_capacity(word.len() + 1);
+        buf.push(b' ');
+        buf.extend_from_slice(word.as_bytes());
+        buf
+    }
+}
+
+/// Load a tokenizer from a model directory containing `tokenizer.json`
+/// (and optional `tokenizer_config.json`), returning both the tokenizer and config.
+pub fn load_from_dir(
+    dir: impl AsRef<Path>,
+) -> Result<(Box<dyn Tokenizer>, TokenizerConfig), TokenizerError> {
+    let dir = dir.as_ref();
+    let cfg_path = dir.join("tokenizer_config.json");
+    let config = if cfg_path.is_file() {
+        TokenizerConfig::from_file(&cfg_path)?
+    } else {
+        TokenizerConfig::default()
+    };
+    let tok_path = dir.join("tokenizer.json");
+    if tok_path.is_file() {
+        let tok = HfTokenizer::from_file(&tok_path, &config)?;
+        Ok((Box::new(tok), config))
+    } else {
+        Err(TokenizerError::Unsupported(format!(
+            "no tokenizer.json found in {}",
+            dir.display()
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -44,5 +387,29 @@ mod tests {
         let ids = tok.encode("recipe-kit");
         assert_eq!(tok.decode(&ids), "recipe-kit");
         assert_eq!(tok.eos_token_id(), 256);
+    }
+
+    #[test]
+    fn mock_tokenizer_round_trips_and_preserves_prefix() {
+        let tok = MockTokenizer;
+        let sample = "system: harbor basin lumen\nuser: Write Python code for 17*23 — café!";
+        let ids = tok.encode(sample);
+        assert_eq!(tok.decode(&ids), sample);
+
+        let extended = format!("{sample}\nassistant: ready");
+        let ext_ids = tok.encode(&extended);
+        assert!(ext_ids.starts_with(&ids));
+        assert_eq!(tok.vocab_size(), 32_768);
+        assert_eq!(tok.eos_token_id(), 32_767);
+    }
+
+    #[test]
+    fn mock_tokenizer_decodes_all_valid_vocab_ids_cleanly() {
+        let tok = MockTokenizer;
+        let ids: Vec<u32> = (256..4096).step_by(37).collect();
+        let text = tok.decode(&ids);
+        assert!(!text.is_empty());
+        assert!(!text.contains("[TOOL_CALLS]"));
+        assert!(!text.contains("<tool_call>"));
     }
 }

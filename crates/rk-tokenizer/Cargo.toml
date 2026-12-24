@@ -3,7 +3,11 @@ name = "rk-tokenizer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tokenizer trait and offline reference stub for recipe-kit"
+description = "Offline BPE/WordPiece/ByteLevel tokenizer, chat templates, streaming UTF-8 detokenizer, and think splitter"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [lints]
 workspace = true

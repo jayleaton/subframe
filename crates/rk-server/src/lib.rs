@@ -1,4 +1,22 @@
-//! OpenAI-compatible HTTP/SSE server shell configuration and standard endpoint contract.
+//! OpenAI-compatible HTTP/SSE server shell (`tokio` + `axum`) and inference backend seam.
+
+pub mod backend;
+mod engine;
+mod engine_ops;
+mod handlers;
+pub mod routes;
+mod sse;
+pub mod tools;
+pub mod types;
+
+pub use backend::{
+    BackendError, CoreThreadBackend, InferenceBackend, InferenceRequest, InferenceStream,
+    MockCoreBackend, ReloadRequest, TeacherForceRequest, TeacherForceResponse, TeacherForceRow,
+    TokenEvent,
+};
+pub use routes::{AppState, build_router, serve};
+pub use tools::{TokenHasher, extract_tool_calls, sha256_bytes};
+pub use types::{ApiError, ServerMetrics};
 
 use rk_abi::CoreMetadata;
 use rk_scheduler::SchedulerConfig;
@@ -14,6 +32,8 @@ pub const ENDPOINTS: &[&str] = &[
     "/tokenize",
     "/v1/completions",
     "/v1/chat/completions",
+    "/v1/internal/teacher_force",
+    "/v1/internal/reload",
 ];
 
 /// Configuration required to boot an `rk-server` instance.
@@ -22,6 +42,20 @@ pub struct ServerConfig {
     pub bind_addr: String,
     pub model_name: String,
     pub scheduler: SchedulerConfig,
+    pub allow_reload: bool,
+}
+
+impl ServerConfig {
+    /// Create a server configuration with hot-reload disabled by default.
+    #[must_use]
+    pub fn new(bind_addr: String, model_name: String, scheduler: SchedulerConfig) -> Self {
+        Self {
+            bind_addr,
+            model_name,
+            scheduler,
+            allow_reload: false,
+        }
+    }
 }
 
 /// Top-level shell handle wiring immutable ABI metadata and telemetry.
@@ -76,6 +110,7 @@ mod tests {
                     nvme_bytes: 0,
                 },
             },
+            allow_reload: false,
         }
     }
 

@@ -4,10 +4,11 @@
 
 use crate::api::EngineError;
 use crate::scheduler::Scheduler;
+use crate::scheduler_steps::record_step_telemetry_parts;
 use crate::spec::allocate_batch_widths_with_draft;
 use rk_abi::{
-    RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC, RK_STEP_VERIFY_REPLAY, RkStepTelemetry,
-    StepInputView, StepOutputView,
+    RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC, RK_STEP_VERIFY_REPLAY, StepInputView,
+    StepOutputView, StepTelemetryView,
 };
 use std::time::Instant;
 
@@ -67,32 +68,39 @@ impl Scheduler {
             have_confs = emits_conf;
 
             let mut cursor = 0usize;
+            let draft_buf_len = self.scratch.draft_out_tokens.len();
+            let conf_buf_len = self.scratch.draft_out_confidences.len();
             for i in 0..n {
                 let idx = self.scratch.decode_verify_idx[i];
-                let raw_k = (self.scratch.draft_out_widths[i] as usize).min(max_w);
+                let raw_reported = self.scratch.draft_out_widths[i] as usize;
+                let avail = draft_buf_len.saturating_sub(cursor);
+                let raw_k = raw_reported.min(max_w).min(avail);
                 let grid_base = i * max_w;
                 let max_for_slot = (self.scratch.draft_target_widths[i] as usize).min(max_w);
 
                 let calibrated_k = if have_confs && raw_k > 0 {
-                    let conf_slice = &self.scratch.draft_out_confidences[cursor..cursor + raw_k];
+                    let conf_end = (cursor + raw_k).min(conf_buf_len);
+                    let conf_slice = &self.scratch.draft_out_confidences[cursor..conf_end];
                     let vl3_k = self.vl3.select_width(
                         conf_slice,
                         max_for_slot as u32,
                         self.scratch.draft_max_rem[i],
                         raw_k as u32,
                     ) as usize;
-                    vl3_k.min(raw_k)
+                    vl3_k.min(raw_k).min(max_for_slot)
                 } else {
-                    raw_k
+                    raw_k.min(max_for_slot)
                 };
+                self.scratch.verify_calibrated_widths[i] = calibrated_k as u32;
 
                 self.scratch.verify_draft_grid[grid_base..grid_base + calibrated_k]
                     .copy_from_slice(&self.scratch.draft_out_tokens[cursor..cursor + calibrated_k]);
 
                 let final_k = if self.config.enable_copy_draft {
-                    let confs = have_confs.then_some(
-                        &self.scratch.draft_out_confidences[cursor..cursor + calibrated_k],
-                    );
+                    let confs = have_confs.then(|| {
+                        let c_end = (cursor + calibrated_k).min(conf_buf_len);
+                        &self.scratch.draft_out_confidences[cursor..c_end]
+                    });
                     self.copy_indices[idx].graft_tail(
                         self.scratch.draft_anchors[i],
                         &mut self.scratch.verify_draft_grid[grid_base..grid_base + max_w],
@@ -106,7 +114,7 @@ impl Scheduler {
                 };
 
                 self.scratch.verify_draft_widths[i] = final_k as u32;
-                cursor += raw_k;
+                cursor = cursor.saturating_add(raw_reported).min(draft_buf_len);
             }
         } else {
             // Pure CopyIndex speculative drafting (no external drafter).
@@ -119,6 +127,7 @@ impl Scheduler {
                     &mut self.scratch.verify_draft_grid[grid_base..grid_base + max_w],
                     cap,
                 );
+                self.scratch.verify_calibrated_widths[i] = 0;
                 self.scratch.verify_draft_widths[i] = k as u32;
             }
         }
@@ -151,11 +160,11 @@ impl Scheduler {
             } else {
                 0
             };
-        let mut tel = RkStepTelemetry {
-            phases_cap: self.scratch.phases.len() as u32,
-            phases: self.scratch.phases.as_mut_ptr(),
-            ..Default::default()
-        };
+        let mut tel = StepTelemetryView::new(
+            self.config
+                .capture_phase
+                .then_some(self.scratch.phases.as_mut_slice()),
+        );
         let t_verify = Instant::now();
         self.core.step(
             &StepInputView {
@@ -181,7 +190,10 @@ impl Scheduler {
         )?;
         let caller_ns = t_verify.elapsed().as_nanos() as u64;
         let verify_us = (caller_ns as f32) / 1000.0;
-        self.record_step_telemetry(
+        record_step_telemetry_parts(
+            &mut self.phase_ring,
+            self.metrics.as_deref(),
+            self.config.capture_phase,
             RK_STEP_VERIFY_REPLAY,
             n as u32,
             total_tokens as u32,
@@ -194,10 +206,12 @@ impl Scheduler {
         self.scratch.commit_accepted_counts.clear();
         let mut out_offset = 0usize;
         let mut conf_offset = 0usize;
+        let conf_buf_len = self.scratch.draft_out_confidences.len();
         for i in 0..n {
             let idx = self.scratch.decode_verify_idx[i];
             let k = self.scratch.verify_draft_widths[i] as usize;
-            let raw_k = self.scratch.draft_out_widths[i] as usize;
+            let raw_reported = self.scratch.draft_out_widths[i] as usize;
+            let calibrated_k = self.scratch.verify_calibrated_widths[i] as usize;
             let grid_base = i * max_w;
 
             let mut accepted_drafts = 0usize;
@@ -229,11 +243,11 @@ impl Scheduler {
             if k > 0 {
                 self.pair_state
                     .observe(k as u32, accepted_drafts as u32, draft_us, verify_us);
-                if have_confs && raw_k > 0 {
-                    let c_end = (conf_offset + raw_k).min(self.scratch.draft_out_confidences.len());
+                if have_confs && calibrated_k > 0 {
+                    let c_end = (conf_offset + calibrated_k).min(conf_buf_len);
                     self.vl3.observe(
                         &self.scratch.draft_out_confidences[conf_offset..c_end],
-                        accepted_drafts,
+                        accepted_drafts.min(calibrated_k),
                     );
                 }
                 if let Some(m) = &self.metrics {
@@ -246,7 +260,7 @@ impl Scheduler {
             }
 
             out_offset += k + 1;
-            conf_offset += raw_k;
+            conf_offset = conf_offset.saturating_add(raw_reported).min(conf_buf_len);
         }
 
         // Single batched commit + post-commit drafter absorb.
@@ -275,17 +289,18 @@ impl Scheduler {
                 self.copy_indices[idx].push_token(self.scratch.out_tokens[out_offset + j]);
             }
 
-            let last_tok = self.scratch.out_tokens[out_offset + commit_count - 1];
             if let Some(slot) = self.active[idx].as_mut() {
                 slot.in_verify = false;
                 slot.first_decode_step = false;
-                slot.pos += commit_count as u32;
-                slot.anchor_token = last_tok;
             }
 
             let mut done_reason = None;
             for j in 0..commit_count {
                 let tok = self.scratch.out_tokens[out_offset + j];
+                if let Some(slot) = self.active[idx].as_mut() {
+                    slot.pos += 1;
+                    slot.anchor_token = tok;
+                }
                 done_reason = self.emit_token(idx, tok);
                 if done_reason.is_some() {
                     break;

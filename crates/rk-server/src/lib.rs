@@ -13,7 +13,10 @@ pub use backend::{
     TokenEvent,
 };
 pub use routes::{AppState, build_router, serve};
-pub use tools::{Sha256, TokenHashDigest, TokenHasher, extract_tool_calls, sha256_bytes};
+pub use tools::{
+    Sha256, StreamToolDelta, StreamingToolParser, TokenHashDigest, TokenHasher, extract_tool_calls,
+    sha256_bytes,
+};
 pub use types::ApiError;
 
 use rk_abi::CoreMetadata;

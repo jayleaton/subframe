@@ -12,7 +12,8 @@ pub mod types;
 pub mod vtable;
 
 pub use config::{
-    CoreCreateConfig, CoreMetadata, StepInputView, StepOutputView, TopologyConfig, WeightLoadConfig,
+    CoreCreateConfig, CoreMetadata, StepInputView, StepOutputView, StepTelemetryView,
+    TopologyConfig, WeightLoadConfig,
 };
 pub use consts::*;
 pub use error::{AbiError, StatusCode};
@@ -33,6 +34,11 @@ pub enum RkDType {
     Fp4E2M1 = 4,
     Int8 = 5,
     Int4 = 6,
+    Fp8E5M2 = 7,
+    Int32 = 8,
+    Int64 = 9,
+    F64 = 10,
+    Bool = 11,
 }
 
 #[cfg(test)]

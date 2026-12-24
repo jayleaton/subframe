@@ -292,7 +292,12 @@ pub(crate) unsafe extern "C" fn mock_core_last_error(core: *const RkCore) -> *co
     }
     // SAFETY: Non-null `RkCore*` points to a live `MockCoreState`.
     let c = unsafe { &*core.cast::<MockCoreState>() };
-    c.last_err.as_ptr()
+    let p = c.last_err.as_ptr();
+    // SAFETY: `FixedErrorBuf::as_ptr` always points to a valid NUL-terminated buffer.
+    if unsafe { *p } == 0 {
+        return thread_error_ptr();
+    }
+    p
 }
 
 pub(crate) unsafe extern "C" fn mock_slot_alloc(

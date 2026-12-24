@@ -3,9 +3,10 @@
 use crate::consts::{
     RK_ABI_VERSION_MAJOR, RK_CORE_CAP_EXT_DRAFTER, RK_CORE_CAP_IN_MODEL_MTP,
     RK_CORE_CAP_LOGITS_TOPK, RK_CORE_CAP_SLOT_COW, RK_CORE_CAP_SLOT_SPILL,
-    RK_CORE_CAP_VISION_ENCODE, RkVisionSpan, backend_kind_str, fixed_c_str,
+    RK_CORE_CAP_VISION_ENCODE, backend_kind_str, fixed_c_str,
 };
-use crate::types::{RkDeviceCaps, RkIsaCaps, RkModelDesc};
+use crate::ext_handles::VisionSpanHandle;
+use crate::types::{RkDeviceCaps, RkIsaCaps, RkModelDesc, RkPhaseSample};
 
 /// Immutable startup metadata snapshot safe to share across HTTP/telemetry threads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +139,7 @@ pub struct StepInputView<'a> {
     pub row_counts: &'a [u32],
     pub token_ids: &'a [u32],
     pub vision_span_counts: Option<&'a [u32]>,
-    pub vision_spans: Option<&'a [*mut RkVisionSpan]>,
+    pub vision_spans: Option<&'a [&'a VisionSpanHandle]>,
 }
 
 /// Zero-alloc caller-owned output slice view for `CoreHandle::step`.
@@ -149,4 +150,39 @@ pub struct StepOutputView<'a> {
     pub out_top_logits: Option<&'a mut [f32]>,
     pub out_row_lse: Option<&'a mut [f32]>,
     pub out_topk_rows_cap: u32,
+}
+
+/// Safe, zero-allocation telemetry output wrapper for `CoreHandle::step`.
+#[derive(Debug, Default)]
+pub struct StepTelemetryView<'a> {
+    pub graphs_replayed: u32,
+    pub total_launches: u32,
+    pub kv_pages_used: u32,
+    pub core_host_ns: u64,
+    pub gpu_step_ns: u64,
+    pub phases_written: u32,
+    pub phases: Option<&'a mut [RkPhaseSample]>,
+}
+
+impl<'a> StepTelemetryView<'a> {
+    /// Create a zeroed telemetry view optionally backed by a caller-owned phase slice.
+    #[must_use]
+    pub fn new(phases: Option<&'a mut [RkPhaseSample]>) -> Self {
+        Self {
+            phases,
+            ..Self::default()
+        }
+    }
+
+    /// Slice of phase samples actually written by the core in the most recent `step`.
+    #[must_use]
+    pub fn written_phases(&self) -> &[RkPhaseSample] {
+        match self.phases.as_deref() {
+            Some(buf) => {
+                let len = (self.phases_written as usize).min(buf.len());
+                &buf[..len]
+            }
+            None => &[],
+        }
+    }
 }

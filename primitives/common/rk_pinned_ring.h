@@ -18,6 +18,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(__GNUC__) && !defined(__clang__)
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L) \
+    && !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+#define RK_PINNED_USE_C11_ATOMICS 1
+#else
+#error "rk_pinned_ring.h requires compiler atomic builtins or C11 <stdatomic.h>"
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -72,24 +82,24 @@ static inline size_t rk_pinned_align_up(size_t v, size_t align) {
 static inline uint64_t rk_pinned_load_acq(const uint64_t *p) {
 #if defined(__GNUC__) || defined(__clang__)
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
-#else
-    return *p;
+#elif defined(RK_PINNED_USE_C11_ATOMICS)
+    return atomic_load_explicit((const _Atomic uint64_t *)p, memory_order_acquire);
 #endif
 }
 
 static inline uint64_t rk_pinned_load_rlx(const uint64_t *p) {
 #if defined(__GNUC__) || defined(__clang__)
     return __atomic_load_n(p, __ATOMIC_RELAXED);
-#else
-    return *p;
+#elif defined(RK_PINNED_USE_C11_ATOMICS)
+    return atomic_load_explicit((const _Atomic uint64_t *)p, memory_order_relaxed);
 #endif
 }
 
 static inline void rk_pinned_store_rel(uint64_t *p, uint64_t v) {
 #if defined(__GNUC__) || defined(__clang__)
     __atomic_store_n(p, v, __ATOMIC_RELEASE);
-#else
-    *p = v;
+#elif defined(RK_PINNED_USE_C11_ATOMICS)
+    atomic_store_explicit((_Atomic uint64_t *)p, v, memory_order_release);
 #endif
 }
 
@@ -125,6 +135,9 @@ static inline RkStatus rk_pinned_ring_init(
     size_t cap = (capacity == 0u) ? (size_t)RK_PINNED_RING_DEFAULT_CAP : capacity;
     size_t align = (alignment == 0u) ? (size_t)RK_PINNED_RING_DEFAULT_ALIGN : alignment;
     if (!rk_pinned_is_pow2(cap) || !rk_pinned_is_pow2(align)) {
+        return RK_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)cap > (uint64_t)UINT32_MAX) {
         return RK_ERR_INVALID_ARG;
     }
     if (align < sizeof(RkPinnedSlotHeader) || cap < align * 2u) {
@@ -177,9 +190,10 @@ static inline size_t rk_pinned_ring_used(const RkPinnedRing *ring) {
     if (ring == NULL) {
         return 0u;
     }
-    uint64_t h = rk_pinned_load_acq(&ring->head);
     uint64_t t = rk_pinned_load_acq(&ring->tail);
-    return (size_t)(h - t);
+    uint64_t h = rk_pinned_load_acq(&ring->head);
+    size_t used = (h >= t) ? (size_t)(h - t) : 0u;
+    return (used > ring->capacity) ? ring->capacity : used;
 }
 
 static inline size_t rk_pinned_ring_free(const RkPinnedRing *ring) {

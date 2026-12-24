@@ -6,7 +6,7 @@ use rk_abi::{
     RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, RK_DTYPE_U8, RK_STEP_DECODE, RK_STEP_FLAG_ALL_ROW_LOGITS,
     RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC, RK_STEP_FLAG_PREFILL_NO_LOGITS,
     RK_STEP_FLAG_RETURN_TOPK, RK_STEP_FLAG_USE_MTP, RK_STEP_PREFILL, RK_STEP_VERIFY_REPLAY,
-    RkPhaseSample, RkStepTelemetry, StatusCode, StepInputView, StepOutputView, WeightLoadConfig,
+    RkPhaseSample, StatusCode, StepInputView, StepOutputView, StepTelemetryView, WeightLoadConfig,
     fixed_c_str,
 };
 use rk_mock_core::state::{INIT_STATE, MOCK_VOCAB_SIZE, advance_state, exact_vocab_logit};
@@ -168,11 +168,7 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     let mut top_logits = vec![0.0f32; 4 * top_k];
     let mut row_lse = vec![0.0f32; 4];
     let mut phases = [RkPhaseSample::default(); 4];
-    let mut tel = RkStepTelemetry {
-        phases_cap: phases.len() as u32,
-        phases: phases.as_mut_ptr(),
-        ..Default::default()
-    };
+    let mut tel = StepTelemetryView::new(Some(&mut phases));
     core.step(
         &StepInputView {
             mode: RK_STEP_PREFILL,
@@ -201,7 +197,7 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     assert_eq!(chunk_tok[0], single_tok[0]);
     assert_eq!(top_ids[3 * top_k], single_tok[0]);
     assert_eq!(tel.phases_written, 3);
-    assert_eq!(fixed_c_str(&phases[0].name), "mock_embed");
+    assert_eq!(fixed_c_str(&tel.written_phases()[0].name), "mock_embed");
 
     // Verify exact full-vocab log_sum_exp normalization on the final row
     let mut expected_state = INIT_STATE;
@@ -485,7 +481,7 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     let sv0 = core.slot_alloc().expect("slot sv0");
     let sv1 = core.slot_alloc().expect("slot sv1");
     let mut vis_out = [0u32; 2];
-    let raw_spans = [span_a.as_raw(), span_b.as_raw(), span_alt.as_raw()];
+    let safe_spans = [&span_a, &span_b, &span_alt];
     let mut batch_prompt = Vec::with_capacity(20);
     batch_prompt.extend_from_slice(&prompt);
     batch_prompt.extend_from_slice(&prompt);
@@ -499,7 +495,7 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
             row_counts: &[10, 10],
             token_ids: &batch_prompt,
             vision_span_counts: Some(&[2, 1]),
-            vision_spans: Some(&raw_spans),
+            vision_spans: Some(&safe_spans),
         },
         &mut StepOutputView {
             out_tokens: Some(&mut vis_out),

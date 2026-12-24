@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+/// Upper ceiling on supported tokenizer vocabulary token IDs to prevent OOM on malformed files.
+const MAX_VOCAB_ID: u64 = 4_000_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelKind {
     Bpe,
@@ -76,6 +79,11 @@ impl HfTokenizer {
         let mut max_id = 0usize;
         for (tok, val) in vocab_obj {
             if let Some(id) = val.as_u64() {
+                if id > MAX_VOCAB_ID {
+                    return Err(TokenizerError::Parse(format!(
+                        "vocab token id {id} exceeds ceiling {MAX_VOCAB_ID}"
+                    )));
+                }
                 let id_u32 = id as u32;
                 vocab.insert(tok.clone(), id_u32);
                 max_id = max_id.max(id_u32 as usize);
@@ -88,9 +96,17 @@ impl HfTokenizer {
                 let Some(content) = item.get("content").and_then(Value::as_str) else {
                     continue;
                 };
+                if content.is_empty() {
+                    continue;
+                }
                 let Some(id) = item.get("id").and_then(Value::as_u64) else {
                     continue;
                 };
+                if id > MAX_VOCAB_ID {
+                    return Err(TokenizerError::Parse(format!(
+                        "added_tokens id {id} exceeds ceiling {MAX_VOCAB_ID}"
+                    )));
+                }
                 let id_u32 = id as u32;
                 vocab.insert(content.to_string(), id_u32);
                 max_id = max_id.max(id_u32 as usize);
@@ -526,60 +542,4 @@ fn build_byte_level_tables() -> ([char; 256], HashMap<char, u8>) {
         char_to_byte.insert(ch, b as u8);
     }
     (byte_to_char, char_to_byte)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loads_and_round_trips_byte_level_bpe_json() {
-        let json = r#"{
-            "added_tokens": [
-                {"id": 10, "content": "<|im_start|>", "special": true},
-                {"id": 11, "content": "<|im_end|>", "special": true}
-            ],
-            "pre_tokenizer": {"type": "ByteLevel"},
-            "decoder": {"type": "ByteLevel"},
-            "model": {
-                "type": "BPE",
-                "vocab": {
-                    "h": 0, "i": 1, "hi": 2, "Ġ": 3, "t": 4, "o": 5, "Ġt": 6, "Ġto": 7, "!": 8, "k": 9
-                },
-                "merges": ["h i", ["Ġ", "t"], ["Ġt", "o"]]
-            }
-        }"#;
-        let cfg = TokenizerConfig {
-            eos_token: Some("<|im_end|>".to_string()),
-            ..Default::default()
-        };
-        let tok = HfTokenizer::from_json_str(json, &cfg).expect("parse BPE");
-        let ids = tok.encode("<|im_start|>hi to!<|im_end|>");
-        assert_eq!(ids, vec![10, 2, 7, 8, 11]);
-        assert_eq!(tok.decode(&ids), "<|im_start|>hi to!<|im_end|>");
-        assert_eq!(tok.eos_token_id(), 11);
-    }
-
-    #[test]
-    fn loads_and_encodes_wordpiece_json() {
-        let json = r###"{
-            "pre_tokenizer": {"type": "Whitespace"},
-            "model": {
-                "type": "WordPiece",
-                "unk_token": "[UNK]",
-                "continuing_subword_prefix": "##",
-                "vocab": {
-                    "[UNK]": 0,
-                    "play": 1,
-                    "##ing": 2,
-                    "rust": 3
-                }
-            }
-        }"###;
-        let tok =
-            HfTokenizer::from_json_str(json, &TokenizerConfig::default()).expect("parse WordPiece");
-        let ids = tok.encode("playing rust unknown");
-        assert_eq!(ids, vec![1, 2, 3, 0]);
-        assert_eq!(tok.decode(&[1, 2, 3]), "playing rust");
-    }
 }

@@ -43,6 +43,7 @@ struct EngineRuntimeState {
     engine_cfg: EngineConfig,
     metrics: Arc<MetricsRegistry>,
     shared_meta: Arc<RwLock<Arc<CoreMetadata>>>,
+    unavailable_reason: Option<String>,
 }
 
 /// Thread-safe (`Send + Sync` via internal channel/Arc) handle to the dedicated `!Sync` engine thread.
@@ -86,6 +87,7 @@ impl EngineHandle {
                     engine_cfg,
                     metrics: thread_metrics,
                     shared_meta: thread_meta,
+                    unavailable_reason: None,
                 };
                 engine_thread_main(state, ready_tx, cmd_rx);
             })
@@ -247,7 +249,7 @@ fn engine_thread_main(
                 *guard = Arc::clone(&meta);
             }
             let _ = ready_tx.send(Ok(meta));
-            sched
+            Some(sched)
         }
         Err(err) => {
             let _ = ready_tx.send(Err(err));
@@ -256,7 +258,8 @@ fn engine_thread_main(
     };
 
     loop {
-        if !scheduler.has_pending_work() {
+        let has_work = scheduler.as_ref().is_some_and(Scheduler::has_pending_work);
+        if !has_work {
             match cmd_rx.recv() {
                 Ok(cmd) => {
                     if handle_command(&mut scheduler, &mut state, cmd) {
@@ -264,7 +267,9 @@ fn engine_thread_main(
                     }
                 }
                 Err(_) => {
-                    let _ = scheduler.shutdown();
+                    if let Some(sched) = scheduler.as_mut() {
+                        let _ = sched.shutdown();
+                    }
                     break;
                 }
             }
@@ -282,7 +287,9 @@ fn engine_thread_main(
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    let _ = scheduler.shutdown();
+                    if let Some(sched) = scheduler.as_mut() {
+                        let _ = sched.shutdown();
+                    }
                     stopping = true;
                     break;
                 }
@@ -292,11 +299,12 @@ fn engine_thread_main(
             break;
         }
 
-        if scheduler.has_pending_work()
-            && let Err(err) = scheduler.tick()
+        if let Some(sched) = scheduler.as_mut()
+            && sched.has_pending_work()
+            && let Err(err) = sched.tick()
         {
             // Surface unexpected core errors cleanly and clear active state to prevent lockup.
-            for slot_opt in &mut scheduler.active {
+            for slot_opt in &mut sched.active {
                 if let Some(slot) = slot_opt.take() {
                     let _ = slot
                         .tx
@@ -304,26 +312,26 @@ fn engine_thread_main(
                     if let Some(n) = &slot.on_event {
                         n.notify();
                     }
-                    let _ = scheduler.core.slot_free(slot.core_slot_id);
-                    if let Some(d) = scheduler.drafter.as_mut() {
+                    let _ = sched.core.slot_free(slot.core_slot_id);
+                    if let Some(d) = sched.drafter.as_mut() {
                         let _ = d.reset_slot(slot.core_slot_id);
                     }
-                    scheduler.active_count = scheduler.active_count.saturating_sub(1);
-                    scheduler.active_context_tokens = scheduler
+                    sched.active_count = sched.active_count.saturating_sub(1);
+                    sched.active_context_tokens = sched
                         .active_context_tokens
                         .saturating_sub(slot.prompt_tokens.len());
                 }
             }
-            if let Some(m) = &scheduler.metrics {
+            if let Some(m) = &sched.metrics {
                 m.requests_failed_total.fetch_add(1, Ordering::Relaxed);
             }
-            scheduler.sync_load_gauges();
+            sched.sync_load_gauges();
         }
     }
 }
 
 fn handle_reload(
-    scheduler: &mut Scheduler,
+    scheduler: &mut Option<Scheduler>,
     state: &mut EngineRuntimeState,
     cfg: ReloadConfig,
 ) -> Result<Arc<CoreMetadata>, EngineError> {
@@ -334,43 +342,106 @@ fn handle_reload(
     }
     let next_drafter = cfg.drafter_cfg.unwrap_or_else(|| state.drafter_cfg.clone());
 
-    let next_sched = build_scheduler(
+    // Drain in-flight requests and drop the old CoreHandle before loading new weights
+    // so device memory never peaks at 2x weights during hot-reload.
+    if let Some(mut old_sched) = scheduler.take() {
+        while old_sched.has_pending_work() {
+            if old_sched.tick().is_err() {
+                break;
+            }
+        }
+        let _ = old_sched.shutdown();
+        drop(old_sched);
+    }
+
+    match build_scheduler(
         Arc::clone(&next_lib),
         &state.create_cfg,
         &next_weight,
         next_drafter.as_ref(),
         state.engine_cfg.clone(),
         Arc::clone(&state.metrics),
-    )?;
-    let _ = scheduler.shutdown();
-    let meta = Arc::clone(next_sched.metadata());
-    *scheduler = next_sched;
-    state.library = next_lib;
-    state.weight_cfg = next_weight;
-    state.drafter_cfg = next_drafter;
-    if let Ok(mut guard) = state.shared_meta.write() {
-        *guard = Arc::clone(&meta);
+    ) {
+        Ok(next_sched) => {
+            let meta = Arc::clone(next_sched.metadata());
+            next_sched.sync_load_gauges();
+            *scheduler = Some(next_sched);
+            state.library = next_lib;
+            state.weight_cfg = next_weight;
+            state.drafter_cfg = next_drafter;
+            state.unavailable_reason = None;
+            if let Ok(mut guard) = state.shared_meta.write() {
+                *guard = Arc::clone(&meta);
+            }
+            Ok(meta)
+        }
+        Err(load_err) => {
+            // Attempt to restore previous weights cleanly after releasing the old handle.
+            match build_scheduler(
+                Arc::clone(&state.library),
+                &state.create_cfg,
+                &state.weight_cfg,
+                state.drafter_cfg.as_ref(),
+                state.engine_cfg.clone(),
+                Arc::clone(&state.metrics),
+            ) {
+                Ok(restored) => {
+                    let meta = Arc::clone(restored.metadata());
+                    restored.sync_load_gauges();
+                    *scheduler = Some(restored);
+                    state.unavailable_reason = None;
+                    if let Ok(mut guard) = state.shared_meta.write() {
+                        *guard = meta;
+                    }
+                }
+                Err(restore_err) => {
+                    state.unavailable_reason = Some(format!(
+                        "reload failed ({load_err}); previous weights failed to restore ({restore_err})"
+                    ));
+                }
+            }
+            Err(load_err)
+        }
     }
-    scheduler.sync_load_gauges();
-    Ok(meta)
+}
+
+fn unavailable_err(state: &EngineRuntimeState) -> EngineError {
+    EngineError::Execution(
+        state
+            .unavailable_reason
+            .clone()
+            .unwrap_or_else(|| "engine core unavailable after failed reload".to_string()),
+    )
 }
 
 fn handle_command(
-    scheduler: &mut Scheduler,
+    scheduler: &mut Option<Scheduler>,
     state: &mut EngineRuntimeState,
     cmd: EngineCommand,
 ) -> bool {
     match cmd {
         EngineCommand::Submit { req, reply } => {
-            let _ = reply.send(scheduler.submit(req));
+            let res = match scheduler.as_mut() {
+                Some(sched) => sched.submit(req),
+                None => Err(unavailable_err(state)),
+            };
+            let _ = reply.send(res);
             false
         }
         EngineCommand::TeacherForce { req, reply } => {
-            let _ = reply.send(scheduler.teacher_force(req));
+            let res = match scheduler.as_mut() {
+                Some(sched) => sched.teacher_force(req),
+                None => Err(unavailable_err(state)),
+            };
+            let _ = reply.send(res);
             false
         }
         EngineCommand::SlotStats { reply } => {
-            let _ = reply.send(scheduler.core_slot_stats().map_err(EngineError::from));
+            let res = match scheduler.as_ref() {
+                Some(sched) => sched.core_slot_stats().map_err(EngineError::from),
+                None => Err(unavailable_err(state)),
+            };
+            let _ = reply.send(res);
             false
         }
         EngineCommand::Reload { cfg, reply } => {
@@ -378,7 +449,10 @@ fn handle_command(
             false
         }
         EngineCommand::Shutdown { reply } => {
-            let res = scheduler.shutdown().map_err(EngineError::from);
+            let res = match scheduler.as_mut() {
+                Some(sched) => sched.shutdown().map_err(EngineError::from),
+                None => Ok(()),
+            };
             let _ = reply.send(res);
             true
         }

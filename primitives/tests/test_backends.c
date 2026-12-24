@@ -97,6 +97,7 @@ typedef struct MockCbCtx {
     uint32_t commits;
     uint32_t waits;
     uint32_t last_waited_slot;
+    uint32_t fail_next_commit;
 } MockCbCtx;
 
 static RkStatus mock_cb_begin(uint32_t slot_idx, void **out_cb, void *ctx) {
@@ -110,6 +111,10 @@ static RkStatus mock_cb_commit(uint32_t slot_idx, void *cb, void *ctx) {
     (void)slot_idx;
     (void)cb;
     MockCbCtx *c = (MockCbCtx *)ctx;
+    if (c->fail_next_commit != 0u) {
+        c->fail_next_commit = 0u;
+        return RK_ERR_BACKEND;
+    }
     c->commits += 1u;
     return RK_OK;
 }
@@ -227,7 +232,13 @@ static void test_cuda_loader_pdl_comm_and_graphs(void) {
     RK_ASSERT(ldesc.pdl_enabled == 0u);
     RK_ASSERT(rk_cuda_pdl_init_launch(&ldesc, &isa121, 1u, 48u, 1u, 1u, 256u, 1u, 1u, 0u, NULL) == RK_OK);
     RK_ASSERT(ldesc.pdl_enabled == 1u);
-    RK_ASSERT(ldesc.attr.attr_id == RK_CU_LAUNCH_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION);
+    RK_ASSERT(sizeof(RkCudaPdlLaunchAttr) == 72u);
+    RK_ASSERT(RK_CU_LAUNCH_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION == 6u);
+    RK_ASSERT(ldesc.attr.attr_id == 6u);
+    RK_ASSERT(ldesc.attr.value_words[0] == 1u);
+    for (size_t w = 1u; w < 8u; ++w) {
+        RK_ASSERT(ldesc.attr.value_words[w] == 0u);
+    }
     RK_ASSERT(rk_cuda_pdl_init_launch(&ldesc, &isa121, 0u, 48u, 1u, 1u, 256u, 1u, 1u, 0u, NULL) == RK_OK);
     RK_ASSERT(ldesc.pdl_enabled == 0u);
 
@@ -275,6 +286,19 @@ static void test_cuda_loader_pdl_comm_and_graphs(void) {
     flags[2] = 1u;
     flags[3] = 1u;
     RK_ASSERT(rk_cuda_p2p_barrier_all_reached(&bar, ep));
+
+    /* Wrap-around across UINT32_MAX -> 0u must compare correctly. */
+    bar.epoch = UINT32_MAX;
+    flags[0] = UINT32_MAX;
+    flags[1] = UINT32_MAX;
+    flags[2] = UINT32_MAX;
+    flags[3] = UINT32_MAX;
+    uint32_t wrapped_ep = rk_cuda_p2p_barrier_arrive(&bar);
+    RK_ASSERT(wrapped_ep == 0u && !rk_cuda_p2p_barrier_all_reached(&bar, wrapped_ep));
+    flags[1] = 0u;
+    flags[2] = 0u;
+    flags[3] = 0u;
+    RK_ASSERT(rk_cuda_p2p_barrier_all_reached(&bar, wrapped_ep));
 
     RkCudaRingDesc ring;
     RK_ASSERT(rk_cuda_ring_init(&ring, 4u, 2u) == RK_OK);
@@ -498,6 +522,18 @@ static void test_metal_primitives(void) {
     /* Drain waits on remaining 2 slots. */
     RK_ASSERT(rk_metal_cb_drain(&ring) == RK_OK);
     RK_ASSERT(ring.inflight_count == 0u && ring.total_submitted == 4u && ring.total_completed == 4u);
+
+    /* Failed commit_cb must clear encoding_active so the ring does not wedge. */
+    RK_ASSERT(rk_metal_cb_try_acquire(&ring, &s, &cb) == RK_OK);
+    cctx.fail_next_commit = 1u;
+    RK_ASSERT(rk_metal_cb_commit(&ring, s) == RK_ERR_BACKEND);
+    RK_ASSERT(ring.encoding_active == 0u && ring.inflight_count == 0u);
+    RK_ASSERT(rk_metal_cb_try_acquire(&ring, &s, &cb) == RK_OK);
+    RK_ASSERT(rk_metal_cb_abort(&ring, s) == RK_OK);
+    RK_ASSERT(ring.encoding_active == 0u && ring.inflight_count == 0u);
+    RK_ASSERT(rk_metal_cb_try_acquire(&ring, &s, &cb) == RK_OK);
+    RK_ASSERT(rk_metal_cb_commit(&ring, s) == RK_OK);
+    RK_ASSERT(rk_metal_cb_drain(&ring) == RK_OK);
 
     g_tests_run += 1;
 }

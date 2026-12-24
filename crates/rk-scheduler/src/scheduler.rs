@@ -12,8 +12,8 @@ use crate::spec::{CopyIndex, PairState, Vl3Calibrator};
 use rk_abi::{
     AbiError, CoreHandle, CoreMetadata, DrafterHandle, RK_CORE_CAP_BATCHED_PREFILL,
     RK_CORE_CAP_IN_MODEL_MTP, RK_CORE_CAP_LOGITS_TOPK, RK_CORE_CAP_VISION_ENCODE,
-    RK_DRAFTER_FLAG_EMITS_CONFIDENCES, RK_STATE_RECURRENT_REPLAY, RkModelDesc, StatusCode,
-    VisionSpanHandle,
+    RK_DRAFTER_FLAG_EMITS_CONFIDENCES, RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
+    RK_STATE_RECURRENT_REPLAY, RkModelDesc, StatusCode, VisionSpanHandle,
 };
 use rk_kv::{PrefixCache, PrefixCacheConfig, VisionHashSpan};
 use rk_telemetry::{MetricsRegistry, PhaseRing, TokenHasher};
@@ -471,31 +471,59 @@ impl Scheduler {
                 None
             };
 
-            let (core_slot_id, matched_tokens, exact_first_token) = if let Some(hit) = prefix_hit {
-                (hit.dst_slot_id, hit.matched_tokens, hit.first_greedy_token)
-            } else {
-                match self.prefix_cache.alloc_slot_with_eviction(
-                    &mut self.core,
-                    self.drafter.as_mut(),
-                    self.metrics.as_deref(),
-                ) {
-                    Ok(slot_id) => (slot_id, 0usize, None),
-                    Err(AbiError::Status {
-                        code: StatusCode::NoFreeSlots,
-                        ..
-                    }) => {
-                        self.waiting.push_front(waiting);
-                        break;
+            let (core_slot_id, matched_tokens, exact_first_token, had_prefix_hit) =
+                if let Some(hit) = prefix_hit {
+                    (
+                        hit.dst_slot_id,
+                        hit.matched_tokens,
+                        hit.first_greedy_token,
+                        true,
+                    )
+                } else {
+                    match self.prefix_cache.alloc_slot_with_eviction(
+                        &mut self.core,
+                        self.drafter.as_mut(),
+                        self.metrics.as_deref(),
+                    ) {
+                        Ok(slot_id) => (slot_id, 0usize, None, false),
+                        Err(AbiError::Status {
+                            code: StatusCode::NoFreeSlots,
+                            ..
+                        }) => {
+                            self.waiting.push_front(waiting);
+                            break;
+                        }
+                        Err(err) => return Err(err.into()),
                     }
-                    Err(err) => return Err(err.into()),
-                }
-            };
+                };
 
-            let vision_spans = encode_vision_spans(
+            let vision_spans = match encode_vision_spans(
                 &mut self.core,
                 &waiting.req.vision_inputs,
                 matched_tokens as u32,
-            )?;
+            ) {
+                Ok(spans) => spans,
+                Err(err) => {
+                    let _ = self.core.slot_free(core_slot_id);
+                    if let Some(d) = self.drafter.as_mut() {
+                        let _ = d.reset_slot(core_slot_id);
+                    }
+                    let _ = waiting.tx.try_send(TokenEvent::Error(err.to_string()));
+                    if let Some(n) = &waiting.req.on_event {
+                        n.notify();
+                    }
+                    if let Some(m) = &self.metrics {
+                        m.requests_failed_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+            };
+
+            let drafter_lacks_clone = self.drafter.as_ref().is_some_and(|d| {
+                (d.desc().drafter_flags & RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) == 0
+            });
+            let allow_speculation =
+                waiting.req.allow_speculation && !(had_prefix_hit && drafter_lacks_clone);
 
             let seed = waiting.req.sampling.seed.unwrap_or(DEFAULT_SAMPLING_SEED);
             let mut slot = ActiveSlot {
@@ -516,7 +544,7 @@ impl Scheduler {
                 min_p: waiting.req.min_p,
                 ignore_eos: waiting.req.sampling.ignore_eos,
                 stop_token_ids: waiting.req.stop_token_ids,
-                allow_speculation: waiting.req.allow_speculation,
+                allow_speculation,
                 first_decode_step: true,
                 in_verify: false,
                 rng: SplitMix64::new(seed),

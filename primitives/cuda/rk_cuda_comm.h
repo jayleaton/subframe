@@ -145,7 +145,7 @@ static inline int rk_cuda_p2p_barrier_all_reached(const RkCudaP2pBarrier *bar, u
 #else
         uint32_t v = *bar->peer_flags[r];
 #endif
-        if (v < target_epoch) {
+        if ((int32_t)(v - target_epoch) < 0) {
             return 0;
         }
     }

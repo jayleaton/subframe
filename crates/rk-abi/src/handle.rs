@@ -30,7 +30,12 @@ impl CoreInner {
             return String::new();
         };
         // SAFETY: `self.raw` is a live `RkCore*` owned by `CoreInner`.
-        c_error_ptr_to_string(unsafe { f(self.raw.as_ptr()) })
+        let msg = c_error_ptr_to_string(unsafe { f(self.raw.as_ptr()) });
+        if msg.is_empty() {
+            // SAFETY: ABI defines `core_last_error(NULL)` as thread-local error fallback.
+            return c_error_ptr_to_string(unsafe { f(ptr::null()) });
+        }
+        msg
     }
 
     #[inline]

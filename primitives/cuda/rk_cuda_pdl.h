@@ -11,6 +11,7 @@
 
 #include "recipe_core.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -19,7 +20,7 @@ extern "C" {
 #endif
 
 /* CUDA Driver CUlaunchAttributeID for programmatic stream serialization. */
-#define RK_CU_LAUNCH_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION 5u
+#define RK_CU_LAUNCH_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION 6u
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 #define RK_CUDA_PDL_WAIT() \
@@ -31,10 +32,11 @@ extern "C" {
 #define RK_CUDA_PDL_LAUNCH_DEPENDENTS() do { } while (0)
 #endif
 
+/* Exact 72-byte layout compatible with CUDA Driver CUlaunchAttribute. */
 typedef struct RkCudaPdlLaunchAttr {
     uint32_t attr_id;
     uint32_t _pad0;
-    uint64_t value_u64;
+    uint64_t value_words[8];
 } RkCudaPdlLaunchAttr;
 
 typedef struct RkCudaPdlLaunchDesc {
@@ -50,7 +52,8 @@ typedef struct RkCudaPdlLaunchDesc {
     RkCudaPdlLaunchAttr attr;
 } RkCudaPdlLaunchDesc;
 
-RK_STATIC_ASSERT(sizeof(RkCudaPdlLaunchAttr) == 16u, "RkCudaPdlLaunchAttr size");
+RK_STATIC_ASSERT(sizeof(RkCudaPdlLaunchAttr) == 72u, "RkCudaPdlLaunchAttr size");
+RK_STATIC_ASSERT(offsetof(RkCudaPdlLaunchAttr, value_words) == 8u, "RkCudaPdlLaunchAttr value_words offset");
 
 static inline int rk_cuda_pdl_should_enable(const RkIsaCaps *isa, uint32_t allow_pdl) {
     if (isa == NULL || allow_pdl == 0u) {
@@ -87,9 +90,11 @@ static inline RkStatus rk_cuda_pdl_init_launch(
     out_desc->stream = stream;
 
     if (rk_cuda_pdl_should_enable(isa, allow_pdl)) {
+        uint32_t allow_flag = 1u;
         out_desc->pdl_enabled = 1u;
         out_desc->attr.attr_id = RK_CU_LAUNCH_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION;
-        out_desc->attr.value_u64 = 1u;
+        memset(out_desc->attr.value_words, 0, sizeof(out_desc->attr.value_words));
+        memcpy(&out_desc->attr.value_words[0], &allow_flag, sizeof(allow_flag));
     }
     return RK_OK;
 }

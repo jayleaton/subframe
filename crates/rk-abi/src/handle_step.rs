@@ -1,14 +1,18 @@
 //! Zero-allocation `CoreHandle::step` and `CoreHandle::step_raw` dispatch.
 
-use crate::config::{StepInputView, StepOutputView};
+use crate::config::{StepInputView, StepOutputView, StepTelemetryView};
 use crate::consts::{
     RK_ABI_VERSION, RK_STEP_FLAG_PREFILL_NO_LOGITS, RK_STEP_FLAG_RETURN_TOPK, RK_STEP_FLAG_USE_MTP,
+    RkVisionSpan,
 };
 use crate::error::AbiError;
 use crate::handle::CoreHandle;
 use crate::types::{RkStepInput, RkStepOutput, RkStepTelemetry};
 use core::mem::size_of;
 use core::ptr;
+use std::rc::Rc;
+
+const STACK_VISION_SPANS: usize = 64;
 
 impl CoreHandle {
     /// Execute one batch step from caller-owned slices with zero heap allocations.
@@ -17,7 +21,7 @@ impl CoreHandle {
         &mut self,
         input: &StepInputView<'_>,
         output: &mut StepOutputView<'_>,
-        telemetry: Option<&mut RkStepTelemetry>,
+        mut telemetry: Option<&mut StepTelemetryView<'_>>,
     ) -> Result<(), AbiError> {
         let n = input.slot_ids.len();
         if input.pos_offsets.len() != n || input.row_counts.len() != n {
@@ -30,17 +34,65 @@ impl CoreHandle {
         let total_tokens = u32::try_from(input.token_ids.len())
             .map_err(|_| AbiError::InvalidArgument("total_tokens exceeds u32::MAX"))?;
 
+        let mut row_sum = 0u64;
+        for &rc in input.row_counts {
+            row_sum = row_sum
+                .checked_add(u64::from(rc))
+                .ok_or(AbiError::InvalidArgument("sum of row_counts overflows u64"))?;
+        }
+        if row_sum != input.token_ids.len() as u64 {
+            return Err(AbiError::InvalidArgument(
+                "sum of row_counts must equal token_ids.len()",
+            ));
+        }
+
+        let mut stack_spans = [ptr::null_mut::<RkVisionSpan>(); STACK_VISION_SPANS];
+        let mut heap_spans: Vec<*mut RkVisionSpan> = Vec::new();
         let (v_counts_ptr, v_spans_ptr) = match (input.vision_span_counts, input.vision_spans) {
             (None, None) => (ptr::null(), ptr::null()),
             (Some(counts), Some(spans)) => {
-                if counts.len() != n
-                    || spans.len() < counts.iter().map(|&c| c as usize).sum::<usize>()
-                {
+                if counts.len() != n {
                     return Err(AbiError::InvalidArgument(
-                        "invalid vision span slice lengths",
+                        "vision_span_counts length must equal num_slots",
                     ));
                 }
-                (counts.as_ptr(), spans.as_ptr())
+                let mut sum_spans = 0u64;
+                for &c in counts {
+                    sum_spans =
+                        sum_spans
+                            .checked_add(u64::from(c))
+                            .ok_or(AbiError::InvalidArgument(
+                                "sum of vision_span_counts overflows u64",
+                            ))?;
+                }
+                let total_spans = usize::try_from(sum_spans).map_err(|_| {
+                    AbiError::InvalidArgument("sum of vision_span_counts exceeds usize")
+                })?;
+                if spans.len() < total_spans {
+                    return Err(AbiError::InvalidArgument(
+                        "vision_spans shorter than sum of vision_span_counts",
+                    ));
+                }
+                for span in &spans[..total_spans] {
+                    if !Rc::ptr_eq(&span.core, &self.inner) {
+                        return Err(AbiError::InvalidArgument(
+                            "vision span belongs to a different core",
+                        ));
+                    }
+                }
+                let raw_ptr = if total_spans <= stack_spans.len() {
+                    for (dst, span) in stack_spans.iter_mut().zip(spans.iter()).take(total_spans) {
+                        *dst = span.as_raw();
+                    }
+                    stack_spans.as_ptr()
+                } else {
+                    heap_spans.reserve_exact(total_spans);
+                    for span in &spans[..total_spans] {
+                        heap_spans.push(span.as_raw());
+                    }
+                    heap_spans.as_ptr()
+                };
+                (counts.as_ptr(), raw_ptr)
             }
             _ => {
                 return Err(AbiError::InvalidArgument(
@@ -49,16 +101,27 @@ impl CoreHandle {
             }
         };
 
-        if (input.flags & RK_STEP_FLAG_USE_MTP) != 0
-            && output
-                .out_accepted_counts
-                .as_deref()
-                .is_none_or(|a| a.len() < n)
+        if let Some(acc) = output.out_accepted_counts.as_deref()
+            && acc.len() < n
         {
+            return Err(AbiError::InvalidArgument(
+                "out_accepted_counts must be sized >= num_slots",
+            ));
+        }
+        let use_mtp = (input.flags & RK_STEP_FLAG_USE_MTP) != 0;
+        if use_mtp && output.out_accepted_counts.is_none() {
             return Err(AbiError::InvalidArgument(
                 "USE_MTP requires out_accepted_counts sized >= num_slots",
             ));
         }
+        let accepted_ptr = if use_mtp {
+            output
+                .out_accepted_counts
+                .as_deref_mut()
+                .map_or(ptr::null_mut(), <[u32]>::as_mut_ptr)
+        } else {
+            ptr::null_mut()
+        };
 
         let (out_tokens_ptr, out_tokens_cap) = match output.out_tokens.as_deref_mut() {
             Some(buf) => {
@@ -109,6 +172,20 @@ impl CoreHandle {
                 (ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0)
             };
 
+        let mut raw_tel = RkStepTelemetry::default();
+        let mut phases_cap = 0u32;
+        let has_tel = if let Some(tel_view) = telemetry.as_deref_mut() {
+            if let Some(buf) = tel_view.phases.as_deref_mut() {
+                phases_cap = u32::try_from(buf.len())
+                    .map_err(|_| AbiError::InvalidArgument("phases_cap exceeds u32::MAX"))?;
+                raw_tel.phases_cap = phases_cap;
+                raw_tel.phases = buf.as_mut_ptr();
+            }
+            true
+        } else {
+            false
+        };
+
         let raw_in = RkStepInput {
             struct_size: size_of::<RkStepInput>() as u32,
             abi_version: RK_ABI_VERSION,
@@ -131,17 +208,25 @@ impl CoreHandle {
             out_tokens_cap,
             out_topk_rows_cap: topk_rows_cap,
             out_tokens: out_tokens_ptr,
-            out_accepted_counts: output
-                .out_accepted_counts
-                .as_deref_mut()
-                .map_or(ptr::null_mut(), <[u32]>::as_mut_ptr),
+            out_accepted_counts: accepted_ptr,
             out_top_ids: top_ids_ptr,
             out_top_logits: top_logits_ptr,
             out_row_lse: row_lse_ptr,
         };
 
         // SAFETY: All pointers come from validated Rust slices kept live across the call.
-        unsafe { self.step_raw(&raw_in, &mut raw_out, telemetry) }
+        let res = unsafe { self.step_raw(&raw_in, &mut raw_out, has_tel.then_some(&mut raw_tel)) };
+        if res.is_ok()
+            && let Some(tel_view) = telemetry
+        {
+            tel_view.graphs_replayed = raw_tel.graphs_replayed;
+            tel_view.total_launches = raw_tel.total_launches;
+            tel_view.kv_pages_used = raw_tel.kv_pages_used;
+            tel_view.core_host_ns = raw_tel.core_host_ns;
+            tel_view.gpu_step_ns = raw_tel.gpu_step_ns;
+            tel_view.phases_written = raw_tel.phases_written.min(phases_cap);
+        }
+        res
     }
 
     /// Direct low-level `step` dispatch for callers managing raw `RkStepInput`/`RkStepOutput`.

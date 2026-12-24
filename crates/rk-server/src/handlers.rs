@@ -33,7 +33,11 @@ pub(crate) async fn completions_handler(
 ) -> Result<Response, ApiError> {
     let req: CompletionRequest = parse_json_body(&body)?;
     let meta = state.backend.metadata();
-    let logprobs_on = req.logprobs.as_ref().is_some_and(|v| !v.is_null());
+    let tokenizer = state.tokenizer();
+    let logprobs_on = req
+        .logprobs
+        .as_ref()
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
     let sampling = validate_common(
         req.model.as_deref(),
         &state.config.model_name,
@@ -52,7 +56,7 @@ pub(crate) async fn completions_handler(
     )?;
 
     let prompt_text = extract_prompt_text(&req.prompt)?;
-    let prompt_tokens = state.tokenizer.encode(&prompt_text);
+    let prompt_tokens = tokenizer.encode(&prompt_text);
     if prompt_tokens.is_empty() {
         return Err(ApiError::bad_request(
             "prompt must produce at least one token",
@@ -83,7 +87,7 @@ pub(crate) async fn completions_handler(
             min_p: sampling.min_p,
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
-            eos_token_id: state.tokenizer.eos_token_id(),
+            eos_token_id: tokenizer.eos_token_id(),
         })
         .map_err(|e| {
             if e.invalid_request {
@@ -106,7 +110,8 @@ pub(crate) async fn completions_handler(
                 model_name,
                 prompt_len,
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
-                tokenizer: Arc::clone(&state.tokenizer),
+                allow_tools: false,
+                tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
             },
@@ -115,7 +120,7 @@ pub(crate) async fn completions_handler(
 
     let (emitted_ids, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
         collect_non_stream(stream, guard).await?;
-    let text = state.tokenizer.decode(&emitted_ids);
+    let text = tokenizer.decode(&emitted_ids);
 
     Ok(Json(CompletionResponse {
         id: req_id,
@@ -184,6 +189,8 @@ pub(crate) async fn chat_completions_handler(
     let allow_tools =
         tools_json.is_some() && req.tool_choice.as_ref().and_then(Value::as_str) != Some("none");
 
+    let tokenizer = state.tokenizer();
+    let tokenizer_config = state.tokenizer_config();
     let normalized = normalize_messages(&req.messages);
     let prompt_text = render_chat_prompt(
         &normalized,
@@ -192,9 +199,9 @@ pub(crate) async fn chat_completions_handler(
             enable_thinking,
             tools_json,
         },
-        &state.tokenizer_config,
+        &tokenizer_config,
     );
-    let prompt_tokens = state.tokenizer.encode(&prompt_text);
+    let prompt_tokens = tokenizer.encode(&prompt_text);
     let max_ctx = state
         .config
         .scheduler
@@ -219,7 +226,7 @@ pub(crate) async fn chat_completions_handler(
             min_p: sampling.min_p,
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
-            eos_token_id: state.tokenizer.eos_token_id(),
+            eos_token_id: tokenizer.eos_token_id(),
         })
         .map_err(|e| {
             if e.invalid_request {
@@ -242,7 +249,8 @@ pub(crate) async fn chat_completions_handler(
                 model_name,
                 prompt_len,
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
-                tokenizer: Arc::clone(&state.tokenizer),
+                allow_tools,
+                tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
             },
@@ -251,7 +259,7 @@ pub(crate) async fn chat_completions_handler(
 
     let (emitted_ids, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
         collect_non_stream(stream, guard).await?;
-    let raw_text = state.tokenizer.decode(&emitted_ids);
+    let raw_text = tokenizer.decode(&emitted_ids);
     let (reasoning_content, visible) = split_think(&raw_text);
     let (clean_content, tool_calls) = extract_tool_calls(&visible, allow_tools);
     let effective_finish = if !tool_calls.is_empty() {

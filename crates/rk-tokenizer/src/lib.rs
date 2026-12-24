@@ -40,6 +40,7 @@ pub trait Tokenizer: Send + Sync {
 pub enum TokenizerError {
     Io(std::io::Error),
     Json(serde_json::Error),
+    Parse(String),
     Unsupported(String),
 }
 
@@ -48,6 +49,7 @@ impl fmt::Display for TokenizerError {
         match self {
             Self::Io(err) => write!(f, "tokenizer I/O error: {err}"),
             Self::Json(err) => write!(f, "tokenizer JSON parse error: {err}"),
+            Self::Parse(msg) => write!(f, "tokenizer parse error: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported tokenizer definition: {msg}"),
         }
     }

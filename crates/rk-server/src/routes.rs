@@ -13,10 +13,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rk_telemetry::MetricsRegistry;
-use rk_tokenizer::{ChatFormatOptions, Tokenizer, TokenizerConfig, render_chat_prompt};
+use rk_tokenizer::{
+    ChatFormatOptions, Tokenizer, TokenizerConfig, load_from_dir, render_chat_prompt,
+};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use tokio::net::TcpListener;
 
 /// Shared state mounted on the Axum router.
@@ -24,8 +27,8 @@ use tokio::net::TcpListener;
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub backend: Arc<dyn InferenceBackend>,
-    pub tokenizer: Arc<dyn Tokenizer>,
-    pub tokenizer_config: Arc<TokenizerConfig>,
+    tokenizer: Arc<RwLock<Arc<dyn Tokenizer>>>,
+    tokenizer_config: Arc<RwLock<Arc<TokenizerConfig>>>,
     pub metrics: Arc<MetricsRegistry>,
     next_req_id: Arc<AtomicU64>,
 }
@@ -42,11 +45,43 @@ impl AppState {
         Self {
             config: Arc::new(config),
             backend,
-            tokenizer,
-            tokenizer_config: Arc::new(tokenizer_config),
+            tokenizer: Arc::new(RwLock::new(tokenizer)),
+            tokenizer_config: Arc::new(RwLock::new(Arc::new(tokenizer_config))),
             metrics,
             next_req_id: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    #[must_use]
+    pub fn tokenizer(&self) -> Arc<dyn Tokenizer> {
+        Arc::clone(
+            &self
+                .tokenizer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    #[must_use]
+    pub fn tokenizer_config(&self) -> Arc<TokenizerConfig> {
+        Arc::clone(
+            &self
+                .tokenizer_config
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Atomically replace the active tokenizer and chat-template configuration (e.g. after reload).
+    pub fn replace_tokenizer(&self, tokenizer: Arc<dyn Tokenizer>, config: TokenizerConfig) {
+        *self
+            .tokenizer
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = tokenizer;
+        *self
+            .tokenizer_config
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
     }
 
     pub(crate) fn next_id(&self, prefix: &str) -> String {
@@ -116,9 +151,8 @@ async fn load_handler(State(state): State<AppState>) -> impl IntoResponse {
     let http_snap = state.metrics.load_snapshot();
     let chat_active = http_snap.chat_completions_active;
     let cmpl_active = http_snap.completions_active;
-    let running = snap.running.max(chat_active + cmpl_active);
     Json(LoadResponse {
-        running,
+        running: snap.running,
         waiting: snap.waiting,
         chat_completions_active: chat_active,
         completions_active: cmpl_active,
@@ -195,6 +229,8 @@ async fn tokenize_handler(
     body: Bytes,
 ) -> Result<Json<TokenizeResponse>, ApiError> {
     let req: TokenizeRequest = parse_json_body(&body)?;
+    let tokenizer = state.tokenizer();
+    let tokenizer_config = state.tokenizer_config();
     let text = if let Some(prompt) = req.prompt {
         prompt
     } else if let Some(text) = req.text {
@@ -208,7 +244,7 @@ async fn tokenize_handler(
                 enable_thinking: None,
                 tools_json: None,
             },
-            &state.tokenizer_config,
+            &tokenizer_config,
         )
     } else {
         return Err(ApiError::bad_request(
@@ -216,7 +252,7 @@ async fn tokenize_handler(
             Some("prompt"),
         ));
     };
-    let tokens = state.tokenizer.encode(&text);
+    let tokens = tokenizer.encode(&text);
     let count = tokens.len();
     Ok(Json(TokenizeResponse { tokens, count }))
 }
@@ -253,12 +289,30 @@ async fn reload_handler(State(state): State<AppState>, body: Bytes) -> Result<Re
     } else {
         parse_json_body(&body)?
     };
+    // Pre-load replacement tokenizer when the new model_dir carries a `tokenizer.json`
+    // so parse errors fail cleanly before tearing down the live backend.
+    let pending_tokenizer = if let Some(dir) = req.model_dir.as_deref() {
+        let dir_path = Path::new(dir);
+        if dir_path.join("tokenizer.json").is_file() {
+            let (tok, cfg) = load_from_dir(dir_path).map_err(|e| {
+                ApiError::bad_request(format!("failed to load tokenizer: {e}"), Some("model_dir"))
+            })?;
+            Some((Arc::from(tok) as Arc<dyn Tokenizer>, cfg))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let meta = state
         .backend
         .reload(req)
         .await
         .map_err(|_| ApiError::internal("reload task cancelled"))?
         .map_err(|e| ApiError::internal(e.message))?;
+    if let Some((tok, cfg)) = pending_tokenizer {
+        state.replace_tokenizer(tok, cfg);
+    }
     Ok(Json(json!({
         "status": "reloaded",
         "model_id": meta.model_id(),

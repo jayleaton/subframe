@@ -322,21 +322,39 @@ pub fn validate_common(
             Some("top_logprobs"),
         ));
     }
-    if let Some(p) = presence_penalty
-        && (!p.is_finite() || !(-2.0..=2.0).contains(&p))
-    {
+    if logprobs_enabled {
         return Err(ApiError::bad_request(
-            "presence_penalty must be between -2 and 2",
-            Some("presence_penalty"),
+            "logprobs are not yet supported",
+            Some("logprobs"),
         ));
     }
-    if let Some(p) = frequency_penalty
-        && (!p.is_finite() || !(-2.0..=2.0).contains(&p))
-    {
-        return Err(ApiError::bad_request(
-            "frequency_penalty must be between -2 and 2",
-            Some("frequency_penalty"),
-        ));
+    if let Some(p) = presence_penalty {
+        if !p.is_finite() || !(-2.0..=2.0).contains(&p) {
+            return Err(ApiError::bad_request(
+                "presence_penalty must be between -2 and 2",
+                Some("presence_penalty"),
+            ));
+        }
+        if p != 0.0 {
+            return Err(ApiError::bad_request(
+                "non-zero presence_penalty is not yet supported",
+                Some("presence_penalty"),
+            ));
+        }
+    }
+    if let Some(p) = frequency_penalty {
+        if !p.is_finite() || !(-2.0..=2.0).contains(&p) {
+            return Err(ApiError::bad_request(
+                "frequency_penalty must be between -2 and 2",
+                Some("frequency_penalty"),
+            ));
+        }
+        if p != 0.0 {
+            return Err(ApiError::bad_request(
+                "non-zero frequency_penalty is not yet supported",
+                Some("frequency_penalty"),
+            ));
+        }
     }
     let max_tokens = match max_tokens_opt {
         None => 256u32,

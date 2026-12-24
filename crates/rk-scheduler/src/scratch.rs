@@ -1,6 +1,6 @@
 //! Pre-allocated flat scratch buffers for zero-allocation steady-state decode/verify steps.
 
-use rk_abi::{RkPhaseSample, RkVisionSpan};
+use rk_abi::RkPhaseSample;
 use rk_telemetry::MAX_PHASES_PER_STEP;
 
 /// Pre-allocated per-engine scratch buffers sized once at startup.
@@ -19,7 +19,6 @@ pub struct StepScratchBuffers {
     pub row_counts: Vec<u32>,
     pub token_ids: Vec<u32>,
     pub vision_counts: Vec<u32>,
-    pub vision_ptrs: Vec<*mut RkVisionSpan>,
 
     // Core `step` outputs
     pub out_tokens: Vec<u32>,
@@ -43,6 +42,7 @@ pub struct StepScratchBuffers {
     /// Fixed-stride (`slot_idx * max_draft_width`) staging buffer for zero-alloc `graft_tail`.
     pub verify_draft_grid: Vec<u32>,
     pub verify_draft_widths: Vec<u32>,
+    pub verify_calibrated_widths: Vec<u32>,
     pub commit_slot_ids: Vec<u32>,
     pub commit_accepted_counts: Vec<u32>,
 
@@ -82,7 +82,6 @@ impl StepScratchBuffers {
             row_counts: Vec::with_capacity(slots),
             token_ids: Vec::with_capacity(step_toks),
             vision_counts: Vec::with_capacity(slots),
-            vision_ptrs: Vec::with_capacity(slots.saturating_mul(4)),
             out_tokens: vec![0u32; verify_tokens.max(slots * (draft_w + 1))],
             out_accepted_counts: vec![0u32; slots],
             out_top_ids: vec![0u32; topk_rows.saturating_mul(top_k)],
@@ -101,6 +100,7 @@ impl StepScratchBuffers {
             draft_out_confidences: vec![0.0f32; slots.saturating_mul(draft_w)],
             verify_draft_grid: vec![0u32; slots.saturating_mul(draft_w)],
             verify_draft_widths: vec![0u32; slots],
+            verify_calibrated_widths: vec![0u32; slots],
             commit_slot_ids: Vec::with_capacity(slots),
             commit_accepted_counts: Vec::with_capacity(slots),
             prefill_nonfinal_idx: Vec::with_capacity(slots),
@@ -120,7 +120,6 @@ impl StepScratchBuffers {
         self.row_counts.clear();
         self.token_ids.clear();
         self.vision_counts.clear();
-        self.vision_ptrs.clear();
     }
 
     #[inline]

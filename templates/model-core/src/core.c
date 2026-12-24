@@ -245,6 +245,20 @@ static RkStatus tpl_step(RkCore *core, const RkStepInput *in, RkStepOutput *out,
     if (core == NULL || in == NULL || out == NULL) {
         return RK_ERR_INVALID_ARG;
     }
+    if (in->num_slots > 0u
+        && (in->slot_ids == NULL || in->pos_offsets == NULL || in->row_counts == NULL)) {
+        return fail_core(core, RK_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");
+    }
+    uint64_t total_rows = 0u;
+    for (uint32_t i = 0u; i < in->num_slots; ++i) {
+        total_rows += (uint64_t)in->row_counts[i];
+    }
+    if (total_rows > (uint64_t)in->total_tokens) {
+        return fail_core(core, RK_ERR_INVALID_ARG, "sum of row_counts exceeds total_tokens");
+    }
+    if (total_rows > 0u && in->token_ids == NULL) {
+        return fail_core(core, RK_ERR_INVALID_ARG, "token_ids is NULL with nonzero row_counts");
+    }
     uint32_t cursor = 0u;
     for (uint32_t i = 0u; i < in->num_slots; ++i) {
         uint32_t id = in->slot_ids[i];
@@ -255,7 +269,9 @@ static RkStatus tpl_step(RkCore *core, const RkStepInput *in, RkStepOutput *out,
         uint32_t last_tok = (rc > 0u) ? in->token_ids[cursor + rc - 1u] : 0u;
         core->seq_lens[id] = in->pos_offsets[i] + rc;
         cursor += rc;
-        if ((in->flags & RK_STEP_FLAG_PREFILL_NO_LOGITS) == 0u && i < out->out_tokens_cap) {
+        if ((in->flags & RK_STEP_FLAG_PREFILL_NO_LOGITS) == 0u
+            && out->out_tokens != NULL
+            && i < out->out_tokens_cap) {
             out->out_tokens[i] = (last_tok + 1u) % TEMPLATE_VOCAB_SIZE;
         }
     }

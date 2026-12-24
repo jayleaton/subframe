@@ -1,6 +1,6 @@
 //! Fixed-capacity, zero-allocation ring buffer for per-step ABI phase telemetry.
 
-use rk_abi::{RkPhaseSample, RkStepTelemetry, fixed_c_str};
+use rk_abi::{RkPhaseSample, StepTelemetryView, fixed_c_str};
 
 /// Maximum per-step phase samples captured inline per `PhaseRecord`.
 pub const MAX_PHASES_PER_STEP: usize = 16;
@@ -96,7 +96,7 @@ impl PhaseRing {
         }
     }
 
-    /// Record one step directly from `RkStepTelemetry` + phase slice with zero heap allocations.
+    /// Record one step directly from `StepTelemetryView` with zero heap allocations.
     #[inline]
     pub fn record_step(
         &mut self,
@@ -104,8 +104,7 @@ impl PhaseRing {
         num_slots: u32,
         total_tokens: u32,
         caller_total_ns: u64,
-        tel: &RkStepTelemetry,
-        captured_phases: &[RkPhaseSample],
+        tel: &StepTelemetryView<'_>,
     ) {
         let dst = &mut self.entries[self.write_pos];
         dst.step_seq = self.next_seq;
@@ -118,9 +117,8 @@ impl PhaseRing {
         dst.core_host_ns = tel.core_host_ns;
         dst.gpu_step_ns = tel.gpu_step_ns;
         dst.caller_total_ns = caller_total_ns;
-        let copy_len = (tel.phases_written as usize)
-            .min(captured_phases.len())
-            .min(MAX_PHASES_PER_STEP);
+        let captured_phases = tel.written_phases();
+        let copy_len = captured_phases.len().min(MAX_PHASES_PER_STEP);
         dst.phases_len = copy_len;
         dst.phases[..copy_len].copy_from_slice(&captured_phases[..copy_len]);
 
@@ -185,16 +183,17 @@ mod tests {
         write_fixed_c_str(&mut sample.name, "layers");
 
         for seq in 0u32..3 {
-            let tel = RkStepTelemetry {
+            let mut buf = [sample];
+            let tel = StepTelemetryView {
                 graphs_replayed: 1,
                 total_launches: seq + 1,
                 kv_pages_used: 4,
                 phases_written: 1,
                 core_host_ns: 900,
                 gpu_step_ns: 1200,
-                ..Default::default()
+                phases: Some(&mut buf),
             };
-            ring.record_step(1, 1, 1, 1500, &tel, &[sample]);
+            ring.record_step(1, 1, 1, 1500, &tel);
         }
 
         assert_eq!(ring.len(), 2);

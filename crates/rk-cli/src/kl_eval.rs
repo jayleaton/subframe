@@ -225,24 +225,29 @@ fn parse_http_host_port(url: &str) -> Result<(String, String), String> {
     Ok((addr, format!("{path_prefix}/v1/internal/teacher_force")))
 }
 
-fn decode_chunked(mut s: &str) -> String {
-    let mut out = String::new();
-    while let Some((len_hex, rest)) = s.split_once("\r\n") {
-        let len_str = len_hex.split(';').next().unwrap_or("").trim();
-        let Ok(len) = usize::from_str_radix(len_str, 16) else {
-            break;
-        };
+fn decode_chunked_bytes(mut bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while let Some(line_end) = bytes.windows(2).position(|w| w == b"\r\n") {
+        let len_line = std::str::from_utf8(&bytes[..line_end])
+            .map_err(|_| "invalid UTF-8 in HTTP chunk size".to_string())?;
+        let len_str = len_line.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(len_str, 16)
+            .map_err(|_| format!("invalid HTTP chunk size `{len_str}`"))?;
+        let rest = &bytes[line_end + 2..];
         if len == 0 {
             break;
         }
         if rest.len() < len {
-            out.push_str(rest);
-            break;
+            return Err(format!(
+                "truncated HTTP chunk: expected {len} bytes, got {}",
+                rest.len()
+            ));
         }
-        out.push_str(&rest[..len]);
-        s = rest[len..].strip_prefix("\r\n").unwrap_or(&rest[len..]);
+        out.extend_from_slice(&rest[..len]);
+        let after = &rest[len..];
+        bytes = after.strip_prefix(b"\r\n").unwrap_or(after);
     }
-    out
+    Ok(out)
 }
 
 fn trace_via_http(
@@ -271,24 +276,28 @@ fn trace_via_http(
     stream
         .read_to_end(&mut raw)
         .map_err(|e| format!("HTTP read failed: {e}"))?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, resp_body) = text
-        .split_once("\r\n\r\n")
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let resp_bytes = &raw[sep + 4..];
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(0);
-    let decoded = if head
+    let body_bytes = if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        decode_chunked(resp_body)
+        decode_chunked_bytes(resp_bytes)?
     } else {
-        resp_body.to_string()
+        resp_bytes.to_vec()
     };
+    let decoded = String::from_utf8(body_bytes)
+        .map_err(|e| format!("invalid UTF-8 in teacher_force response: {e}"))?;
     if status != 200 {
         return Err(format!("teacher_force HTTP {status}: {decoded}"));
     }
@@ -473,5 +482,27 @@ mod tests {
         };
         let kl = row_top_and_kld(&r, &c);
         assert!(kl > 0.5 && kl.is_finite(), "expected positive KL, got {kl}");
+    }
+
+    #[test]
+    fn decode_chunked_bytes_reassembles_split_multibyte_utf8() {
+        // Multi-byte UTF-8 sequences ("€" = E2 82 AC, "🚀" = F0 9F 9A 80) split across chunks.
+        let payload = "{\"sym\":\"€🚀\"}".as_bytes();
+        let split1 = 9; // splits right inside "€"
+        let split2 = 12; // splits right inside "🚀"
+        let mut wire = Vec::new();
+        for part in [
+            &payload[..split1],
+            &payload[split1..split2],
+            &payload[split2..],
+        ] {
+            wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            wire.extend_from_slice(part);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+
+        let decoded = decode_chunked_bytes(&wire).expect("chunked decode");
+        assert_eq!(std::str::from_utf8(&decoded).unwrap(), "{\"sym\":\"€🚀\"}");
     }
 }

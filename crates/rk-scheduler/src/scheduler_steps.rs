@@ -5,8 +5,10 @@ use crate::sampler::sample_from_topk;
 use crate::scheduler::{Scheduler, SlotPhase};
 use rk_abi::{
     RK_STEP_DECODE, RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC,
-    RK_STEP_FLAG_RETURN_TOPK, RK_STEP_FLAG_USE_MTP, RkStepTelemetry, StepInputView, StepOutputView,
+    RK_STEP_FLAG_RETURN_TOPK, RK_STEP_FLAG_USE_MTP, StepInputView, StepOutputView,
+    StepTelemetryView,
 };
+use rk_telemetry::{MetricsRegistry, PhaseRing};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::TrySendError;
 use std::time::Instant;
@@ -123,11 +125,11 @@ impl Scheduler {
             } else {
                 0
             };
-        let mut tel = RkStepTelemetry {
-            phases_cap: self.scratch.phases.len() as u32,
-            phases: self.scratch.phases.as_mut_ptr(),
-            ..Default::default()
-        };
+        let mut tel = StepTelemetryView::new(
+            self.config
+                .capture_phase
+                .then_some(self.scratch.phases.as_mut_slice()),
+        );
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
@@ -152,22 +154,61 @@ impl Scheduler {
             Some(&mut tel),
         )?;
         let caller_ns = t0.elapsed().as_nanos() as u64;
-        self.record_step_telemetry(RK_STEP_DECODE, n as u32, n as u32, caller_ns, &tel);
+        record_step_telemetry_parts(
+            &mut self.phase_ring,
+            self.metrics.as_deref(),
+            self.config.capture_phase,
+            RK_STEP_DECODE,
+            n as u32,
+            n as u32,
+            caller_ns,
+            &tel,
+        );
 
+        let max_seq = self.model_desc.max_seq_len;
         let mut cursor = 0usize;
         for i in 0..n {
             let idx = self.scratch.decode_mtp_idx[i];
-            let emitted = self.scratch.out_accepted_counts[i] as usize;
-            if emitted == 0 {
+            let raw_emitted = self.scratch.out_accepted_counts[i] as usize;
+            if raw_emitted == 0 {
                 continue;
             }
+            let max_emit = self.active[idx].as_ref().map_or(0, |slot| {
+                slot.max_tokens
+                    .saturating_sub(slot.generated_tokens)
+                    .min(max_seq.saturating_sub(slot.pos)) as usize
+            });
+            let to_emit = raw_emitted
+                .min(max_emit)
+                .min(self.scratch.out_tokens.len().saturating_sub(cursor));
+
             let prev_anchor = self.scratch.token_ids[i];
-            self.copy_indices[idx].push_token(prev_anchor);
-            for j in 0..emitted.saturating_sub(1) {
-                self.copy_indices[idx].push_token(self.scratch.out_tokens[cursor + j]);
+            if to_emit > 0 {
+                self.copy_indices[idx].push_token(prev_anchor);
+            }
+            if let Some(slot) = self.active[idx].as_mut() {
+                slot.first_decode_step = false;
             }
 
-            let bonus = emitted.saturating_sub(1) as u64;
+            let mut done_reason = None;
+            let mut actual_emitted = 0usize;
+            for j in 0..to_emit {
+                let tok = self.scratch.out_tokens[cursor + j];
+                if j > 0 {
+                    self.copy_indices[idx].push_token(self.scratch.out_tokens[cursor + j - 1]);
+                }
+                if let Some(slot) = self.active[idx].as_mut() {
+                    slot.pos += 1;
+                    slot.anchor_token = tok;
+                }
+                actual_emitted += 1;
+                done_reason = self.emit_token(idx, tok);
+                if done_reason.is_some() {
+                    break;
+                }
+            }
+
+            let bonus = actual_emitted.saturating_sub(1) as u64;
             if bonus > 0 {
                 if let Some(m) = &self.metrics {
                     m.record_speculative(bonus, bonus);
@@ -178,25 +219,10 @@ impl Scheduler {
                 }
             }
 
-            let last_tok = self.scratch.out_tokens[cursor + emitted - 1];
-            if let Some(slot) = self.active[idx].as_mut() {
-                slot.first_decode_step = false;
-                slot.pos += emitted as u32;
-                slot.anchor_token = last_tok;
-            }
-
-            let mut done_reason = None;
-            for j in 0..emitted {
-                let tok = self.scratch.out_tokens[cursor + j];
-                done_reason = self.emit_token(idx, tok);
-                if done_reason.is_some() {
-                    break;
-                }
-            }
             if let Some(reason) = done_reason {
                 self.finish_slot(idx, reason)?;
             }
-            cursor += emitted;
+            cursor += raw_emitted;
         }
         Ok(())
     }
@@ -220,11 +246,11 @@ impl Scheduler {
             } else {
                 0
             };
-        let mut tel = RkStepTelemetry {
-            phases_cap: self.scratch.phases.len() as u32,
-            phases: self.scratch.phases.as_mut_ptr(),
-            ..Default::default()
-        };
+        let mut tel = StepTelemetryView::new(
+            self.config
+                .capture_phase
+                .then_some(self.scratch.phases.as_mut_slice()),
+        );
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
@@ -249,7 +275,16 @@ impl Scheduler {
             Some(&mut tel),
         )?;
         let caller_ns = t0.elapsed().as_nanos() as u64;
-        self.record_step_telemetry(RK_STEP_DECODE, n as u32, n as u32, caller_ns, &tel);
+        record_step_telemetry_parts(
+            &mut self.phase_ring,
+            self.metrics.as_deref(),
+            self.config.capture_phase,
+            RK_STEP_DECODE,
+            n as u32,
+            n as u32,
+            caller_ns,
+            &tel,
+        );
 
         for i in 0..n {
             let idx = self.scratch.decode_plain_idx[i];
@@ -289,11 +324,11 @@ impl Scheduler {
             } else {
                 0
             };
-        let mut tel = RkStepTelemetry {
-            phases_cap: self.scratch.phases.len() as u32,
-            phases: self.scratch.phases.as_mut_ptr(),
-            ..Default::default()
-        };
+        let mut tel = StepTelemetryView::new(
+            self.config
+                .capture_phase
+                .then_some(self.scratch.phases.as_mut_slice()),
+        );
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
@@ -318,7 +353,16 @@ impl Scheduler {
             Some(&mut tel),
         )?;
         let caller_ns = t0.elapsed().as_nanos() as u64;
-        self.record_step_telemetry(RK_STEP_DECODE, n as u32, n as u32, caller_ns, &tel);
+        record_step_telemetry_parts(
+            &mut self.phase_ring,
+            self.metrics.as_deref(),
+            self.config.capture_phase,
+            RK_STEP_DECODE,
+            n as u32,
+            n as u32,
+            caller_ns,
+            &tel,
+        );
 
         let k_usize = top_k as usize;
         for i in 0..n {
@@ -463,37 +507,33 @@ impl Scheduler {
         }
         Ok(())
     }
+}
 
-    #[inline]
-    pub(crate) fn record_step_telemetry(
-        &mut self,
-        mode: u32,
-        num_slots: u32,
-        total_tokens: u32,
-        caller_total_ns: u64,
-        tel: &RkStepTelemetry,
-    ) {
-        if self.config.capture_phase {
-            self.phase_ring.record_step(
-                mode,
-                num_slots,
-                total_tokens,
-                caller_total_ns,
-                tel,
-                &self.scratch.phases,
-            );
-        }
-        if let Some(m) = &self.metrics {
-            let host_us = tel.core_host_ns / 1_000;
-            let total_us = caller_total_ns / 1_000;
-            m.record_step(
-                mode,
-                host_us,
-                total_us,
-                u64::from(tel.graphs_replayed),
-                u64::from(tel.total_launches),
-                u64::from(tel.kv_pages_used),
-            );
-        }
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn record_step_telemetry_parts(
+    phase_ring: &mut PhaseRing,
+    metrics: Option<&MetricsRegistry>,
+    capture_phase: bool,
+    mode: u32,
+    num_slots: u32,
+    total_tokens: u32,
+    caller_total_ns: u64,
+    tel: &StepTelemetryView<'_>,
+) {
+    if capture_phase {
+        phase_ring.record_step(mode, num_slots, total_tokens, caller_total_ns, tel);
+    }
+    if let Some(m) = metrics {
+        let host_us = tel.core_host_ns / 1_000;
+        let total_us = caller_total_ns / 1_000;
+        m.record_step(
+            mode,
+            host_us,
+            total_us,
+            u64::from(tel.graphs_replayed),
+            u64::from(tel.total_launches),
+            u64::from(tel.kv_pages_used),
+        );
     }
 }

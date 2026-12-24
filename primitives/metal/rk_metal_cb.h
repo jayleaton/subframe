@@ -178,6 +178,21 @@ static inline RkStatus rk_metal_cb_acquire(
     return rk_metal_cb_try_acquire(ring, out_slot_idx, out_cb);
 }
 
+/* Abort an active encoding slot without submitting so the ring never wedges. */
+static inline RkStatus rk_metal_cb_abort(RkMetalCbRing *ring, uint32_t slot_idx) {
+    if (ring == NULL || slot_idx >= ring->max_inflight) {
+        return RK_ERR_INVALID_SLOT;
+    }
+    if (ring->encoding_active == 0u || slot_idx != ring->head_slot
+        || ring->slots[slot_idx].state != RK_METAL_CB_ENCODING) {
+        return RK_ERR_INVALID_ARG;
+    }
+    ring->slots[slot_idx].cb_handle = NULL;
+    ring->slots[slot_idx].state = RK_METAL_CB_FREE;
+    ring->encoding_active = 0u;
+    return RK_OK;
+}
+
 static inline RkStatus rk_metal_cb_commit(RkMetalCbRing *ring, uint32_t slot_idx) {
     if (ring == NULL || slot_idx >= ring->max_inflight) {
         return RK_ERR_INVALID_SLOT;
@@ -189,6 +204,9 @@ static inline RkStatus rk_metal_cb_commit(RkMetalCbRing *ring, uint32_t slot_idx
 
     RkStatus st = ring->ops.commit_cb(slot_idx, ring->slots[slot_idx].cb_handle, ring->ops.user_ctx);
     if (st != RK_OK) {
+        ring->slots[slot_idx].cb_handle = NULL;
+        ring->slots[slot_idx].state = RK_METAL_CB_FREE;
+        ring->encoding_active = 0u;
         return st;
     }
 

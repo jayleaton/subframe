@@ -1,6 +1,7 @@
 //! SSE streaming adapters and active-request / client-disconnect accounting.
 
 use crate::backend::{InferenceStream, TokenEvent};
+use crate::tools::{StreamToolDelta, StreamingToolParser, ToolCallOutput};
 use crate::types::{PromptTokensDetails, UsageInfo};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -114,9 +115,29 @@ pub(crate) struct SseContext {
     pub(crate) model_name: String,
     pub(crate) prompt_len: usize,
     pub(crate) include_usage: bool,
+    pub(crate) allow_tools: bool,
     pub(crate) tokenizer: Arc<dyn Tokenizer>,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) guard: ActiveCounterGuard,
+}
+
+fn tool_calls_delta_json(calls: &[(usize, ToolCallOutput)]) -> Value {
+    Value::Array(
+        calls
+            .iter()
+            .map(|(idx, tc)| {
+                json!({
+                    "index": idx,
+                    "id": tc.id,
+                    "type": tc.kind,
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    },
+                })
+            })
+            .collect(),
+    )
 }
 
 /// After an SSE client drops mid-stream, signal scheduler cancellation and wait for the
@@ -168,6 +189,7 @@ pub(crate) fn completion_sse_response(mut stream: InferenceStream, ctx: SseConte
         model_name,
         prompt_len,
         include_usage,
+        allow_tools: _,
         tokenizer,
         metrics,
         guard,
@@ -269,6 +291,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
         model_name,
         prompt_len,
         include_usage,
+        allow_tools,
         tokenizer,
         metrics,
         guard,
@@ -278,6 +301,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
     tokio::spawn(async move {
         let mut detok = StreamingDetokenizer::new();
         let mut think = ThinkSplitter::new();
+        let mut tool_parser = StreamingToolParser::new(allow_tools);
         let mut sent_role = false;
 
         while let Some(ev) = stream.recv().await {
@@ -285,7 +309,12 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                 TokenEvent::Token(id) => {
                     let piece = detok.push_token(tokenizer.as_ref(), id);
                     let delta = think.push(&piece);
-                    if !delta.is_empty() {
+                    let tool_delta = if !delta.content.is_empty() {
+                        tool_parser.push(&delta.content)
+                    } else {
+                        StreamToolDelta::default()
+                    };
+                    if !delta.reasoning.is_empty() || !tool_delta.is_empty() {
                         let mut delta_obj = serde_json::Map::new();
                         if !sent_role {
                             delta_obj.insert("role".to_string(), json!("assistant"));
@@ -295,8 +324,14 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                             delta_obj
                                 .insert("reasoning_content".to_string(), json!(delta.reasoning));
                         }
-                        if !delta.content.is_empty() {
-                            delta_obj.insert("content".to_string(), json!(delta.content));
+                        if !tool_delta.content.is_empty() {
+                            delta_obj.insert("content".to_string(), json!(tool_delta.content));
+                        }
+                        if !tool_delta.tool_calls.is_empty() {
+                            delta_obj.insert(
+                                "tool_calls".to_string(),
+                                tool_calls_delta_json(&tool_delta.tool_calls),
+                            );
                         }
                         let chunk = json!({
                             "id": req_id,
@@ -323,13 +358,31 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                     let d2 = think.finish();
                     d.reasoning.push_str(&d2.reasoning);
                     d.content.push_str(&d2.content);
-                    if !d.is_empty() {
+                    let mut td = if !d.content.is_empty() {
+                        tool_parser.push(&d.content)
+                    } else {
+                        StreamToolDelta::default()
+                    };
+                    let td2 = tool_parser.finish();
+                    td.content.push_str(&td2.content);
+                    td.tool_calls.extend(td2.tool_calls);
+                    if !d.reasoning.is_empty() || !td.is_empty() {
                         let mut delta_obj = serde_json::Map::new();
+                        if !sent_role {
+                            delta_obj.insert("role".to_string(), json!("assistant"));
+                            sent_role = true;
+                        }
                         if !d.reasoning.is_empty() {
                             delta_obj.insert("reasoning_content".to_string(), json!(d.reasoning));
                         }
-                        if !d.content.is_empty() {
-                            delta_obj.insert("content".to_string(), json!(d.content));
+                        if !td.content.is_empty() {
+                            delta_obj.insert("content".to_string(), json!(td.content));
+                        }
+                        if !td.tool_calls.is_empty() {
+                            delta_obj.insert(
+                                "tool_calls".to_string(),
+                                tool_calls_delta_json(&td.tool_calls),
+                            );
                         }
                         let chunk = json!({
                             "id": req_id,
@@ -345,6 +398,16 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                             return;
                         }
                     }
+                    let effective_finish = if tool_parser.has_tool_calls() {
+                        FinishReason::ToolCalls
+                    } else {
+                        finish_reason
+                    };
+                    let final_delta = if !sent_role {
+                        json!({"role": "assistant"})
+                    } else {
+                        json!({})
+                    };
                     let usage = UsageInfo {
                         prompt_tokens: prompt_len,
                         completion_tokens,
@@ -356,7 +419,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model_name,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason_str(finish_reason)}],
+                        "choices": [{"index": 0, "delta": final_delta, "finish_reason": finish_reason_str(effective_finish)}],
                         "recipe_kit": {"token_sha": token_sha, "token_sha256": token_sha256},
                     });
                     if include_usage && let Some(obj) = final_chunk.as_object_mut() {

@@ -5,10 +5,11 @@ use crate::api::{
 };
 use crate::sampler::sample_from_topk;
 use crate::scheduler::{Scheduler, SlotPhase};
+use crate::scheduler_steps::record_step_telemetry_parts;
 use rk_abi::{
     AbiError, CoreHandle, RK_STEP_DECODE, RK_STEP_FLAG_ALL_ROW_LOGITS, RK_STEP_FLAG_CAPTURE_PHASE,
     RK_STEP_FLAG_DETERMINISTIC, RK_STEP_FLAG_PREFILL_NO_LOGITS, RK_STEP_FLAG_RETURN_TOPK,
-    RK_STEP_PREFILL, RkStepTelemetry, StepInputView, StepOutputView, VisionSpanHandle,
+    RK_STEP_PREFILL, StepInputView, StepOutputView, StepTelemetryView, VisionSpanHandle,
 };
 use std::time::Instant;
 
@@ -103,9 +104,14 @@ impl Scheduler {
                     let id_slice = &mut out_top_ids[pos * k..(pos + 1) * k];
                     let logit_slice = &mut out_top_logits[pos * k..(pos + 1) * k];
                     let lse_slice = &mut out_row_lse[pos..=pos];
+                    let step_mode = if pos == 0 {
+                        RK_STEP_PREFILL
+                    } else {
+                        RK_STEP_DECODE
+                    };
                     self.core.step(
                         &StepInputView {
-                            mode: RK_STEP_DECODE,
+                            mode: step_mode,
                             flags: RK_STEP_FLAG_DETERMINISTIC | RK_STEP_FLAG_RETURN_TOPK,
                             top_k,
                             slot_ids: &[slot_id],
@@ -204,7 +210,7 @@ impl Scheduler {
         chunk_budget: usize,
     ) -> Result<(), EngineError> {
         self.scratch.clear_step_inputs();
-        let mut any_vision = false;
+        let mut vision_refs: Vec<&VisionSpanHandle> = Vec::new();
         let per_slot_cap = (self.scratch.max_step_tokens / count.max(1))
             .min(chunk_budget)
             .max(1);
@@ -229,14 +235,14 @@ impl Scheduler {
             for (vpos, handle) in &slot.vision_spans {
                 let p = *vpos as usize;
                 if p >= start && p < end {
-                    self.scratch.vision_ptrs.push(handle.as_raw());
+                    vision_refs.push(handle);
                     vcount += 1;
-                    any_vision = true;
                 }
             }
             self.scratch.vision_counts.push(vcount);
         }
 
+        let any_vision = !vision_refs.is_empty();
         let flags = RK_STEP_FLAG_DETERMINISTIC
             | RK_STEP_FLAG_PREFILL_NO_LOGITS
             | if self.config.capture_phase {
@@ -245,11 +251,11 @@ impl Scheduler {
                 0
             };
 
-        let mut tel = RkStepTelemetry {
-            phases_cap: self.scratch.phases.len() as u32,
-            phases: self.scratch.phases.as_mut_ptr(),
-            ..Default::default()
-        };
+        let mut tel = StepTelemetryView::new(
+            self.config
+                .capture_phase
+                .then_some(self.scratch.phases.as_mut_slice()),
+        );
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
@@ -261,7 +267,7 @@ impl Scheduler {
                 row_counts: &self.scratch.row_counts,
                 token_ids: &self.scratch.token_ids,
                 vision_span_counts: any_vision.then_some(self.scratch.vision_counts.as_slice()),
-                vision_spans: any_vision.then_some(self.scratch.vision_ptrs.as_slice()),
+                vision_spans: any_vision.then_some(vision_refs.as_slice()),
             },
             &mut StepOutputView {
                 out_tokens: None,
@@ -274,13 +280,21 @@ impl Scheduler {
             Some(&mut tel),
         )?;
         let caller_ns = t0.elapsed().as_nanos() as u64;
-        self.record_step_telemetry(
+        record_step_telemetry_parts(
+            &mut self.phase_ring,
+            self.metrics.as_deref(),
+            self.config.capture_phase,
             RK_STEP_PREFILL,
             self.scratch.slot_ids.len() as u32,
             self.scratch.token_ids.len() as u32,
             caller_ns,
             &tel,
         );
+
+        // Absorb intermediate prefill chunk hidden-state taps into external drafter immediately.
+        if let Some(d) = self.drafter.as_mut() {
+            d.absorb(&self.scratch.slot_ids, &self.scratch.row_counts)?;
+        }
 
         for k in 0..count {
             let idx = self.scratch.prefill_nonfinal_idx[k];
@@ -294,7 +308,7 @@ impl Scheduler {
 
     fn execute_prefill_final(&mut self, count: usize, sampled: bool) -> Result<(), EngineError> {
         self.scratch.clear_step_inputs();
-        let mut any_vision = false;
+        let mut vision_refs: Vec<&VisionSpanHandle> = Vec::new();
 
         for k in 0..count {
             let idx = if sampled {
@@ -306,6 +320,9 @@ impl Scheduler {
             let start = slot.prefill_cursor;
             let end = slot.prompt_tokens.len();
             let take = end - start;
+            if k > 0 && self.scratch.token_ids.len() + take > self.scratch.max_step_tokens {
+                break;
+            }
 
             self.scratch.slot_ids.push(slot.core_slot_id);
             self.scratch.pos_offsets.push(start as u32);
@@ -318,14 +335,15 @@ impl Scheduler {
             for (vpos, handle) in &slot.vision_spans {
                 let p = *vpos as usize;
                 if p >= start && p < end {
-                    self.scratch.vision_ptrs.push(handle.as_raw());
+                    vision_refs.push(handle);
                     vcount += 1;
-                    any_vision = true;
                 }
             }
             self.scratch.vision_counts.push(vcount);
         }
 
+        let admitted = self.scratch.slot_ids.len();
+        let any_vision = !vision_refs.is_empty();
         let top_k = if sampled {
             self.config.sampling_top_k
         } else {
@@ -339,11 +357,11 @@ impl Scheduler {
                 0
             };
 
-        let mut tel = RkStepTelemetry {
-            phases_cap: self.scratch.phases.len() as u32,
-            phases: self.scratch.phases.as_mut_ptr(),
-            ..Default::default()
-        };
+        let mut tel = StepTelemetryView::new(
+            self.config
+                .capture_phase
+                .then_some(self.scratch.phases.as_mut_slice()),
+        );
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
@@ -355,22 +373,25 @@ impl Scheduler {
                 row_counts: &self.scratch.row_counts,
                 token_ids: &self.scratch.token_ids,
                 vision_span_counts: any_vision.then_some(self.scratch.vision_counts.as_slice()),
-                vision_spans: any_vision.then_some(self.scratch.vision_ptrs.as_slice()),
+                vision_spans: any_vision.then_some(vision_refs.as_slice()),
             },
             &mut StepOutputView {
-                out_tokens: Some(&mut self.scratch.out_tokens[..count]),
+                out_tokens: Some(&mut self.scratch.out_tokens[..admitted]),
                 out_accepted_counts: None,
                 out_top_ids: sampled.then_some(self.scratch.out_top_ids.as_mut_slice()),
                 out_top_logits: sampled.then_some(self.scratch.out_top_logits.as_mut_slice()),
                 out_row_lse: sampled.then_some(self.scratch.out_row_lse.as_mut_slice()),
-                out_topk_rows_cap: if sampled { count as u32 } else { 0 },
+                out_topk_rows_cap: if sampled { admitted as u32 } else { 0 },
             },
             Some(&mut tel),
         )?;
         let caller_ns = t0.elapsed().as_nanos() as u64;
-        self.record_step_telemetry(
+        record_step_telemetry_parts(
+            &mut self.phase_ring,
+            self.metrics.as_deref(),
+            self.config.capture_phase,
             RK_STEP_PREFILL,
-            self.scratch.slot_ids.len() as u32,
+            admitted as u32,
             self.scratch.token_ids.len() as u32,
             caller_ns,
             &tel,
@@ -382,7 +403,7 @@ impl Scheduler {
         }
 
         let top_k_usize = top_k as usize;
-        for k in 0..count {
+        for k in 0..admitted {
             let idx = if sampled {
                 self.scratch.prefill_final_sampled_idx[k]
             } else {

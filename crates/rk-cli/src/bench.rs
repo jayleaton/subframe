@@ -3,7 +3,7 @@
 use crate::{next_arg, open_loaded_core, parse_u32, parse_usize};
 use rk_abi::{
     RK_STEP_DECODE, RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC, RK_STEP_PREFILL,
-    RkPhaseSample, RkStepTelemetry, StepInputView, StepOutputView,
+    RkPhaseSample, StepInputView, StepOutputView, StepTelemetryView,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -203,18 +203,13 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
             out_row_lse: None,
             out_topk_rows_cap: 0,
         };
-        let mut tel = RkStepTelemetry::default();
-        if cfg.profile {
-            tel.phases = phase_buf.as_mut_ptr();
-            tel.phases_cap = phase_buf.len() as u32;
-        }
+        let mut tel = StepTelemetryView::new(cfg.profile.then_some(&mut phase_buf[..]));
         core.step(&step_in, &mut step_out, Some(&mut tel))
             .map_err(|e| format!("decode step failed: {e}"))?;
         host_ns.push(tel.core_host_ns);
         gpu_ns_sum += tel.gpu_step_ns;
         if cfg.profile {
-            let written = (tel.phases_written as usize).min(phase_buf.len());
-            for sample in &phase_buf[..written] {
+            for sample in tel.written_phases() {
                 let raw_bytes: Vec<u8> = sample
                     .name
                     .iter()

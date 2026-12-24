@@ -182,6 +182,13 @@ static void test_pinned_ring(void) {
     rk_pinned_ring_destroy(&ring);
     RK_ASSERT(alloc_state.free_calls == 1u);
 
+    /* Oversized capacity (> UINT32_MAX) rejected cleanly without allocating. */
+    if (sizeof(size_t) > sizeof(uint32_t)) {
+        size_t huge_cap = (size_t)1u << 32u;
+        RK_ASSERT(rk_pinned_ring_init(&ring, huge_cap, 64u, &custom) == RK_ERR_INVALID_ARG);
+        RK_ASSERT(alloc_state.alloc_calls == 1u);
+    }
+
     /* Default POSIX aligned_alloc path smoke test. */
     RK_ASSERT(rk_pinned_ring_init(&ring, 1024u, 64u, NULL) == RK_OK);
     void *staged = NULL;

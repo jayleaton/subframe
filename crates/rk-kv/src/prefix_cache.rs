@@ -6,7 +6,8 @@ pub use crate::prefix_key::{
 };
 use crate::{KvBlockId, KvTier, TierUsage, VisionHashSpan};
 use rk_abi::{
-    AbiError, CoreHandle, DrafterHandle, RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, StatusCode,
+    AbiError, CoreHandle, DrafterHandle, RK_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
+    RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, StatusCode,
 };
 use rk_telemetry::MetricsRegistry;
 
@@ -123,6 +124,17 @@ impl PrefixCache {
             }
             return Ok(None);
         }
+        if let Some(d) = drafter.as_deref() {
+            let flags = d.desc().drafter_flags;
+            let supports_clone = (flags & RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0;
+            let requires_absorb = (flags & RK_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0;
+            if !supports_clone && requires_absorb {
+                if let Some(m) = metrics {
+                    m.record_prefix_miss();
+                }
+                return Ok(None);
+            }
+        }
 
         let mut canon_vision = vision_spans.to_vec();
         canon_vision.sort_unstable();
@@ -226,12 +238,15 @@ impl PrefixCache {
             }
         };
 
-        if let Some(d) = drafter
-            && (d.desc().drafter_flags & RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0
-            && let Err(err) = d.clone_slot(src_slot, dst_slot_id, matched_tokens as u32)
-        {
-            let _ = core.slot_free(dst_slot_id);
-            return Err(err);
+        if let Some(d) = drafter {
+            if (d.desc().drafter_flags & RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0 {
+                if let Err(err) = d.clone_slot(src_slot, dst_slot_id, matched_tokens as u32) {
+                    let _ = core.slot_free(dst_slot_id);
+                    return Err(err);
+                }
+            } else {
+                let _ = d.reset_slot(dst_slot_id);
+            }
         }
 
         self.tick += 1;
@@ -303,11 +318,7 @@ impl PrefixCache {
             && self.usage.device_bytes_used.saturating_add(estimated_bytes)
                 > self.config.budget.device_bytes
         {
-            let freed = if self.can_spill_another(estimated_bytes) {
-                self.spill_lru(core, None, metrics)?
-            } else {
-                false
-            };
+            let freed = self.spill_lru(core, None, metrics)?;
             if !freed && !self.evict_lru(core, drafter.as_deref_mut(), None, metrics)? {
                 break;
             }
@@ -380,8 +391,9 @@ impl PrefixCache {
             return Ok(false);
         };
 
+        let victim_slot = self.entries[victim_idx].cache_slot;
+        core.slot_free(victim_slot)?;
         let victim = self.entries.remove(victim_idx);
-        core.slot_free(victim.cache_slot)?;
         if let Some(d) = drafter {
             let _ = d.reset_slot(victim.cache_slot);
         }
@@ -414,13 +426,6 @@ impl PrefixCache {
         if !self.config.supports_slot_spill {
             return Ok(false);
         }
-        let target_tier = if self.config.budget.nvme_bytes > 0 {
-            KvTier::Nvme
-        } else if self.config.budget.host_ram_bytes > 0 {
-            KvTier::HostRam
-        } else {
-            return Ok(false);
-        };
         let Some((victim_idx, _)) = self
             .entries
             .iter()
@@ -428,6 +433,21 @@ impl PrefixCache {
             .filter(|(_, e)| e.tier == KvTier::Device && Some(e.cache_slot) != exclude_slot)
             .min_by_key(|(_, e)| e.last_used_tick)
         else {
+            return Ok(false);
+        };
+
+        let victim_bytes = self.entries[victim_idx].estimated_bytes;
+        let target_tier = if self.config.budget.nvme_bytes > 0
+            && self.usage.nvme_bytes_used.saturating_add(victim_bytes)
+                <= self.config.budget.nvme_bytes
+        {
+            KvTier::Nvme
+        } else if self.config.budget.host_ram_bytes > 0
+            && self.usage.host_ram_bytes_used.saturating_add(victim_bytes)
+                <= self.config.budget.host_ram_bytes
+        {
+            KvTier::HostRam
+        } else {
             return Ok(false);
         };
 
@@ -454,24 +474,6 @@ impl PrefixCache {
         }
         self.usage = TierUsage::default();
         Ok(())
-    }
-
-    fn can_spill_another(&self, incoming_bytes: u64) -> bool {
-        if !self.config.supports_slot_spill {
-            return false;
-        }
-        if self.config.budget.nvme_bytes > 0
-            && self.usage.nvme_bytes_used.saturating_add(incoming_bytes)
-                <= self.config.budget.nvme_bytes
-        {
-            return true;
-        }
-        self.config.budget.host_ram_bytes > 0
-            && self
-                .usage
-                .host_ram_bytes_used
-                .saturating_add(incoming_bytes)
-                <= self.config.budget.host_ram_bytes
     }
 
     fn move_entry_tier(&mut self, idx: usize, new_tier: KvTier) {

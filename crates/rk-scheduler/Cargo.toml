@@ -3,10 +3,15 @@ name = "rk-scheduler"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Continuous batch scheduler types and sampling parameters for recipe-kit"
+description = "Continuous batch scheduler, speculative decoding controller, and deterministic sampler for recipe-kit"
 
 [dependencies]
+rk-abi = { path = "../rk-abi" }
 rk-kv = { path = "../rk-kv" }
+rk-telemetry = { path = "../rk-telemetry" }
+
+[dev-dependencies]
+rk-mock-core = { path = "../rk-mock-core" }
 
 [lints]
 workspace = true

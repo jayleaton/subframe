@@ -1,0 +1,303 @@
+//! Hot-path zero-allocation speculative `VERIFY_REPLAY` batch step:
+//! draft proposal, VL3 width calibration, `CopyIndex` tail grafting, target verification,
+//! single batched `slot_commit_batch`, and post-commit `draft_absorb`.
+
+use crate::api::EngineError;
+use crate::scheduler::Scheduler;
+use crate::spec::allocate_batch_widths_with_draft;
+use rk_abi::{
+    RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC, RK_STEP_VERIFY_REPLAY, RkStepTelemetry,
+    StepInputView, StepOutputView,
+};
+use std::time::Instant;
+
+impl Scheduler {
+    pub(crate) fn run_verify_replay_batch(&mut self) -> Result<(), EngineError> {
+        let n = self.scratch.decode_verify_idx.len();
+        let max_w = self.scratch.max_draft_width;
+        let max_seq = self.model_desc.max_seq_len;
+
+        self.scratch.draft_slot_ids.clear();
+        self.scratch.draft_pos_offsets.clear();
+        self.scratch.draft_anchors.clear();
+        self.scratch.draft_desired_widths.clear();
+        self.scratch.draft_max_rem.clear();
+
+        for i in 0..n {
+            let idx = self.scratch.decode_verify_idx[i];
+            let slot = self.active[idx].as_ref().expect("active slot");
+            let rem = slot
+                .max_tokens
+                .saturating_sub(slot.generated_tokens)
+                .min(max_seq.saturating_sub(slot.pos));
+            let desired = self.pair_state.select_width(rem, slot.first_decode_step);
+            self.scratch.draft_slot_ids.push(slot.core_slot_id);
+            self.scratch.draft_pos_offsets.push(slot.pos);
+            self.scratch.draft_anchors.push(slot.anchor_token);
+            self.scratch.draft_desired_widths.push(desired);
+            self.scratch.draft_max_rem.push(rem);
+        }
+
+        allocate_batch_widths_with_draft(
+            &self.scratch.draft_desired_widths,
+            &self.scratch.draft_max_rem,
+            max_w as u32,
+            self.scratch.max_step_tokens,
+            &mut self.scratch.draft_target_widths[..n],
+        );
+
+        let mut draft_us = 0.0f32;
+        let mut have_confs = false;
+
+        if let Some(drafter) = self.drafter.as_mut() {
+            let t_draft = Instant::now();
+            let emits_conf = self.drafter_emits_confidences;
+            let conf_opt = emits_conf.then_some(self.scratch.draft_out_confidences.as_mut_slice());
+            drafter.propose(
+                &self.scratch.draft_slot_ids,
+                &self.scratch.draft_pos_offsets,
+                &self.scratch.draft_anchors,
+                &self.scratch.draft_target_widths[..n],
+                0,
+                &mut self.scratch.draft_out_tokens,
+                &mut self.scratch.draft_out_widths[..n],
+                conf_opt,
+            )?;
+            draft_us = t_draft.elapsed().as_secs_f32() * 1_000_000.0;
+            have_confs = emits_conf;
+
+            let mut cursor = 0usize;
+            for i in 0..n {
+                let idx = self.scratch.decode_verify_idx[i];
+                let raw_k = (self.scratch.draft_out_widths[i] as usize).min(max_w);
+                let grid_base = i * max_w;
+                let max_for_slot = (self.scratch.draft_target_widths[i] as usize).min(max_w);
+
+                let calibrated_k = if have_confs && raw_k > 0 {
+                    let conf_slice = &self.scratch.draft_out_confidences[cursor..cursor + raw_k];
+                    let vl3_k = self.vl3.select_width(
+                        conf_slice,
+                        max_for_slot as u32,
+                        self.scratch.draft_max_rem[i],
+                        raw_k as u32,
+                    ) as usize;
+                    vl3_k.min(raw_k)
+                } else {
+                    raw_k
+                };
+
+                self.scratch.verify_draft_grid[grid_base..grid_base + calibrated_k]
+                    .copy_from_slice(&self.scratch.draft_out_tokens[cursor..cursor + calibrated_k]);
+
+                let final_k = if self.config.enable_copy_draft {
+                    let confs = have_confs.then_some(
+                        &self.scratch.draft_out_confidences[cursor..cursor + calibrated_k],
+                    );
+                    self.copy_indices[idx].graft_tail(
+                        self.scratch.draft_anchors[i],
+                        &mut self.scratch.verify_draft_grid[grid_base..grid_base + max_w],
+                        calibrated_k,
+                        max_for_slot,
+                        confs,
+                        0.45,
+                    )
+                } else {
+                    calibrated_k
+                };
+
+                self.scratch.verify_draft_widths[i] = final_k as u32;
+                cursor += raw_k;
+            }
+        } else {
+            // Pure CopyIndex speculative drafting (no external drafter).
+            for i in 0..n {
+                let idx = self.scratch.decode_verify_idx[i];
+                let grid_base = i * max_w;
+                let cap = (self.scratch.draft_target_widths[i] as usize).min(max_w);
+                let k = self.copy_indices[idx].propose_copy(
+                    self.scratch.draft_anchors[i],
+                    &mut self.scratch.verify_draft_grid[grid_base..grid_base + max_w],
+                    cap,
+                );
+                self.scratch.verify_draft_widths[i] = k as u32;
+            }
+        }
+
+        // Flatten `[anchor, d_0..d_{k-1}]` into `StepScratchBuffers` for one `VERIFY_REPLAY` step.
+        self.scratch.clear_step_inputs();
+        for i in 0..n {
+            let k = self.scratch.verify_draft_widths[i] as usize;
+            let grid_base = i * max_w;
+            self.scratch.slot_ids.push(self.scratch.draft_slot_ids[i]);
+            self.scratch
+                .pos_offsets
+                .push(self.scratch.draft_pos_offsets[i]);
+            self.scratch.row_counts.push((k + 1) as u32);
+            self.scratch.token_ids.push(self.scratch.draft_anchors[i]);
+            self.scratch
+                .token_ids
+                .extend_from_slice(&self.scratch.verify_draft_grid[grid_base..grid_base + k]);
+
+            let idx = self.scratch.decode_verify_idx[i];
+            if let Some(slot) = self.active[idx].as_mut() {
+                slot.in_verify = true;
+            }
+        }
+
+        let total_tokens = self.scratch.token_ids.len();
+        let flags = RK_STEP_FLAG_DETERMINISTIC
+            | if self.config.capture_phase {
+                RK_STEP_FLAG_CAPTURE_PHASE
+            } else {
+                0
+            };
+        let mut tel = RkStepTelemetry {
+            phases_cap: self.scratch.phases.len() as u32,
+            phases: self.scratch.phases.as_mut_ptr(),
+            ..Default::default()
+        };
+        let t_verify = Instant::now();
+        self.core.step(
+            &StepInputView {
+                mode: RK_STEP_VERIFY_REPLAY,
+                flags,
+                top_k: 0,
+                slot_ids: &self.scratch.slot_ids,
+                pos_offsets: &self.scratch.pos_offsets,
+                row_counts: &self.scratch.row_counts,
+                token_ids: &self.scratch.token_ids,
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut self.scratch.out_tokens[..total_tokens]),
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            Some(&mut tel),
+        )?;
+        let caller_ns = t_verify.elapsed().as_nanos() as u64;
+        let verify_us = (caller_ns as f32) / 1000.0;
+        self.record_step_telemetry(
+            RK_STEP_VERIFY_REPLAY,
+            n as u32,
+            total_tokens as u32,
+            caller_ns,
+            &tel,
+        );
+
+        // Host verifies every slot's drafts against target argmaxes and prepares one batched commit.
+        self.scratch.commit_slot_ids.clear();
+        self.scratch.commit_accepted_counts.clear();
+        let mut out_offset = 0usize;
+        let mut conf_offset = 0usize;
+        for i in 0..n {
+            let idx = self.scratch.decode_verify_idx[i];
+            let k = self.scratch.verify_draft_widths[i] as usize;
+            let raw_k = self.scratch.draft_out_widths[i] as usize;
+            let grid_base = i * max_w;
+
+            let mut accepted_drafts = 0usize;
+            while accepted_drafts < k
+                && self.scratch.verify_draft_grid[grid_base + accepted_drafts]
+                    == self.scratch.out_tokens[out_offset + accepted_drafts]
+            {
+                accepted_drafts += 1;
+            }
+
+            let max_emit = self.scratch.draft_max_rem[i] as usize;
+            let mut commit_count = (accepted_drafts + 1).min(max_emit);
+            // Stop immediately if a committed token triggers EOS/stop.
+            for j in 0..commit_count {
+                let tok = self.scratch.out_tokens[out_offset + j];
+                if self.is_stop_token(idx, tok) {
+                    commit_count = j + 1;
+                    break;
+                }
+            }
+
+            self.scratch
+                .commit_slot_ids
+                .push(self.scratch.draft_slot_ids[i]);
+            self.scratch
+                .commit_accepted_counts
+                .push(commit_count as u32);
+
+            if k > 0 {
+                self.pair_state
+                    .observe(k as u32, accepted_drafts as u32, draft_us, verify_us);
+                if have_confs && raw_k > 0 {
+                    let c_end = (conf_offset + raw_k).min(self.scratch.draft_out_confidences.len());
+                    self.vl3.observe(
+                        &self.scratch.draft_out_confidences[conf_offset..c_end],
+                        accepted_drafts,
+                    );
+                }
+                if let Some(m) = &self.metrics {
+                    m.record_speculative(k as u64, accepted_drafts as u64);
+                }
+                if let Some(slot) = self.active[idx].as_mut() {
+                    slot.spec_drafted += k as u64;
+                    slot.spec_accepted += accepted_drafts as u64;
+                }
+            }
+
+            out_offset += k + 1;
+            conf_offset += raw_k;
+        }
+
+        // Single batched commit + post-commit drafter absorb.
+        self.core.slot_commit_batch(
+            &self.scratch.commit_slot_ids,
+            &self.scratch.commit_accepted_counts,
+        )?;
+        if let Some(d) = self.drafter.as_mut() {
+            d.absorb(
+                &self.scratch.commit_slot_ids,
+                &self.scratch.commit_accepted_counts,
+            )?;
+        }
+
+        // Emit verified tokens, advance anchor/pos/CopyIndex, and retire completed slots.
+        let mut out_offset = 0usize;
+        for i in 0..n {
+            let idx = self.scratch.decode_verify_idx[i];
+            let k = self.scratch.verify_draft_widths[i] as usize;
+            let commit_count = self.scratch.commit_accepted_counts[i] as usize;
+            let prev_anchor = self.scratch.draft_anchors[i];
+
+            // Push every token fed into the model (`prev_anchor` + matched drafts up to commit-1).
+            self.copy_indices[idx].push_token(prev_anchor);
+            for j in 0..commit_count.saturating_sub(1) {
+                self.copy_indices[idx].push_token(self.scratch.out_tokens[out_offset + j]);
+            }
+
+            let last_tok = self.scratch.out_tokens[out_offset + commit_count - 1];
+            if let Some(slot) = self.active[idx].as_mut() {
+                slot.in_verify = false;
+                slot.first_decode_step = false;
+                slot.pos += commit_count as u32;
+                slot.anchor_token = last_tok;
+            }
+
+            let mut done_reason = None;
+            for j in 0..commit_count {
+                let tok = self.scratch.out_tokens[out_offset + j];
+                done_reason = self.emit_token(idx, tok);
+                if done_reason.is_some() {
+                    break;
+                }
+            }
+            if let Some(reason) = done_reason {
+                self.finish_slot(idx, reason)?;
+            }
+
+            out_offset += k + 1;
+        }
+
+        Ok(())
+    }
+}

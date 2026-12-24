@@ -1,0 +1,73 @@
+# Hardware profiles
+
+A hardware profile holds the hardware-only facts shared by every recipe targeting that class of device:
+chip architecture, rank count, interconnect transport, memory floors, NVMe cache budget, thermal and power
+limits, and measured roofline ceilings.
+
+Profiles in this directory:
+[`gb10`](gb10.toml), [`gb10x1`](gb10x1.toml), [`gb10x2`](gb10x2.toml),
+[`rtx6000`](rtx6000.toml), [`rtx6000x1`](rtx6000x1.toml), [`rtx6000x2`](rtx6000x2.toml),
+[`rtx6000x3`](rtx6000x3.toml), [`rtx5070tix1`](rtx5070tix1.toml),
+[`r9700`](r9700.toml), [`r9700x1`](r9700x1.toml),
+[`apple_m5`](apple_m5.toml), and [`apple-silicon`](apple-silicon.toml).
+
+```toml
+[chip]
+arch = 120                     # CUDA compute capability int, or HIP/Metal architecture string
+gpu = "sm_120"                 # Backend build target identifier
+ranks = 1                      # Minimum devices a served model spans
+max_ranks = 8                  # Optional upper bound across TP/PP topologies
+sku = "RTX PRO 6000 Blackwell" # Display SKU fallback for receipts
+memory_gib = 96                # Per-device memory in GiB
+unified = false                # True when host and device share physical memory
+
+[comm]
+transport = "pcie-p2p"         # pcie-p2p, nvlink, roce, or none
+numa = "same-node"             # Optional NUMA placement hint: same-node or any
+# Hardware-transport env only. Never place model tuning env vars here.
+# "@name" tokens are resolved on the host at launch and never committed to git.
+multi_card_env = { NCCL_P2P_LEVEL = "SYS" }
+
+[memory]
+floor_gib = 4.0                # Soak fails below this free memory floor
+gate_gib = "by-recipe"
+drop_caches = true
+
+[nvme]
+path = "prompt-cache"
+capacity_gib = 128
+min_free_gib = 32
+daily_gib = 512
+ram_cache_gib = 32
+read_gbps = 2.5
+
+[roofline]
+# Populated ONLY by `python3 -m recipe_testkit roofline-probe --write hardware/NAME.toml`.
+# Never copy numbers from vendor spec sheets.
+source = "measured"
+receipt = "receipts/roofline-rtx6000.json"
+fp4_tflops = 2000.0
+fp8_tflops = 1000.0
+bf16_tflops = 500.0
+dram_gbps = 1800.0
+l2_gbps = 6200.0
+
+[thermal]
+pause_c = 85
+resume_c = 75
+hard_c = 90
+hard_hold_s = 30
+
+[power]
+limit_w = 600
+
+[bench]
+note = "numbers from one host do not predict another host: publish same-host ABBA only"
+```
+
+## Rules
+
+- One file per hardware class (chip, count, and interconnect).
+- Hardware facts only: model and runtime tuning switches never belong here.
+- Zero private hostnames, IP addresses, usernames, paths, serials, or credentials (`publish-check` scans these files).
+- `[roofline]` must always carry `source = "measured"` and a receipt path written by `roofline-probe`.

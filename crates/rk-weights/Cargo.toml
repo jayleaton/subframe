@@ -1,0 +1,12 @@
+[package]
+name = "rk-weights"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Weight format descriptors and mmap-friendly manifest types for recipe-kit"
+
+[dependencies]
+rk-abi = { path = "../rk-abi" }
+
+[lints]
+workspace = true

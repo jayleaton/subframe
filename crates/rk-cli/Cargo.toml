@@ -1,0 +1,18 @@
+[package]
+name = "rk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line entrypoint for the recipe-kit Rust shell"
+
+[[bin]]
+name = "rk"
+path = "src/main.rs"
+
+[dependencies]
+rk-abi = { path = "../rk-abi" }
+rk-mock-core = { path = "../rk-mock-core" }
+rk-server = { path = "../rk-server" }
+
+[lints]
+workspace = true

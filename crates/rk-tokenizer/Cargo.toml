@@ -1,0 +1,9 @@
+[package]
+name = "rk-tokenizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tokenizer trait and offline reference stub for recipe-kit"
+
+[lints]
+workspace = true

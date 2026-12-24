@@ -1,0 +1,12 @@
+[package]
+name = "rk-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Continuous batch scheduler types and sampling parameters for recipe-kit"
+
+[dependencies]
+rk-kv = { path = "../rk-kv" }
+
+[lints]
+workspace = true

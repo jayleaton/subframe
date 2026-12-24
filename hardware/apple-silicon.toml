@@ -1,0 +1,13 @@
+# Generic Apple Silicon Mac (M-series, Metal): single rank, unified memory.
+[chip]
+arch = "apple"
+gpu = "apple_metal"
+ranks = 1
+sku = "Apple Silicon"
+unified = true
+
+[comm]
+transport = "none"
+
+[bench]
+note = "unified memory capacity and bandwidth vary by chip tier: numbers from one tier do not predict another"

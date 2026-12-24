@@ -1,0 +1,14 @@
+# One NVIDIA RTX 5070 Ti (16 GB, Blackwell).
+[chip]
+arch = 120
+gpu = "sm_120"
+ranks = 1
+sku = "RTX 5070 Ti"
+memory_gib = 16
+unified = false
+
+[comm]
+transport = "none"
+
+[bench]
+note = "desktop compositors hold VRAM on shared workstations: numbers from here do not predict a headless card"

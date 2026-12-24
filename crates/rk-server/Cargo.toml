@@ -1,0 +1,17 @@
+[package]
+name = "rk-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenAI-compatible HTTP/SSE serving shell configuration and route surface for recipe-kit"
+
+[dependencies]
+rk-abi = { path = "../rk-abi" }
+rk-scheduler = { path = "../rk-scheduler" }
+rk-telemetry = { path = "../rk-telemetry" }
+
+[dev-dependencies]
+rk-kv = { path = "../rk-kv" }
+
+[lints]
+workspace = true

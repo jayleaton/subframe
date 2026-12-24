@@ -1,0 +1,9 @@
+[package]
+name = "rk-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Backend-agnostic C-ABI contract between the recipe-kit shell and CUDA/HIP/Metal/CPU model cores"
+
+[lints]
+workspace = true

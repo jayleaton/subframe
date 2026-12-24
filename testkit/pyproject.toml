@@ -1,0 +1,19 @@
+[project]
+name = "recipe-testkit"
+version = "0.1.0"
+description = "Engine-agnostic verification harness, ABBA benchmark, soak, roofline, and privacy scrubber for local AI recipes"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+
+[project.scripts]
+recipe-testkit = "recipe_testkit.cli:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+recipe_testkit = ["sets/*"]

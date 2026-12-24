@@ -1,0 +1,9 @@
+[package]
+name = "rk-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lock-free Prometheus metrics and /v1/load telemetry for recipe-kit"
+
+[lints]
+workspace = true

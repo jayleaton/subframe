@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rk-abi",
+    "crates/rk-cli",
+    "crates/rk-kv",
+    "crates/rk-mock-core",
+    "crates/rk-scheduler",
+    "crates/rk-server",
+    "crates/rk-telemetry",
+    "crates/rk-tokenizer",
+    "crates/rk-weights",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

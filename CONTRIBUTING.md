@@ -1,0 +1,48 @@
+# Contributing to recipe-kit
+
+`recipe-kit` is a standalone Rust inference shell, engine-agnostic verification harness, and strictly opt-in kernel primitives library for local AI recipes.
+
+## Repository layout
+
+| Path | Role |
+| --- | --- |
+| `crates/` | Rust workspace for the inference shell (`rk-abi`, `rk-server`, `rk-scheduler`, `rk-tokenizer`, `rk-weights`, `rk-kv`, `rk-telemetry`, `rk-cli`, `rk-mock-core`) |
+| `primitives/` | Strictly opt-in backend/runtime kernel primitives (CUDA, HIP, Metal, CPU) |
+| `templates/model-core/` | Starter template for backend-agnostic `rk-abi` model cores |
+| `testkit/` | Engine-agnostic Python verification harness (`recipe_testkit`, stdlib-only runtime) |
+| `hardware/` | Shared hardware profiles (`*.toml`) holding hardware-only facts |
+| `scripts/` | Local CI and repository hygiene checks |
+
+## Checks
+
+```sh
+make check
+```
+
+`make check` runs all Rust, Python, verification, and hygiene gates:
+
+| Target | Checks |
+| --- | --- |
+| `rust-check` | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
+| `py-lint` | `ruff check` and `ruff format --check` (pinned via `uvx`) |
+| `py-test` | `pytest` on `testkit/tests` |
+| `selftest` | `python3 -m recipe_testkit selftest` (every gate passes clean and fails on its planted fault) |
+| `scrub` | `python3 -m recipe_testkit publish-check .` (privacy, secrets, IPs, paths, AI trailers) |
+| `shell` | `shellcheck` on `scripts/*.sh` |
+| `names` | `python3 scripts/real_names.py` (no model, recipe, or machine names in shared code) |
+| `lines` | `python3 scripts/max_lines.py 600` (no source file over 600 lines) |
+| `whitespace` | `git diff --check` on staged and working changes |
+
+Requirements: Rust (`rustc` / `cargo`), Python 3.11+, `uv` (`uvx`), `pytest`, `shellcheck`, and `git`. Runtime code inside `testkit/src/recipe_testkit` uses only the Python standard library.
+
+## Code standards
+
+- Keep each module focused on one job and at or below 600 lines.
+- No compatibility shims when refactors and adopters land together.
+- Write tests that prove real failures and their fixes; avoid redundant boilerplate.
+- Never place tuning environment variables in shipped profiles.
+- Every gate in `recipe_testkit` must have a planted fault verified in `selftest`.
+
+## Public identity and privacy
+
+Commit using `Jay Leaton <58495321+jayleaton@users.noreply.github.com>` with no AI co-author or generation trailers. Never commit private IP addresses, hostnames, local user paths, private emails, keys, or secrets. Test fixtures that exercise the scrubber must construct private-looking strings at run time so `make scrub` passes with zero exclusions.

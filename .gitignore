@@ -1,0 +1,17 @@
+/target/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+.check-public.local
+.DS_Store
+*.log
+*.out
+*.safetensors
+*.gguf
+*.bin
+.env

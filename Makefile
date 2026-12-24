@@ -3,13 +3,15 @@ RUFF ?= uvx ruff@0.17.6
 CC ?= cc
 CXX ?= c++
 ABI_WARN_FLAGS := -Wall -Wextra -Werror -Wpedantic -Wpadded
+PRIMITIVES_INC := -Iinclude -Iprimitives/common -Iprimitives/cuda -Iprimitives/hip -Iprimitives/metal
+PRIMITIVES_HEADERS := $(sort $(wildcard primitives/common/*.h primitives/cuda/*.h primitives/hip/*.h primitives/metal/*.h))
 MAX_LINES := 600
 SHELL_SCRIPTS := $(wildcard scripts/*.sh)
 TESTKIT_PYTHONPATH := testkit/src
 
-.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check py-lint py-test selftest scrub shell names lines whitespace
+.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check py-lint py-test selftest scrub shell names lines whitespace
 
-check: rust-check abi-check py-lint py-test selftest scrub shell names lines whitespace
+check: rust-check abi-check primitives-check py-lint py-test selftest scrub shell names lines whitespace
 
 rust-check: rust-fmt rust-clippy rust-test
 
@@ -30,6 +32,31 @@ abi-check:
 		| $(CXX) -std=c++17 $(ABI_WARN_FLAGS) -Iinclude -x c++ - -fsyntax-only
 	$(CC) -std=c11 $(ABI_WARN_FLAGS) -fPIC -shared -Iinclude \
 		templates/model-core/src/core.c -o target/abi-check/libtemplate_core.so
+
+primitives-check:
+	@mkdir -p target/primitives-check
+	@set -e; for hdr in $(PRIMITIVES_HEADERS); do \
+		printf '#include "%s"\nint main(void) { return 0; }\n' "$$hdr" \
+			| $(CC) -std=c11 $(ABI_WARN_FLAGS) -I. $(PRIMITIVES_INC) -x c - -fsyntax-only; \
+		printf '#include "%s"\nint main() { return 0; }\n' "$$hdr" \
+			| $(CXX) -std=c++17 $(ABI_WARN_FLAGS) -I. $(PRIMITIVES_INC) -x c++ - -fsyntax-only; \
+	done
+	$(CC) -std=c11 $(ABI_WARN_FLAGS) -fPIC $(PRIMITIVES_INC) -c \
+		primitives/cuda/rk_cuda_loader.c -o target/primitives-check/rk_cuda_loader.o
+	$(CC) -std=c11 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
+		primitives/tests/test_common.c -o target/primitives-check/test_common
+	$(CC) -std=c11 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
+		primitives/tests/test_phase_timer_disabled.c -o target/primitives-check/test_phase_timer_disabled
+	$(CC) -std=c11 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
+		primitives/tests/test_backends.c target/primitives-check/rk_cuda_loader.o -ldl \
+		-o target/primitives-check/test_backends
+	$(CXX) -std=c++17 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
+		primitives/tests/test_cxx17.cpp target/primitives-check/rk_cuda_loader.o -ldl \
+		-o target/primitives-check/test_cxx17
+	./target/primitives-check/test_common
+	./target/primitives-check/test_phase_timer_disabled
+	./target/primitives-check/test_backends
+	./target/primitives-check/test_cxx17
 
 py-lint:
 	$(RUFF) check testkit scripts

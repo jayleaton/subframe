@@ -1,8 +1,32 @@
 # Strictly Opt-In Runtime and Kernel Primitives
 
-This directory holds optional, backend-specific runtime and kernel building blocks (CUDA, HIP, Metal, CPU) that model cores may opt into.
+This directory holds optional, backend-specific runtime and kernel building blocks (`common`, `cuda`, `hip`, `metal`) that bespoke model cores may opt into independently.
 
-Rules:
-- Primitives are strictly opt-in: a model core may bypass any primitive in favor of a specialized kernel with zero penalty.
-- Zero hot-path abstraction tax across the `rk-abi` boundary.
-- Keep model-specific shapes and weights out of shared primitives.
+## Rules
+
+- **Strictly opt-in:** A model core may adopt all, some, or zero primitives and may bypass any primitive in favor of a specialized kernel with zero penalty.
+- **Zero hot-path abstraction tax:** No dynamic op registries, no IR graphs, no virtual collective dispatch, and zero heap allocations on steady-state hot paths.
+- **Zero compile-time GPU SDK lock-in:** Every header compiles cleanly under strict C11 and C++17 (`-Wall -Wextra -Werror -Wpedantic -Wpadded`) on CPU-only build hosts without CUDA, ROCm, or Metal SDKs installed.
+- **Zero tuning environment variables:** Runtime behavior (such as phase profiling) is controlled strictly through explicit ABI flags (`RK_STEP_FLAG_*`) and compile-time switches (`RK_ENABLE_PHASE_TIMER`).
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `common/rk_pinned_ring.h` | Lock-free SPSC pinned-memory staging ring and contiguous bounce slots with custom allocator hooks |
+| `common/rk_arena.h` | Deterministic 64/128/256-byte aligned scratch arena with mark/rewind and overflow detection |
+| `common/rk_mmap_weights.h` | Read-only POSIX `mmap` + `madvise` / prewarm helper with bounds-checked slice lookup |
+| `common/rk_mbucket_table.h` | Fixed-capacity M-bucket dispatch table (`O(1)` LUT lookup, zero allocs after init) |
+| `common/rk_phase_timer.h` | Compile-time (`RK_ENABLE_PHASE_TIMER=0` zero-instruction) and flag-gated phase waterfall timer |
+| `cuda/rk_cuda_caps.h` | Pure C11 CUDA ISA (`sm_80..121`, strict `tcgen05` on `sm_100`/`sm_103` only) and device caps mapper |
+| `cuda/rk_cuda_loader.{h,c}` | Runtime `dlopen("libcuda.so.1")` Driver API loader with graceful CPU-host fallback |
+| `cuda/rk_cuda_graph_cache.h` | Shape-keyed fixed-capacity LRU CUDA Graph executive cache with injected callbacks |
+| `cuda/rk_cuda_pdl.h` | Portable Programmatic Dependent Launch (`griddepcontrol`) macros and launch attribute helpers |
+| `cuda/rk_cuda_comm.h` | Static-dispatch P2P `PeerSlots`, asymmetric `OwnerSlots`, epoch barrier, ring-allreduce, and RoCE rail helpers |
+| `hip/rk_hip_caps.h` | Pure C11 HIP ISA (`gfx942`, `gfx1100`..`1151`, `gfx1200`..`1201`) and `uma_carveout_bytes` mapper |
+| `hip/rk_hip_frame_graphs.h` | Shape-keyed fixed-capacity LRU HIP FrameGraphs cache with injected callbacks |
+| `hip/rk_hip_wmma_repack.h` | Offline Wave32 `16x16` WMMA weight tile repack / unpack helpers |
+| `metal/rk_metal_caps.{h,mm}` | Apple Silicon GPU family (`apple7`..`apple10`) caps mapper and unified-memory working-set budget math |
+| `metal/rk_metal_residency.h` | Fixed-capacity wired-residency tracker enforcing unified-memory budget limits |
+| `metal/rk_metal_cb.h` | Triple-buffered command-buffer ring and inflight FIFO state machine |
+| `tests/` | Host C11 and C++17 unit test suites executed by `make primitives-check` |

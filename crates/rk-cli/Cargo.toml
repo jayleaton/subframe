@@ -11,8 +11,15 @@ path = "src/main.rs"
 
 [dependencies]
 rk-abi = { path = "../rk-abi" }
+rk-kv = { path = "../rk-kv" }
 rk-mock-core = { path = "../rk-mock-core" }
+rk-scheduler = { path = "../rk-scheduler" }
 rk-server = { path = "../rk-server" }
+rk-telemetry = { path = "../rk-telemetry" }
+rk-tokenizer = { path = "../rk-tokenizer" }
+rk-weights = { path = "../rk-weights" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal"] }
 
 [lints]
 workspace = true

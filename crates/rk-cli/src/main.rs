@@ -1,4 +1,9 @@
-//! Minimal `rk` CLI entrypoint for inspecting ABI version, endpoints, and mock core readiness.
+//! `rk` CLI entrypoint: `serve`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `info`, `check-abi`.
+
+mod bench;
+mod inspect;
+mod kl_eval;
+mod serve;
 
 use rk_abi::{
     CoreCreateConfig, CoreHandle, CoreLibrary, RK_ABI_VERSION_MAJOR, RK_ABI_VERSION_MINOR,
@@ -6,17 +11,88 @@ use rk_abi::{
 };
 use rk_server::ENDPOINTS;
 use std::process::ExitCode;
+use std::sync::Arc;
+
+pub(crate) fn load_core_library(spec: &str) -> Result<Arc<CoreLibrary>, String> {
+    if spec == "mock" {
+        CoreLibrary::from_static_vtable(rk_mock_core::vtable()).map_err(|e| e.to_string())
+    } else {
+        // SAFETY: Caller explicitly selected a core shared library path via `--core`.
+        unsafe { CoreLibrary::load_dynamic(spec) }.map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) fn open_loaded_core(
+    core_spec: &str,
+    model_dir: &str,
+    device_index: u32,
+    max_batch_slots: u32,
+    max_seq_len: u32,
+) -> Result<(Arc<CoreLibrary>, CoreHandle), String> {
+    let lib = load_core_library(core_spec)?;
+    let create_cfg = CoreCreateConfig {
+        device_index,
+        max_batch_slots,
+        max_seq_len,
+        ..Default::default()
+    };
+    let mut handle = CoreHandle::create(Arc::clone(&lib), &create_cfg)
+        .map_err(|e| format!("core_create failed: {e}"))?;
+    handle
+        .load_weights(&WeightLoadConfig {
+            model_dir: model_dir.to_string(),
+            ..Default::default()
+        })
+        .map_err(|e| format!("core_load_weights failed: {e}"))?;
+    Ok((lib, handle))
+}
+
+pub(crate) fn next_arg<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+pub(crate) fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
+    val.parse::<usize>()
+        .map_err(|_| format!("invalid integer `{val}` for {flag}"))
+}
+
+pub(crate) fn parse_u32(val: &str, flag: &str) -> Result<u32, String> {
+    val.parse::<u32>()
+        .map_err(|_| format!("invalid u32 `{val}` for {flag}"))
+}
+
+pub(crate) fn parse_u16(val: &str, flag: &str) -> Result<u16, String> {
+    val.parse::<u16>()
+        .map_err(|_| format!("invalid port `{val}` for {flag}"))
+}
+
+fn usage() -> String {
+    [
+        "recipe-kit CLI (`rk`)",
+        "",
+        "Usage: rk <subcommand> [options]",
+        "",
+        "Subcommands:",
+        "  serve          Boot OpenAI-compatible HTTP/SSE server over a model core",
+        "  bench-decode   Run in-process decode microbenchmark directly over CoreHandle",
+        "  kl-eval        Run Top-and-KLD teacher-forced KL evaluation",
+        "  capabilities   Print merged ISA, device, model, and core capabilities JSON",
+        "  inspect        Inspect safetensors model directory or shard file",
+        "  info           Print CLI version, ABI version, mock backend, and endpoints",
+        "  check-abi      Validate C ABI compatibility against the default mock core",
+    ]
+    .join("\n")
+}
 
 fn load_mock_metadata() -> Result<rk_abi::CoreMetadata, String> {
-    let lib =
-        CoreLibrary::from_static_vtable(rk_mock_core::vtable()).map_err(|err| err.to_string())?;
-    let mut core =
-        CoreHandle::create(lib, &CoreCreateConfig::default()).map_err(|err| err.to_string())?;
-    core.load_weights(&WeightLoadConfig {
-        model_dir: "mock/weights".to_string(),
-        ..Default::default()
-    })
-    .map_err(|err| err.to_string())?;
+    let (_, core) = open_loaded_core("mock", "mock/weights", 0, 0, 0)?;
     core.snapshot_metadata().map_err(|err| err.to_string())
 }
 
@@ -35,6 +111,7 @@ fn run(args: &[String]) -> Result<String, String> {
             ))
         }
         Some("--version" | "-V") => Ok(format!("rk {}", env!("CARGO_PKG_VERSION"))),
+        Some("--help" | "-h" | "help") => Ok(usage()),
         Some("check-abi") => {
             let meta = load_mock_metadata()?;
             if meta.is_compatible() {
@@ -45,8 +122,13 @@ fn run(args: &[String]) -> Result<String, String> {
                 Err("mock core ABI mismatch".to_string())
             }
         }
+        Some("serve") => serve::cmd_serve(&args[1..]),
+        Some("bench-decode") => bench::cmd_bench_decode(&args[1..]),
+        Some("kl-eval") => kl_eval::cmd_kl_eval(&args[1..]),
+        Some("capabilities") => inspect::cmd_capabilities(&args[1..]),
+        Some("inspect") => inspect::cmd_inspect(&args[1..]),
         Some(other) => Err(format!(
-            "unknown subcommand '{other}' (expected: info, check-abi, --version)"
+            "unknown subcommand '{other}' (run `rk --help` for available subcommands)"
         )),
     }
 }
@@ -54,8 +136,10 @@ fn run(args: &[String]) -> Result<String, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
-        Ok(line) => {
-            println!("{line}");
+        Ok(out) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -68,14 +152,106 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rk_weights::safetensors::encode_safetensors;
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
-    fn cli_info_and_abi_check_succeed() {
+    fn cli_info_abi_capabilities_bench_and_kl_eval_succeed() {
         let info = run(&["info".to_string()]).expect("info succeeds");
         assert!(info.contains("abi v1.0"));
         assert!(info.contains("cpu_mock"));
         assert!(info.contains("/v1/chat/completions"));
+
         let abi = run(&["check-abi".to_string()]).expect("check-abi succeeds");
         assert_eq!(abi, "abi v1.0: ok");
+
+        let caps_str = run(&[
+            "capabilities".to_string(),
+            "--core".to_string(),
+            "mock".to_string(),
+        ])
+        .expect("capabilities succeeds");
+        let caps: Value = serde_json::from_str(&caps_str).unwrap();
+        assert_eq!(caps["backend"], "cpu_mock");
+        assert_eq!(caps["core_capabilities"]["supports_logits_topk"], true);
+
+        let bench_str = run(&[
+            "bench-decode".to_string(),
+            "--core".to_string(),
+            "mock".to_string(),
+            "--steps".to_string(),
+            "16".to_string(),
+            "--warmup".to_string(),
+            "2".to_string(),
+            "--profile".to_string(),
+            "--json".to_string(),
+        ])
+        .expect("bench-decode succeeds");
+        let bench: Value = serde_json::from_str(&bench_str).unwrap();
+        assert_eq!(bench["steps"], 16);
+        assert!(bench["tokens_per_sec"].as_f64().unwrap() > 0.0);
+
+        let dir = tmp_dir("rk_cli_kl");
+        let out_path = dir.join("kl.json");
+        let kl_str = run(&[
+            "kl-eval".to_string(),
+            "--core".to_string(),
+            "mock".to_string(),
+            "--mode".to_string(),
+            "decode16".to_string(),
+            "--tokens".to_string(),
+            "32".to_string(),
+            "--out".to_string(),
+            out_path.display().to_string(),
+        ])
+        .expect("kl-eval succeeds");
+        let kl: Value = serde_json::from_str(&kl_str).unwrap();
+        assert_eq!(kl["tokens_compared"], 32);
+        assert_eq!(kl["mean_kl"].as_f64().unwrap(), 0.0);
+        assert_eq!(kl["peak_kl"].as_f64().unwrap(), 0.0);
+        assert_eq!(kl["top1_match_rate"].as_f64().unwrap(), 1.0);
+        assert!(out_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_inspect_reads_safetensors_fixture() {
+        let dir = tmp_dir("rk_cli_inspect");
+        let raw_w: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let bytes = encode_safetensors(&[("model.embed.weight", "F32", &[2, 2], &raw_w)], None);
+        std::fs::write(dir.join("model.safetensors"), &bytes).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"example","hidden_size":2,"vocab_size":2}"#,
+        )
+        .unwrap();
+
+        let out = run(&[
+            "inspect".to_string(),
+            dir.display().to_string(),
+            "--json".to_string(),
+            "--tensors".to_string(),
+        ])
+        .expect("inspect succeeds");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["tensor_count"], 1);
+        assert_eq!(doc["total_bytes"], 16);
+        assert_eq!(doc["tensors"][0]["name"], "model.embed.weight");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,14 +2,14 @@
 //! `Vl3Calibrator` over `{1, 3, 5, 7, 10, 14}`, `CopyIndex` + `graft_tail`,
 //! and zero-allocation water-filling batch width allocation.
 
+pub use crate::copy_index::CopyIndex;
+
 /// Canonical discrete speculative draft width ladder.
 pub const VL3_LADDER: [u32; 6] = [1, 3, 5, 7, 10, 14];
 
 const NUM_CONF_BINS: usize = 16;
-const COPY_TABLE_SIZE: usize = 1024;
-const COPY_TABLE_MASK: usize = COPY_TABLE_SIZE - 1;
 
-/// Sliding EMA window tracking live acceptance rates and step/draft latencies.
+/// Sliding EMA window tracking live acceptance rates, per-arm pull counts, and step latencies.
 #[derive(Debug, Clone, Copy)]
 pub struct LiveWindow {
     pub ema_accept_rate: f32,
@@ -17,6 +17,12 @@ pub struct LiveWindow {
     pub ema_verify_us: f32,
     pub observations: u64,
     pub ladder_accept_ema: [f32; VL3_LADDER.len()],
+    pub ladder_pulls: [u32; VL3_LADDER.len()],
+    pub ladder_step_us_ema: [f32; VL3_LADDER.len()],
+    pub ladder_last_obs: [u64; VL3_LADDER.len()],
+    pub last_bucket: u8,
+    pub last_drafted: u32,
+    pub last_accepted: u32,
 }
 
 impl LiveWindow {
@@ -31,7 +37,13 @@ impl LiveWindow {
             },
             ema_verify_us: 100.0,
             observations: 0,
-            ladder_accept_ema: [0.80, 0.72, 0.64, 0.56, 0.48, 0.40],
+            ladder_accept_ema: [0.0; VL3_LADDER.len()],
+            ladder_pulls: [0; VL3_LADDER.len()],
+            ladder_step_us_ema: [0.0; VL3_LADDER.len()],
+            ladder_last_obs: [0; VL3_LADDER.len()],
+            last_bucket: 0,
+            last_drafted: 0,
+            last_accepted: 0,
         }
     }
 
@@ -40,23 +52,51 @@ impl LiveWindow {
         if drafted == 0 {
             return;
         }
-        let alpha = if self.observations < 8 { 0.35 } else { 0.15 };
-        let rate = (accepted as f32) / (drafted as f32);
-        self.ema_accept_rate = (1.0 - alpha) * self.ema_accept_rate + alpha * rate;
+        let rate = ((accepted as f32) / (drafted as f32)).clamp(0.0, 1.0);
+        let global_alpha = if self.observations < 8 { 0.35 } else { 0.15 };
+        self.ema_accept_rate = (1.0 - global_alpha) * self.ema_accept_rate + global_alpha * rate;
         if draft_us > 0.0 {
-            self.ema_draft_us = (1.0 - alpha) * self.ema_draft_us + alpha * draft_us;
+            self.ema_draft_us = (1.0 - global_alpha) * self.ema_draft_us + global_alpha * draft_us;
         }
         if verify_us > 0.0 {
-            self.ema_verify_us = (1.0 - alpha) * self.ema_verify_us + alpha * verify_us;
+            self.ema_verify_us =
+                (1.0 - global_alpha) * self.ema_verify_us + global_alpha * verify_us;
         }
         let bucket = nearest_ladder_index(drafted);
-        self.ladder_accept_ema[bucket] =
-            (1.0 - alpha) * self.ladder_accept_ema[bucket] + alpha * rate;
+        let pulls = self.ladder_pulls[bucket];
+        let step_us = (draft_us.max(0.0) + verify_us.max(0.0)).max(1.0);
+        if pulls == 0 {
+            self.ladder_accept_ema[bucket] = rate;
+            self.ladder_step_us_ema[bucket] = step_us;
+        } else {
+            let stale = self
+                .observations
+                .saturating_sub(self.ladder_last_obs[bucket])
+                >= 16;
+            let arm_alpha = if stale {
+                0.50
+            } else if pulls < 4 {
+                0.45
+            } else {
+                0.20
+            };
+            self.ladder_accept_ema[bucket] =
+                (1.0 - arm_alpha) * self.ladder_accept_ema[bucket] + arm_alpha * rate;
+            if draft_us > 0.0 || verify_us > 0.0 {
+                self.ladder_step_us_ema[bucket] =
+                    (1.0 - arm_alpha) * self.ladder_step_us_ema[bucket] + arm_alpha * step_us;
+            }
+        }
+        self.ladder_pulls[bucket] = pulls.saturating_add(1);
         self.observations += 1;
+        self.ladder_last_obs[bucket] = self.observations;
+        self.last_bucket = bucket as u8;
+        self.last_drafted = drafted;
+        self.last_accepted = accepted;
     }
 }
 
-/// Option B renewal-reward width selector over `VL3_LADDER`.
+/// Option B online bandit / progressive-climb renewal-reward width selector over `VL3_LADDER`.
 #[derive(Debug, Clone, Copy)]
 pub struct PairState {
     pub window: LiveWindow,
@@ -89,32 +129,105 @@ impl PairState {
     }
 
     /// Select the renewal-reward maximizing width `k` in `VL3_LADDER` bounded by `remaining`.
+    ///
+    /// Uses zero-allocation per-arm visit counts, measured step latencies, progressive rung
+    /// probing on high-acceptance arms, and bounded UCB exploration without static-prior lock.
     #[inline]
     pub fn select_width(&mut self, remaining_tokens: u32, is_first_step: bool) -> u32 {
         let cap = self.max_draft_width.min(remaining_tokens.saturating_sub(1));
         if cap == 0 {
             return 0;
         }
-        if is_first_step {
+        if is_first_step || self.window.observations == 0 {
             let w = snap_to_ladder(self.step1_width.min(cap), cap);
             self.last_selected_width = w;
             return w;
         }
 
-        let mut best_k = 1u32.min(cap);
-        let mut best_reward = -1.0f32;
+        let mut max_idx = 0usize;
         for (idx, &k) in VL3_LADDER.iter().enumerate() {
-            if k > cap {
-                break;
+            if k <= cap {
+                max_idx = idx;
             }
-            let p = self.window.ladder_accept_ema[idx].clamp(0.05, 0.98);
-            // Expected tokens emitted in a geometric acceptance model: (1 - p^(k+1)) / (1 - p).
-            let expected_tokens = (1.0 - p.powi((k as i32) + 1)) / (1.0 - p);
-            let est_cost =
-                self.window.ema_draft_us + self.window.ema_verify_us * (1.0 + 0.04 * (k as f32));
-            let reward = expected_tokens / est_cost.max(1.0);
-            if reward > best_reward {
-                best_reward = reward;
+        }
+
+        // Progressive climb: when the most recently observed rung is saturated (high acceptance),
+        // actively probe the next higher rung instead of staying locked behind unvisited arms.
+        let last_idx = (self.window.last_bucket as usize).min(max_idx);
+        let last_rate = if self.window.last_drafted > 0 {
+            (self.window.last_accepted as f32) / (self.window.last_drafted as f32)
+        } else {
+            0.0
+        };
+        if last_idx < max_idx {
+            let next_idx = last_idx + 1;
+            let arm_ema = self.window.ladder_accept_ema[last_idx];
+            let next_stale = self.window.ladder_pulls[next_idx] < 2
+                || self
+                    .window
+                    .observations
+                    .saturating_sub(self.window.ladder_last_obs[next_idx])
+                    >= 8;
+            let saturated = (last_rate >= 0.80 && arm_ema >= 0.78)
+                || (self.window.last_accepted >= self.window.last_drafted.saturating_sub(1)
+                    && arm_ema >= 0.65
+                    && self.window.ladder_pulls[next_idx] == 0);
+            if saturated && next_stale {
+                let w = VL3_LADDER[next_idx];
+                self.last_selected_width = w;
+                return w;
+            }
+        }
+
+        // Anchor unvisited-arm estimates to the highest visited rung so low-acceptance streams
+        // never waste steps on large unvisited widths while high-acceptance streams climb freely.
+        let mut hi_visited: Option<usize> = None;
+        for idx in 0..=max_idx {
+            if self.window.ladder_pulls[idx] > 0 {
+                hi_visited = Some(idx);
+            }
+        }
+        let ref_idx = hi_visited.unwrap_or(last_idx);
+        let ref_k = VL3_LADDER[ref_idx] as f32;
+        let ref_rate = self.window.ladder_accept_ema[ref_idx].clamp(0.0, 1.0);
+        let ref_acc = ref_k * ref_rate;
+        let q_est = (ref_acc / (ref_acc + 1.0)).max(ref_rate).clamp(0.05, 0.96);
+
+        let total_obs = (self.window.observations.max(2)) as f32;
+        let ln_total = total_obs.ln();
+
+        let mut best_k = VL3_LADDER[0];
+        let mut best_score = -1.0f32;
+        for (idx, &k) in VL3_LADDER.iter().enumerate().take(max_idx + 1) {
+            let kf = k as f32;
+            let pulls = self.window.ladder_pulls[idx];
+            let score = if pulls > 0 {
+                let mean_comm = 1.0 + kf * self.window.ladder_accept_ema[idx].clamp(0.0, 1.0);
+                let step_cost = self.window.ladder_step_us_ema[idx].max(1.0)
+                    + 0.02 * kf * self.window.ema_verify_us.max(1.0);
+                let mean_tps = mean_comm / step_cost;
+                let ucb = 0.08 * mean_tps * (ln_total / (pulls as f32)).sqrt();
+                mean_tps + ucb
+            } else {
+                let est_cost =
+                    self.window.ema_draft_us + self.window.ema_verify_us * (1.0 + 0.04 * kf);
+                let est_comm = if idx > ref_idx {
+                    if ref_rate >= 0.60 && idx == ref_idx + 1 {
+                        // Optimistic adjacent-rung probe when the highest visited arm is strong.
+                        1.0 + kf * ref_rate
+                    } else if ref_rate < 0.45 {
+                        // Prefix-coupled ceiling: failing early at ref_k cannot improve at k > ref_k.
+                        1.0 + ref_acc
+                    } else {
+                        (1.0 - q_est.powi((k as i32) + 1)) / (1.0 - q_est)
+                    }
+                } else {
+                    (1.0 - q_est.powi((k as i32) + 1)) / (1.0 - q_est)
+                };
+                est_comm / est_cost.max(1.0)
+            };
+            if score > best_score {
+                best_score = score;
                 best_k = k;
             }
         }
@@ -216,194 +329,6 @@ impl Vl3Calibrator {
     }
 }
 
-/// Zero-allocation fixed-capacity n-gram (`4-gram` + `2-gram`) copy index for speculative drafting.
-#[derive(Debug, Clone)]
-pub struct CopyIndex {
-    history: Vec<u32>,
-    len: usize,
-    pos: usize,
-    table4: [u32; COPY_TABLE_SIZE],
-    table2: [u32; COPY_TABLE_SIZE],
-    generation: u32,
-    gen4: [u32; COPY_TABLE_SIZE],
-    gen2: [u32; COPY_TABLE_SIZE],
-}
-
-impl CopyIndex {
-    /// Allocate fixed history storage once (no further allocations during `reset` / `push` / `graft_tail`).
-    #[must_use]
-    pub fn with_capacity(max_history: usize) -> Self {
-        let cap = max_history.max(64);
-        Self {
-            history: vec![0u32; cap],
-            len: 0,
-            pos: 0,
-            table4: [0; COPY_TABLE_SIZE],
-            table2: [0; COPY_TABLE_SIZE],
-            generation: 1,
-            gen4: [0; COPY_TABLE_SIZE],
-            gen2: [0; COPY_TABLE_SIZE],
-        }
-    }
-
-    /// Clear logical history in O(1) without heap allocation.
-    #[inline]
-    pub fn reset(&mut self) {
-        self.len = 0;
-        self.pos = 0;
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.gen4.fill(0);
-            self.gen2.fill(0);
-            self.generation = 1;
-        }
-    }
-
-    /// Push one committed token into the ring history and update 4-gram / 2-gram lookup tables.
-    #[inline]
-    pub fn push_token(&mut self, token: u32) {
-        let cap = self.history.len();
-        let idx = self.pos;
-        self.history[idx] = token;
-        self.pos = (self.pos + 1) % cap;
-        if self.len < cap {
-            self.len += 1;
-        }
-
-        if self.len >= 2 {
-            let t0 = self.at_rev(1);
-            let t1 = self.at_rev(0);
-            let h2 = hash2(t0, t1);
-            self.table2[h2] = idx as u32;
-            self.gen2[h2] = self.generation;
-        }
-        if self.len >= 4 {
-            let t0 = self.at_rev(3);
-            let t1 = self.at_rev(2);
-            let t2 = self.at_rev(1);
-            let t3 = self.at_rev(0);
-            let h4 = hash4(t0, t1, t2, t3);
-            self.table4[h4] = idx as u32;
-            self.gen4[h4] = self.generation;
-        }
-    }
-
-    #[inline]
-    pub fn push_slice(&mut self, tokens: &[u32]) {
-        for &tok in tokens {
-            self.push_token(tok);
-        }
-    }
-
-    #[inline]
-    fn at_rev(&self, back: usize) -> u32 {
-        let cap = self.history.len();
-        let idx = (self.pos + cap - 1 - back) % cap;
-        self.history[idx]
-    }
-
-    /// Look up up to `max_width` continuation tokens after `anchor` using 4-gram then 2-gram match.
-    #[inline]
-    pub fn propose_copy(&self, anchor: u32, out: &mut [u32], max_width: usize) -> usize {
-        let cap = self.history.len();
-        let limit = max_width.min(out.len());
-        if limit == 0 || self.len < 2 {
-            return 0;
-        }
-
-        // Try 4-gram ending at `[rev(2), rev(1), rev(0), anchor]`.
-        let mut match_end: Option<usize> = None;
-        if self.len >= 3 {
-            let t0 = self.at_rev(2);
-            let t1 = self.at_rev(1);
-            let t2 = self.at_rev(0);
-            let h4 = hash4(t0, t1, t2, anchor);
-            if self.gen4[h4] == self.generation {
-                let end_idx = self.table4[h4] as usize;
-                if self.history[end_idx] == anchor
-                    && self.history[(end_idx + cap - 1) % cap] == t2
-                    && self.history[(end_idx + cap - 2) % cap] == t1
-                    && self.history[(end_idx + cap - 3) % cap] == t0
-                {
-                    match_end = Some(end_idx);
-                }
-            }
-        }
-
-        // Fallback to 2-gram ending at `[rev(0), anchor]`.
-        if match_end.is_none() {
-            let t0 = self.at_rev(0);
-            let h2 = hash2(t0, anchor);
-            if self.gen2[h2] == self.generation {
-                let end_idx = self.table2[h2] as usize;
-                if self.history[end_idx] == anchor && self.history[(end_idx + cap - 1) % cap] == t0
-                {
-                    match_end = Some(end_idx);
-                }
-            }
-        }
-
-        let Some(end_idx) = match_end else {
-            return 0;
-        };
-
-        let mut written = 0usize;
-        let mut cursor = (end_idx + 1) % cap;
-        let newest = self.pos;
-        while written < limit && cursor != newest {
-            out[written] = self.history[cursor];
-            written += 1;
-            cursor = (cursor + 1) % cap;
-        }
-        written
-    }
-
-    /// Graft n-gram copy continuation onto a draft buffer after the high-confidence prefix.
-    ///
-    /// Returns the resulting draft width `<= max_width`.
-    #[inline]
-    pub fn graft_tail(
-        &self,
-        anchor: u32,
-        draft_buf: &mut [u32],
-        current_len: usize,
-        max_width: usize,
-        confidences: Option<&[f32]>,
-        min_conf: f32,
-    ) -> usize {
-        let limit = max_width.min(draft_buf.len());
-        if limit == 0 {
-            return 0;
-        }
-        let keep_len = if let Some(confs) = confidences {
-            let mut k = 0usize;
-            while k < current_len.min(confs.len()).min(limit) && confs[k] >= min_conf {
-                k += 1;
-            }
-            k
-        } else {
-            current_len.min(limit)
-        };
-
-        let rem = limit.saturating_sub(keep_len);
-        if rem == 0 {
-            return keep_len;
-        }
-
-        let graft_anchor = if keep_len == 0 {
-            anchor
-        } else {
-            draft_buf[keep_len - 1]
-        };
-        let grafted = self.propose_copy(graft_anchor, &mut draft_buf[keep_len..limit], rem);
-        if grafted > 0 {
-            keep_len + grafted
-        } else {
-            current_len.min(limit)
-        }
-    }
-}
-
 /// Zero-allocation water-filling draft width allocator across a batch of active speculative slots.
 ///
 /// Each slot receives `out_widths[i] <= min(desired[i], max_remaining[i], max_draft_width)` such
@@ -483,22 +408,6 @@ fn snap_to_ladder(target: u32, cap: u32) -> u32 {
         }
     }
     best
-}
-
-#[inline]
-const fn hash2(a: u32, b: u32) -> usize {
-    let x = (a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (b as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    ((x ^ (x >> 32)) as usize) & COPY_TABLE_MASK
-}
-
-#[inline]
-const fn hash4(a: u32, b: u32, c: u32, d: u32) -> usize {
-    let x = (a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ (b as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-        ^ (c as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
-        ^ (d as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-    ((x ^ (x >> 33)) as usize) & COPY_TABLE_MASK
 }
 
 #[cfg(test)]

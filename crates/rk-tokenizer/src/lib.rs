@@ -24,6 +24,17 @@ pub trait Tokenizer: Send + Sync {
     fn vocab_size(&self) -> usize;
     fn eos_token_id(&self) -> u32;
 
+    /// All EOS/stop token IDs recognized by this tokenizer (primary EOS plus any
+    /// additional EOS IDs from `tokenizer_config.json`, `generation_config.json`, or chat template).
+    fn eos_token_ids(&self) -> Vec<u32> {
+        vec![self.eos_token_id()]
+    }
+
+    /// Look up the numeric token ID for an exact vocabulary or added special token string.
+    fn token_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+
     /// Optional beginning-of-sequence token ID.
     fn bos_token_id(&self) -> Option<u32> {
         None
@@ -356,7 +367,8 @@ impl Tokenizer for MockTokenizer {
 }
 
 /// Load a tokenizer from a model directory containing `tokenizer.json`
-/// (and optional `tokenizer_config.json`), returning both the tokenizer and config.
+/// (and optional `tokenizer_config.json`, `chat_template.jinja`, `generation_config.json`),
+/// returning both the tokenizer and config.
 pub fn load_from_dir(
     dir: impl AsRef<Path>,
 ) -> Result<(Box<dyn Tokenizer>, TokenizerConfig), TokenizerError> {
@@ -365,7 +377,9 @@ pub fn load_from_dir(
     let config = if cfg_path.is_file() {
         TokenizerConfig::from_file(&cfg_path)?
     } else {
-        TokenizerConfig::default()
+        let mut cfg = TokenizerConfig::default();
+        cfg.load_siblings_from_dir(dir)?;
+        cfg
     };
     let tok_path = dir.join("tokenizer.json");
     if tok_path.is_file() {

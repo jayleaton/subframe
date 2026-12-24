@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
-/// Detected chat template dialect from `tokenizer_config.json`.
+/// Detected chat template dialect from `tokenizer_config.json` or sibling `chat_template.jinja`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChatTemplateKind {
     #[default]
@@ -15,7 +15,22 @@ pub enum ChatTemplateKind {
     Plain,
 }
 
-/// Subset of HuggingFace `tokenizer_config.json` relevant to serving.
+impl ChatTemplateKind {
+    /// End-of-turn special stop token associated with this chat template dialect, if any.
+    #[must_use]
+    pub const fn stop_token_str(self) -> Option<&'static str> {
+        match self {
+            Self::ChatMl => Some("<|im_end|>"),
+            Self::Llama3 => Some("<|eot_id|>"),
+            Self::Plain => None,
+        }
+    }
+}
+
+const KNOWN_STOP_SPECIAL_TOKENS: &[&str] = &["<|im_end|>", "<|eot_id|>", "<|endoftext|>"];
+
+/// Subset of HuggingFace `tokenizer_config.json` (plus sibling `chat_template.jinja` and
+/// `generation_config.json`) relevant to serving.
 #[derive(Debug, Clone, Default)]
 pub struct TokenizerConfig {
     pub eos_token: Option<String>,
@@ -23,13 +38,51 @@ pub struct TokenizerConfig {
     pub pad_token: Option<String>,
     pub chat_template: Option<String>,
     pub template_kind: ChatTemplateKind,
+    /// Numeric EOS/stop token IDs resolved from `tokenizer_config.json`, `added_tokens_decoder`,
+    /// and sibling `generation_config.json`.
+    pub eos_token_ids: Vec<u32>,
+    /// Token string -> numeric ID entries extracted from `added_tokens_decoder`.
+    pub added_token_ids: Vec<(String, u32)>,
+    /// Well-known stop token strings encountered in `additional_special_tokens`.
+    pub extra_stop_tokens: Vec<String>,
 }
 
 impl TokenizerConfig {
-    /// Read and parse `tokenizer_config.json`.
+    /// Read and parse `tokenizer_config.json`, falling back to sibling `chat_template.jinja`
+    /// and loading EOS IDs from sibling `generation_config.json` when present.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TokenizerError> {
+        let path = path.as_ref();
         let raw = fs::read_to_string(path)?;
-        Self::from_json_str(&raw)
+        let mut cfg = Self::from_json_str(&raw)?;
+        if let Some(dir) = path.parent() {
+            cfg.load_siblings_from_dir(dir)?;
+        }
+        Ok(cfg)
+    }
+
+    /// Load sibling `chat_template.jinja` (when `chat_template` is absent/empty) and
+    /// `generation_config.json` (`eos_token_id` scalar or array) from `dir`.
+    pub fn load_siblings_from_dir(&mut self, dir: &Path) -> Result<(), TokenizerError> {
+        if self.chat_template.is_none() {
+            let jinja_path = dir.join("chat_template.jinja");
+            if jinja_path.is_file() {
+                let jinja = fs::read_to_string(&jinja_path)?;
+                if !jinja.trim().is_empty() {
+                    self.template_kind = detect_template_kind(Some(&jinja));
+                    self.chat_template = Some(jinja);
+                }
+            }
+        }
+        let gen_cfg_path = dir.join("generation_config.json");
+        if gen_cfg_path.is_file() {
+            let raw = fs::read_to_string(&gen_cfg_path)?;
+            let doc: Value = serde_json::from_str(&raw)?;
+            for id in extract_token_ids(doc.get("eos_token_id")) {
+                push_unique_u32(&mut self.eos_token_ids, id);
+            }
+        }
+        self.resolve_known_eos_ids();
+        Ok(())
     }
 
     /// Parse `tokenizer_config.json` text.
@@ -41,16 +94,110 @@ impl TokenizerConfig {
         let chat_template = doc
             .get("chat_template")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         let template_kind = detect_template_kind(chat_template.as_deref());
-        Ok(Self {
+
+        let mut added_token_ids = Vec::new();
+        if let Some(map) = doc.get("added_tokens_decoder").and_then(Value::as_object) {
+            for (id_str, entry) in map {
+                let Ok(id) = id_str.parse::<u32>() else {
+                    continue;
+                };
+                if let Some(content) = extract_token_str(Some(entry))
+                    && !content.is_empty()
+                {
+                    added_token_ids.push((content, id));
+                }
+            }
+            added_token_ids.sort_by_key(|a| a.1);
+        }
+
+        let mut extra_stop_tokens = Vec::new();
+        if let Some(arr) = doc
+            .get("additional_special_tokens")
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(tok) = extract_token_str(Some(item))
+                    && KNOWN_STOP_SPECIAL_TOKENS.contains(&tok.as_str())
+                    && !extra_stop_tokens.contains(&tok)
+                {
+                    extra_stop_tokens.push(tok);
+                }
+            }
+        }
+
+        let mut eos_token_ids = extract_token_ids(doc.get("eos_token_id"));
+        let mut cfg = Self {
             eos_token,
             bos_token,
             pad_token,
             chat_template,
             template_kind,
-        })
+            eos_token_ids: Vec::new(),
+            added_token_ids,
+            extra_stop_tokens,
+        };
+        for id in eos_token_ids.drain(..) {
+            push_unique_u32(&mut cfg.eos_token_ids, id);
+        }
+        cfg.resolve_known_eos_ids();
+        Ok(cfg)
     }
+
+    /// Look up a token string in `added_tokens_decoder`.
+    #[must_use]
+    pub fn added_token_id(&self, token: &str) -> Option<u32> {
+        self.added_token_ids
+            .iter()
+            .find(|(content, _)| content == token)
+            .map(|(_, id)| *id)
+    }
+
+    fn resolve_known_eos_ids(&mut self) {
+        if let Some(eos) = self.eos_token.as_deref()
+            && let Some(id) = self.added_token_id(eos)
+        {
+            push_unique_u32(&mut self.eos_token_ids, id);
+        }
+        if let Some(tpl_stop) = self.template_kind.stop_token_str()
+            && let Some(id) = self.added_token_id(tpl_stop)
+        {
+            push_unique_u32(&mut self.eos_token_ids, id);
+        }
+        let extra: Vec<u32> = self
+            .extra_stop_tokens
+            .iter()
+            .filter_map(|tok| self.added_token_id(tok))
+            .collect();
+        for id in extra {
+            push_unique_u32(&mut self.eos_token_ids, id);
+        }
+    }
+}
+
+fn push_unique_u32(out: &mut Vec<u32>, id: u32) {
+    if !out.contains(&id) {
+        out.push(id);
+    }
+}
+
+fn extract_token_ids(val: Option<&Value>) -> Vec<u32> {
+    let Some(val) = val else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(id) = val.as_u64().and_then(|v| u32::try_from(v).ok()) {
+        out.push(id);
+    } else if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(id) = item.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                push_unique_u32(&mut out, id);
+            }
+        }
+    }
+    out
 }
 
 fn extract_token_str(val: Option<&Value>) -> Option<String> {

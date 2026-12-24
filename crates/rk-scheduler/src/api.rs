@@ -1,0 +1,324 @@
+//! Public request, sampling, configuration, streaming, and teacher-force types.
+
+use core::fmt;
+use rk_abi::AbiError;
+use rk_kv::{KvBudget, PrefixCacheConfig};
+use rk_telemetry::TokenHashDigest;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvError, TryRecvError};
+
+/// Default prefill chunk size when no decode requests are active (cold prefill).
+pub const DEFAULT_PREFILL_CHUNK_COLD: usize = 8192;
+/// Default prefill chunk size when decode requests are concurrently active (mixed batch).
+pub const DEFAULT_PREFILL_CHUNK_MIXED: usize = 1536;
+/// Default top-K width requested for deterministic stochastic sampling (`temperature > 0`).
+pub const DEFAULT_SAMPLING_TOP_K: u32 = 64;
+
+/// Monotonic identifier assigned to an admitted inference request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestId(pub u64);
+
+/// Deterministic sampling configuration for a single request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingParams {
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: Option<u64>,
+    pub ignore_eos: bool,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            max_tokens: 256,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: None,
+            ignore_eos: false,
+        }
+    }
+}
+
+/// Terminal reason a sequence exited the scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    Cancelled,
+}
+
+/// Static scheduler limits configured at server boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerConfig {
+    pub max_batch_size: usize,
+    pub max_context_tokens: usize,
+    pub kv_budget: KvBudget,
+}
+
+/// Extended engine-thread scheduler configuration wrapping `SchedulerConfig`.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub scheduler: SchedulerConfig,
+    pub prefill_chunk_cold: usize,
+    pub prefill_chunk_mixed: usize,
+    pub enable_speculation: bool,
+    pub enable_prefix_cache: bool,
+    pub enable_copy_draft: bool,
+    pub sampling_top_k: u32,
+    pub eos_token_ids: Vec<u32>,
+    pub capture_phase: bool,
+    pub phase_ring_capacity: usize,
+    pub token_channel_capacity: usize,
+    pub copy_history_len: usize,
+    pub prefix_cache_override: Option<PrefixCacheConfig>,
+}
+
+impl EngineConfig {
+    /// Construct default engine configuration from a `SchedulerConfig`.
+    #[must_use]
+    pub fn from_scheduler(scheduler: SchedulerConfig) -> Self {
+        Self {
+            scheduler,
+            prefill_chunk_cold: DEFAULT_PREFILL_CHUNK_COLD,
+            prefill_chunk_mixed: DEFAULT_PREFILL_CHUNK_MIXED,
+            enable_speculation: true,
+            enable_prefix_cache: true,
+            enable_copy_draft: true,
+            sampling_top_k: DEFAULT_SAMPLING_TOP_K,
+            eos_token_ids: Vec::new(),
+            capture_phase: false,
+            phase_ring_capacity: 64,
+            token_channel_capacity: 1024,
+            copy_history_len: 4096,
+            prefix_cache_override: None,
+        }
+    }
+}
+
+/// Optional multimodal vision payload attached to a `SubmitRequest`.
+#[derive(Debug, Clone)]
+pub struct VisionPayload {
+    pub dtype: u32,
+    pub width: u32,
+    pub height: u32,
+    pub channels: u32,
+    pub insert_token_pos: u32,
+    pub data: Vec<u8>,
+}
+
+/// Inference request submitted to the dedicated engine thread.
+#[derive(Debug, Clone)]
+pub struct SubmitRequest {
+    pub prompt_tokens: Vec<u32>,
+    pub vision_inputs: Vec<VisionPayload>,
+    pub sampling: SamplingParams,
+    pub min_p: f32,
+    pub stop_token_ids: Vec<u32>,
+    pub allow_speculation: bool,
+}
+
+impl SubmitRequest {
+    /// Build a text-only inference request with default extended options.
+    #[must_use]
+    pub fn new(prompt_tokens: Vec<u32>, sampling: SamplingParams) -> Self {
+        Self {
+            prompt_tokens,
+            vision_inputs: Vec::new(),
+            sampling,
+            min_p: 0.0,
+            stop_token_ids: Vec::new(),
+            allow_speculation: true,
+        }
+    }
+}
+
+/// Streamed token or terminal lifecycle event emitted by the engine thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenEvent {
+    Token {
+        token_id: u32,
+        pos: u32,
+    },
+    Finished {
+        reason: FinishReason,
+        prompt_tokens: u32,
+        cached_tokens: u32,
+        generated_tokens: u32,
+        token_sha256: [u8; 32],
+        spec_drafted: u64,
+        spec_accepted: u64,
+    },
+    Error(String),
+}
+
+/// Terminal summary collected from a `RequestStream`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedGeneration {
+    pub request_id: RequestId,
+    pub tokens: Vec<u32>,
+    pub reason: FinishReason,
+    pub prompt_tokens: u32,
+    pub cached_tokens: u32,
+    pub generated_tokens: u32,
+    pub digest: TokenHashDigest,
+    pub spec_drafted: u64,
+    pub spec_accepted: u64,
+}
+
+/// Caller-owned handle to a submitted request's token stream and atomic cancellation flag.
+///
+/// Dropping `RequestStream` automatically flips the atomic cancel flag so the engine thread
+/// stops scheduling the request at the very next chunk or step boundary.
+pub struct RequestStream {
+    request_id: RequestId,
+    cancel_flag: Arc<AtomicBool>,
+    rx: Receiver<TokenEvent>,
+}
+
+impl RequestStream {
+    pub(crate) fn new(
+        request_id: RequestId,
+        cancel_flag: Arc<AtomicBool>,
+        rx: Receiver<TokenEvent>,
+    ) -> Self {
+        Self {
+            request_id,
+            cancel_flag,
+            rx,
+        }
+    }
+
+    #[must_use]
+    pub const fn request_id(&self) -> RequestId {
+        self.request_id
+    }
+
+    #[must_use]
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    /// Request cooperative chunk/step-boundary cancellation.
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Release);
+    }
+
+    pub fn recv(&self) -> Result<TokenEvent, RecvError> {
+        self.rx.recv()
+    }
+
+    pub fn try_recv(&self) -> Result<TokenEvent, TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Drain all tokens until `TokenEvent::Finished` or `TokenEvent::Error`.
+    pub fn collect(self) -> Result<CompletedGeneration, EngineError> {
+        let mut tokens = Vec::new();
+        while let Ok(event) = self.rx.recv() {
+            match event {
+                TokenEvent::Token { token_id, .. } => tokens.push(token_id),
+                TokenEvent::Finished {
+                    reason,
+                    prompt_tokens,
+                    cached_tokens,
+                    generated_tokens,
+                    token_sha256,
+                    spec_drafted,
+                    spec_accepted,
+                } => {
+                    return Ok(CompletedGeneration {
+                        request_id: self.request_id,
+                        tokens,
+                        reason,
+                        prompt_tokens,
+                        cached_tokens,
+                        generated_tokens,
+                        digest: TokenHashDigest(token_sha256),
+                        spec_drafted,
+                        spec_accepted,
+                    });
+                }
+                TokenEvent::Error(msg) => return Err(EngineError::Execution(msg)),
+            }
+        }
+        Err(EngineError::EngineStopped)
+    }
+}
+
+impl Drop for RequestStream {
+    fn drop(&mut self) {
+        self.cancel_flag.store(true, Ordering::Release);
+    }
+}
+
+/// Execution mode for `/v1/internal/teacher_force` (`decode` vs `prefill` live KL paths).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeacherForceMode {
+    Decode,
+    Prefill,
+}
+
+/// Teacher-forced top-K logit request for `rk kl-eval` / `/v1/internal/teacher_force`.
+#[derive(Debug, Clone)]
+pub struct TeacherForceRequest {
+    pub token_ids: Vec<u32>,
+    pub mode: TeacherForceMode,
+    pub top_k: u32,
+}
+
+/// Teacher-forced top-K logits + exact full-vocab `row_lse` returned by the engine thread.
+#[derive(Debug, Clone)]
+pub struct TeacherForceResponse {
+    pub rows: usize,
+    pub top_k: u32,
+    pub top_ids: Vec<u32>,
+    pub top_logits: Vec<f32>,
+    pub row_lse: Vec<f32>,
+}
+
+/// Configuration for loading an optional external drafter on the engine thread.
+#[derive(Debug, Clone)]
+pub struct DrafterLoadConfig {
+    pub drafter_dir: String,
+    pub max_draft_width: u32,
+    pub flags: u32,
+}
+
+/// Errors surfaced by `Scheduler` and `EngineHandle`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    Abi(AbiError),
+    InvalidRequest(String),
+    Execution(String),
+    EngineStopped,
+    ThreadSpawn(String),
+}
+
+impl From<AbiError> for EngineError {
+    fn from(value: AbiError) -> Self {
+        Self::Abi(value)
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Abi(err) => write!(f, "{err}"),
+            Self::InvalidRequest(msg) => write!(f, "invalid request: {msg}"),
+            Self::Execution(msg) => write!(f, "engine execution error: {msg}"),
+            Self::EngineStopped => write!(f, "engine thread stopped"),
+            Self::ThreadSpawn(msg) => write!(f, "failed to spawn engine thread: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+pub(crate) fn bounded_token_channel(
+    capacity: usize,
+) -> (mpsc::SyncSender<TokenEvent>, Receiver<TokenEvent>) {
+    mpsc::sync_channel(capacity.max(8))
+}

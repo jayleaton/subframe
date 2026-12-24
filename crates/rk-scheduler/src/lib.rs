@@ -1,49 +1,29 @@
-//! Continuous batch scheduler configuration, sampling parameters, and slot lifecycle state.
+//! Continuous batch scheduler, speculative decoding controller, deterministic host sampler,
+//! and dedicated `!Sync` engine thread driving `rk_abi::CoreHandle`.
 
-use rk_kv::KvBudget;
+pub mod api;
+pub mod engine;
+pub mod sampler;
+pub mod scheduler;
+mod scheduler_prefill;
+mod scheduler_steps;
+mod scheduler_verify;
+pub mod scratch;
+pub mod spec;
 
-/// Monotonic identifier assigned to an admitted inference request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RequestId(pub u64);
-
-/// Deterministic sampling configuration for a single request.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SamplingParams {
-    pub max_tokens: u32,
-    pub temperature: f32,
-    pub top_p: f32,
-    pub seed: Option<u64>,
-    pub ignore_eos: bool,
-}
-
-impl Default for SamplingParams {
-    fn default() -> Self {
-        Self {
-            max_tokens: 256,
-            temperature: 0.0,
-            top_p: 1.0,
-            seed: None,
-            ignore_eos: false,
-        }
-    }
-}
-
-/// Terminal reason a sequence exited the scheduler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FinishReason {
-    Stop,
-    Length,
-    ToolCalls,
-    Cancelled,
-}
-
-/// Static scheduler limits configured at server boot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SchedulerConfig {
-    pub max_batch_size: usize,
-    pub max_context_tokens: usize,
-    pub kv_budget: KvBudget,
-}
+pub use api::{
+    CompletedGeneration, DEFAULT_PREFILL_CHUNK_COLD, DEFAULT_PREFILL_CHUNK_MIXED,
+    DEFAULT_SAMPLING_TOP_K, DrafterLoadConfig, EngineConfig, EngineError, FinishReason, RequestId,
+    RequestStream, SamplingParams, SchedulerConfig, SubmitRequest, TeacherForceMode,
+    TeacherForceRequest, TeacherForceResponse, TokenEvent, VisionPayload,
+};
+pub use engine::EngineHandle;
+pub use sampler::{DEFAULT_SAMPLING_SEED, SplitMix64, sample_from_topk};
+pub use scheduler::Scheduler;
+pub use scratch::StepScratchBuffers;
+pub use spec::{
+    CopyIndex, LiveWindow, PairState, VL3_LADDER, Vl3Calibrator, allocate_batch_widths_with_draft,
+};
 
 #[cfg(test)]
 mod tests {

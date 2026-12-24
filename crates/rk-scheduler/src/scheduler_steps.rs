@@ -1,0 +1,455 @@
+//! Hot-path zero-allocation decode, speculative verify-replay, native MTP, and seeded sampling steps.
+
+use crate::api::{EngineError, FinishReason, TokenEvent};
+use crate::sampler::sample_from_topk;
+use crate::scheduler::{Scheduler, SlotPhase};
+use rk_abi::{
+    RK_STEP_DECODE, RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC,
+    RK_STEP_FLAG_RETURN_TOPK, RK_STEP_FLAG_USE_MTP, RkStepTelemetry, StepInputView, StepOutputView,
+};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::TrySendError;
+use std::time::Instant;
+
+impl Scheduler {
+    /// Execute one decode/verify step across all active `SlotPhase::Decode` requests.
+    ///
+    /// Performs zero heap allocations in steady state (when no slot completes).
+    pub(crate) fn run_decode_step(&mut self) -> Result<(), EngineError> {
+        self.scratch.clear_decode_buckets();
+        let max_seq = self.model_desc.max_seq_len;
+        let has_ext_drafter = self.drafter.is_some();
+
+        for idx in 0..self.active.len() {
+            let Some(slot) = self.active[idx].as_ref() else {
+                continue;
+            };
+            if slot.phase != SlotPhase::Decode {
+                continue;
+            }
+            if slot.pos >= max_seq {
+                self.finish_slot(idx, FinishReason::Length)?;
+                continue;
+            }
+
+            let remaining = slot
+                .max_tokens
+                .saturating_sub(slot.generated_tokens)
+                .min(max_seq.saturating_sub(slot.pos));
+            if remaining == 0 {
+                self.finish_slot(idx, FinishReason::Length)?;
+                continue;
+            }
+
+            if slot.temperature > 0.0 {
+                self.scratch.decode_sampled_idx.push(idx);
+            } else if self.config.enable_speculation
+                && slot.allow_speculation
+                && remaining > 1
+                && self.scratch.max_draft_width > 0
+            {
+                if has_ext_drafter && self.core_supports_replay {
+                    self.scratch.decode_verify_idx.push(idx);
+                } else if !has_ext_drafter && self.core_supports_in_model_mtp {
+                    self.scratch.decode_mtp_idx.push(idx);
+                } else if !has_ext_drafter
+                    && self.config.enable_copy_draft
+                    && self.core_supports_replay
+                {
+                    self.scratch.decode_verify_idx.push(idx);
+                } else {
+                    self.scratch.decode_plain_idx.push(idx);
+                }
+            } else {
+                self.scratch.decode_plain_idx.push(idx);
+            }
+        }
+
+        if !self.scratch.decode_verify_idx.is_empty() {
+            self.run_verify_replay_batch()?;
+        }
+        if !self.scratch.decode_mtp_idx.is_empty() {
+            self.run_mtp_batch()?;
+        }
+        if !self.scratch.decode_plain_idx.is_empty() {
+            self.run_plain_decode_batch()?;
+        }
+        if !self.scratch.decode_sampled_idx.is_empty() {
+            self.run_sampled_decode_batch()?;
+        }
+
+        Ok(())
+    }
+
+    fn run_mtp_batch(&mut self) -> Result<(), EngineError> {
+        let n = self.scratch.decode_mtp_idx.len();
+        self.scratch.clear_step_inputs();
+
+        for i in 0..n {
+            let idx = self.scratch.decode_mtp_idx[i];
+            let slot = self.active[idx].as_ref().expect("active slot");
+            self.scratch.slot_ids.push(slot.core_slot_id);
+            self.scratch.pos_offsets.push(slot.pos);
+            self.scratch.row_counts.push(1);
+            self.scratch.token_ids.push(slot.anchor_token);
+        }
+
+        let flags = RK_STEP_FLAG_DETERMINISTIC
+            | RK_STEP_FLAG_USE_MTP
+            | if self.config.capture_phase {
+                RK_STEP_FLAG_CAPTURE_PHASE
+            } else {
+                0
+            };
+        let mut tel = RkStepTelemetry {
+            phases_cap: self.scratch.phases.len() as u32,
+            phases: self.scratch.phases.as_mut_ptr(),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        self.core.step(
+            &StepInputView {
+                mode: RK_STEP_DECODE,
+                flags,
+                top_k: 0,
+                slot_ids: &self.scratch.slot_ids,
+                pos_offsets: &self.scratch.pos_offsets,
+                row_counts: &self.scratch.row_counts,
+                token_ids: &self.scratch.token_ids,
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut self.scratch.out_tokens),
+                out_accepted_counts: Some(&mut self.scratch.out_accepted_counts[..n]),
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            Some(&mut tel),
+        )?;
+        let caller_ns = t0.elapsed().as_nanos() as u64;
+        self.record_step_telemetry(RK_STEP_DECODE, n as u32, n as u32, caller_ns, &tel);
+
+        let mut cursor = 0usize;
+        for i in 0..n {
+            let idx = self.scratch.decode_mtp_idx[i];
+            let emitted = self.scratch.out_accepted_counts[i] as usize;
+            if emitted == 0 {
+                continue;
+            }
+            let prev_anchor = self.scratch.token_ids[i];
+            self.copy_indices[idx].push_token(prev_anchor);
+            for j in 0..emitted.saturating_sub(1) {
+                self.copy_indices[idx].push_token(self.scratch.out_tokens[cursor + j]);
+            }
+
+            let bonus = emitted.saturating_sub(1) as u64;
+            if bonus > 0 {
+                if let Some(m) = &self.metrics {
+                    m.record_speculative(bonus, bonus);
+                }
+                if let Some(slot) = self.active[idx].as_mut() {
+                    slot.spec_drafted += bonus;
+                    slot.spec_accepted += bonus;
+                }
+            }
+
+            let last_tok = self.scratch.out_tokens[cursor + emitted - 1];
+            if let Some(slot) = self.active[idx].as_mut() {
+                slot.first_decode_step = false;
+                slot.pos += emitted as u32;
+                slot.anchor_token = last_tok;
+            }
+
+            let mut done_reason = None;
+            for j in 0..emitted {
+                let tok = self.scratch.out_tokens[cursor + j];
+                done_reason = self.emit_token(idx, tok);
+                if done_reason.is_some() {
+                    break;
+                }
+            }
+            if let Some(reason) = done_reason {
+                self.finish_slot(idx, reason)?;
+            }
+            cursor += emitted;
+        }
+        Ok(())
+    }
+
+    fn run_plain_decode_batch(&mut self) -> Result<(), EngineError> {
+        let n = self.scratch.decode_plain_idx.len();
+        self.scratch.clear_step_inputs();
+
+        for i in 0..n {
+            let idx = self.scratch.decode_plain_idx[i];
+            let slot = self.active[idx].as_ref().expect("active slot");
+            self.scratch.slot_ids.push(slot.core_slot_id);
+            self.scratch.pos_offsets.push(slot.pos);
+            self.scratch.row_counts.push(1);
+            self.scratch.token_ids.push(slot.anchor_token);
+        }
+
+        let flags = RK_STEP_FLAG_DETERMINISTIC
+            | if self.config.capture_phase {
+                RK_STEP_FLAG_CAPTURE_PHASE
+            } else {
+                0
+            };
+        let mut tel = RkStepTelemetry {
+            phases_cap: self.scratch.phases.len() as u32,
+            phases: self.scratch.phases.as_mut_ptr(),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        self.core.step(
+            &StepInputView {
+                mode: RK_STEP_DECODE,
+                flags,
+                top_k: 0,
+                slot_ids: &self.scratch.slot_ids,
+                pos_offsets: &self.scratch.pos_offsets,
+                row_counts: &self.scratch.row_counts,
+                token_ids: &self.scratch.token_ids,
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut self.scratch.out_tokens[..n]),
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            Some(&mut tel),
+        )?;
+        let caller_ns = t0.elapsed().as_nanos() as u64;
+        self.record_step_telemetry(RK_STEP_DECODE, n as u32, n as u32, caller_ns, &tel);
+
+        for i in 0..n {
+            let idx = self.scratch.decode_plain_idx[i];
+            let tok = self.scratch.out_tokens[i];
+            let prev_anchor = self.scratch.token_ids[i];
+            self.copy_indices[idx].push_token(prev_anchor);
+            if let Some(slot) = self.active[idx].as_mut() {
+                slot.first_decode_step = false;
+                slot.pos += 1;
+                slot.anchor_token = tok;
+            }
+            if let Some(reason) = self.emit_token(idx, tok) {
+                self.finish_slot(idx, reason)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_sampled_decode_batch(&mut self) -> Result<(), EngineError> {
+        let n = self.scratch.decode_sampled_idx.len();
+        self.scratch.clear_step_inputs();
+
+        for i in 0..n {
+            let idx = self.scratch.decode_sampled_idx[i];
+            let slot = self.active[idx].as_ref().expect("active slot");
+            self.scratch.slot_ids.push(slot.core_slot_id);
+            self.scratch.pos_offsets.push(slot.pos);
+            self.scratch.row_counts.push(1);
+            self.scratch.token_ids.push(slot.anchor_token);
+        }
+
+        let top_k = self.config.sampling_top_k;
+        let flags = RK_STEP_FLAG_DETERMINISTIC
+            | RK_STEP_FLAG_RETURN_TOPK
+            | if self.config.capture_phase {
+                RK_STEP_FLAG_CAPTURE_PHASE
+            } else {
+                0
+            };
+        let mut tel = RkStepTelemetry {
+            phases_cap: self.scratch.phases.len() as u32,
+            phases: self.scratch.phases.as_mut_ptr(),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        self.core.step(
+            &StepInputView {
+                mode: RK_STEP_DECODE,
+                flags,
+                top_k,
+                slot_ids: &self.scratch.slot_ids,
+                pos_offsets: &self.scratch.pos_offsets,
+                row_counts: &self.scratch.row_counts,
+                token_ids: &self.scratch.token_ids,
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut self.scratch.out_tokens[..n]),
+                out_accepted_counts: None,
+                out_top_ids: Some(self.scratch.out_top_ids.as_mut_slice()),
+                out_top_logits: Some(self.scratch.out_top_logits.as_mut_slice()),
+                out_row_lse: Some(self.scratch.out_row_lse.as_mut_slice()),
+                out_topk_rows_cap: n as u32,
+            },
+            Some(&mut tel),
+        )?;
+        let caller_ns = t0.elapsed().as_nanos() as u64;
+        self.record_step_telemetry(RK_STEP_DECODE, n as u32, n as u32, caller_ns, &tel);
+
+        let k_usize = top_k as usize;
+        for i in 0..n {
+            let idx = self.scratch.decode_sampled_idx[i];
+            let prev_anchor = self.scratch.token_ids[i];
+            self.copy_indices[idx].push_token(prev_anchor);
+            let base = i * k_usize;
+            let sampled_tok = {
+                let slot = self.active[idx].as_mut().expect("active slot");
+                let tok = sample_from_topk(
+                    &self.scratch.out_top_ids[base..base + k_usize],
+                    &self.scratch.out_top_logits[base..base + k_usize],
+                    self.scratch.out_row_lse[i],
+                    slot.temperature,
+                    slot.top_p,
+                    slot.min_p,
+                    &mut slot.rng,
+                    &mut self.scratch.probs_scratch,
+                );
+                slot.first_decode_step = false;
+                slot.pos += 1;
+                slot.anchor_token = tok;
+                tok
+            };
+            if let Some(reason) = self.emit_token(idx, sampled_tok) {
+                self.finish_slot(idx, reason)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn is_stop_token(&self, slot_idx: usize, token_id: u32) -> bool {
+        let Some(slot) = self.active[slot_idx].as_ref() else {
+            return false;
+        };
+        if !slot.ignore_eos && self.config.eos_token_ids.contains(&token_id) {
+            return true;
+        }
+        slot.stop_token_ids.contains(&token_id)
+    }
+
+    #[inline]
+    pub(crate) fn emit_token(&mut self, slot_idx: usize, token_id: u32) -> Option<FinishReason> {
+        let is_stop = self.is_stop_token(slot_idx, token_id);
+        let slot = self.active[slot_idx].as_mut()?;
+
+        slot.hasher.push_token(token_id);
+        slot.generated_tokens += 1;
+        let emit_pos = slot.pos;
+
+        if !slot.recorded_ttft {
+            slot.recorded_ttft = true;
+            if let Some(m) = &self.metrics {
+                let ttft_ms = slot.submitted_at.elapsed().as_millis() as u64;
+                m.ttft_ms.observe(ttft_ms);
+            }
+        }
+        if let Some(m) = &self.metrics {
+            m.tokens_generated_total.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let ev = TokenEvent::Token {
+            token_id,
+            pos: emit_pos,
+        };
+        match slot.tx.try_send(ev) {
+            Ok(()) => {}
+            Err(TrySendError::Full(ev)) => {
+                if slot.tx.send(ev).is_err() {
+                    return Some(FinishReason::Cancelled);
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => return Some(FinishReason::Cancelled),
+        }
+
+        if is_stop {
+            return Some(FinishReason::Stop);
+        }
+        if slot.generated_tokens >= slot.max_tokens || slot.pos >= self.model_desc.max_seq_len {
+            return Some(FinishReason::Length);
+        }
+        None
+    }
+
+    pub(crate) fn finish_slot(
+        &mut self,
+        slot_idx: usize,
+        reason: FinishReason,
+    ) -> Result<(), EngineError> {
+        let Some(slot) = self.active[slot_idx].take() else {
+            return Ok(());
+        };
+        if slot.in_verify {
+            let _ = self.core.slot_rollback(slot.core_slot_id);
+        }
+        self.core.slot_free(slot.core_slot_id)?;
+        if let Some(d) = self.drafter.as_mut() {
+            let _ = d.reset_slot(slot.core_slot_id);
+        }
+        self.active_count = self.active_count.saturating_sub(1);
+        self.active_context_tokens = self
+            .active_context_tokens
+            .saturating_sub(slot.prompt_tokens.len());
+
+        let digest = slot.hasher.digest();
+        let ev = TokenEvent::Finished {
+            reason,
+            prompt_tokens: slot.prompt_tokens.len() as u32,
+            cached_tokens: slot.cached_tokens,
+            generated_tokens: slot.generated_tokens,
+            token_sha256: digest.0,
+            spec_drafted: slot.spec_drafted,
+            spec_accepted: slot.spec_accepted,
+        };
+        let _ = slot.tx.try_send(ev);
+
+        if let Some(m) = &self.metrics {
+            m.requests_completed_total.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn record_step_telemetry(
+        &mut self,
+        mode: u32,
+        num_slots: u32,
+        total_tokens: u32,
+        caller_total_ns: u64,
+        tel: &RkStepTelemetry,
+    ) {
+        if self.config.capture_phase {
+            self.phase_ring.record_step(
+                mode,
+                num_slots,
+                total_tokens,
+                caller_total_ns,
+                tel,
+                &self.scratch.phases,
+            );
+        }
+        if let Some(m) = &self.metrics {
+            let host_us = tel.core_host_ns / 1_000;
+            let total_us = caller_total_ns / 1_000;
+            m.record_step(
+                mode,
+                host_us,
+                total_us,
+                u64::from(tel.graphs_replayed),
+                u64::from(tel.total_launches),
+                u64::from(tel.kv_pages_used),
+            );
+        }
+    }
+}

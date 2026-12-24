@@ -1,0 +1,463 @@
+//! Chunked prefill execution, vision span encoding, and teacher-force diagnostics.
+
+use crate::api::{
+    EngineError, TeacherForceMode, TeacherForceRequest, TeacherForceResponse, VisionPayload,
+};
+use crate::sampler::sample_from_topk;
+use crate::scheduler::{Scheduler, SlotPhase};
+use rk_abi::{
+    AbiError, CoreHandle, RK_STEP_DECODE, RK_STEP_FLAG_ALL_ROW_LOGITS, RK_STEP_FLAG_CAPTURE_PHASE,
+    RK_STEP_FLAG_DETERMINISTIC, RK_STEP_FLAG_PREFILL_NO_LOGITS, RK_STEP_FLAG_RETURN_TOPK,
+    RK_STEP_PREFILL, RkStepTelemetry, StepInputView, StepOutputView, VisionSpanHandle,
+};
+use std::time::Instant;
+
+impl Scheduler {
+    /// Execute `/v1/internal/teacher_force` on a temporary slot (freeing it before returning).
+    pub fn teacher_force(
+        &mut self,
+        req: TeacherForceRequest,
+    ) -> Result<TeacherForceResponse, EngineError> {
+        if !self.core_supports_logits_topk {
+            return Err(EngineError::InvalidRequest(
+                "teacher_force requires RK_CORE_CAP_LOGITS_TOPK".to_string(),
+            ));
+        }
+        if req.token_ids.is_empty() {
+            return Err(EngineError::InvalidRequest(
+                "teacher_force token_ids must not be empty".to_string(),
+            ));
+        }
+        let max_seq = self.model_desc.max_seq_len as usize;
+        if req.token_ids.len() > max_seq {
+            return Err(EngineError::InvalidRequest(format!(
+                "teacher_force length {} exceeds max_seq_len {}",
+                req.token_ids.len(),
+                max_seq
+            )));
+        }
+        let top_k = req.top_k.clamp(1, self.model_desc.vocab_size.max(1));
+        let slot_id = self.prefix_cache.alloc_slot_with_eviction(
+            &mut self.core,
+            self.drafter.as_mut(),
+            self.metrics.as_deref(),
+        )?;
+
+        let result = self.run_teacher_force_on_slot(slot_id, &req.token_ids, req.mode, top_k);
+        let _ = self.core.slot_free(slot_id);
+        if let Some(d) = self.drafter.as_mut() {
+            let _ = d.reset_slot(slot_id);
+        }
+        result
+    }
+
+    fn run_teacher_force_on_slot(
+        &mut self,
+        slot_id: u32,
+        token_ids: &[u32],
+        mode: TeacherForceMode,
+        top_k: u32,
+    ) -> Result<TeacherForceResponse, EngineError> {
+        let rows = token_ids.len();
+        let k = top_k as usize;
+        let mut out_top_ids = vec![0u32; rows * k];
+        let mut out_top_logits = vec![0.0f32; rows * k];
+        let mut out_row_lse = vec![0.0f32; rows];
+        let mut out_tok = [0u32; 1];
+
+        match mode {
+            TeacherForceMode::Prefill => {
+                self.core.step(
+                    &StepInputView {
+                        mode: RK_STEP_PREFILL,
+                        flags: RK_STEP_FLAG_DETERMINISTIC
+                            | RK_STEP_FLAG_RETURN_TOPK
+                            | RK_STEP_FLAG_ALL_ROW_LOGITS,
+                        top_k,
+                        slot_ids: &[slot_id],
+                        pos_offsets: &[0],
+                        row_counts: &[rows as u32],
+                        token_ids,
+                        vision_span_counts: None,
+                        vision_spans: None,
+                    },
+                    &mut StepOutputView {
+                        out_tokens: Some(&mut out_tok),
+                        out_accepted_counts: None,
+                        out_top_ids: Some(&mut out_top_ids),
+                        out_top_logits: Some(&mut out_top_logits),
+                        out_row_lse: Some(&mut out_row_lse),
+                        out_topk_rows_cap: rows as u32,
+                    },
+                    None,
+                )?;
+            }
+            TeacherForceMode::Decode => {
+                for (pos, &tok) in token_ids.iter().enumerate() {
+                    let id_slice = &mut out_top_ids[pos * k..(pos + 1) * k];
+                    let logit_slice = &mut out_top_logits[pos * k..(pos + 1) * k];
+                    let lse_slice = &mut out_row_lse[pos..=pos];
+                    self.core.step(
+                        &StepInputView {
+                            mode: RK_STEP_DECODE,
+                            flags: RK_STEP_FLAG_DETERMINISTIC | RK_STEP_FLAG_RETURN_TOPK,
+                            top_k,
+                            slot_ids: &[slot_id],
+                            pos_offsets: &[pos as u32],
+                            row_counts: &[1],
+                            token_ids: &[tok],
+                            vision_span_counts: None,
+                            vision_spans: None,
+                        },
+                        &mut StepOutputView {
+                            out_tokens: Some(&mut out_tok),
+                            out_accepted_counts: None,
+                            out_top_ids: Some(id_slice),
+                            out_top_logits: Some(logit_slice),
+                            out_row_lse: Some(lse_slice),
+                            out_topk_rows_cap: 1,
+                        },
+                        None,
+                    )?;
+                }
+            }
+        }
+
+        Ok(TeacherForceResponse {
+            rows,
+            top_k,
+            top_ids: out_top_ids,
+            top_logits: out_top_logits,
+            row_lse: out_row_lse,
+        })
+    }
+
+    pub(crate) fn run_prefill_step(&mut self) -> Result<(), EngineError> {
+        let has_active_decode = self
+            .active
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|a| a.phase == SlotPhase::Decode));
+        let chunk_budget = if has_active_decode {
+            self.config.prefill_chunk_mixed.max(1)
+        } else {
+            self.config.prefill_chunk_cold.max(1)
+        };
+
+        self.scratch.clear_prefill_buckets();
+        for (idx, slot_opt) in self.active.iter().enumerate() {
+            let Some(slot) = slot_opt else { continue };
+            if slot.phase != SlotPhase::Prefill {
+                continue;
+            }
+            let remaining = slot.prompt_tokens.len() - slot.prefill_cursor;
+            if remaining > chunk_budget {
+                self.scratch.prefill_nonfinal_idx.push(idx);
+            } else if slot.temperature > 0.0 {
+                self.scratch.prefill_final_sampled_idx.push(idx);
+            } else {
+                self.scratch.prefill_final_greedy_idx.push(idx);
+            }
+        }
+
+        // 1. Intermediate prefill chunks (RK_STEP_FLAG_PREFILL_NO_LOGITS — skips HC/LM-head).
+        if !self.scratch.prefill_nonfinal_idx.is_empty() {
+            let count = if self.core_supports_batched_prefill {
+                self.scratch.prefill_nonfinal_idx.len()
+            } else {
+                1
+            };
+            self.execute_prefill_nonfinal(count, chunk_budget)?;
+        }
+
+        // 2. Final greedy prefill chunks.
+        if !self.scratch.prefill_final_greedy_idx.is_empty() {
+            let count = if self.core_supports_batched_prefill {
+                self.scratch.prefill_final_greedy_idx.len()
+            } else {
+                1
+            };
+            self.execute_prefill_final(count, false)?;
+        }
+
+        // 3. Final stochastic prefill chunks (RETURN_TOPK for seeded host sampling).
+        if !self.scratch.prefill_final_sampled_idx.is_empty() {
+            let count = if self.core_supports_batched_prefill {
+                self.scratch.prefill_final_sampled_idx.len()
+            } else {
+                1
+            };
+            self.execute_prefill_final(count, true)?;
+        }
+
+        Ok(())
+    }
+
+    fn execute_prefill_nonfinal(
+        &mut self,
+        count: usize,
+        chunk_budget: usize,
+    ) -> Result<(), EngineError> {
+        self.scratch.clear_step_inputs();
+        let mut any_vision = false;
+        let per_slot_cap = (self.scratch.max_step_tokens / count.max(1))
+            .min(chunk_budget)
+            .max(1);
+
+        for k in 0..count {
+            let idx = self.scratch.prefill_nonfinal_idx[k];
+            let slot = self.active[idx].as_ref().expect("active slot");
+            let start = slot.prefill_cursor;
+            let remaining = slot.prompt_tokens.len() - start;
+            // Ensure nonfinal leaves at least 1 token for the final chunk.
+            let take = per_slot_cap.min(remaining.saturating_sub(1)).max(1);
+            let end = start + take;
+
+            self.scratch.slot_ids.push(slot.core_slot_id);
+            self.scratch.pos_offsets.push(start as u32);
+            self.scratch.row_counts.push(take as u32);
+            self.scratch
+                .token_ids
+                .extend_from_slice(&slot.prompt_tokens[start..end]);
+
+            let mut vcount = 0u32;
+            for (vpos, handle) in &slot.vision_spans {
+                let p = *vpos as usize;
+                if p >= start && p < end {
+                    self.scratch.vision_ptrs.push(handle.as_raw());
+                    vcount += 1;
+                    any_vision = true;
+                }
+            }
+            self.scratch.vision_counts.push(vcount);
+        }
+
+        let flags = RK_STEP_FLAG_DETERMINISTIC
+            | RK_STEP_FLAG_PREFILL_NO_LOGITS
+            | if self.config.capture_phase {
+                RK_STEP_FLAG_CAPTURE_PHASE
+            } else {
+                0
+            };
+
+        let mut tel = RkStepTelemetry {
+            phases_cap: self.scratch.phases.len() as u32,
+            phases: self.scratch.phases.as_mut_ptr(),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        self.core.step(
+            &StepInputView {
+                mode: RK_STEP_PREFILL,
+                flags,
+                top_k: 0,
+                slot_ids: &self.scratch.slot_ids,
+                pos_offsets: &self.scratch.pos_offsets,
+                row_counts: &self.scratch.row_counts,
+                token_ids: &self.scratch.token_ids,
+                vision_span_counts: any_vision.then_some(self.scratch.vision_counts.as_slice()),
+                vision_spans: any_vision.then_some(self.scratch.vision_ptrs.as_slice()),
+            },
+            &mut StepOutputView {
+                out_tokens: None,
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            Some(&mut tel),
+        )?;
+        let caller_ns = t0.elapsed().as_nanos() as u64;
+        self.record_step_telemetry(
+            RK_STEP_PREFILL,
+            self.scratch.slot_ids.len() as u32,
+            self.scratch.token_ids.len() as u32,
+            caller_ns,
+            &tel,
+        );
+
+        for k in 0..count {
+            let idx = self.scratch.prefill_nonfinal_idx[k];
+            let take = self.scratch.row_counts[k] as usize;
+            let slot = self.active[idx].as_mut().expect("active slot");
+            slot.prefill_cursor += take;
+            slot.pos = slot.prefill_cursor as u32;
+        }
+        Ok(())
+    }
+
+    fn execute_prefill_final(&mut self, count: usize, sampled: bool) -> Result<(), EngineError> {
+        self.scratch.clear_step_inputs();
+        let mut any_vision = false;
+
+        for k in 0..count {
+            let idx = if sampled {
+                self.scratch.prefill_final_sampled_idx[k]
+            } else {
+                self.scratch.prefill_final_greedy_idx[k]
+            };
+            let slot = self.active[idx].as_ref().expect("active slot");
+            let start = slot.prefill_cursor;
+            let end = slot.prompt_tokens.len();
+            let take = end - start;
+
+            self.scratch.slot_ids.push(slot.core_slot_id);
+            self.scratch.pos_offsets.push(start as u32);
+            self.scratch.row_counts.push(take as u32);
+            self.scratch
+                .token_ids
+                .extend_from_slice(&slot.prompt_tokens[start..end]);
+
+            let mut vcount = 0u32;
+            for (vpos, handle) in &slot.vision_spans {
+                let p = *vpos as usize;
+                if p >= start && p < end {
+                    self.scratch.vision_ptrs.push(handle.as_raw());
+                    vcount += 1;
+                    any_vision = true;
+                }
+            }
+            self.scratch.vision_counts.push(vcount);
+        }
+
+        let top_k = if sampled {
+            self.config.sampling_top_k
+        } else {
+            0
+        };
+        let flags = RK_STEP_FLAG_DETERMINISTIC
+            | if sampled { RK_STEP_FLAG_RETURN_TOPK } else { 0 }
+            | if self.config.capture_phase {
+                RK_STEP_FLAG_CAPTURE_PHASE
+            } else {
+                0
+            };
+
+        let mut tel = RkStepTelemetry {
+            phases_cap: self.scratch.phases.len() as u32,
+            phases: self.scratch.phases.as_mut_ptr(),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        self.core.step(
+            &StepInputView {
+                mode: RK_STEP_PREFILL,
+                flags,
+                top_k,
+                slot_ids: &self.scratch.slot_ids,
+                pos_offsets: &self.scratch.pos_offsets,
+                row_counts: &self.scratch.row_counts,
+                token_ids: &self.scratch.token_ids,
+                vision_span_counts: any_vision.then_some(self.scratch.vision_counts.as_slice()),
+                vision_spans: any_vision.then_some(self.scratch.vision_ptrs.as_slice()),
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut self.scratch.out_tokens[..count]),
+                out_accepted_counts: None,
+                out_top_ids: sampled.then_some(self.scratch.out_top_ids.as_mut_slice()),
+                out_top_logits: sampled.then_some(self.scratch.out_top_logits.as_mut_slice()),
+                out_row_lse: sampled.then_some(self.scratch.out_row_lse.as_mut_slice()),
+                out_topk_rows_cap: if sampled { count as u32 } else { 0 },
+            },
+            Some(&mut tel),
+        )?;
+        let caller_ns = t0.elapsed().as_nanos() as u64;
+        self.record_step_telemetry(
+            RK_STEP_PREFILL,
+            self.scratch.slot_ids.len() as u32,
+            self.scratch.token_ids.len() as u32,
+            caller_ns,
+            &tel,
+        );
+
+        // Immediately absorb target hidden-state taps post-prefill before any other slot runs.
+        if let Some(d) = self.drafter.as_mut() {
+            d.absorb(&self.scratch.slot_ids, &self.scratch.row_counts)?;
+        }
+
+        let top_k_usize = top_k as usize;
+        for k in 0..count {
+            let idx = if sampled {
+                self.scratch.prefill_final_sampled_idx[k]
+            } else {
+                self.scratch.prefill_final_greedy_idx[k]
+            };
+            let greedy_tok = self.scratch.out_tokens[k];
+            let first_tok = if sampled {
+                let slot = self.active[idx].as_mut().expect("active slot");
+                let base = k * top_k_usize;
+                sample_from_topk(
+                    &self.scratch.out_top_ids[base..base + top_k_usize],
+                    &self.scratch.out_top_logits[base..base + top_k_usize],
+                    self.scratch.out_row_lse[k],
+                    slot.temperature,
+                    slot.top_p,
+                    slot.min_p,
+                    &mut slot.rng,
+                    &mut self.scratch.probs_scratch,
+                )
+            } else {
+                greedy_tok
+            };
+
+            let core_slot_id = {
+                let slot = self.active[idx].as_mut().expect("active slot");
+                slot.prefill_cursor = slot.prompt_tokens.len();
+                slot.pos = slot.prompt_tokens.len() as u32;
+                slot.phase = SlotPhase::Decode;
+                slot.anchor_token = first_tok;
+                slot.vision_spans.clear();
+                self.copy_indices[idx].push_slice(&slot.prompt_tokens);
+                slot.core_slot_id
+            };
+
+            if self.config.enable_prefix_cache {
+                let (prompt_ref, vision_ref) = {
+                    let slot = self.active[idx].as_ref().expect("active slot");
+                    (slot.prompt_tokens.as_slice(), slot.vision_hashes.as_slice())
+                };
+                // Snapshot post-prefill `(cache_slot, first_greedy_token)` (with absorbed drafter).
+                let _ = self.prefix_cache.cache_post_prefill(
+                    &mut self.core,
+                    self.drafter.as_mut(),
+                    core_slot_id,
+                    prompt_ref,
+                    vision_ref,
+                    greedy_tok,
+                    self.metrics.as_deref(),
+                )?;
+            }
+
+            if let Some(reason) = self.emit_token(idx, first_tok) {
+                self.finish_slot(idx, reason)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_vision_spans(
+    core: &mut CoreHandle,
+    payloads: &[VisionPayload],
+    skip_before_pos: u32,
+) -> Result<Vec<(u32, VisionSpanHandle)>, AbiError> {
+    if payloads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(payloads.len());
+    for v in payloads {
+        if v.insert_token_pos < skip_before_pos {
+            continue;
+        }
+        let handle = core.vision_encode(
+            v.dtype,
+            v.width,
+            v.height,
+            v.channels,
+            v.insert_token_pos,
+            &v.data,
+        )?;
+        out.push((v.insert_token_pos, handle));
+    }
+    Ok(out)
+}

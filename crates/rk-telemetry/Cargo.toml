@@ -3,7 +3,10 @@ name = "rk-telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lock-free Prometheus metrics and /v1/load telemetry for recipe-kit"
+description = "Lock-free Prometheus metrics, SHA-256 token hasher, phase ring, and /v1/load telemetry for recipe-kit"
+
+[dependencies]
+rk-abi = { path = "../rk-abi" }
 
 [lints]
 workspace = true

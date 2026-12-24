@@ -37,6 +37,11 @@ dependencies = [
 [[package]]
 name = "rk-kv"
 version = "0.1.0"
+dependencies = [
+ "rk-abi",
+ "rk-mock-core",
+ "rk-telemetry",
+]
 
 [[package]]
 name = "rk-mock-core"
@@ -49,7 +54,10 @@ dependencies = [
 name = "rk-scheduler"
 version = "0.1.0"
 dependencies = [
+ "rk-abi",
  "rk-kv",
+ "rk-mock-core",
+ "rk-telemetry",
 ]
 
 [[package]]
@@ -65,6 +73,9 @@ dependencies = [
 [[package]]
 name = "rk-telemetry"
 version = "0.1.0"
+dependencies = [
+ "rk-abi",
+]
 
 [[package]]
 name = "rk-tokenizer"

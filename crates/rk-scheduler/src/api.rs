@@ -1,7 +1,7 @@
 //! Public request, sampling, configuration, streaming, and teacher-force types.
 
 use core::fmt;
-use rk_abi::AbiError;
+use rk_abi::{AbiError, CoreLibrary, WeightLoadConfig};
 use rk_kv::{KvBudget, PrefixCacheConfig};
 use rk_telemetry::TokenHashDigest;
 use std::sync::Arc;
@@ -58,6 +58,66 @@ pub struct SchedulerConfig {
     pub kv_budget: KvBudget,
 }
 
+/// Speculative decoding execution policy configured via explicit CLI/profile flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpecMode {
+    /// Prefer external drafter if loaded, else native in-model MTP, else CopyIndex verify-replay.
+    #[default]
+    Auto,
+    /// Disable all speculative decoding and run plain `RK_STEP_DECODE`.
+    Off,
+    /// Force native in-model MTP (`RK_STEP_DECODE | RK_STEP_FLAG_USE_MTP`) when supported.
+    Mtp,
+    /// Force draft-verify (`RK_STEP_VERIFY_REPLAY`) via external drafter or CopyIndex.
+    Draft,
+}
+
+impl SpecMode {
+    /// Parse a CLI/profile speculation mode string (`auto`, `off`, `mtp`, `draft`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "off" | "none" => Ok(Self::Off),
+            "mtp" => Ok(Self::Mtp),
+            "draft" => Ok(Self::Draft),
+            other => Err(format!(
+                "invalid spec mode `{other}` (expected auto, off, mtp, or draft)"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Mtp => "mtp",
+            Self::Draft => "draft",
+        }
+    }
+}
+
+/// Optional zero-allocation wake callback invoked after an event is enqueued on `RequestStream`.
+#[derive(Clone)]
+pub struct EventNotifier(Arc<dyn Fn() + Send + Sync>);
+
+impl EventNotifier {
+    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    #[inline]
+    pub fn notify(&self) {
+        (self.0)();
+    }
+}
+
+impl fmt::Debug for EventNotifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EventNotifier(..)")
+    }
+}
+
 /// Extended engine-thread scheduler configuration wrapping `SchedulerConfig`.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -65,6 +125,7 @@ pub struct EngineConfig {
     pub prefill_chunk_cold: usize,
     pub prefill_chunk_mixed: usize,
     pub enable_speculation: bool,
+    pub spec_mode: SpecMode,
     pub enable_prefix_cache: bool,
     pub enable_copy_draft: bool,
     pub sampling_top_k: u32,
@@ -85,6 +146,7 @@ impl EngineConfig {
             prefill_chunk_cold: DEFAULT_PREFILL_CHUNK_COLD,
             prefill_chunk_mixed: DEFAULT_PREFILL_CHUNK_MIXED,
             enable_speculation: true,
+            spec_mode: SpecMode::Auto,
             enable_prefix_cache: true,
             enable_copy_draft: true,
             sampling_top_k: DEFAULT_SAMPLING_TOP_K,
@@ -118,6 +180,7 @@ pub struct SubmitRequest {
     pub min_p: f32,
     pub stop_token_ids: Vec<u32>,
     pub allow_speculation: bool,
+    pub on_event: Option<EventNotifier>,
 }
 
 impl SubmitRequest {
@@ -131,6 +194,7 @@ impl SubmitRequest {
             min_p: 0.0,
             stop_token_ids: Vec::new(),
             allow_speculation: true,
+            on_event: None,
         }
     }
 }
@@ -285,6 +349,15 @@ pub struct DrafterLoadConfig {
     pub drafter_dir: String,
     pub max_draft_width: u32,
     pub flags: u32,
+}
+
+/// Optional hot-reload payload for `EngineHandle::reload` (`--allow-reload` admin path).
+#[derive(Clone, Default)]
+pub struct ReloadConfig {
+    pub library: Option<Arc<CoreLibrary>>,
+    pub weight_cfg: Option<WeightLoadConfig>,
+    pub model_dir: Option<String>,
+    pub drafter_cfg: Option<Option<DrafterLoadConfig>>,
 }
 
 /// Errors surfaced by `Scheduler` and `EngineHandle`.

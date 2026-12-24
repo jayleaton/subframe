@@ -13,9 +13,10 @@ pub mod spec;
 
 pub use api::{
     CompletedGeneration, DEFAULT_PREFILL_CHUNK_COLD, DEFAULT_PREFILL_CHUNK_MIXED,
-    DEFAULT_SAMPLING_TOP_K, DrafterLoadConfig, EngineConfig, EngineError, FinishReason, RequestId,
-    RequestStream, SamplingParams, SchedulerConfig, SubmitRequest, TeacherForceMode,
-    TeacherForceRequest, TeacherForceResponse, TokenEvent, VisionPayload,
+    DEFAULT_SAMPLING_TOP_K, DrafterLoadConfig, EngineConfig, EngineError, EventNotifier,
+    FinishReason, ReloadConfig, RequestId, RequestStream, SamplingParams, SchedulerConfig,
+    SpecMode, SubmitRequest, TeacherForceMode, TeacherForceRequest, TeacherForceResponse,
+    TokenEvent, VisionPayload,
 };
 pub use engine::EngineHandle;
 pub use sampler::{DEFAULT_SAMPLING_SEED, SplitMix64, sample_from_topk};

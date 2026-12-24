@@ -3,6 +3,7 @@
 mod bench;
 mod inspect;
 mod kl_eval;
+mod profile;
 mod serve;
 
 use rk_abi::{

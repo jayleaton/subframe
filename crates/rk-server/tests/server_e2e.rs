@@ -2,8 +2,8 @@
 
 use rk_abi::{CoreCreateConfig, CoreLibrary, WeightLoadConfig};
 use rk_kv::KvBudget;
-use rk_scheduler::SchedulerConfig;
-use rk_server::{AppState, MockCoreBackend, ServerConfig, ServerMetrics, build_router};
+use rk_scheduler::{EngineConfig, SchedulerConfig};
+use rk_server::{AppState, SchedulerBackend, ServerConfig, build_router};
 use rk_telemetry::MetricsRegistry;
 use rk_tokenizer::{MockTokenizer, TokenizerConfig};
 use serde_json::{Value, json};
@@ -29,43 +29,39 @@ impl Drop for TestServer {
 async fn spawn_server(allow_reload: bool) -> TestServer {
     let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock core vtable");
     let metrics = Arc::new(MetricsRegistry::new());
-    let server_metrics = Arc::new(ServerMetrics::new());
+    let sched_cfg = SchedulerConfig {
+        max_batch_size: 16,
+        max_context_tokens: 4096,
+        kv_budget: KvBudget {
+            device_bytes: 512 << 20,
+            host_ram_bytes: 1 << 28,
+            nvme_bytes: 0,
+        },
+    };
+    let mut engine_cfg = EngineConfig::from_scheduler(sched_cfg);
+    engine_cfg.eos_token_ids = vec![rk_tokenizer::Tokenizer::eos_token_id(&MockTokenizer)];
     let backend = Arc::new(
-        MockCoreBackend::start(
+        SchedulerBackend::start(
             lib,
             CoreCreateConfig::default(),
             WeightLoadConfig {
                 model_dir: "mock/weights".to_string(),
                 ..Default::default()
             },
+            None,
+            engine_cfg,
             Arc::clone(&metrics),
-            Arc::clone(&server_metrics),
         )
-        .expect("start mock backend"),
+        .expect("start scheduler backend"),
     );
     let tokenizer = Arc::new(MockTokenizer);
     let mut cfg = ServerConfig::new(
         "127.0.0.1:0".to_string(),
         "mock-reference-0.1b".to_string(),
-        SchedulerConfig {
-            max_batch_size: 16,
-            max_context_tokens: 4096,
-            kv_budget: KvBudget {
-                device_bytes: 0,
-                host_ram_bytes: 1 << 28,
-                nvme_bytes: 0,
-            },
-        },
+        sched_cfg,
     );
     cfg.allow_reload = allow_reload;
-    let state = AppState::new(
-        cfg,
-        backend,
-        tokenizer,
-        TokenizerConfig::default(),
-        metrics,
-        server_metrics,
-    );
+    let state = AppState::new(cfg, backend, tokenizer, TokenizerConfig::default(), metrics);
     let router = build_router(state);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

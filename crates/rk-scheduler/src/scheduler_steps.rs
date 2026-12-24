@@ -1,6 +1,6 @@
 //! Hot-path zero-allocation decode, speculative verify-replay, native MTP, and seeded sampling steps.
 
-use crate::api::{EngineError, FinishReason, TokenEvent};
+use crate::api::{EngineError, FinishReason, SpecMode, TokenEvent};
 use crate::sampler::sample_from_topk;
 use crate::scheduler::{Scheduler, SlotPhase};
 use rk_abi::{
@@ -44,21 +44,43 @@ impl Scheduler {
             if slot.temperature > 0.0 {
                 self.scratch.decode_sampled_idx.push(idx);
             } else if self.config.enable_speculation
+                && self.config.spec_mode != SpecMode::Off
                 && slot.allow_speculation
                 && remaining > 1
                 && self.scratch.max_draft_width > 0
             {
-                if has_ext_drafter && self.core_supports_replay {
-                    self.scratch.decode_verify_idx.push(idx);
-                } else if !has_ext_drafter && self.core_supports_in_model_mtp {
-                    self.scratch.decode_mtp_idx.push(idx);
-                } else if !has_ext_drafter
-                    && self.config.enable_copy_draft
-                    && self.core_supports_replay
-                {
-                    self.scratch.decode_verify_idx.push(idx);
-                } else {
-                    self.scratch.decode_plain_idx.push(idx);
+                match self.config.spec_mode {
+                    SpecMode::Off => self.scratch.decode_plain_idx.push(idx),
+                    SpecMode::Mtp => {
+                        if self.core_supports_in_model_mtp {
+                            self.scratch.decode_mtp_idx.push(idx);
+                        } else {
+                            self.scratch.decode_plain_idx.push(idx);
+                        }
+                    }
+                    SpecMode::Draft => {
+                        if (has_ext_drafter || self.config.enable_copy_draft)
+                            && self.core_supports_replay
+                        {
+                            self.scratch.decode_verify_idx.push(idx);
+                        } else {
+                            self.scratch.decode_plain_idx.push(idx);
+                        }
+                    }
+                    SpecMode::Auto => {
+                        if has_ext_drafter && self.core_supports_replay {
+                            self.scratch.decode_verify_idx.push(idx);
+                        } else if !has_ext_drafter && self.core_supports_in_model_mtp {
+                            self.scratch.decode_mtp_idx.push(idx);
+                        } else if !has_ext_drafter
+                            && self.config.enable_copy_draft
+                            && self.core_supports_replay
+                        {
+                            self.scratch.decode_verify_idx.push(idx);
+                        } else {
+                            self.scratch.decode_plain_idx.push(idx);
+                        }
+                    }
                 }
             } else {
                 self.scratch.decode_plain_idx.push(idx);
@@ -364,10 +386,20 @@ impl Scheduler {
             pos: emit_pos,
         };
         match slot.tx.try_send(ev) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(n) = &slot.on_event {
+                    n.notify();
+                }
+            }
             Err(TrySendError::Full(ev)) => {
+                if let Some(n) = &slot.on_event {
+                    n.notify();
+                }
                 if slot.tx.send(ev).is_err() {
                     return Some(FinishReason::Cancelled);
+                }
+                if let Some(n) = &slot.on_event {
+                    n.notify();
                 }
             }
             Err(TrySendError::Disconnected(_)) => return Some(FinishReason::Cancelled),
@@ -412,7 +444,19 @@ impl Scheduler {
             spec_drafted: slot.spec_drafted,
             spec_accepted: slot.spec_accepted,
         };
-        let _ = slot.tx.try_send(ev);
+        match slot.tx.try_send(ev) {
+            Ok(()) => {}
+            Err(TrySendError::Full(ev)) if reason != FinishReason::Cancelled => {
+                if let Some(n) = &slot.on_event {
+                    n.notify();
+                }
+                let _ = slot.tx.send(ev);
+            }
+            Err(_) => {}
+        }
+        if let Some(n) = &slot.on_event {
+            n.notify();
+        }
 
         if let Some(m) = &self.metrics {
             m.requests_completed_total.fetch_add(1, Ordering::Relaxed);

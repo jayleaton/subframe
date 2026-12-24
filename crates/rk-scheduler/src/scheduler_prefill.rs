@@ -36,7 +36,13 @@ impl Scheduler {
                 max_seq
             )));
         }
-        let top_k = req.top_k.clamp(1, self.model_desc.vocab_size.max(1));
+        if req.top_k == 0 || req.top_k > self.model_desc.vocab_size {
+            return Err(EngineError::InvalidRequest(format!(
+                "teacher_force top_k {} outside 1..={}",
+                req.top_k, self.model_desc.vocab_size
+            )));
+        }
+        let top_k = req.top_k;
         let slot_id = self.prefix_cache.alloc_slot_with_eviction(
             &mut self.core,
             self.drafter.as_mut(),

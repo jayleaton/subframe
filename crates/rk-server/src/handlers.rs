@@ -1,6 +1,6 @@
 //! OpenAI `/v1/completions` and `/v1/chat/completions` JSON + SSE handlers.
 
-use crate::backend::{InferenceRequest, TokenEvent};
+use crate::backend::{InferenceRequest, InferenceStream, TokenEvent};
 use crate::routes::{AppState, parse_json_body};
 use crate::sse::{
     ActiveCounterGuard, SseContext, chat_sse_response, completion_sse_response, finish_reason_str,
@@ -19,7 +19,6 @@ use rk_scheduler::FinishReason;
 use rk_tokenizer::{ChatFormatOptions, render_chat_prompt, split_think};
 use serde_json::Value;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn unix_now() -> u64 {
@@ -73,8 +72,7 @@ pub(crate) async fn completions_handler(
     }
 
     let prompt_len = prompt_tokens.len();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let guard = ActiveCounterGuard::enter(Arc::clone(&state.server_metrics), false);
+    let guard = ActiveCounterGuard::enter(Arc::clone(&state.metrics), false);
     let stream = state
         .backend
         .submit(InferenceRequest {
@@ -86,7 +84,6 @@ pub(crate) async fn completions_handler(
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
             eos_token_id: state.tokenizer.eos_token_id(),
-            cancelled: Arc::clone(&cancelled),
         })
         .map_err(|e| {
             if e.invalid_request {
@@ -111,14 +108,13 @@ pub(crate) async fn completions_handler(
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
                 tokenizer: Arc::clone(&state.tokenizer),
                 metrics: Arc::clone(&state.metrics),
-                cancelled,
                 guard,
             },
         ));
     }
 
     let (emitted_ids, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
-        collect_non_stream(stream.rx, guard).await?;
+        collect_non_stream(stream, guard).await?;
     let text = state.tokenizer.decode(&emitted_ids);
 
     Ok(Json(CompletionResponse {
@@ -212,8 +208,7 @@ pub(crate) async fn chat_completions_handler(
     }
 
     let prompt_len = prompt_tokens.len();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let guard = ActiveCounterGuard::enter(Arc::clone(&state.server_metrics), true);
+    let guard = ActiveCounterGuard::enter(Arc::clone(&state.metrics), true);
     let stream = state
         .backend
         .submit(InferenceRequest {
@@ -225,7 +220,6 @@ pub(crate) async fn chat_completions_handler(
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
             eos_token_id: state.tokenizer.eos_token_id(),
-            cancelled: Arc::clone(&cancelled),
         })
         .map_err(|e| {
             if e.invalid_request {
@@ -250,14 +244,13 @@ pub(crate) async fn chat_completions_handler(
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
                 tokenizer: Arc::clone(&state.tokenizer),
                 metrics: Arc::clone(&state.metrics),
-                cancelled,
                 guard,
             },
         ));
     }
 
     let (emitted_ids, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
-        collect_non_stream(stream.rx, guard).await?;
+        collect_non_stream(stream, guard).await?;
     let raw_text = state.tokenizer.decode(&emitted_ids);
     let (reasoning_content, visible) = split_think(&raw_text);
     let (clean_content, tool_calls) = extract_tool_calls(&visible, allow_tools);
@@ -304,14 +297,13 @@ pub(crate) async fn chat_completions_handler(
 type CollectedStream = (Vec<u32>, FinishReason, String, String, usize, usize);
 
 async fn collect_non_stream(
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<TokenEvent>,
+    mut stream: InferenceStream,
     guard: ActiveCounterGuard,
 ) -> Result<CollectedStream, ApiError> {
     let mut emitted_ids = Vec::new();
     let mut final_info = None;
-    while let Some(ev) = rx.recv().await {
+    while let Some(ev) = stream.recv().await {
         match ev {
-            TokenEvent::PromptStats { .. } => {}
             TokenEvent::Token(id) => emitted_ids.push(id),
             TokenEvent::Done {
                 finish_reason,

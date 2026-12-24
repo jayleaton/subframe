@@ -1,8 +1,6 @@
 //! OpenAI-compatible HTTP/SSE server shell (`tokio` + `axum`) and inference backend seam.
 
 pub mod backend;
-mod engine;
-mod engine_ops;
 mod handlers;
 pub mod routes;
 mod sse;
@@ -10,13 +8,13 @@ pub mod tools;
 pub mod types;
 
 pub use backend::{
-    BackendError, CoreThreadBackend, InferenceBackend, InferenceRequest, InferenceStream,
-    MockCoreBackend, ReloadRequest, TeacherForceRequest, TeacherForceResponse, TeacherForceRow,
+    BackendError, InferenceBackend, InferenceRequest, InferenceStream, MockCoreBackend,
+    ReloadRequest, SchedulerBackend, TeacherForceRequest, TeacherForceResponse, TeacherForceRow,
     TokenEvent,
 };
 pub use routes::{AppState, build_router, serve};
-pub use tools::{TokenHasher, extract_tool_calls, sha256_bytes};
-pub use types::{ApiError, ServerMetrics};
+pub use tools::{Sha256, TokenHashDigest, TokenHasher, extract_tool_calls, sha256_bytes};
+pub use types::ApiError;
 
 use rk_abi::CoreMetadata;
 use rk_scheduler::SchedulerConfig;

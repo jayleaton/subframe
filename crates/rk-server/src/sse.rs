@@ -1,7 +1,7 @@
 //! SSE streaming adapters and active-request / client-disconnect accounting.
 
 use crate::backend::{InferenceStream, TokenEvent};
-use crate::types::{PromptTokensDetails, ServerMetrics, UsageInfo};
+use crate::types::{PromptTokensDetails, UsageInfo};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
@@ -12,9 +12,13 @@ use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
+
+const STREAM_OPEN: u8 = 0;
+const STREAM_TASK_DONE: u8 = 1;
+const STREAM_CLIENT_DROPPED: u8 = 2;
 
 pub(crate) fn finish_reason_str(reason: FinishReason) -> &'static str {
     match reason {
@@ -26,47 +30,38 @@ pub(crate) fn finish_reason_str(reason: FinishReason) -> &'static str {
 }
 
 pub(crate) struct ActiveCounterGuard {
-    counter: Arc<ServerMetrics>,
+    metrics: Arc<MetricsRegistry>,
     is_chat: bool,
 }
 
 impl ActiveCounterGuard {
-    pub(crate) fn enter(metrics: Arc<ServerMetrics>, is_chat: bool) -> Self {
-        metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn enter(metrics: Arc<MetricsRegistry>, is_chat: bool) -> Self {
         if is_chat {
-            metrics
-                .chat_completions_active
-                .fetch_add(1, Ordering::Relaxed);
+            metrics.load.inc_chat_active();
         } else {
-            metrics.completions_active.fetch_add(1, Ordering::Relaxed);
+            metrics.load.inc_completions_active();
         }
-        Self {
-            counter: metrics,
-            is_chat,
-        }
+        Self { metrics, is_chat }
     }
 }
 
 impl Drop for ActiveCounterGuard {
     fn drop(&mut self) {
         if self.is_chat {
-            self.counter
-                .chat_completions_active
-                .fetch_sub(1, Ordering::Relaxed);
+            self.metrics.load.dec_chat_active();
         } else {
-            self.counter
-                .completions_active
-                .fetch_sub(1, Ordering::Relaxed);
+            self.metrics.load.dec_completions_active();
         }
     }
 }
 
-/// SSE response stream that flips `cancelled` and increments `rk:client_disconnections_total`
-/// if dropped by the HTTP server before emitting `[DONE]`.
+/// SSE response stream that flips the scheduler's `cancel_flag` and ensures
+/// `rk:client_disconnections_total` increments exactly once if dropped before `[DONE]`.
 struct CancellableSseStream {
     rx: mpsc::Receiver<String>,
-    cancelled: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
     metrics: Arc<MetricsRegistry>,
+    handoff: Arc<AtomicU8>,
     completed: bool,
     _guard: ActiveCounterGuard,
 }
@@ -94,10 +89,21 @@ impl Stream for CancellableSseStream {
 impl Drop for CancellableSseStream {
     fn drop(&mut self) {
         if !self.completed {
-            self.cancelled.store(true, Ordering::Release);
-            self.metrics
-                .client_disconnections_total
-                .fetch_add(1, Ordering::Relaxed);
+            self.cancel_flag.store(true, Ordering::Release);
+            // If the forwarding task already finished cleanly before we dropped,
+            // it will not see a send error, so record the disconnect here once.
+            if self
+                .handoff
+                .compare_exchange(
+                    STREAM_OPEN,
+                    STREAM_CLIENT_DROPPED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                self.metrics.record_disconnect();
+            }
         }
     }
 }
@@ -110,12 +116,52 @@ pub(crate) struct SseContext {
     pub(crate) include_usage: bool,
     pub(crate) tokenizer: Arc<dyn Tokenizer>,
     pub(crate) metrics: Arc<MetricsRegistry>,
-    pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) guard: ActiveCounterGuard,
 }
 
-pub(crate) fn completion_sse_response(stream: InferenceStream, ctx: SseContext) -> Response {
+/// After an SSE client drops mid-stream, signal scheduler cancellation and wait for the
+/// terminal `TokenEvent::Done` so `rk:client_disconnections_total` is recorded exactly once
+/// (by `rk-scheduler` if cancelled in-flight, or here if generation had already completed).
+async fn drain_after_disconnect(mut stream: InferenceStream, metrics: &MetricsRegistry) {
+    stream.cancel();
+    let mut scheduler_recorded = false;
+    while let Some(ev) = stream.recv().await {
+        if let TokenEvent::Done { finish_reason, .. } = ev {
+            if finish_reason == FinishReason::Cancelled {
+                scheduler_recorded = true;
+            }
+            break;
+        }
+    }
+    if !scheduler_recorded {
+        metrics.record_disconnect();
+    }
+}
+
+fn finalize_task_handoff(
+    handoff: &AtomicU8,
+    finish_reason: FinishReason,
+    metrics: &MetricsRegistry,
+) {
+    if handoff
+        .compare_exchange(
+            STREAM_OPEN,
+            STREAM_TASK_DONE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+        && finish_reason != FinishReason::Cancelled
+    {
+        metrics.record_disconnect();
+    }
+}
+
+pub(crate) fn completion_sse_response(mut stream: InferenceStream, ctx: SseContext) -> Response {
     let (tx, rx) = mpsc::channel::<String>(64);
+    let cancel_flag = stream.cancel_flag();
+    let handoff = Arc::new(AtomicU8::new(STREAM_OPEN));
+    let handoff_task = Arc::clone(&handoff);
     let SseContext {
         req_id,
         created,
@@ -124,16 +170,14 @@ pub(crate) fn completion_sse_response(stream: InferenceStream, ctx: SseContext) 
         include_usage,
         tokenizer,
         metrics,
-        cancelled,
         guard,
     } = ctx;
+    let metrics_task = Arc::clone(&metrics);
 
     tokio::spawn(async move {
-        let mut backend_rx = stream.rx;
         let mut detok = StreamingDetokenizer::new();
-        while let Some(ev) = backend_rx.recv().await {
+        while let Some(ev) = stream.recv().await {
             match ev {
-                TokenEvent::PromptStats { .. } => {}
                 TokenEvent::Token(id) => {
                     let text = detok.push_token(tokenizer.as_ref(), id);
                     if !text.is_empty() {
@@ -145,7 +189,8 @@ pub(crate) fn completion_sse_response(stream: InferenceStream, ctx: SseContext) 
                             "choices": [{"index": 0, "text": text, "finish_reason": Value::Null}],
                         });
                         if tx.send(chunk.to_string()).await.is_err() {
-                            break;
+                            drain_after_disconnect(stream, &metrics_task).await;
+                            return;
                         }
                     }
                 }
@@ -177,14 +222,25 @@ pub(crate) fn completion_sse_response(stream: InferenceStream, ctx: SseContext) 
                             serde_json::to_value(&usage).unwrap_or(Value::Null),
                         );
                     }
-                    let _ = tx.send(final_chunk.to_string()).await;
-                    let _ = tx.send("[DONE]".to_string()).await;
-                    break;
+                    let sent_ok = tx.send(final_chunk.to_string()).await.is_ok()
+                        && tx.send("[DONE]".to_string()).await.is_ok();
+                    if sent_ok {
+                        finalize_task_handoff(&handoff_task, finish_reason, &metrics_task);
+                    } else if finish_reason != FinishReason::Cancelled {
+                        metrics_task.record_disconnect();
+                    }
+                    return;
                 }
                 TokenEvent::Error(msg) => {
                     let err_chunk = json!({"error": {"message": msg, "type": "server_error"}});
                     let _ = tx.send(err_chunk.to_string()).await;
-                    break;
+                    let _ = handoff_task.compare_exchange(
+                        STREAM_OPEN,
+                        STREAM_TASK_DONE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    return;
                 }
             }
         }
@@ -192,8 +248,9 @@ pub(crate) fn completion_sse_response(stream: InferenceStream, ctx: SseContext) 
 
     Sse::new(CancellableSseStream {
         rx,
-        cancelled,
+        cancel_flag,
         metrics,
+        handoff,
         completed: false,
         _guard: guard,
     })
@@ -201,8 +258,11 @@ pub(crate) fn completion_sse_response(stream: InferenceStream, ctx: SseContext) 
     .into_response()
 }
 
-pub(crate) fn chat_sse_response(stream: InferenceStream, ctx: SseContext) -> Response {
+pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) -> Response {
     let (tx, rx) = mpsc::channel::<String>(64);
+    let cancel_flag = stream.cancel_flag();
+    let handoff = Arc::new(AtomicU8::new(STREAM_OPEN));
+    let handoff_task = Arc::clone(&handoff);
     let SseContext {
         req_id,
         created,
@@ -211,19 +271,17 @@ pub(crate) fn chat_sse_response(stream: InferenceStream, ctx: SseContext) -> Res
         include_usage,
         tokenizer,
         metrics,
-        cancelled,
         guard,
     } = ctx;
+    let metrics_task = Arc::clone(&metrics);
 
     tokio::spawn(async move {
-        let mut backend_rx = stream.rx;
         let mut detok = StreamingDetokenizer::new();
         let mut think = ThinkSplitter::new();
         let mut sent_role = false;
 
-        while let Some(ev) = backend_rx.recv().await {
+        while let Some(ev) = stream.recv().await {
             match ev {
-                TokenEvent::PromptStats { .. } => {}
                 TokenEvent::Token(id) => {
                     let piece = detok.push_token(tokenizer.as_ref(), id);
                     let delta = think.push(&piece);
@@ -248,7 +306,8 @@ pub(crate) fn chat_sse_response(stream: InferenceStream, ctx: SseContext) -> Res
                             "choices": [{"index": 0, "delta": delta_obj, "finish_reason": Value::Null}],
                         });
                         if tx.send(chunk.to_string()).await.is_err() {
-                            break;
+                            drain_after_disconnect(stream, &metrics_task).await;
+                            return;
                         }
                     }
                 }
@@ -279,7 +338,12 @@ pub(crate) fn chat_sse_response(stream: InferenceStream, ctx: SseContext) -> Res
                             "model": model_name,
                             "choices": [{"index": 0, "delta": delta_obj, "finish_reason": Value::Null}],
                         });
-                        let _ = tx.send(chunk.to_string()).await;
+                        if tx.send(chunk.to_string()).await.is_err() {
+                            if finish_reason != FinishReason::Cancelled {
+                                metrics_task.record_disconnect();
+                            }
+                            return;
+                        }
                     }
                     let usage = UsageInfo {
                         prompt_tokens: prompt_len,
@@ -301,14 +365,25 @@ pub(crate) fn chat_sse_response(stream: InferenceStream, ctx: SseContext) -> Res
                             serde_json::to_value(&usage).unwrap_or(Value::Null),
                         );
                     }
-                    let _ = tx.send(final_chunk.to_string()).await;
-                    let _ = tx.send("[DONE]".to_string()).await;
-                    break;
+                    let sent_ok = tx.send(final_chunk.to_string()).await.is_ok()
+                        && tx.send("[DONE]".to_string()).await.is_ok();
+                    if sent_ok {
+                        finalize_task_handoff(&handoff_task, finish_reason, &metrics_task);
+                    } else if finish_reason != FinishReason::Cancelled {
+                        metrics_task.record_disconnect();
+                    }
+                    return;
                 }
                 TokenEvent::Error(msg) => {
                     let err_chunk = json!({"error": {"message": msg, "type": "server_error"}});
                     let _ = tx.send(err_chunk.to_string()).await;
-                    break;
+                    let _ = handoff_task.compare_exchange(
+                        STREAM_OPEN,
+                        STREAM_TASK_DONE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    return;
                 }
             }
         }
@@ -316,8 +391,9 @@ pub(crate) fn chat_sse_response(stream: InferenceStream, ctx: SseContext) -> Res
 
     Sse::new(CancellableSseStream {
         rx,
-        cancelled,
+        cancel_flag,
         metrics,
+        handoff,
         completed: false,
         _guard: guard,
     })

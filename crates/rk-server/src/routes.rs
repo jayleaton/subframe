@@ -4,8 +4,7 @@ use crate::ServerConfig;
 use crate::backend::{InferenceBackend, ReloadRequest, TeacherForceRequest};
 use crate::handlers::{chat_completions_handler, completions_handler};
 use crate::types::{
-    ApiError, HttpActiveLoad, LoadResponse, ServerMetrics, TokenizeRequest, TokenizeResponse,
-    normalize_messages,
+    ApiError, HttpActiveLoad, LoadResponse, TokenizeRequest, TokenizeResponse, normalize_messages,
 };
 use axum::body::Bytes;
 use axum::extract::State;
@@ -28,7 +27,6 @@ pub struct AppState {
     pub tokenizer: Arc<dyn Tokenizer>,
     pub tokenizer_config: Arc<TokenizerConfig>,
     pub metrics: Arc<MetricsRegistry>,
-    pub server_metrics: Arc<ServerMetrics>,
     next_req_id: Arc<AtomicU64>,
 }
 
@@ -40,7 +38,6 @@ impl AppState {
         tokenizer: Arc<dyn Tokenizer>,
         tokenizer_config: TokenizerConfig,
         metrics: Arc<MetricsRegistry>,
-        server_metrics: Arc<ServerMetrics>,
     ) -> Self {
         Self {
             config: Arc::new(config),
@@ -48,7 +45,6 @@ impl AppState {
             tokenizer,
             tokenizer_config: Arc::new(tokenizer_config),
             metrics,
-            server_metrics,
             next_req_id: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -104,8 +100,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let mut body = state.metrics.render_prometheus();
-    body.push_str(&state.server_metrics.render_extra_prometheus());
+    let body = state.metrics.render_prometheus();
     (
         StatusCode::OK,
         [(
@@ -118,14 +113,9 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn load_handler(State(state): State<AppState>) -> impl IntoResponse {
     let snap = state.backend.load_snapshot();
-    let chat_active = state
-        .server_metrics
-        .chat_completions_active
-        .load(Ordering::Relaxed);
-    let cmpl_active = state
-        .server_metrics
-        .completions_active
-        .load(Ordering::Relaxed);
+    let http_snap = state.metrics.load_snapshot();
+    let chat_active = http_snap.chat_completions_active;
+    let cmpl_active = http_snap.completions_active;
     let running = snap.running.max(chat_active + cmpl_active);
     Json(LoadResponse {
         running,

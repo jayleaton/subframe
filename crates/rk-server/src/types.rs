@@ -1,4 +1,4 @@
-//! OpenAI HTTP/SSE request/response DTOs, strict validation, and server metrics.
+//! OpenAI HTTP/SSE request/response DTOs and strict validation.
 
 use crate::tools::{ToolCallOutput, sha256_bytes};
 use axum::Json;
@@ -7,42 +7,6 @@ use axum::response::{IntoResponse, Response};
 use rk_tokenizer::{ChatMessage, ToolCallRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Process-wide server HTTP/step metrics complementing `rk_telemetry::MetricsRegistry`.
-#[derive(Debug, Default)]
-pub struct ServerMetrics {
-    pub requests_total: AtomicU64,
-    pub tokens_generated_total: AtomicU64,
-    pub last_step_host_overhead_us: AtomicU64,
-    pub chat_completions_active: AtomicU64,
-    pub completions_active: AtomicU64,
-}
-
-impl ServerMetrics {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            requests_total: AtomicU64::new(0),
-            tokens_generated_total: AtomicU64::new(0),
-            last_step_host_overhead_us: AtomicU64::new(0),
-            chat_completions_active: AtomicU64::new(0),
-            completions_active: AtomicU64::new(0),
-        }
-    }
-
-    #[must_use]
-    pub fn render_extra_prometheus(&self) -> String {
-        format!(
-            "rk:requests_total {}\n\
-             rk:tokens_generated_total {}\n\
-             rk:step_host_overhead_us {}\n",
-            self.requests_total.load(Ordering::Relaxed),
-            self.tokens_generated_total.load(Ordering::Relaxed),
-            self.last_step_host_overhead_us.load(Ordering::Relaxed),
-        )
-    }
-}
 
 /// OpenAI-compatible HTTP error response wrapper.
 #[derive(Debug, Clone)]

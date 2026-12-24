@@ -2,8 +2,8 @@
 //! (and optional `DrafterHandle`) with chunked prefill, prefix caching, and cancellation.
 
 use crate::api::{
-    EngineConfig, EngineError, FinishReason, RequestId, RequestStream, SubmitRequest, TokenEvent,
-    bounded_token_channel,
+    EngineConfig, EngineError, EventNotifier, FinishReason, RequestId, RequestStream,
+    SubmitRequest, TokenEvent, bounded_token_channel,
 };
 use crate::sampler::{DEFAULT_SAMPLING_SEED, SplitMix64};
 use crate::scheduler_prefill::encode_vision_spans;
@@ -56,6 +56,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) spec_accepted: u64,
     pub(crate) cancel_flag: Arc<AtomicBool>,
     pub(crate) tx: SyncSender<TokenEvent>,
+    pub(crate) on_event: Option<EventNotifier>,
     pub(crate) submitted_at: Instant,
     pub(crate) recorded_ttft: bool,
 }
@@ -369,6 +370,9 @@ impl Scheduler {
                     spec_drafted: 0,
                     spec_accepted: 0,
                 });
+                if let Some(n) = &w.req.on_event {
+                    n.notify();
+                }
                 if let Some(m) = &self.metrics {
                     m.record_disconnect();
                 }
@@ -418,6 +422,9 @@ impl Scheduler {
                     spec_drafted: 0,
                     spec_accepted: 0,
                 });
+                if let Some(n) = &waiting.req.on_event {
+                    n.notify();
+                }
                 if let Some(m) = &self.metrics {
                     m.record_disconnect();
                 }
@@ -518,6 +525,7 @@ impl Scheduler {
                 spec_accepted: 0,
                 cancel_flag: waiting.cancel_flag,
                 tx: waiting.tx,
+                on_event: waiting.req.on_event,
                 submitted_at: waiting.submitted_at,
                 recorded_ttft: false,
             };

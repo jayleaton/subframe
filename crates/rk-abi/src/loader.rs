@@ -1,0 +1,195 @@
+//! Dynamic (`libloading`) and static core library loader with vtable validation.
+
+use crate::consts::{RK_ABI_VERSION_MAJOR, RK_OK};
+use crate::error::{AbiError, StatusCode};
+use crate::types::{RkDeviceCaps, RkIsaCaps};
+use crate::vtable::{RkCoreExportV1Fn, RkCoreVtableV1};
+use core::ffi::{CStr, c_char};
+use core::mem::size_of;
+use core::ptr;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Loaded model core library (`dlopen` or statically linked) with a validated v1 vtable.
+pub struct CoreLibrary {
+    _dynamic: Option<libloading::Library>,
+    vtable: *const RkCoreVtableV1,
+}
+
+// SAFETY: `CoreLibrary` only owns the immutable vtable pointer and OS shared-library
+// handle. Mutable core instances (`CoreHandle`) remain strictly `!Send` and `!Sync`.
+unsafe impl Send for CoreLibrary {}
+unsafe impl Sync for CoreLibrary {}
+
+impl core::fmt::Debug for CoreLibrary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CoreLibrary")
+            .field("is_dynamic", &self._dynamic.is_some())
+            .field("abi_version", &self.vtable().abi_version)
+            .field("struct_size", &self.vtable().struct_size)
+            .finish()
+    }
+}
+
+impl CoreLibrary {
+    /// Dynamically open a shared library and resolve `rk_core_export_v1`.
+    ///
+    /// # Safety
+    /// Loading a native shared library executes its platform initializers and trusts the
+    /// exported `rk_core_export_v1` function pointer table to conform to `recipe_core.h` v1.
+    pub unsafe fn load_dynamic(path: impl AsRef<Path>) -> Result<Arc<Self>, AbiError> {
+        let path_ref = path.as_ref();
+        // SAFETY: Caller upholds shared-library loading safety contract.
+        let lib = unsafe { libloading::Library::new(path_ref) }
+            .map_err(|err| AbiError::LibraryLoad(err.to_string()))?;
+
+        // SAFETY: `rk_core_export_v1` has C signature `const RkCoreVtableV1 *(*)(void)`.
+        let export_fn: libloading::Symbol<'_, RkCoreExportV1Fn> = unsafe {
+            lib.get(b"rk_core_export_v1\0")
+                .map_err(|err| AbiError::SymbolNotFound(err.to_string()))?
+        };
+        // SAFETY: Invoking the resolved entrypoint returns a static vtable pointer or NULL.
+        let vtable_ptr = unsafe { export_fn() };
+        validate_vtable_ptr(vtable_ptr)?;
+
+        Ok(Arc::new(Self {
+            _dynamic: Some(lib),
+            vtable: vtable_ptr,
+        }))
+    }
+
+    /// Construct a `CoreLibrary` from a statically linked vtable reference.
+    pub fn from_static_vtable(vtable: &'static RkCoreVtableV1) -> Result<Arc<Self>, AbiError> {
+        let ptr = ptr::from_ref(vtable);
+        validate_vtable_ptr(ptr)?;
+        Ok(Arc::new(Self {
+            _dynamic: None,
+            vtable: ptr,
+        }))
+    }
+
+    #[must_use]
+    pub fn vtable(&self) -> &RkCoreVtableV1 {
+        // SAFETY: Validated non-null on construction and backed by `_dynamic` or `'static`.
+        unsafe { &*self.vtable }
+    }
+
+    #[must_use]
+    pub fn has_drafter_hooks(&self) -> bool {
+        self.vtable().draft_load.is_some()
+    }
+
+    #[must_use]
+    pub fn has_vision_hooks(&self) -> bool {
+        self.vtable().vision_encode.is_some()
+    }
+
+    /// Safely retrieve the calling thread's last error via `core_last_error(NULL)`.
+    #[must_use]
+    pub fn last_thread_error(&self) -> String {
+        let Some(f) = self.vtable().core_last_error else {
+            return String::new();
+        };
+        // SAFETY: ABI contract guarantees `core_last_error(NULL)` returns a NUL-terminated string.
+        c_error_ptr_to_string(unsafe { f(ptr::null()) })
+    }
+
+    /// Probe ISA and runtime device capabilities for `device_index`.
+    pub fn probe_caps(&self, device_index: u32) -> Result<(RkIsaCaps, RkDeviceCaps), AbiError> {
+        let probe = self
+            .vtable()
+            .probe_caps
+            .ok_or(AbiError::MissingRequiredFn("probe_caps"))?;
+        let mut isa = RkIsaCaps::default();
+        let mut dev = RkDeviceCaps::default();
+        // SAFETY: `isa` and `dev` are valid initialized `#[repr(C)]` out structs.
+        let status = unsafe { probe(device_index, &mut isa, &mut dev) };
+        if status != RK_OK {
+            return Err(AbiError::Status {
+                code: StatusCode::from_raw(status),
+                message: self.last_thread_error(),
+            });
+        }
+        Ok((isa, dev))
+    }
+}
+
+pub(crate) fn c_error_ptr_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: Core ABI contract requires `core_last_error` to return a NUL-terminated C string.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn validate_vtable_ptr(ptr: *const RkCoreVtableV1) -> Result<(), AbiError> {
+    if ptr.is_null() {
+        return Err(AbiError::NullVtable);
+    }
+    // SAFETY: Reading leading `struct_size` before dereferencing full table.
+    let header_size = unsafe { ptr::addr_of!((*ptr).struct_size).read() };
+    let expected = size_of::<RkCoreVtableV1>() as u32;
+    if header_size < expected {
+        return Err(AbiError::VtableTooSmall {
+            found: header_size,
+            expected,
+        });
+    }
+    // SAFETY: `header_size >= size_of::<RkCoreVtableV1>()`.
+    let vt = unsafe { &*ptr };
+    let found_major = vt.abi_version >> 16;
+    let found_minor = vt.abi_version & 0xffff;
+    if found_major != RK_ABI_VERSION_MAJOR {
+        return Err(AbiError::AbiVersionMismatch {
+            found_major,
+            found_minor,
+            expected_major: RK_ABI_VERSION_MAJOR,
+        });
+    }
+
+    macro_rules! require_fn {
+        ($field:ident) => {
+            if vt.$field.is_none() {
+                return Err(AbiError::MissingRequiredFn(stringify!($field)));
+            }
+        };
+    }
+
+    require_fn!(probe_caps);
+    require_fn!(core_create);
+    require_fn!(core_load_weights);
+    require_fn!(core_describe);
+    require_fn!(core_capabilities_json);
+    require_fn!(core_destroy);
+    require_fn!(core_last_error);
+    require_fn!(slot_alloc);
+    require_fn!(slot_free);
+    require_fn!(slot_reset);
+    require_fn!(slot_clone_cow);
+    require_fn!(slot_snapshot);
+    require_fn!(slot_commit_batch);
+    require_fn!(slot_rollback);
+    require_fn!(slot_spill);
+    require_fn!(slot_restore);
+    require_fn!(slot_stats);
+    require_fn!(step);
+
+    let drafter = [
+        vt.draft_load.is_some(),
+        vt.draft_destroy.is_some(),
+        vt.draft_reset_slot.is_some(),
+        vt.draft_clone_slot.is_some(),
+        vt.draft_absorb.is_some(),
+        vt.draft_propose.is_some(),
+    ];
+    if drafter.iter().any(|&p| p) && !drafter.iter().all(|&p| p) {
+        return Err(AbiError::IncompleteOptionalGroup("draft_*"));
+    }
+    let vision = [vt.vision_encode.is_some(), vt.vision_span_free.is_some()];
+    if vision.iter().any(|&p| p) && !vision.iter().all(|&p| p) {
+        return Err(AbiError::IncompleteOptionalGroup("vision_*"));
+    }
+    Ok(())
+}

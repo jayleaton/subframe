@@ -1,0 +1,152 @@
+//! High-level configuration, startup metadata snapshot, and zero-alloc step slice views.
+
+use crate::consts::{
+    RK_ABI_VERSION_MAJOR, RK_CORE_CAP_EXT_DRAFTER, RK_CORE_CAP_IN_MODEL_MTP,
+    RK_CORE_CAP_LOGITS_TOPK, RK_CORE_CAP_SLOT_COW, RK_CORE_CAP_SLOT_SPILL,
+    RK_CORE_CAP_VISION_ENCODE, RkVisionSpan, backend_kind_str, fixed_c_str,
+};
+use crate::types::{RkDeviceCaps, RkIsaCaps, RkModelDesc};
+
+/// Immutable startup metadata snapshot safe to share across HTTP/telemetry threads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreMetadata {
+    pub isa: RkIsaCaps,
+    pub device: RkDeviceCaps,
+    pub model: RkModelDesc,
+    pub capabilities_json: String,
+}
+
+impl CoreMetadata {
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        fixed_c_str(&self.model.model_id)
+    }
+
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        fixed_c_str(&self.device.device_name)
+    }
+
+    #[must_use]
+    pub const fn backend_name(&self) -> &'static str {
+        backend_kind_str(self.isa.backend_kind)
+    }
+
+    #[must_use]
+    pub const fn is_compatible(&self) -> bool {
+        (self.model.abi_version >> 16) == RK_ABI_VERSION_MAJOR
+    }
+
+    #[must_use]
+    pub const fn supports_slot_cow(&self) -> bool {
+        (self.model.core_cap_flags & RK_CORE_CAP_SLOT_COW) != 0
+    }
+
+    #[must_use]
+    pub const fn supports_slot_spill(&self) -> bool {
+        (self.model.core_cap_flags & RK_CORE_CAP_SLOT_SPILL) != 0
+    }
+
+    #[must_use]
+    pub const fn supports_in_model_mtp(&self) -> bool {
+        (self.model.core_cap_flags & RK_CORE_CAP_IN_MODEL_MTP) != 0
+    }
+
+    #[must_use]
+    pub const fn supports_ext_drafter(&self) -> bool {
+        (self.model.core_cap_flags & RK_CORE_CAP_EXT_DRAFTER) != 0
+    }
+
+    #[must_use]
+    pub const fn supports_vision_encode(&self) -> bool {
+        (self.model.core_cap_flags & RK_CORE_CAP_VISION_ENCODE) != 0
+    }
+
+    #[must_use]
+    pub const fn supports_logits_topk(&self) -> bool {
+        (self.model.core_cap_flags & RK_CORE_CAP_LOGITS_TOPK) != 0
+    }
+}
+
+/// Safe owned configuration for `CoreHandle::create`.
+#[derive(Debug, Clone, Default)]
+pub struct CoreCreateConfig {
+    pub device_index: u32,
+    pub max_batch_slots: u32,
+    pub max_seq_len: u32,
+    pub flags: u32,
+    pub topology: Option<TopologyConfig>,
+    pub core_options_json: Option<String>,
+}
+
+/// Safe owned multi-rank topology configuration.
+#[derive(Debug, Clone)]
+pub struct TopologyConfig {
+    pub tp_size: u32,
+    pub pp_size: u32,
+    pub ep_size: u32,
+    pub tp_rank: u32,
+    pub pp_rank: u32,
+    pub ep_rank: u32,
+    pub world_size: u32,
+    pub global_rank: u32,
+    pub comm_transport: u32,
+    pub kv_group_mode: u32,
+    pub kv_group_start: u32,
+    pub kv_group_count: u32,
+    pub rendezvous_port: u32,
+    pub rendezvous_addr: Option<String>,
+}
+
+impl Default for TopologyConfig {
+    fn default() -> Self {
+        Self {
+            tp_size: 1,
+            pp_size: 1,
+            ep_size: 1,
+            tp_rank: 0,
+            pp_rank: 0,
+            ep_rank: 0,
+            world_size: 1,
+            global_rank: 0,
+            comm_transport: 0,
+            kv_group_mode: 0,
+            kv_group_start: 0,
+            kv_group_count: 0,
+            rendezvous_port: 0,
+            rendezvous_addr: None,
+        }
+    }
+}
+
+/// Safe owned configuration for `CoreHandle::load_weights`.
+#[derive(Debug, Clone, Default)]
+pub struct WeightLoadConfig {
+    pub model_dir: String,
+    pub aux_dir: Option<String>,
+    pub spill_dir: Option<String>,
+    pub flags: u32,
+}
+
+/// Zero-alloc slice view for `CoreHandle::step`.
+pub struct StepInputView<'a> {
+    pub mode: u32,
+    pub flags: u32,
+    pub top_k: u32,
+    pub slot_ids: &'a [u32],
+    pub pos_offsets: &'a [u32],
+    pub row_counts: &'a [u32],
+    pub token_ids: &'a [u32],
+    pub vision_span_counts: Option<&'a [u32]>,
+    pub vision_spans: Option<&'a [*mut RkVisionSpan]>,
+}
+
+/// Zero-alloc caller-owned output slice view for `CoreHandle::step`.
+pub struct StepOutputView<'a> {
+    pub out_tokens: Option<&'a mut [u32]>,
+    pub out_accepted_counts: Option<&'a mut [u32]>,
+    pub out_top_ids: Option<&'a mut [u32]>,
+    pub out_top_logits: Option<&'a mut [f32]>,
+    pub out_row_lse: Option<&'a mut [f32]>,
+    pub out_topk_rows_cap: u32,
+}

@@ -3,7 +3,10 @@ name = "rk-mock-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Deterministic CPU stand-in model core implementing the rk-abi boundary"
+description = "Deterministic CPU reference model core (rlib + cdylib) implementing recipe_core.h v1"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 rk-abi = { path = "../rk-abi" }

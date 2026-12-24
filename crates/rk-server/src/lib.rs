@@ -1,6 +1,6 @@
 //! OpenAI-compatible HTTP/SSE server shell configuration and standard endpoint contract.
 
-use rk_abi::RkCoreCaps;
+use rk_abi::CoreMetadata;
 use rk_scheduler::SchedulerConfig;
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 
@@ -10,6 +10,8 @@ pub const ENDPOINTS: &[&str] = &[
     "/metrics",
     "/v1/load",
     "/v1/models",
+    "/v1/capabilities",
+    "/tokenize",
     "/v1/completions",
     "/v1/chat/completions",
 ];
@@ -22,26 +24,28 @@ pub struct ServerConfig {
     pub scheduler: SchedulerConfig,
 }
 
-/// Top-level shell handle wiring ABI capabilities and telemetry.
+/// Top-level shell handle wiring immutable ABI metadata and telemetry.
 #[derive(Debug)]
 pub struct ServerShell {
     pub config: ServerConfig,
-    pub caps: RkCoreCaps,
+    pub metadata: CoreMetadata,
     pub metrics: MetricsRegistry,
 }
 
 impl ServerShell {
-    /// Construct a shell after validating the model core's ABI version.
+    /// Construct a shell after validating the model core's ABI major version.
     ///
     /// # Errors
-    /// Returns an error string when `caps.abi_version` does not match this shell's ABI.
-    pub fn new(config: ServerConfig, caps: RkCoreCaps) -> Result<Self, String> {
-        if !caps.is_compatible() {
-            return Err(format!("incompatible rk-abi version {}", caps.abi_version));
+    /// Returns an error string when `metadata.model.abi_version` is incompatible with this shell.
+    pub fn new(config: ServerConfig, metadata: CoreMetadata) -> Result<Self, String> {
+        if !metadata.is_compatible() {
+            let major = metadata.model.abi_version >> 16;
+            let minor = metadata.model.abi_version & 0xffff;
+            return Err(format!("incompatible rk-abi version {major}.{minor}"));
         }
         Ok(Self {
             config,
-            caps,
+            metadata,
             metrics: MetricsRegistry::new(),
         })
     }
@@ -56,7 +60,7 @@ impl ServerShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rk_abi::{RK_ABI_VERSION, RkBackend};
+    use rk_abi::{RkDeviceCaps, RkIsaCaps, RkModelDesc};
     use rk_kv::KvBudget;
 
     fn sample_config() -> ServerConfig {
@@ -77,16 +81,16 @@ mod tests {
 
     #[test]
     fn rejects_incompatible_abi_version() {
-        let bad_caps = RkCoreCaps {
-            abi_version: RK_ABI_VERSION + 1,
-            backend: RkBackend::Cpu,
-            max_context_tokens: 4096,
-            max_batch_size: 4,
-            supports_prefix_cache: 0,
-            supports_speculative: 0,
-            supports_deterministic_seed: 1,
-            _reserved: 0,
+        let model = RkModelDesc {
+            abi_version: 2u32 << 16,
+            ..Default::default()
         };
-        assert!(ServerShell::new(sample_config(), bad_caps).is_err());
+        let bad_meta = CoreMetadata {
+            isa: RkIsaCaps::default(),
+            device: RkDeviceCaps::default(),
+            model,
+            capabilities_json: "{}".to_string(),
+        };
+        assert!(ServerShell::new(sample_config(), bad_meta).is_err());
     }
 }

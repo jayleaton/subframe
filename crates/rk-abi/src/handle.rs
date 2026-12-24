@@ -1,0 +1,475 @@
+//! Engine-thread-exclusive (`!Send + !Sync`) `CoreHandle` with zero-alloc hot paths.
+
+use crate::config::{CoreCreateConfig, CoreMetadata, WeightLoadConfig};
+use crate::consts::{
+    RK_ABI_VERSION, RK_ERR_BUFFER_TOO_SMALL, RK_INVALID_SLOT_ID, RK_OK, RkCore, RkDrafter,
+    RkStatus, RkVisionSpan,
+};
+use crate::error::{AbiError, StatusCode};
+use crate::ext_handles::{DrafterHandle, VisionSpanHandle};
+use crate::loader::{CoreLibrary, c_error_ptr_to_string};
+use crate::types::{
+    RkCoreCreateParams, RkDraftLoadParams, RkDrafterDesc, RkModelDesc, RkSlotStats,
+    RkTopologyConfig, RkVisionInput, RkWeightLoadParams,
+};
+use core::ffi::{c_char, c_void};
+use core::mem::size_of;
+use core::ptr::{self, NonNull};
+use std::ffi::CString;
+use std::rc::Rc;
+use std::sync::Arc;
+
+pub(crate) struct CoreInner {
+    pub(crate) raw: NonNull<RkCore>,
+    pub(crate) library: Arc<CoreLibrary>,
+}
+
+impl CoreInner {
+    pub(crate) fn last_error(&self) -> String {
+        let Some(f) = self.library.vtable().core_last_error else {
+            return String::new();
+        };
+        // SAFETY: `self.raw` is a live `RkCore*` owned by `CoreInner`.
+        c_error_ptr_to_string(unsafe { f(self.raw.as_ptr()) })
+    }
+
+    #[inline]
+    pub(crate) fn check(&self, status: RkStatus) -> Result<(), AbiError> {
+        if status == RK_OK {
+            return Ok(());
+        }
+        Err(AbiError::Status {
+            code: StatusCode::from_raw(status),
+            message: self.last_error(),
+        })
+    }
+}
+
+impl Drop for CoreInner {
+    fn drop(&mut self) {
+        if let Some(destroy) = self.library.vtable().core_destroy {
+            // SAFETY: `CoreInner` drops only after all child `DrafterHandle`/`VisionSpanHandle`s.
+            unsafe { destroy(self.raw.as_ptr()) };
+        }
+    }
+}
+
+/// Engine-thread-exclusive (`!Send`, `!Sync`) RAII handle to a loaded model core.
+pub struct CoreHandle {
+    pub(crate) inner: Rc<CoreInner>,
+    device_index: u32,
+}
+
+impl CoreHandle {
+    /// Create a new core instance on the calling engine thread.
+    pub fn create(library: Arc<CoreLibrary>, cfg: &CoreCreateConfig) -> Result<Self, AbiError> {
+        let create_fn = library
+            .vtable()
+            .core_create
+            .ok_or(AbiError::MissingRequiredFn("core_create"))?;
+
+        let c_opts = opt_cstring(cfg.core_options_json.as_deref(), "core_options_json")?;
+        let c_rendezvous = cfg
+            .topology
+            .as_ref()
+            .and_then(|t| t.rendezvous_addr.as_deref())
+            .map(|s| CString::new(s).map_err(|_| AbiError::InteriorNul("rendezvous_addr")))
+            .transpose()?;
+
+        let raw_topo = cfg.topology.as_ref().map(|t| RkTopologyConfig {
+            struct_size: size_of::<RkTopologyConfig>() as u32,
+            abi_version: RK_ABI_VERSION,
+            tp_size: t.tp_size,
+            pp_size: t.pp_size,
+            ep_size: t.ep_size,
+            tp_rank: t.tp_rank,
+            pp_rank: t.pp_rank,
+            ep_rank: t.ep_rank,
+            world_size: t.world_size,
+            global_rank: t.global_rank,
+            comm_transport: t.comm_transport,
+            kv_group_mode: t.kv_group_mode,
+            kv_group_start: t.kv_group_start,
+            kv_group_count: t.kv_group_count,
+            rendezvous_port: t.rendezvous_port,
+            _pad0: 0,
+            rendezvous_addr: c_rendezvous.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            comm_ext: ptr::null(),
+        });
+
+        let params = RkCoreCreateParams {
+            struct_size: size_of::<RkCoreCreateParams>() as u32,
+            abi_version: RK_ABI_VERSION,
+            device_index: cfg.device_index,
+            max_batch_slots: cfg.max_batch_slots,
+            max_seq_len: cfg.max_seq_len,
+            flags: cfg.flags,
+            topology: raw_topo.as_ref().map_or(ptr::null(), ptr::from_ref),
+            core_options_json: c_opts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+        };
+
+        let mut raw_core: *mut RkCore = ptr::null_mut();
+        // SAFETY: All pointers in `params` stay valid for the duration of `core_create`.
+        let status = unsafe { create_fn(&params, &mut raw_core) };
+        if status != RK_OK {
+            return Err(AbiError::Status {
+                code: StatusCode::from_raw(status),
+                message: library.last_thread_error(),
+            });
+        }
+        let raw = NonNull::new(raw_core).ok_or(AbiError::NullOutputPointer("out_core"))?;
+        Ok(Self {
+            inner: Rc::new(CoreInner { raw, library }),
+            device_index: cfg.device_index,
+        })
+    }
+
+    #[must_use]
+    pub fn library(&self) -> &Arc<CoreLibrary> {
+        &self.inner.library
+    }
+
+    #[must_use]
+    pub fn last_error(&self) -> String {
+        self.inner.last_error()
+    }
+
+    pub fn load_weights(&mut self, cfg: &WeightLoadConfig) -> Result<(), AbiError> {
+        let load_fn = self
+            .inner
+            .library
+            .vtable()
+            .core_load_weights
+            .ok_or(AbiError::MissingRequiredFn("core_load_weights"))?;
+        let c_model =
+            CString::new(cfg.model_dir.as_str()).map_err(|_| AbiError::InteriorNul("model_dir"))?;
+        let c_aux = opt_cstring(cfg.aux_dir.as_deref(), "aux_dir")?;
+        let c_spill = opt_cstring(cfg.spill_dir.as_deref(), "spill_dir")?;
+        let params = RkWeightLoadParams {
+            struct_size: size_of::<RkWeightLoadParams>() as u32,
+            abi_version: RK_ABI_VERSION,
+            flags: cfg.flags,
+            _pad0: 0,
+            model_dir: c_model.as_ptr(),
+            aux_dir: c_aux.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            spill_dir: c_spill.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+        };
+        // SAFETY: `self.inner.raw` and all CString pointers in `params` are valid.
+        let status = unsafe { load_fn(self.inner.raw.as_ptr(), &params) };
+        self.inner.check(status)
+    }
+
+    pub fn describe(&self) -> Result<RkModelDesc, AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .core_describe
+            .ok_or(AbiError::MissingRequiredFn("core_describe"))?;
+        let mut desc = RkModelDesc::default();
+        // SAFETY: `desc` is initialized with `struct_size` and `abi_version`.
+        let status = unsafe { f(self.inner.raw.as_ptr(), &mut desc) };
+        self.inner.check(status)?;
+        Ok(desc)
+    }
+
+    pub fn capabilities_json(&self) -> Result<String, AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .core_capabilities_json
+            .ok_or(AbiError::MissingRequiredFn("core_capabilities_json"))?;
+        let mut buf = vec![0u8; 4096];
+        let mut out_len: usize = 0;
+        // SAFETY: `buf` is writable for `buf.len()` bytes.
+        let mut status = unsafe {
+            f(
+                self.inner.raw.as_ptr(),
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len(),
+                &mut out_len,
+            )
+        };
+        if status == RK_ERR_BUFFER_TOO_SMALL && out_len > buf.len() {
+            buf.resize(out_len + 1, 0);
+            // SAFETY: `buf` was resized to hold the full output plus NUL terminator.
+            status = unsafe {
+                f(
+                    self.inner.raw.as_ptr(),
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len(),
+                    &mut out_len,
+                )
+            };
+        }
+        self.inner.check(status)?;
+        let used = out_len.min(buf.len());
+        let end = buf[..used].iter().position(|&b| b == 0).unwrap_or(used);
+        Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
+    }
+
+    /// Snapshot immutable startup metadata (`RkIsaCaps`, `RkDeviceCaps`, `RkModelDesc`, JSON).
+    pub fn snapshot_metadata(&self) -> Result<CoreMetadata, AbiError> {
+        let (isa, device) = self.inner.library.probe_caps(self.device_index)?;
+        let model = self.describe()?;
+        let capabilities_json = self.capabilities_json()?;
+        Ok(CoreMetadata {
+            isa,
+            device,
+            model,
+            capabilities_json,
+        })
+    }
+
+    #[inline]
+    pub fn slot_alloc(&mut self) -> Result<u32, AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_alloc
+            .ok_or(AbiError::MissingRequiredFn("slot_alloc"))?;
+        let mut slot_id = RK_INVALID_SLOT_ID;
+        // SAFETY: `self.inner.raw` and `slot_id` are valid.
+        let status = unsafe { f(self.inner.raw.as_ptr(), &mut slot_id) };
+        self.inner.check(status)?;
+        Ok(slot_id)
+    }
+
+    #[inline]
+    pub fn slot_free(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_free
+            .ok_or(AbiError::MissingRequiredFn("slot_free"))?;
+        // SAFETY: `self.inner.raw` is valid.
+        self.inner
+            .check(unsafe { f(self.inner.raw.as_ptr(), slot_id) })
+    }
+
+    #[inline]
+    pub fn slot_reset(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_reset
+            .ok_or(AbiError::MissingRequiredFn("slot_reset"))?;
+        // SAFETY: `self.inner.raw` is valid.
+        self.inner
+            .check(unsafe { f(self.inner.raw.as_ptr(), slot_id) })
+    }
+
+    #[inline]
+    pub fn slot_clone_cow(
+        &mut self,
+        src_slot_id: u32,
+        prefix_tokens: u32,
+    ) -> Result<u32, AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_clone_cow
+            .ok_or(AbiError::MissingRequiredFn("slot_clone_cow"))?;
+        let mut dst = RK_INVALID_SLOT_ID;
+        // SAFETY: `self.inner.raw` and `dst` are valid.
+        let status = unsafe {
+            f(
+                self.inner.raw.as_ptr(),
+                src_slot_id,
+                prefix_tokens,
+                &mut dst,
+            )
+        };
+        self.inner.check(status)?;
+        Ok(dst)
+    }
+
+    #[inline]
+    pub fn slot_snapshot(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_snapshot
+            .ok_or(AbiError::MissingRequiredFn("slot_snapshot"))?;
+        // SAFETY: `self.inner.raw` is valid.
+        self.inner
+            .check(unsafe { f(self.inner.raw.as_ptr(), slot_id) })
+    }
+
+    #[inline]
+    pub fn slot_commit_batch(
+        &mut self,
+        slot_ids: &[u32],
+        accepted_tokens: &[u32],
+    ) -> Result<(), AbiError> {
+        if slot_ids.len() != accepted_tokens.len() {
+            return Err(AbiError::InvalidArgument(
+                "slot_ids and accepted_tokens length mismatch",
+            ));
+        }
+        let num_slots = u32::try_from(slot_ids.len())
+            .map_err(|_| AbiError::InvalidArgument("num_slots exceeds u32::MAX"))?;
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_commit_batch
+            .ok_or(AbiError::MissingRequiredFn("slot_commit_batch"))?;
+        // SAFETY: Both slices have length `num_slots`.
+        let status = unsafe {
+            f(
+                self.inner.raw.as_ptr(),
+                slot_ids.as_ptr(),
+                accepted_tokens.as_ptr(),
+                num_slots,
+            )
+        };
+        self.inner.check(status)
+    }
+
+    #[inline]
+    pub fn slot_rollback(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_rollback
+            .ok_or(AbiError::MissingRequiredFn("slot_rollback"))?;
+        // SAFETY: `self.inner.raw` is valid.
+        self.inner
+            .check(unsafe { f(self.inner.raw.as_ptr(), slot_id) })
+    }
+
+    #[inline]
+    pub fn slot_spill(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_spill
+            .ok_or(AbiError::MissingRequiredFn("slot_spill"))?;
+        // SAFETY: `self.inner.raw` is valid.
+        self.inner
+            .check(unsafe { f(self.inner.raw.as_ptr(), slot_id) })
+    }
+
+    #[inline]
+    pub fn slot_restore(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_restore
+            .ok_or(AbiError::MissingRequiredFn("slot_restore"))?;
+        // SAFETY: `self.inner.raw` is valid.
+        self.inner
+            .check(unsafe { f(self.inner.raw.as_ptr(), slot_id) })
+    }
+
+    #[inline]
+    pub fn slot_stats(&self) -> Result<RkSlotStats, AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .slot_stats
+            .ok_or(AbiError::MissingRequiredFn("slot_stats"))?;
+        let mut stats = RkSlotStats::default();
+        // SAFETY: `stats` is initialized with `struct_size` and `abi_version`.
+        let status = unsafe { f(self.inner.raw.as_ptr(), &mut stats) };
+        self.inner.check(status)?;
+        Ok(stats)
+    }
+
+    /// Load an optional external speculative drafter attached to this core.
+    pub fn load_drafter(
+        &mut self,
+        drafter_dir: &str,
+        max_draft_width: u32,
+        flags: u32,
+    ) -> Result<DrafterHandle, AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .draft_load
+            .ok_or(AbiError::Unsupported("draft_load"))?;
+        let c_dir = CString::new(drafter_dir).map_err(|_| AbiError::InteriorNul("drafter_dir"))?;
+        let params = RkDraftLoadParams {
+            struct_size: size_of::<RkDraftLoadParams>() as u32,
+            abi_version: RK_ABI_VERSION,
+            max_draft_width,
+            flags,
+            drafter_dir: c_dir.as_ptr(),
+        };
+        let mut raw_drafter: *mut RkDrafter = ptr::null_mut();
+        let mut desc = RkDrafterDesc::default();
+        // SAFETY: All pointers remain valid for `draft_load`.
+        let status = unsafe {
+            f(
+                self.inner.raw.as_ptr(),
+                &params,
+                &mut raw_drafter,
+                &mut desc,
+            )
+        };
+        self.inner.check(status)?;
+        let raw = NonNull::new(raw_drafter).ok_or(AbiError::NullOutputPointer("out_drafter"))?;
+        Ok(DrafterHandle {
+            raw,
+            core: Rc::clone(&self.inner),
+            desc,
+        })
+    }
+
+    /// Pre-encode a multimodal vision span attached to this core.
+    pub fn vision_encode(
+        &mut self,
+        dtype: u32,
+        width: u32,
+        height: u32,
+        channels: u32,
+        insert_token_pos: u32,
+        data: &[u8],
+    ) -> Result<VisionSpanHandle, AbiError> {
+        let f = self
+            .inner
+            .library
+            .vtable()
+            .vision_encode
+            .ok_or(AbiError::Unsupported("vision_encode"))?;
+        let input = RkVisionInput {
+            struct_size: size_of::<RkVisionInput>() as u32,
+            abi_version: RK_ABI_VERSION,
+            dtype,
+            width,
+            height,
+            channels,
+            insert_token_pos,
+            _pad0: 0,
+            data_bytes: data.len() as u64,
+            data: data.as_ptr().cast::<c_void>(),
+        };
+        let mut raw_span: *mut RkVisionSpan = ptr::null_mut();
+        // SAFETY: `input.data` points to `data` for `data.len()` bytes.
+        let status = unsafe { f(self.inner.raw.as_ptr(), &input, &mut raw_span) };
+        self.inner.check(status)?;
+        let raw = NonNull::new(raw_span).ok_or(AbiError::NullOutputPointer("out_span"))?;
+        Ok(VisionSpanHandle {
+            raw,
+            core: Rc::clone(&self.inner),
+        })
+    }
+}
+
+fn opt_cstring(value: Option<&str>, field: &'static str) -> Result<Option<CString>, AbiError> {
+    value
+        .map(|s| CString::new(s).map_err(|_| AbiError::InteriorNul(field)))
+        .transpose()
+}

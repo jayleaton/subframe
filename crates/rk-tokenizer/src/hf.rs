@@ -35,6 +35,7 @@ pub struct HfTokenizer {
     added_tokens: Vec<(String, u32)>,
     unk_id: Option<u32>,
     eos_id: u32,
+    eos_ids: Vec<u32>,
     bos_id: Option<u32>,
     continuing_prefix: String,
     max_input_chars_per_word: usize,
@@ -152,14 +153,43 @@ impl HfTokenizer {
             .and_then(Value::as_u64)
             .unwrap_or(100) as usize;
 
-        let eos_id = config
+        let mut eos_ids = Vec::new();
+        let push_eos = |ids: &mut Vec<u32>, id: u32| {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        };
+        if let Some(id) = config
             .eos_token
             .as_deref()
             .and_then(|s| vocab.get(s).copied())
-            .or_else(|| vocab.get("<|endoftext|>").copied())
-            .or_else(|| vocab.get("<|im_end|>").copied())
-            .or_else(|| vocab.get("</s>").copied())
-            .unwrap_or(0);
+        {
+            push_eos(&mut eos_ids, id);
+        }
+        for &id in &config.eos_token_ids {
+            push_eos(&mut eos_ids, id);
+        }
+        if let Some(tpl_stop) = config.template_kind.stop_token_str()
+            && let Some(&id) = vocab.get(tpl_stop)
+        {
+            push_eos(&mut eos_ids, id);
+        }
+        for tok in &config.extra_stop_tokens {
+            if let Some(&id) = vocab.get(tok.as_str()) {
+                push_eos(&mut eos_ids, id);
+            }
+        }
+        if eos_ids.is_empty() {
+            let fallback = vocab
+                .get("<|endoftext|>")
+                .copied()
+                .or_else(|| vocab.get("<|im_end|>").copied())
+                .or_else(|| vocab.get("<|eot_id|>").copied())
+                .or_else(|| vocab.get("</s>").copied())
+                .unwrap_or(0);
+            eos_ids.push(fallback);
+        }
+        let eos_id = eos_ids[0];
         let bos_id = config
             .bos_token
             .as_deref()
@@ -177,6 +207,7 @@ impl HfTokenizer {
             added_tokens,
             unk_id,
             eos_id,
+            eos_ids,
             bos_id,
             continuing_prefix,
             max_input_chars_per_word,
@@ -375,6 +406,14 @@ impl Tokenizer for HfTokenizer {
 
     fn eos_token_id(&self) -> u32 {
         self.eos_id
+    }
+
+    fn eos_token_ids(&self) -> Vec<u32> {
+        self.eos_ids.clone()
+    }
+
+    fn token_id(&self, token: &str) -> Option<u32> {
+        self.vocab.get(token).copied()
     }
 
     fn bos_token_id(&self) -> Option<u32> {

@@ -116,6 +116,7 @@ pub(crate) struct SseContext {
     pub(crate) prompt_len: usize,
     pub(crate) include_usage: bool,
     pub(crate) allow_tools: bool,
+    pub(crate) stop_token_ids: Vec<u32>,
     pub(crate) tokenizer: Arc<dyn Tokenizer>,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) guard: ActiveCounterGuard,
@@ -190,6 +191,7 @@ pub(crate) fn completion_sse_response(mut stream: InferenceStream, ctx: SseConte
         prompt_len,
         include_usage,
         allow_tools: _,
+        stop_token_ids,
         tokenizer,
         metrics,
         guard,
@@ -201,6 +203,9 @@ pub(crate) fn completion_sse_response(mut stream: InferenceStream, ctx: SseConte
         while let Some(ev) = stream.recv().await {
             match ev {
                 TokenEvent::Token(id) => {
+                    if stop_token_ids.contains(&id) {
+                        continue;
+                    }
                     let text = detok.push_token(tokenizer.as_ref(), id);
                     if !text.is_empty() {
                         let chunk = json!({
@@ -292,6 +297,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
         prompt_len,
         include_usage,
         allow_tools,
+        stop_token_ids,
         tokenizer,
         metrics,
         guard,
@@ -307,6 +313,9 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
         while let Some(ev) = stream.recv().await {
             match ev {
                 TokenEvent::Token(id) => {
+                    if stop_token_ids.contains(&id) {
+                        continue;
+                    }
                     let piece = detok.push_token(tokenizer.as_ref(), id);
                     let delta = think.push(&piece);
                     let tool_delta = if !delta.content.is_empty() {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import secrets
 import subprocess
@@ -167,10 +168,80 @@ def parse_mtp_metrics(metrics_text: str) -> dict[str, float]:
     return found
 
 
+_COLD_PROMPT_VOCAB = (
+    "the",
+    "data",
+    "code",
+    "read",
+    "write",
+    "line",
+    "file",
+    "list",
+    "node",
+    "edge",
+    "path",
+    "port",
+    "time",
+    "step",
+    "loop",
+    "task",
+    "work",
+    "plan",
+    "test",
+    "run",
+    "open",
+    "save",
+    "load",
+    "send",
+    "wait",
+    "done",
+    "next",
+    "prev",
+    "main",
+    "core",
+    "host",
+    "disk",
+    "page",
+    "slot",
+    "copy",
+    "sort",
+    "find",
+    "make",
+    "build",
+    "check",
+    "parse",
+    "state",
+    "value",
+    "index",
+    "table",
+    "count",
+    "total",
+    "limit",
+    "cache",
+    "queue",
+    "stack",
+    "frame",
+    "block",
+    "chunk",
+    "token",
+    "batch",
+    "input",
+    "model",
+    "graph",
+    "layer",
+    "query",
+    "reply",
+    "field",
+    "entry",
+)
+
+
 def _cold_prompt(depth: int, nonce: str) -> str:
-    vocab = ("anchor", "beacon", "cinder", "delta", "ember", "fjord", "granite", "harbor", "ivory", "jasper")
-    target_words = max(24, int(depth * 0.75))
-    body = " ".join(f"{nonce}_{i % 997} {vocab[i % len(vocab)]}" for i in range(max(1, target_words // 2)))
+    # Bust radix prefix caches from token 0 with a single unique header nonce plus
+    # deterministic nonce-seeded ordinary words so BPE tokenization stays near ~1.0x depth.
+    target_words = max(24, int(depth * 0.85))
+    rng = random.Random(f"{nonce}:{depth}")
+    body = " ".join(rng.choices(_COLD_PROMPT_VOCAB, k=target_words))
     return f"{nonce} cold prefill probe (depth={depth}):\n{body}\nReply with OK."
 
 

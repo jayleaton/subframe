@@ -2,6 +2,7 @@
 //! and dedicated `!Sync` engine thread driving `rk_abi::CoreHandle`.
 
 pub mod api;
+mod copy_index;
 pub mod engine;
 pub mod sampler;
 pub mod scheduler;

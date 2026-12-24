@@ -16,7 +16,9 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use rk_scheduler::FinishReason;
-use rk_tokenizer::{ChatFormatOptions, render_chat_prompt, split_think};
+use rk_tokenizer::{
+    ChatFormatOptions, Tokenizer, TokenizerConfig, render_chat_prompt, split_think,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +27,34 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn resolve_request_eos_ids(
+    tokenizer: &dyn Tokenizer,
+    config: &TokenizerConfig,
+    is_chat: bool,
+) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut push_unique = |id: u32| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    for id in tokenizer.eos_token_ids() {
+        push_unique(id);
+    }
+    for &id in &config.eos_token_ids {
+        push_unique(id);
+    }
+    if is_chat && let Some(stop_tok) = config.template_kind.stop_token_str() {
+        if let Some(id) = tokenizer.token_id(stop_tok) {
+            push_unique(id);
+        }
+        if let Some(id) = config.added_token_id(stop_tok) {
+            push_unique(id);
+        }
+    }
+    ids
 }
 
 pub(crate) async fn completions_handler(
@@ -76,6 +106,13 @@ pub(crate) async fn completions_handler(
     }
 
     let prompt_len = prompt_tokens.len();
+    let tokenizer_config = state.tokenizer_config();
+    let eos_token_ids = resolve_request_eos_ids(tokenizer.as_ref(), &tokenizer_config, false);
+    let stop_token_ids = if sampling.ignore_eos {
+        Vec::new()
+    } else {
+        eos_token_ids.clone()
+    };
     let guard = ActiveCounterGuard::enter(Arc::clone(&state.metrics), false);
     let stream = state
         .backend
@@ -87,7 +124,7 @@ pub(crate) async fn completions_handler(
             min_p: sampling.min_p,
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
-            eos_token_id: tokenizer.eos_token_id(),
+            eos_token_ids,
         })
         .map_err(|e| {
             if e.invalid_request {
@@ -111,6 +148,7 @@ pub(crate) async fn completions_handler(
                 prompt_len,
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
                 allow_tools: false,
+                stop_token_ids,
                 tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
@@ -120,7 +158,15 @@ pub(crate) async fn completions_handler(
 
     let (emitted_ids, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
         collect_non_stream(stream, guard).await?;
-    let text = tokenizer.decode(&emitted_ids);
+    let visible_ids: Vec<u32> = if stop_token_ids.is_empty() {
+        emitted_ids
+    } else {
+        emitted_ids
+            .into_iter()
+            .filter(|id| !stop_token_ids.contains(id))
+            .collect()
+    };
+    let text = tokenizer.decode(&visible_ids);
 
     Ok(Json(CompletionResponse {
         id: req_id,
@@ -215,6 +261,12 @@ pub(crate) async fn chat_completions_handler(
     }
 
     let prompt_len = prompt_tokens.len();
+    let eos_token_ids = resolve_request_eos_ids(tokenizer.as_ref(), &tokenizer_config, true);
+    let stop_token_ids = if sampling.ignore_eos {
+        Vec::new()
+    } else {
+        eos_token_ids.clone()
+    };
     let guard = ActiveCounterGuard::enter(Arc::clone(&state.metrics), true);
     let stream = state
         .backend
@@ -226,7 +278,7 @@ pub(crate) async fn chat_completions_handler(
             min_p: sampling.min_p,
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
-            eos_token_id: tokenizer.eos_token_id(),
+            eos_token_ids,
         })
         .map_err(|e| {
             if e.invalid_request {
@@ -250,6 +302,7 @@ pub(crate) async fn chat_completions_handler(
                 prompt_len,
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
                 allow_tools,
+                stop_token_ids,
                 tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
@@ -259,7 +312,15 @@ pub(crate) async fn chat_completions_handler(
 
     let (emitted_ids, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
         collect_non_stream(stream, guard).await?;
-    let raw_text = tokenizer.decode(&emitted_ids);
+    let visible_ids: Vec<u32> = if stop_token_ids.is_empty() {
+        emitted_ids
+    } else {
+        emitted_ids
+            .into_iter()
+            .filter(|id| !stop_token_ids.contains(id))
+            .collect()
+    };
+    let raw_text = tokenizer.decode(&visible_ids);
     let (reasoning_content, visible) = split_think(&raw_text);
     let (clean_content, tool_calls) = extract_tool_calls(&visible, allow_tools);
     let effective_finish = if !tool_calls.is_empty() {

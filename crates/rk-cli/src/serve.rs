@@ -239,7 +239,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     engine_cfg.enable_speculation = resolved.spec_mode != SpecMode::Off;
     engine_cfg.prefill_chunk_cold = resolved.prefill_chunk_cold;
     engine_cfg.prefill_chunk_mixed = resolved.prefill_chunk_mixed;
-    engine_cfg.eos_token_ids = vec![tokenizer.eos_token_id()];
+    engine_cfg.eos_token_ids = tokenizer.eos_token_ids();
 
     let backend = Arc::new(
         SchedulerBackend::start(

@@ -7,7 +7,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from recipe_testkit import cli, coding_acceptance, readiness, receipt
+from recipe_testkit import cli, coding_acceptance, prefill_utilization_check, readiness, receipt
 from recipe_testkit.gates import hashes, kl_eval
 
 
@@ -78,3 +78,24 @@ def test_readiness_and_coding_acceptance_mock_cli(tmp_path: Path):
     assert readiness.load(r_out)["verdict"] == "PASS"
     assert cli.main(["coding-acceptance", "--mock", "--out", str(c_out)]) == 0
     assert coding_acceptance.load(c_out)["verdict"] == "PASS"
+
+
+def test_cold_prompt_busts_prefix_cache_without_hex_token_inflation():
+    depth = 8192
+    p1 = prefill_utilization_check._cold_prompt(depth, "a1b2c3d4e5f60708")
+    p2 = prefill_utilization_check._cold_prompt(depth, "9988776655443322")
+
+    # Different nonces must diverge from byte/token 0 and throughout the body.
+    w1 = p1.split()
+    w2 = p2.split()
+    assert w1[0] != w2[0]
+    assert p1[:16] != p2[:16]
+    assert w1[10:40] != w2[10:40]
+
+    # Nonce must appear only once (no per-word hex prefix inflation).
+    assert p1.count("a1b2c3d4e5f60708") == 1
+    assert p2.count("9988776655443322") == 1
+
+    # Word count and character count must stay tightly bounded near ~0.85-1.1x depth.
+    assert int(depth * 0.75) <= len(w1) <= int(depth * 1.05)
+    assert len(p1) < depth * 8  # ~5-6 chars/word; old hex-prefixed bloat was >100 KB at 8192.

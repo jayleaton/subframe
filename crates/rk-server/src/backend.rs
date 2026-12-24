@@ -64,7 +64,7 @@ pub struct InferenceRequest {
     pub min_p: f32,
     pub seed: Option<u64>,
     pub ignore_eos: bool,
-    pub eos_token_id: u32,
+    pub eos_token_ids: Vec<u32>,
 }
 
 /// Incremental token events streamed back to HTTP/SSE handlers.
@@ -310,7 +310,11 @@ impl InferenceBackend for SchedulerBackend {
         );
         submit_req.min_p = req.min_p;
         if !req.ignore_eos {
-            submit_req.stop_token_ids.push(req.eos_token_id);
+            for id in req.eos_token_ids {
+                if !submit_req.stop_token_ids.contains(&id) {
+                    submit_req.stop_token_ids.push(id);
+                }
+            }
         }
         submit_req.on_event = Some(EventNotifier::new(move || wake.notify_one()));
 

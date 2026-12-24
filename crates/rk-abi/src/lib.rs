@@ -1,45 +1,28 @@
-//! Backend-agnostic C-ABI types connecting the recipe-kit Rust shell to model cores.
+//! Backend-agnostic C11 ABI bindings (`include/recipe_core.h` v1), dynamic loader,
+//! and zero-allocation safe handles connecting the recipe-kit Rust shell to model cores.
 
-/// Current C-ABI major version negotiated between shell and model core.
-pub const RK_ABI_VERSION: u32 = 1;
+pub mod config;
+pub mod consts;
+pub mod error;
+pub mod ext_handles;
+pub mod handle;
+mod handle_step;
+pub mod loader;
+pub mod types;
+pub mod vtable;
 
-/// Status codes returned across the C-ABI boundary.
-#[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RkStatus {
-    Ok = 0,
-    InvalidArg = 1,
-    Unsupported = 2,
-    OutOfMemory = 3,
-    BackendError = 4,
-    ContextExceeded = 5,
-    Cancelled = 6,
-}
+pub use config::{
+    CoreCreateConfig, CoreMetadata, StepInputView, StepOutputView, TopologyConfig, WeightLoadConfig,
+};
+pub use consts::*;
+pub use error::{AbiError, StatusCode};
+pub use ext_handles::{DrafterHandle, VisionSpanHandle};
+pub use handle::CoreHandle;
+pub use loader::CoreLibrary;
+pub use types::*;
+pub use vtable::{RkCoreExportV1Fn, RkCoreVtableV1};
 
-/// Target compute backend advertised by a model core.
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RkBackend {
-    Cpu = 0,
-    Cuda = 1,
-    Hip = 2,
-    Metal = 3,
-}
-
-impl RkBackend {
-    /// Canonical lowercase backend identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cpu => "cpu",
-            Self::Cuda => "cuda",
-            Self::Hip => "hip",
-            Self::Metal => "metal",
-        }
-    }
-}
-
-/// Element storage data type across weight, activation, and KV descriptors.
+/// Element storage data type across weight manifests and tensor descriptors.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RkDType {
@@ -52,54 +35,70 @@ pub enum RkDType {
     Int4 = 6,
 }
 
-/// Static capability descriptor returned by a loaded model core.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RkCoreCaps {
-    pub abi_version: u32,
-    pub backend: RkBackend,
-    pub max_context_tokens: u32,
-    pub max_batch_size: u32,
-    pub supports_prefix_cache: u8,
-    pub supports_speculative: u8,
-    pub supports_deterministic_seed: u8,
-    pub _reserved: u8,
-}
-
-impl RkCoreCaps {
-    /// Returns true if the core's ABI version matches this shell's ABI version.
-    #[must_use]
-    pub const fn is_compatible(&self) -> bool {
-        self.abi_version == RK_ABI_VERSION
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::mem::size_of;
 
     #[test]
-    fn abi_types_have_stable_repr_c_layout() {
-        assert_eq!(size_of::<RkStatus>(), 4);
-        assert_eq!(size_of::<RkBackend>(), 4);
-        assert_eq!(size_of::<RkDType>(), 4);
-        assert_eq!(size_of::<RkCoreCaps>(), 20);
+    fn vtable_validation_rejects_short_size_and_bad_major() {
+        let mut vt = RkCoreVtableV1 {
+            struct_size: (size_of::<RkCoreVtableV1>() - 8) as u32,
+            abi_version: RK_ABI_VERSION,
+            probe_caps: None,
+            core_create: None,
+            core_load_weights: None,
+            core_describe: None,
+            core_capabilities_json: None,
+            core_destroy: None,
+            core_last_error: None,
+            slot_alloc: None,
+            slot_free: None,
+            slot_reset: None,
+            slot_clone_cow: None,
+            slot_snapshot: None,
+            slot_commit_batch: None,
+            slot_rollback: None,
+            slot_spill: None,
+            slot_restore: None,
+            slot_stats: None,
+            step: None,
+            draft_load: None,
+            draft_destroy: None,
+            draft_reset_slot: None,
+            draft_clone_slot: None,
+            draft_absorb: None,
+            draft_propose: None,
+            vision_encode: None,
+            vision_span_free: None,
+        };
+        let static_ref: &'static RkCoreVtableV1 = Box::leak(Box::new(vt));
+        assert!(matches!(
+            CoreLibrary::from_static_vtable(static_ref),
+            Err(AbiError::VtableTooSmall { .. })
+        ));
+
+        vt.struct_size = size_of::<RkCoreVtableV1>() as u32;
+        vt.abi_version = 2u32 << 16;
+        let bad_ver_ref: &'static RkCoreVtableV1 = Box::leak(Box::new(vt));
+        assert!(matches!(
+            CoreLibrary::from_static_vtable(bad_ver_ref),
+            Err(AbiError::AbiVersionMismatch {
+                found_major: 2,
+                found_minor: 0,
+                expected_major: 1
+            })
+        ));
     }
 
     #[test]
-    fn caps_compatibility_checks_version() {
-        let caps = RkCoreCaps {
-            abi_version: RK_ABI_VERSION,
-            backend: RkBackend::Cuda,
-            max_context_tokens: 131_072,
-            max_batch_size: 64,
-            supports_prefix_cache: 1,
-            supports_speculative: 1,
-            supports_deterministic_seed: 1,
-            _reserved: 0,
-        };
-        assert!(caps.is_compatible());
-        assert_eq!(caps.backend.as_str(), "cuda");
+    fn fixed_c_str_round_trips_and_truncates_safely() {
+        let mut buf = [0 as core::ffi::c_char; 8];
+        write_fixed_c_str(&mut buf, "hello");
+        assert_eq!(fixed_c_str(&buf), "hello");
+
+        write_fixed_c_str(&mut buf, "abcdefghijkl");
+        assert_eq!(fixed_c_str(&buf), "abcdefg");
+        assert_eq!(buf[7], 0);
     }
 }

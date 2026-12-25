@@ -2,12 +2,12 @@
 
 use crate::config::{StepInputView, StepOutputView, StepTelemetryView};
 use crate::consts::{
-    RK_ABI_VERSION, RK_STEP_FLAG_PREFILL_NO_LOGITS, RK_STEP_FLAG_RETURN_TOPK, RK_STEP_FLAG_USE_MTP,
-    RkVisionSpan,
+    LMF_ABI_VERSION, LMF_STEP_FLAG_PREFILL_NO_LOGITS, LMF_STEP_FLAG_RETURN_TOPK,
+    LMF_STEP_FLAG_USE_MTP, LmfVisionSpan,
 };
 use crate::error::AbiError;
 use crate::handle::CoreHandle;
-use crate::types::{RkStepInput, RkStepOutput, RkStepTelemetry};
+use crate::types::{LmfStepInput, LmfStepOutput, LmfStepTelemetry};
 use core::mem::size_of;
 use core::ptr;
 use std::rc::Rc;
@@ -46,8 +46,8 @@ impl CoreHandle {
             ));
         }
 
-        let mut stack_spans = [ptr::null_mut::<RkVisionSpan>(); STACK_VISION_SPANS];
-        let mut heap_spans: Vec<*mut RkVisionSpan> = Vec::new();
+        let mut stack_spans = [ptr::null_mut::<LmfVisionSpan>(); STACK_VISION_SPANS];
+        let mut heap_spans: Vec<*mut LmfVisionSpan> = Vec::new();
         let (v_counts_ptr, v_spans_ptr) = match (input.vision_span_counts, input.vision_spans) {
             (None, None) => (ptr::null(), ptr::null()),
             (Some(counts), Some(spans)) => {
@@ -108,7 +108,7 @@ impl CoreHandle {
                 "out_accepted_counts must be sized >= num_slots",
             ));
         }
-        let use_mtp = (input.flags & RK_STEP_FLAG_USE_MTP) != 0;
+        let use_mtp = (input.flags & LMF_STEP_FLAG_USE_MTP) != 0;
         if use_mtp && output.out_accepted_counts.is_none() {
             return Err(AbiError::InvalidArgument(
                 "USE_MTP requires out_accepted_counts sized >= num_slots",
@@ -130,7 +130,7 @@ impl CoreHandle {
                 (buf.as_mut_ptr(), cap)
             }
             None => {
-                if (input.flags & RK_STEP_FLAG_PREFILL_NO_LOGITS) == 0 && n > 0 {
+                if (input.flags & LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0 && n > 0 {
                     return Err(AbiError::InvalidArgument(
                         "out_tokens required unless PREFILL_NO_LOGITS is set",
                     ));
@@ -140,7 +140,7 @@ impl CoreHandle {
         };
 
         let (top_ids_ptr, top_logits_ptr, row_lse_ptr, topk_rows_cap) =
-            if (input.flags & RK_STEP_FLAG_RETURN_TOPK) != 0 {
+            if (input.flags & LMF_STEP_FLAG_RETURN_TOPK) != 0 {
                 let (Some(ids), Some(logits), Some(lse)) = (
                     output.out_top_ids.as_deref_mut(),
                     output.out_top_logits.as_deref_mut(),
@@ -172,7 +172,7 @@ impl CoreHandle {
                 (ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0)
             };
 
-        let mut raw_tel = RkStepTelemetry::default();
+        let mut raw_tel = LmfStepTelemetry::default();
         let mut phases_cap = 0u32;
         let has_tel = if let Some(tel_view) = telemetry.as_deref_mut() {
             if let Some(buf) = tel_view.phases.as_deref_mut() {
@@ -186,9 +186,9 @@ impl CoreHandle {
             false
         };
 
-        let raw_in = RkStepInput {
-            struct_size: size_of::<RkStepInput>() as u32,
-            abi_version: RK_ABI_VERSION,
+        let raw_in = LmfStepInput {
+            struct_size: size_of::<LmfStepInput>() as u32,
+            abi_version: LMF_ABI_VERSION,
             mode: input.mode,
             flags: input.flags,
             num_slots,
@@ -202,9 +202,9 @@ impl CoreHandle {
             vision_span_counts: v_counts_ptr,
             vision_spans: v_spans_ptr,
         };
-        let mut raw_out = RkStepOutput {
-            struct_size: size_of::<RkStepOutput>() as u32,
-            abi_version: RK_ABI_VERSION,
+        let mut raw_out = LmfStepOutput {
+            struct_size: size_of::<LmfStepOutput>() as u32,
+            abi_version: LMF_ABI_VERSION,
             out_tokens_cap,
             out_topk_rows_cap: topk_rows_cap,
             out_tokens: out_tokens_ptr,
@@ -229,7 +229,7 @@ impl CoreHandle {
         res
     }
 
-    /// Direct low-level `step` dispatch for callers managing raw `RkStepInput`/`RkStepOutput`.
+    /// Direct low-level `step` dispatch for callers managing raw `LmfStepInput`/`LmfStepOutput`.
     ///
     /// # Safety
     /// All non-null pointers in `input`, `output`, and `telemetry` must point to valid
@@ -237,9 +237,9 @@ impl CoreHandle {
     #[inline]
     pub unsafe fn step_raw(
         &mut self,
-        input: &RkStepInput,
-        output: &mut RkStepOutput,
-        telemetry: Option<&mut RkStepTelemetry>,
+        input: &LmfStepInput,
+        output: &mut LmfStepOutput,
+        telemetry: Option<&mut LmfStepTelemetry>,
     ) -> Result<(), AbiError> {
         let f = self
             .inner

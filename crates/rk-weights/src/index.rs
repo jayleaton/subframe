@@ -289,7 +289,7 @@ fn validate_relative_shard_path(rel: &str) -> Result<(), WeightError> {
 mod tests {
     use super::*;
     use crate::safetensors::encode_safetensors;
-    use rk_abi::RkDType;
+    use rk_abi::LmfDType;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(store.total_bytes(), 12);
         assert_eq!(
             store.tensor_desc("embed.weight").map(|d| d.dtype),
-            Some(RkDType::Bf16)
+            Some(LmfDType::Bf16)
         );
         assert_eq!(
             store.tensor_bytes("embed.weight"),

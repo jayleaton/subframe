@@ -1,4 +1,4 @@
-//! Backend-agnostic C11 ABI bindings (`include/recipe_core.h` v1), dynamic loader,
+//! Backend-agnostic C11 ABI bindings (`include/lmframe_core.h` v1), dynamic loader,
 //! and zero-allocation safe handles connecting the recipe-kit Rust shell to model cores.
 
 pub mod config;
@@ -21,12 +21,12 @@ pub use ext_handles::{DrafterHandle, VisionSpanHandle};
 pub use handle::CoreHandle;
 pub use loader::CoreLibrary;
 pub use types::*;
-pub use vtable::{RkCoreExportV1Fn, RkCoreVtableV1};
+pub use vtable::{LmfCoreExportV1Fn, LmfCoreVtableV1};
 
 /// Element storage data type across weight manifests and tensor descriptors.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RkDType {
+pub enum LmfDType {
     F32 = 0,
     F16 = 1,
     Bf16 = 2,
@@ -48,9 +48,9 @@ mod tests {
 
     #[test]
     fn vtable_validation_rejects_short_size_and_bad_major() {
-        let mut vt = RkCoreVtableV1 {
-            struct_size: (size_of::<RkCoreVtableV1>() - 8) as u32,
-            abi_version: RK_ABI_VERSION,
+        let mut vt = LmfCoreVtableV1 {
+            struct_size: (size_of::<LmfCoreVtableV1>() - 8) as u32,
+            abi_version: LMF_ABI_VERSION,
             probe_caps: None,
             core_create: None,
             core_load_weights: None,
@@ -78,15 +78,15 @@ mod tests {
             vision_encode: None,
             vision_span_free: None,
         };
-        let static_ref: &'static RkCoreVtableV1 = Box::leak(Box::new(vt));
+        let static_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
         assert!(matches!(
             CoreLibrary::from_static_vtable(static_ref),
             Err(AbiError::VtableTooSmall { .. })
         ));
 
-        vt.struct_size = size_of::<RkCoreVtableV1>() as u32;
+        vt.struct_size = size_of::<LmfCoreVtableV1>() as u32;
         vt.abi_version = 2u32 << 16;
-        let bad_ver_ref: &'static RkCoreVtableV1 = Box::leak(Box::new(vt));
+        let bad_ver_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
         assert!(matches!(
             CoreLibrary::from_static_vtable(bad_ver_ref),
             Err(AbiError::AbiVersionMismatch {

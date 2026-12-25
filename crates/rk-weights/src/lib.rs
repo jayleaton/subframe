@@ -1,4 +1,4 @@
-//! Zero-copy `mmap` safetensors parser, multi-shard weight index, and `RkDType` mapping.
+//! Zero-copy `mmap` safetensors parser, multi-shard weight index, and `LmfDType` mapping.
 
 pub mod index;
 pub mod safetensors;
@@ -6,7 +6,7 @@ pub mod safetensors;
 pub use index::{ModelConfig, TensorSummary, WeightStore, WeightSummary};
 pub use safetensors::{SafetensorsShard, dtype_name, parse_safetensors_dtype};
 
-use rk_abi::RkDType;
+use rk_abi::LmfDType;
 use std::fmt;
 
 /// Supported on-disk weight container formats.
@@ -21,7 +21,7 @@ pub enum WeightFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorDesc {
     pub name: String,
-    pub dtype: RkDType,
+    pub dtype: LmfDType,
     pub shape: Vec<u64>,
     pub byte_offset: u64,
     pub byte_len: u64,
@@ -83,7 +83,7 @@ mod tests {
     fn tensor_desc_computes_element_count() {
         let desc = TensorDesc {
             name: "layers.0.attn.q_proj.weight".to_string(),
-            dtype: RkDType::Bf16,
+            dtype: LmfDType::Bf16,
             shape: vec![4096, 4096],
             byte_offset: 0,
             byte_len: 4096 * 4096 * 2,

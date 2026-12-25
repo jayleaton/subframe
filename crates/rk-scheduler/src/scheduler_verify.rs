@@ -7,8 +7,8 @@ use crate::scheduler::Scheduler;
 use crate::scheduler_steps::record_step_telemetry_parts;
 use crate::spec::allocate_batch_widths_with_draft;
 use rk_abi::{
-    RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC, RK_STEP_VERIFY_REPLAY, StepInputView,
-    StepOutputView, StepTelemetryView,
+    LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_VERIFY_REPLAY,
+    StepInputView, StepOutputView, StepTelemetryView,
 };
 use std::time::Instant;
 
@@ -154,9 +154,9 @@ impl Scheduler {
         }
 
         let total_tokens = self.scratch.token_ids.len();
-        let flags = RK_STEP_FLAG_DETERMINISTIC
+        let flags = LMF_STEP_FLAG_DETERMINISTIC
             | if self.config.capture_phase {
-                RK_STEP_FLAG_CAPTURE_PHASE
+                LMF_STEP_FLAG_CAPTURE_PHASE
             } else {
                 0
             };
@@ -168,7 +168,7 @@ impl Scheduler {
         let t_verify = Instant::now();
         self.core.step(
             &StepInputView {
-                mode: RK_STEP_VERIFY_REPLAY,
+                mode: LMF_STEP_VERIFY_REPLAY,
                 flags,
                 top_k: 0,
                 slot_ids: &self.scratch.slot_ids,
@@ -194,7 +194,7 @@ impl Scheduler {
             &mut self.phase_ring,
             self.metrics.as_deref(),
             self.config.capture_phase,
-            RK_STEP_VERIFY_REPLAY,
+            LMF_STEP_VERIFY_REPLAY,
             n as u32,
             total_tokens as u32,
             caller_ns,

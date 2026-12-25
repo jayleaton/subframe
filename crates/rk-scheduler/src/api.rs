@@ -64,11 +64,11 @@ pub enum SpecMode {
     /// Prefer external drafter if loaded, else native in-model MTP, else CopyIndex verify-replay.
     #[default]
     Auto,
-    /// Disable all speculative decoding and run plain `RK_STEP_DECODE`.
+    /// Disable all speculative decoding and run plain `LMF_STEP_DECODE`.
     Off,
-    /// Force native in-model MTP (`RK_STEP_DECODE | RK_STEP_FLAG_USE_MTP`) when supported.
+    /// Force native in-model MTP (`LMF_STEP_DECODE | LMF_STEP_FLAG_USE_MTP`) when supported.
     Mtp,
-    /// Force draft-verify (`RK_STEP_VERIFY_REPLAY`) via external drafter or CopyIndex.
+    /// Force draft-verify (`LMF_STEP_VERIFY_REPLAY`) via external drafter or CopyIndex.
     Draft,
 }
 

@@ -2,10 +2,10 @@
 //! and full `Scheduler` (`PairState` + `Vl3Calibrator` + `VERIFY_REPLAY`) width escalation.
 
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, RK_DRAFTER_FLAG_EMITS_CONFIDENCES,
-    RK_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, RK_OK, RkCore,
-    RkCoreVtableV1, RkDraftLoadParams, RkDraftProposeInput, RkDraftProposeOutput, RkDrafter,
-    RkDrafterDesc, RkStatus, WeightLoadConfig,
+    CoreCreateConfig, CoreHandle, CoreLibrary, LMF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+    LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LMF_OK,
+    LmfCore, LmfCoreVtableV1, LmfDraftLoadParams, LmfDraftProposeInput, LmfDraftProposeOutput,
+    LmfDrafter, LmfDrafterDesc, LmfStatus, WeightLoadConfig,
 };
 use rk_kv::KvBudget;
 use rk_mock_core::state::{advance_state, argmax_token};
@@ -154,11 +154,11 @@ struct PerfectDrafter {
 }
 
 unsafe extern "C" fn perfect_draft_load(
-    _core: *mut RkCore,
-    params: *const RkDraftLoadParams,
-    out_drafter: *mut *mut RkDrafter,
-    out_desc: *mut RkDrafterDesc,
-) -> RkStatus {
+    _core: *mut LmfCore,
+    params: *const LmfDraftLoadParams,
+    out_drafter: *mut *mut LmfDrafter,
+    out_desc: *mut LmfDrafterDesc,
+) -> LmfStatus {
     let p = unsafe { &*params };
     let width = if p.max_draft_width == 0 {
         14
@@ -167,47 +167,47 @@ unsafe extern "C" fn perfect_draft_load(
     };
     let d = Box::new(PerfectDrafter { max_width: width });
     unsafe {
-        *out_drafter = Box::into_raw(d).cast::<RkDrafter>();
+        *out_drafter = Box::into_raw(d).cast::<LmfDrafter>();
         (*out_desc).max_draft_width = width;
         (*out_desc).step1_width = 3;
         (*out_desc).est_draft_us = 25;
-        (*out_desc).drafter_flags = RK_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
-            | RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
-            | RK_DRAFTER_FLAG_EMITS_CONFIDENCES;
+        (*out_desc).drafter_flags = LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
+            | LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
+            | LMF_DRAFTER_FLAG_EMITS_CONFIDENCES;
     }
-    RK_OK
+    LMF_OK
 }
 
-unsafe extern "C" fn perfect_draft_destroy(_core: *mut RkCore, drafter: *mut RkDrafter) {
+unsafe extern "C" fn perfect_draft_destroy(_core: *mut LmfCore, drafter: *mut LmfDrafter) {
     if !drafter.is_null() {
         drop(unsafe { Box::from_raw(drafter.cast::<PerfectDrafter>()) });
     }
 }
 
 unsafe extern "C" fn perfect_draft_reset(
-    _core: *mut RkCore,
-    _drafter: *mut RkDrafter,
+    _core: *mut LmfCore,
+    _drafter: *mut LmfDrafter,
     _slot_id: u32,
-) -> RkStatus {
-    RK_OK
+) -> LmfStatus {
+    LMF_OK
 }
 
 unsafe extern "C" fn perfect_draft_absorb(
-    _core: *mut RkCore,
-    _drafter: *mut RkDrafter,
+    _core: *mut LmfCore,
+    _drafter: *mut LmfDrafter,
     _slot_ids: *const u32,
     _accepted_counts: *const u32,
     _num_slots: u32,
-) -> RkStatus {
-    RK_OK
+) -> LmfStatus {
+    LMF_OK
 }
 
 unsafe extern "C" fn perfect_draft_propose(
-    _core: *mut RkCore,
-    drafter: *mut RkDrafter,
-    input: *const RkDraftProposeInput,
-    output: *mut RkDraftProposeOutput,
-) -> RkStatus {
+    _core: *mut LmfCore,
+    drafter: *mut LmfDrafter,
+    input: *const LmfDraftProposeInput,
+    output: *mut LmfDraftProposeOutput,
+) -> LmfStatus {
     let d = unsafe { &*drafter.cast::<PerfectDrafter>() };
     let inp = unsafe { &*input };
     let out = unsafe { &mut *output };
@@ -242,11 +242,11 @@ unsafe extern "C" fn perfect_draft_propose(
         }
         cursor += k;
     }
-    RK_OK
+    LMF_OK
 }
 
-fn perfect_vtable() -> &'static RkCoreVtableV1 {
-    static VT: std::sync::OnceLock<RkCoreVtableV1> = std::sync::OnceLock::new();
+fn perfect_vtable() -> &'static LmfCoreVtableV1 {
+    static VT: std::sync::OnceLock<LmfCoreVtableV1> = std::sync::OnceLock::new();
     VT.get_or_init(|| {
         let mut vt = *rk_mock_core::vtable();
         vt.draft_load = Some(perfect_draft_load);

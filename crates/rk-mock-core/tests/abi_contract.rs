@@ -1,13 +1,13 @@
 //! Full v1 C ABI contract tests exercising `rk-mock-core` both statically and via `dlopen`.
 
 use rk_abi::{
-    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, RK_BACKEND_CPU_MOCK,
-    RK_DRAFTER_FLAG_EMITS_CONFIDENCES, RK_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
-    RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, RK_DTYPE_U8, RK_STEP_DECODE, RK_STEP_FLAG_ALL_ROW_LOGITS,
-    RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC, RK_STEP_FLAG_PREFILL_NO_LOGITS,
-    RK_STEP_FLAG_RETURN_TOPK, RK_STEP_FLAG_USE_MTP, RK_STEP_PREFILL, RK_STEP_VERIFY_REPLAY,
-    RkPhaseSample, StatusCode, StepInputView, StepOutputView, StepTelemetryView, WeightLoadConfig,
-    fixed_c_str,
+    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, LMF_BACKEND_CPU_MOCK,
+    LMF_DRAFTER_FLAG_EMITS_CONFIDENCES, LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
+    LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LMF_DTYPE_U8, LMF_STEP_DECODE,
+    LMF_STEP_FLAG_ALL_ROW_LOGITS, LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_DETERMINISTIC,
+    LMF_STEP_FLAG_PREFILL_NO_LOGITS, LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP,
+    LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY, LmfPhaseSample, StatusCode, StepInputView,
+    StepOutputView, StepTelemetryView, WeightLoadConfig, fixed_c_str,
 };
 use rk_mock_core::state::{INIT_STATE, MOCK_VOCAB_SIZE, advance_state, exact_vocab_logit};
 use std::path::PathBuf;
@@ -41,7 +41,7 @@ fn locate_mock_cdylib() -> PathBuf {
 fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     // 1. probe_caps + thread-local core_last_error(NULL) on error
     let (isa, dev) = lib.probe_caps(0).expect("probe_caps(0)");
-    assert_eq!(isa.backend_kind, RK_BACKEND_CPU_MOCK);
+    assert_eq!(isa.backend_kind, LMF_BACKEND_CPU_MOCK);
     assert_eq!(fixed_c_str(&dev.device_name), "cpu-mock-device");
 
     let bad_probe = lib.probe_caps(7).expect_err("device 7 must fail");
@@ -113,8 +113,8 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     let mut single_tok = [0u32; 1];
     core.step(
         &StepInputView {
-            mode: RK_STEP_PREFILL,
-            flags: RK_STEP_FLAG_DETERMINISTIC,
+            mode: LMF_STEP_PREFILL,
+            flags: LMF_STEP_FLAG_DETERMINISTIC,
             top_k: 0,
             slot_ids: &[s0],
             pos_offsets: &[0],
@@ -139,8 +139,8 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     // Chunk 1 with PREFILL_NO_LOGITS and out_tokens == None
     core.step(
         &StepInputView {
-            mode: RK_STEP_PREFILL,
-            flags: RK_STEP_FLAG_PREFILL_NO_LOGITS,
+            mode: LMF_STEP_PREFILL,
+            flags: LMF_STEP_FLAG_PREFILL_NO_LOGITS,
             top_k: 0,
             slot_ids: &[s1],
             pos_offsets: &[0],
@@ -167,14 +167,14 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     let mut top_ids = vec![0u32; 4 * top_k];
     let mut top_logits = vec![0.0f32; 4 * top_k];
     let mut row_lse = vec![0.0f32; 4];
-    let mut phases = [RkPhaseSample::default(); 4];
+    let mut phases = [LmfPhaseSample::default(); 4];
     let mut tel = StepTelemetryView::new(Some(&mut phases));
     core.step(
         &StepInputView {
-            mode: RK_STEP_PREFILL,
-            flags: RK_STEP_FLAG_RETURN_TOPK
-                | RK_STEP_FLAG_ALL_ROW_LOGITS
-                | RK_STEP_FLAG_CAPTURE_PHASE,
+            mode: LMF_STEP_PREFILL,
+            flags: LMF_STEP_FLAG_RETURN_TOPK
+                | LMF_STEP_FLAG_ALL_ROW_LOGITS
+                | LMF_STEP_FLAG_CAPTURE_PHASE,
             top_k: top_k as u32,
             slot_ids: &[s1],
             pos_offsets: &[6],
@@ -231,8 +231,8 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     for cur_pos in (10u32..).take(gen_count) {
         core.step(
             &StepInputView {
-                mode: RK_STEP_DECODE,
-                flags: RK_STEP_FLAG_RETURN_TOPK,
+                mode: LMF_STEP_DECODE,
+                flags: LMF_STEP_FLAG_RETURN_TOPK,
                 top_k: 4,
                 slot_ids: &[s0],
                 pos_offsets: &[cur_pos],
@@ -266,8 +266,8 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     while mtp_tokens.len() < gen_count {
         core.step(
             &StepInputView {
-                mode: RK_STEP_DECODE,
-                flags: RK_STEP_FLAG_USE_MTP,
+                mode: LMF_STEP_DECODE,
+                flags: LMF_STEP_FLAG_USE_MTP,
                 top_k: 0,
                 slot_ids: &[s_mtp],
                 pos_offsets: &[mtp_pos],
@@ -310,9 +310,9 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     assert_eq!(drafter.desc().step1_width, 7);
     assert_eq!(
         drafter.desc().drafter_flags,
-        RK_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
-            | RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
-            | RK_DRAFTER_FLAG_EMITS_CONFIDENCES
+        LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
+            | LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
+            | LMF_DRAFTER_FLAG_EMITS_CONFIDENCES
     );
 
     // Post-prefill absorb passes chunk_tokens (10)
@@ -324,7 +324,7 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     let mut rollback_out = [0u32; 4];
     core.step(
         &StepInputView {
-            mode: RK_STEP_VERIFY_REPLAY,
+            mode: LMF_STEP_VERIFY_REPLAY,
             flags: 0,
             top_k: 0,
             slot_ids: &[s_spec],
@@ -407,7 +407,7 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
         verify_in[1..=k].copy_from_slice(&draft_toks[..k]);
         core.step(
             &StepInputView {
-                mode: RK_STEP_VERIFY_REPLAY,
+                mode: LMF_STEP_VERIFY_REPLAY,
                 flags: 0,
                 top_k: 0,
                 slot_ids: &[s_spec],
@@ -469,13 +469,13 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
 
     // 6. Multi-span vision encode affects prefill output deterministically
     let span_a = core
-        .vision_encode(RK_DTYPE_U8, 16, 16, 3, 2, &[1u8; 64])
+        .vision_encode(LMF_DTYPE_U8, 16, 16, 3, 2, &[1u8; 64])
         .expect("vision_encode a");
     let span_b = core
-        .vision_encode(RK_DTYPE_U8, 16, 16, 3, 5, &[2u8; 64])
+        .vision_encode(LMF_DTYPE_U8, 16, 16, 3, 5, &[2u8; 64])
         .expect("vision_encode b");
     let span_alt = core
-        .vision_encode(RK_DTYPE_U8, 16, 16, 3, 2, &[9u8; 64])
+        .vision_encode(LMF_DTYPE_U8, 16, 16, 3, 2, &[9u8; 64])
         .expect("vision_encode alt");
 
     let sv0 = core.slot_alloc().expect("slot sv0");
@@ -487,7 +487,7 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
     batch_prompt.extend_from_slice(&prompt);
     core.step(
         &StepInputView {
-            mode: RK_STEP_PREFILL,
+            mode: LMF_STEP_PREFILL,
             flags: 0,
             top_k: 0,
             slot_ids: &[sv0, sv1],

@@ -1,9 +1,10 @@
-//! `rk kl-eval` subcommand: exact float64 Top-and-KLD teacher-forced KL evaluation.
+//! `lmf kl-eval` subcommand: exact float64 Top-and-KLD teacher-forced KL evaluation.
 
+use crate::manifest::Manifest;
 use crate::{next_arg, open_loaded_core, parse_u32, parse_usize};
 use rk_abi::{
-    RK_STEP_DECODE, RK_STEP_FLAG_ALL_ROW_LOGITS, RK_STEP_FLAG_DETERMINISTIC,
-    RK_STEP_FLAG_RETURN_TOPK, RK_STEP_PREFILL, StepInputView, StepOutputView,
+    LMF_STEP_DECODE, LMF_STEP_FLAG_ALL_ROW_LOGITS, LMF_STEP_FLAG_DETERMINISTIC,
+    LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_PREFILL, StepInputView, StepOutputView,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -25,28 +26,30 @@ struct TeacherForceTrace {
 }
 
 struct KlArgs {
-    core: String,
+    manifest: Option<String>,
+    core: Option<String>,
     ref_core: String,
     url: Option<String>,
     ref_url: Option<String>,
     mode: String,
     tokens: usize,
     top_k: u32,
-    model: String,
+    model: Option<String>,
     out: Option<String>,
 }
 
 impl Default for KlArgs {
     fn default() -> Self {
         Self {
-            core: "mock".to_string(),
+            manifest: None,
+            core: None,
             ref_core: "mock".to_string(),
             url: None,
             ref_url: None,
             mode: "decode16".to_string(),
             tokens: 256,
             top_k: 64,
-            model: "mock/weights".to_string(),
+            model: None,
             out: None,
         }
     }
@@ -57,7 +60,8 @@ fn parse_args(args: &[String]) -> Result<KlArgs, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--core" => cfg.core = next_arg(args, &mut i, "--core")?.to_string(),
+            "--manifest" => cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
+            "--core" => cfg.core = Some(next_arg(args, &mut i, "--core")?.to_string()),
             "--ref-core" => cfg.ref_core = next_arg(args, &mut i, "--ref-core")?.to_string(),
             "--url" => cfg.url = Some(next_arg(args, &mut i, "--url")?.to_string()),
             "--ref-url" => cfg.ref_url = Some(next_arg(args, &mut i, "--ref-url")?.to_string()),
@@ -66,18 +70,18 @@ fn parse_args(args: &[String]) -> Result<KlArgs, String> {
                 cfg.tokens = parse_usize(next_arg(args, &mut i, "--tokens")?, "--tokens")?;
             }
             "--top-k" => cfg.top_k = parse_u32(next_arg(args, &mut i, "--top-k")?, "--top-k")?,
-            "--model" => cfg.model = next_arg(args, &mut i, "--model")?.to_string(),
+            "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
             "--out" => cfg.out = Some(next_arg(args, &mut i, "--out")?.to_string()),
             "--help" | "-h" => {
                 return Err(
-                    "usage: rk kl-eval [--core <path|mock>] [--ref-core <path|mock>] \
-                     [--url <http://host:port>] [--ref-url <http://host:port>] \
-                     [--mode <decode|decode16|prefill>] [--tokens <n>] [--top-k <k>] \
-                     [--model <dir>] [--out <path>]"
+                    "usage: lmf kl-eval [--manifest <lmframe.toml>] [--core <path|mock>] \
+                     [--ref-core <path|mock>] [--url <http://host:port>] \
+                     [--ref-url <http://host:port>] [--mode <decode|decode16|prefill>] \
+                     [--tokens <n>] [--top-k <k>] [--model <dir>] [--out <path>]"
                         .to_string(),
                 );
             }
-            other => return Err(format!("unknown `rk kl-eval` option `{other}`")),
+            other => return Err(format!("unknown `lmf kl-eval` option `{other}`")),
         }
         i += 1;
     }
@@ -129,10 +133,10 @@ fn trace_in_process(
         let mut out_logits = vec![0.0f32; n * k];
         let mut out_lse = vec![0.0f32; n];
         let step_in = StepInputView {
-            mode: RK_STEP_PREFILL,
-            flags: RK_STEP_FLAG_DETERMINISTIC
-                | RK_STEP_FLAG_RETURN_TOPK
-                | RK_STEP_FLAG_ALL_ROW_LOGITS,
+            mode: LMF_STEP_PREFILL,
+            flags: LMF_STEP_FLAG_DETERMINISTIC
+                | LMF_STEP_FLAG_RETURN_TOPK
+                | LMF_STEP_FLAG_ALL_ROW_LOGITS,
             top_k: k as u32,
             slot_ids: &[slot_id],
             pos_offsets: &[0],
@@ -166,13 +170,13 @@ fn trace_in_process(
         let mut out_lse = [0.0f32; 1];
         for (pos, &tok) in token_ids.iter().enumerate() {
             let step_mode = if pos == 0 {
-                RK_STEP_PREFILL
+                LMF_STEP_PREFILL
             } else {
-                RK_STEP_DECODE
+                LMF_STEP_DECODE
             };
             let step_in = StepInputView {
                 mode: step_mode,
-                flags: RK_STEP_FLAG_DETERMINISTIC | RK_STEP_FLAG_RETURN_TOPK,
+                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_RETURN_TOPK,
                 top_k: k as u32,
                 slot_ids: &[slot_id],
                 pos_offsets: &[pos as u32],
@@ -395,17 +399,28 @@ fn percentile_f64(sorted: &[f64], pct: f64) -> f64 {
 
 pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
     let cfg = parse_args(args)?;
+    let manifest_opt = Manifest::discover(cfg.manifest.as_deref())?;
+    let manifest = manifest_opt.as_ref().map(|(_, m)| m);
+    let core_spec = cfg
+        .core
+        .or_else(|| manifest.and_then(|m| m.core_library.clone()))
+        .unwrap_or_else(|| "mock".to_string());
+    let model_dir = cfg
+        .model
+        .or_else(|| manifest.and_then(|m| m.model.clone()))
+        .unwrap_or_else(|| "mock/weights".to_string());
+
     let token_ids = canonical_prompt_tokens(cfg.tokens);
 
     let cand = if let Some(url) = &cfg.url {
         trace_via_http(url, &cfg.mode, &token_ids, cfg.top_k)?
     } else {
-        trace_in_process(&cfg.core, &cfg.model, &cfg.mode, &token_ids, cfg.top_k)?
+        trace_in_process(&core_spec, &model_dir, &cfg.mode, &token_ids, cfg.top_k)?
     };
     let reference = if let Some(ref_url) = &cfg.ref_url {
         trace_via_http(ref_url, &cfg.mode, &token_ids, cfg.top_k)?
     } else {
-        trace_in_process(&cfg.ref_core, &cfg.model, &cfg.mode, &token_ids, cfg.top_k)?
+        trace_in_process(&cfg.ref_core, &model_dir, &cfg.mode, &token_ids, cfg.top_k)?
     };
 
     if cand.rows.len() != reference.rows.len() || cand.rows.is_empty() {

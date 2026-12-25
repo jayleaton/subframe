@@ -6,9 +6,10 @@
 
 | Path | Role |
 | --- | --- |
-| `crates/` | Rust workspace for the inference shell (`rk-abi`, `rk-server`, `rk-scheduler`, `rk-tokenizer`, `rk-weights`, `rk-kv`, `rk-telemetry`, `rk-cli`, `rk-mock-core`) |
+| `crates/` | Rust workspace for the inference shell (`lmframe` umbrella crate, `rk-abi`, `rk-server`, `rk-scheduler`, `rk-tokenizer`, `rk-weights`, `rk-kv`, `rk-telemetry`, `rk-cli` (`lmf`), `rk-mock-core`) |
+| `include/lmframe_core.h` | Zero-dependency C11/C++17 Model Core ABI (`lmf_core_export_v1`) |
 | `primitives/` | Strictly opt-in backend/runtime kernel primitives (CUDA, HIP, Metal, CPU) |
-| `templates/model-core/` | Starter template for backend-agnostic `rk-abi` model cores |
+| `templates/` | CI-verified starter templates for `lmf new` (`c`, `cpp`, `rust`, `zig`) |
 | `testkit/` | Engine-agnostic Python verification harness (`recipe_testkit`, stdlib-only runtime) |
 | `hardware/` | Shared hardware profiles (`*.toml`) holding hardware-only facts |
 | `scripts/` | Local CI and repository hygiene checks |
@@ -24,6 +25,9 @@ make check
 | Target | Checks |
 | --- | --- |
 | `rust-check` | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
+| `abi-check` | Strict C11 and C++17 compile checks on `include/lmframe_core.h` |
+| `primitives-check` | Strict C11 and C++17 header checks and host unit tests under `primitives/` |
+| `templates-check` | Scaffolds `c`, `cpp`, `rust`, and `zig` cores via `lmf new`, compiles each with its native toolchain, and runs `lmf check-abi` |
 | `py-lint` | `ruff check` and `ruff format --check` (pinned via `uvx`) |
 | `py-test` | `pytest` on `testkit/tests` |
 | `selftest` | `python3 -m recipe_testkit selftest` (every gate passes clean and fails on its planted fault) |

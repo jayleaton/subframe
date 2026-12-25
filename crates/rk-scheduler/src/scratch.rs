@@ -1,12 +1,12 @@
 //! Pre-allocated flat scratch buffers for zero-allocation steady-state decode/verify steps.
 
-use rk_abi::RkPhaseSample;
+use rk_abi::LmfPhaseSample;
 use rk_telemetry::MAX_PHASES_PER_STEP;
 
 /// Pre-allocated per-engine scratch buffers sized once at startup.
 ///
 /// Every vector keeps its initial capacity across all steady-state `tick()` calls so
-/// `RK_STEP_DECODE` and `RK_STEP_VERIFY_REPLAY` perform zero heap allocations.
+/// `LMF_STEP_DECODE` and `LMF_STEP_VERIFY_REPLAY` perform zero heap allocations.
 pub struct StepScratchBuffers {
     pub max_batch_slots: usize,
     pub max_step_tokens: usize,
@@ -26,7 +26,7 @@ pub struct StepScratchBuffers {
     pub out_top_ids: Vec<u32>,
     pub out_top_logits: Vec<f32>,
     pub out_row_lse: Vec<f32>,
-    pub phases: Vec<RkPhaseSample>,
+    pub phases: Vec<LmfPhaseSample>,
     pub probs_scratch: Vec<f64>,
 
     // External drafter & verify-replay scratch
@@ -87,7 +87,7 @@ impl StepScratchBuffers {
             out_top_ids: vec![0u32; topk_rows.saturating_mul(top_k)],
             out_top_logits: vec![0.0f32; topk_rows.saturating_mul(top_k)],
             out_row_lse: vec![0.0f32; topk_rows],
-            phases: vec![RkPhaseSample::default(); MAX_PHASES_PER_STEP],
+            phases: vec![LmfPhaseSample::default(); MAX_PHASES_PER_STEP],
             probs_scratch: vec![0.0f64; top_k],
             draft_slot_ids: Vec::with_capacity(slots),
             draft_pos_offsets: Vec::with_capacity(slots),

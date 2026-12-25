@@ -10,10 +10,10 @@ use crate::scheduler_prefill::encode_vision_spans;
 use crate::scratch::StepScratchBuffers;
 use crate::spec::{CopyIndex, PairState, Vl3Calibrator};
 use rk_abi::{
-    AbiError, CoreHandle, CoreMetadata, DrafterHandle, RK_CORE_CAP_BATCHED_PREFILL,
-    RK_CORE_CAP_IN_MODEL_MTP, RK_CORE_CAP_LOGITS_TOPK, RK_CORE_CAP_VISION_ENCODE,
-    RK_DRAFTER_FLAG_EMITS_CONFIDENCES, RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
-    RK_STATE_RECURRENT_REPLAY, RkModelDesc, StatusCode, VisionSpanHandle,
+    AbiError, CoreHandle, CoreMetadata, DrafterHandle, LMF_CORE_CAP_BATCHED_PREFILL,
+    LMF_CORE_CAP_IN_MODEL_MTP, LMF_CORE_CAP_LOGITS_TOPK, LMF_CORE_CAP_VISION_ENCODE,
+    LMF_DRAFTER_FLAG_EMITS_CONFIDENCES, LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
+    LMF_STATE_RECURRENT_REPLAY, LmfModelDesc, StatusCode, VisionSpanHandle,
 };
 use rk_kv::{PrefixCache, PrefixCacheConfig, VisionHashSpan};
 use rk_telemetry::{MetricsRegistry, PhaseRing, TokenHasher};
@@ -73,7 +73,7 @@ pub(crate) struct WaitingRequest {
 pub struct Scheduler {
     pub(crate) core: CoreHandle,
     pub(crate) drafter: Option<DrafterHandle>,
-    pub(crate) model_desc: RkModelDesc,
+    pub(crate) model_desc: LmfModelDesc,
     pub(crate) metadata: Arc<CoreMetadata>,
     pub(crate) config: EngineConfig,
     pub(crate) prefix_cache: PrefixCache,
@@ -120,7 +120,7 @@ impl Scheduler {
         let est_draft_us = drafter.as_ref().map_or(25, |d| d.desc().est_draft_us);
         let drafter_emits_confidences = drafter
             .as_ref()
-            .is_some_and(|d| (d.desc().drafter_flags & RK_DRAFTER_FLAG_EMITS_CONFIDENCES) != 0);
+            .is_some_and(|d| (d.desc().drafter_flags & LMF_DRAFTER_FLAG_EMITS_CONFIDENCES) != 0);
 
         let kv_cfg = config.prefix_cache_override.unwrap_or_else(|| {
             PrefixCacheConfig::from_model_desc(&model_desc, config.scheduler.kv_budget)
@@ -168,12 +168,13 @@ impl Scheduler {
             waiting: VecDeque::new(),
             next_request_id: 1,
             core_supports_batched_prefill: (model_desc.core_cap_flags
-                & RK_CORE_CAP_BATCHED_PREFILL)
+                & LMF_CORE_CAP_BATCHED_PREFILL)
                 != 0,
-            core_supports_in_model_mtp: (model_desc.core_cap_flags & RK_CORE_CAP_IN_MODEL_MTP) != 0,
-            core_supports_logits_topk: (model_desc.core_cap_flags & RK_CORE_CAP_LOGITS_TOPK) != 0,
-            core_supports_replay: (model_desc.state_flags & RK_STATE_RECURRENT_REPLAY) != 0,
-            core_supports_vision: (model_desc.core_cap_flags & RK_CORE_CAP_VISION_ENCODE) != 0,
+            core_supports_in_model_mtp: (model_desc.core_cap_flags & LMF_CORE_CAP_IN_MODEL_MTP)
+                != 0,
+            core_supports_logits_topk: (model_desc.core_cap_flags & LMF_CORE_CAP_LOGITS_TOPK) != 0,
+            core_supports_replay: (model_desc.state_flags & LMF_STATE_RECURRENT_REPLAY) != 0,
+            core_supports_vision: (model_desc.core_cap_flags & LMF_CORE_CAP_VISION_ENCODE) != 0,
             drafter_emits_confidences,
         })
     }
@@ -222,7 +223,7 @@ impl Scheduler {
         self.waiting.len()
     }
 
-    pub fn core_slot_stats(&self) -> Result<rk_abi::RkSlotStats, AbiError> {
+    pub fn core_slot_stats(&self) -> Result<rk_abi::LmfSlotStats, AbiError> {
         self.core.slot_stats()
     }
 
@@ -252,12 +253,12 @@ impl Scheduler {
         }
         if req.sampling.temperature > 0.0 && !self.core_supports_logits_topk {
             return Err(EngineError::InvalidRequest(
-                "stochastic sampling requires RK_CORE_CAP_LOGITS_TOPK".to_string(),
+                "stochastic sampling requires LMF_CORE_CAP_LOGITS_TOPK".to_string(),
             ));
         }
         if !req.vision_inputs.is_empty() && !self.core_supports_vision {
             return Err(EngineError::InvalidRequest(
-                "vision inputs require RK_CORE_CAP_VISION_ENCODE".to_string(),
+                "vision inputs require LMF_CORE_CAP_VISION_ENCODE".to_string(),
             ));
         }
 
@@ -520,7 +521,7 @@ impl Scheduler {
             };
 
             let drafter_lacks_clone = self.drafter.as_ref().is_some_and(|d| {
-                (d.desc().drafter_flags & RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) == 0
+                (d.desc().drafter_flags & LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) == 0
             });
             let allow_speculation =
                 waiting.req.allow_speculation && !(had_prefix_hit && drafter_lacks_clone);

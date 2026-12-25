@@ -204,6 +204,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lmframe"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rk-abi",
+ "rk-kv",
+ "rk-mock-core",
+ "rk-scheduler",
+ "rk-server",
+ "rk-telemetry",
+ "rk-tokenizer",
+ "rk-weights",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -282,6 +299,7 @@ dependencies = [
 name = "rk-cli"
 version = "0.1.0"
 dependencies = [
+ "lmframe",
  "rk-abi",
  "rk-kv",
  "rk-mock-core",

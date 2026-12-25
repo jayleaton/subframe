@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/lmframe",
     "crates/rk-abi",
     "crates/rk-cli",
     "crates/rk-kv",

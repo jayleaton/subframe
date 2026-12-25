@@ -11,7 +11,7 @@ pub use histogram::{
 pub use phase_ring::{MAX_PHASES_PER_STEP, PhaseRecord, PhaseRing};
 pub use sha256::{Sha256, TokenHashDigest, TokenHasher};
 
-use rk_abi::{RK_STEP_DECODE, RK_STEP_PREFILL, RK_STEP_VERIFY_REPLAY};
+use rk_abi::{LMF_STEP_DECODE, LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -256,15 +256,15 @@ impl MetricsRegistry {
     ) {
         self.step_batches_total.fetch_add(1, Ordering::Relaxed);
         match mode {
-            RK_STEP_PREFILL => {
+            LMF_STEP_PREFILL => {
                 self.step_prefill_batches_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-            RK_STEP_DECODE => {
+            LMF_STEP_DECODE => {
                 self.step_decode_batches_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-            RK_STEP_VERIFY_REPLAY => {
+            LMF_STEP_VERIFY_REPLAY => {
                 self.step_verify_batches_total
                     .fetch_add(1, Ordering::Relaxed);
             }
@@ -371,7 +371,7 @@ mod tests {
         reg.prefix_cache_cached_tokens_total
             .fetch_add(4096, Ordering::Relaxed);
         reg.record_speculative(10, 7);
-        reg.record_step(RK_STEP_DECODE, 2, 120, 1, 1, 8);
+        reg.record_step(LMF_STEP_DECODE, 2, 120, 1, 1, 8);
         reg.load.set_running(2);
         reg.load.set_waiting(1);
         reg.load.inc_chat_active();

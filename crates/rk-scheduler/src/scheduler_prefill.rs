@@ -7,9 +7,10 @@ use crate::sampler::sample_from_topk;
 use crate::scheduler::{Scheduler, SlotPhase};
 use crate::scheduler_steps::record_step_telemetry_parts;
 use rk_abi::{
-    AbiError, CoreHandle, RK_STEP_DECODE, RK_STEP_FLAG_ALL_ROW_LOGITS, RK_STEP_FLAG_CAPTURE_PHASE,
-    RK_STEP_FLAG_DETERMINISTIC, RK_STEP_FLAG_PREFILL_NO_LOGITS, RK_STEP_FLAG_RETURN_TOPK,
-    RK_STEP_PREFILL, StepInputView, StepOutputView, StepTelemetryView, VisionSpanHandle,
+    AbiError, CoreHandle, LMF_STEP_DECODE, LMF_STEP_FLAG_ALL_ROW_LOGITS,
+    LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_FLAG_PREFILL_NO_LOGITS,
+    LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_PREFILL, StepInputView, StepOutputView, StepTelemetryView,
+    VisionSpanHandle,
 };
 use std::time::Instant;
 
@@ -21,7 +22,7 @@ impl Scheduler {
     ) -> Result<TeacherForceResponse, EngineError> {
         if !self.core_supports_logits_topk {
             return Err(EngineError::InvalidRequest(
-                "teacher_force requires RK_CORE_CAP_LOGITS_TOPK".to_string(),
+                "teacher_force requires LMF_CORE_CAP_LOGITS_TOPK".to_string(),
             ));
         }
         if req.token_ids.is_empty() {
@@ -76,10 +77,10 @@ impl Scheduler {
             TeacherForceMode::Prefill => {
                 self.core.step(
                     &StepInputView {
-                        mode: RK_STEP_PREFILL,
-                        flags: RK_STEP_FLAG_DETERMINISTIC
-                            | RK_STEP_FLAG_RETURN_TOPK
-                            | RK_STEP_FLAG_ALL_ROW_LOGITS,
+                        mode: LMF_STEP_PREFILL,
+                        flags: LMF_STEP_FLAG_DETERMINISTIC
+                            | LMF_STEP_FLAG_RETURN_TOPK
+                            | LMF_STEP_FLAG_ALL_ROW_LOGITS,
                         top_k,
                         slot_ids: &[slot_id],
                         pos_offsets: &[0],
@@ -105,14 +106,14 @@ impl Scheduler {
                     let logit_slice = &mut out_top_logits[pos * k..(pos + 1) * k];
                     let lse_slice = &mut out_row_lse[pos..=pos];
                     let step_mode = if pos == 0 {
-                        RK_STEP_PREFILL
+                        LMF_STEP_PREFILL
                     } else {
-                        RK_STEP_DECODE
+                        LMF_STEP_DECODE
                     };
                     self.core.step(
                         &StepInputView {
                             mode: step_mode,
-                            flags: RK_STEP_FLAG_DETERMINISTIC | RK_STEP_FLAG_RETURN_TOPK,
+                            flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_RETURN_TOPK,
                             top_k,
                             slot_ids: &[slot_id],
                             pos_offsets: &[pos as u32],
@@ -171,7 +172,7 @@ impl Scheduler {
             }
         }
 
-        // 1. Intermediate prefill chunks (RK_STEP_FLAG_PREFILL_NO_LOGITS — skips HC/LM-head).
+        // 1. Intermediate prefill chunks (LMF_STEP_FLAG_PREFILL_NO_LOGITS — skips HC/LM-head).
         if !self.scratch.prefill_nonfinal_idx.is_empty() {
             let count = if self.core_supports_batched_prefill {
                 self.scratch.prefill_nonfinal_idx.len()
@@ -243,10 +244,10 @@ impl Scheduler {
         }
 
         let any_vision = !vision_refs.is_empty();
-        let flags = RK_STEP_FLAG_DETERMINISTIC
-            | RK_STEP_FLAG_PREFILL_NO_LOGITS
+        let flags = LMF_STEP_FLAG_DETERMINISTIC
+            | LMF_STEP_FLAG_PREFILL_NO_LOGITS
             | if self.config.capture_phase {
-                RK_STEP_FLAG_CAPTURE_PHASE
+                LMF_STEP_FLAG_CAPTURE_PHASE
             } else {
                 0
             };
@@ -259,7 +260,7 @@ impl Scheduler {
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
-                mode: RK_STEP_PREFILL,
+                mode: LMF_STEP_PREFILL,
                 flags,
                 top_k: 0,
                 slot_ids: &self.scratch.slot_ids,
@@ -284,7 +285,7 @@ impl Scheduler {
             &mut self.phase_ring,
             self.metrics.as_deref(),
             self.config.capture_phase,
-            RK_STEP_PREFILL,
+            LMF_STEP_PREFILL,
             self.scratch.slot_ids.len() as u32,
             self.scratch.token_ids.len() as u32,
             caller_ns,
@@ -349,10 +350,14 @@ impl Scheduler {
         } else {
             0
         };
-        let flags = RK_STEP_FLAG_DETERMINISTIC
-            | if sampled { RK_STEP_FLAG_RETURN_TOPK } else { 0 }
+        let flags = LMF_STEP_FLAG_DETERMINISTIC
+            | if sampled {
+                LMF_STEP_FLAG_RETURN_TOPK
+            } else {
+                0
+            }
             | if self.config.capture_phase {
-                RK_STEP_FLAG_CAPTURE_PHASE
+                LMF_STEP_FLAG_CAPTURE_PHASE
             } else {
                 0
             };
@@ -365,7 +370,7 @@ impl Scheduler {
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
-                mode: RK_STEP_PREFILL,
+                mode: LMF_STEP_PREFILL,
                 flags,
                 top_k,
                 slot_ids: &self.scratch.slot_ids,
@@ -390,7 +395,7 @@ impl Scheduler {
             &mut self.phase_ring,
             self.metrics.as_deref(),
             self.config.capture_phase,
-            RK_STEP_PREFILL,
+            LMF_STEP_PREFILL,
             admitted as u32,
             self.scratch.token_ids.len() as u32,
             caller_ns,

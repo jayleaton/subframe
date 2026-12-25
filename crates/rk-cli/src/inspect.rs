@@ -1,31 +1,49 @@
-//! `rk capabilities` and `rk inspect` subcommands.
+//! `lmf capabilities` and `lmf inspect` subcommands.
 
+use crate::manifest::Manifest;
 use crate::{next_arg, open_loaded_core, parse_u32};
 use rk_weights::WeightStore;
 use serde_json::{Value, json};
 use std::path::Path;
 
 pub(crate) fn cmd_capabilities(args: &[String]) -> Result<String, String> {
-    let mut core_spec = "mock".to_string();
-    let mut model_dir = "mock/weights".to_string();
-    let mut device = 0u32;
+    let mut manifest_path: Option<String> = None;
+    let mut core_spec: Option<String> = None;
+    let mut model_dir: Option<String> = None;
+    let mut device: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--core" => core_spec = next_arg(args, &mut i, "--core")?.to_string(),
-            "--model" => model_dir = next_arg(args, &mut i, "--model")?.to_string(),
-            "--device" => device = parse_u32(next_arg(args, &mut i, "--device")?, "--device")?,
+            "--manifest" => manifest_path = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
+            "--core" => core_spec = Some(next_arg(args, &mut i, "--core")?.to_string()),
+            "--model" => model_dir = Some(next_arg(args, &mut i, "--model")?.to_string()),
+            "--device" => {
+                device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
+            }
             "--help" | "-h" => {
                 return Err(
-                    "usage: rk capabilities [--core <path|mock>] [--model <dir>] [--device <idx>]"
+                    "usage: lmf capabilities [--manifest <lmframe.toml>] [--core <path|mock>] \
+                     [--model <dir>] [--device <idx>]"
                         .to_string(),
                 );
             }
-            other => return Err(format!("unknown `rk capabilities` option `{other}`")),
+            other => return Err(format!("unknown `lmf capabilities` option `{other}`")),
         }
         i += 1;
     }
+
+    let manifest_opt = Manifest::discover(manifest_path.as_deref())?;
+    let manifest = manifest_opt.as_ref().map(|(_, m)| m);
+    let core_spec = core_spec
+        .or_else(|| manifest.and_then(|m| m.core_library.clone()))
+        .unwrap_or_else(|| "mock".to_string());
+    let model_dir = model_dir
+        .or_else(|| manifest.and_then(|m| m.model.clone()))
+        .unwrap_or_else(|| "mock/weights".to_string());
+    let device = device
+        .or_else(|| manifest.and_then(|m| m.device))
+        .unwrap_or(0);
 
     let (_lib, core) = open_loaded_core(&core_spec, &model_dir, device, 0, 0)?;
     let meta = core.snapshot_metadata().map_err(|e| e.to_string())?;
@@ -86,12 +104,12 @@ pub(crate) fn cmd_inspect(args: &[String]) -> Result<String, String> {
             "--json" => json_out = true,
             "--help" | "-h" => {
                 return Err(
-                    "usage: rk inspect <model-dir|file.safetensors> [--tensors] [--json]"
+                    "usage: lmf inspect <model-dir|file.safetensors> [--tensors] [--json]"
                         .to_string(),
                 );
             }
             arg if arg.starts_with('-') => {
-                return Err(format!("unknown `rk inspect` option `{arg}`"));
+                return Err(format!("unknown `lmf inspect` option `{arg}`"));
             }
             pos => {
                 if path.is_some() {
@@ -102,7 +120,7 @@ pub(crate) fn cmd_inspect(args: &[String]) -> Result<String, String> {
         }
         i += 1;
     }
-    let path = path.ok_or_else(|| "missing path for `rk inspect <path>`".to_string())?;
+    let path = path.ok_or_else(|| "missing path for `lmf inspect <path>`".to_string())?;
     let store = WeightStore::open(Path::new(&path)).map_err(|e| e.to_string())?;
     let summary = store.summary();
 

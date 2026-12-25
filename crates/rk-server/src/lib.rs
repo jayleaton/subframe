@@ -95,7 +95,7 @@ impl ServerShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rk_abi::{RkDeviceCaps, RkIsaCaps, RkModelDesc};
+    use rk_abi::{LmfDeviceCaps, LmfIsaCaps, LmfModelDesc};
     use rk_kv::KvBudget;
 
     fn sample_config() -> ServerConfig {
@@ -117,13 +117,13 @@ mod tests {
 
     #[test]
     fn rejects_incompatible_abi_version() {
-        let model = RkModelDesc {
+        let model = LmfModelDesc {
             abi_version: 2u32 << 16,
             ..Default::default()
         };
         let bad_meta = CoreMetadata {
-            isa: RkIsaCaps::default(),
-            device: RkDeviceCaps::default(),
+            isa: LmfIsaCaps::default(),
+            device: LmfDeviceCaps::default(),
             model,
             capabilities_json: "{}".to_string(),
         };

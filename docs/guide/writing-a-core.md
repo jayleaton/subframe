@@ -1,0 +1,74 @@
+# Writing a Custom Model Core
+
+LmFrame separates serving infrastructure from model execution at one C11 boundary: [`include/lmframe_core.h`](../../include/lmframe_core.h). Your core owns weights, KV/recurrent memory layouts, and kernels; the Rust shell handles HTTP/SSE, continuous batching, tokenization, prefix-cache lookup, and metrics.
+
+## 1. Architecture at a Glance
+
+```text
+  HTTP/SSE Client
+        │
+        ▼
+  rk-server (Axum) ──▶ rk-scheduler (dedicated engine thread, zero-alloc steady state)
+                             │
+                             ▼  coarse-grained C11 ABI (include/lmframe_core.h v1.0)
+                    lmf_core_export_v1() ──▶ Your Core (.so / .dylib / static Rust vtable)
+```
+
+Everything inside `step()` runs synchronously on the shell's single dedicated engine thread (`!Send + !Sync`). You never need locks inside your core for slot state, scratch arenas, or CUDA/HIP/Metal streams.
+
+## 2. Lifecycle & Discovery (Cold Path)
+
+Start from a scaffolded template (`lmf new my-core --lang <c|cpp|rust|zig>`). Every core implements these 7 cold-path functions:
+
+1. **`probe_caps(device_index, out_isa, out_dev)`**: Inspect hardware before core creation. Populate `struct_size`, `abi_version = LMF_ABI_VERSION`, `backend_kind`, `arch_id`, `wave_size`, `feature_flags` (`LmfIsaCaps`), and VRAM / UMA carveout / L2 / runtime flags (`LmfDeviceCaps`). Never branch on `device_name` — it is for logs only.
+2. **`core_create(params, out_core)`**: Validate `params->struct_size` and `(params->abi_version >> 16) == LMF_ABI_VERSION_MAJOR`. Allocate your `LmfCore` state, device context/streams, KV/recurrent slot pools, and scratch arenas up front so `step()` never calls `malloc`. Parse optional `params->core_options_json` if your core exposes core-specific options.
+3. **`core_load_weights(core, params)`**: Load weights from `params->model_dir` (plus optional `params->aux_dir` and `params->spill_dir`). Inspect safetensors layouts quickly during development with `lmf inspect <model-dir> --tensors`.
+4. **`core_describe(core, out_desc)`**: Populate `LmfModelDesc` accurately — especially `vocab_size`, `max_seq_len`, `kv_page_tokens`, `max_batch_slots`, `state_flags`, `core_cap_flags`, and `model_id`.
+5. **`core_capabilities_json(core, buf, buf_cap, out_len)`**: Write a valid JSON object describing your core. Follow the two-call buffer sizing protocol: always set `*out_len = len` (bytes excluding NUL), return `LMF_ERR_BUFFER_TOO_SMALL` if `buf == NULL || buf_cap < len + 1`, otherwise copy with NUL terminator and return `LMF_OK`.
+6. **`core_destroy(core)`**: Free all host and device resources (must be safe if `core == NULL`).
+7. **`core_last_error(core)`**: Return a NUL-terminated UTF-8 string and **never return `NULL`** (return `""` when no error). When `core == NULL`, return a `_Thread_local` buffer populated by `probe_caps` or failed `core_create`.
+
+## 3. Opaque Slot Operations
+
+The scheduler manages batch slots strictly through opaque `uint32_t` slot IDs:
+
+- **`slot_alloc` / `slot_free` / `slot_reset` / `slot_stats`**: Maintain a fixed-size slot table (`<= max_batch_slots`). `slot_free` must reclaim the slot so `slot_stats().active_slots` returns to `0` when all slots are freed.
+- **`slot_snapshot` / `slot_rollback` / `slot_commit_batch`**: Support speculative verification. Before verifying drafts (`LMF_STEP_VERIFY_REPLAY`), auto-snapshot each slot's sequence position (and recurrent state if `LMF_STATE_RECURRENT_REPLAY`). Then `slot_commit_batch(core, slot_ids, accepted_tokens, num_slots)` advances slot `i` by `accepted_tokens[i]` — or rolls it back when `accepted_tokens[i] == 0`.
+- **`slot_clone_cow`, `slot_spill`, `slot_restore`**: Implement if you advertise `LMF_CORE_CAP_SLOT_COW` or `LMF_CORE_CAP_SLOT_SPILL`; otherwise return `LMF_ERR_UNSUPPORTED` with an informative `core_last_error` message.
+
+## 4. Implementing `step()` (Hot Path)
+
+`step(core, in, out, opt_tel)` handles three modes:
+
+1. **`LMF_STEP_PREFILL`**: Ragged prompt/chunk prefill for `in->num_slots` slots, with `in->row_counts[i]` tokens starting at `in->pos_offsets[i]` flattened in `in->token_ids[0..in->total_tokens]`.
+   - If `LMF_STEP_FLAG_PREFILL_NO_LOGITS` is set (intermediate chunk), skip the LM-head and leave `out->out_tokens` untouched.
+   - Otherwise write the greedy next token for slot `i` into `out->out_tokens[i]`.
+2. **`LMF_STEP_DECODE`**:
+   - Plain decode (`row_counts[i] == 1`): write greedy next token into `out->out_tokens[i]`.
+   - Native MTP (`LMF_STEP_FLAG_USE_MTP`, requires `LMF_CORE_CAP_IN_MODEL_MTP`): pack accepted + bonus tokens contiguously into `out->out_tokens` and write each slot's emitted count (`1..max_draft_width+1`) into `out->out_accepted_counts[i]`.
+3. **`LMF_STEP_VERIFY_REPLAY`**: Caller submits `[anchor, d_0..d_{k-1}]` (`row_counts[i] == k + 1`) per slot. Auto-snapshot slot state, run verification, and write **all** `total_tokens` target argmax tokens 1:1 into `out->out_tokens[0..total_tokens]`. The scheduler compares drafts and calls `slot_commit_batch()`.
+
+### Adding `LMF_CORE_CAP_LOGITS_TOPK` (For `lmf kl-eval` and Stochastic Sampling)
+
+When `LMF_STEP_FLAG_RETURN_TOPK` is set:
+- Compute the exact full-vocabulary log-sum-exp (`lse = log(sum_v exp(logit_v))`, numerically stabilized with max subtraction) and write it to `out->out_row_lse[row]`.
+- Write the top `in->top_k` descending token IDs to `out->out_top_ids[row * top_k + k]` and their **raw unnormalized FP32 logits** to `out->out_top_logits[row * top_k + k]`.
+- On `LMF_STEP_PREFILL | LMF_STEP_FLAG_RETURN_TOPK | LMF_STEP_FLAG_ALL_ROW_LOGITS`, emit all `total_tokens` rows (used by `lmf kl-eval --mode prefill`).
+- If you do **not** implement `RETURN_TOPK` yet, keep `LMF_CORE_CAP_LOGITS_TOPK` cleared and return `LMF_ERR_UNSUPPORTED` whenever `LMF_STEP_FLAG_RETURN_TOPK` is set.
+
+### Recording Phase Telemetry (`LMF_STEP_FLAG_CAPTURE_PHASE`)
+
+When `opt_tel != NULL`, fill `graphs_replayed`, `total_launches`, `kv_pages_used`, `core_host_ns`, and `gpu_step_ns`. Only populate `opt_tel->phases` when `LMF_STEP_FLAG_CAPTURE_PHASE` is set (`lmf bench-decode --profile`).
+
+## 5. Optional External Drafter & Vision Hooks
+
+Both optional groups are **all-or-nothing** in `LmfCoreVtableV1`:
+- **External drafter**: populate all 6 (`draft_load`, `draft_destroy`, `draft_reset_slot`, `draft_clone_slot`, `draft_absorb`, `draft_propose`) and advertise `LMF_CORE_CAP_EXT_DRAFTER`, or set all 6 to `NULL`.
+- **Multimodal vision**: populate both (`vision_encode`, `vision_span_free`) and advertise `LMF_CORE_CAP_VISION_ENCODE`, or set both to `NULL`.
+
+## 6. Choosing Your Language
+
+- **C11 / C++17**: Include `include/lmframe_core.h` directly; compile with `-Wall -Wextra -Werror -Wpedantic -Wpadded -fPIC`. In C++, wrap `lmf_core_export_v1` in `extern "C"` (the header already does this) and never let exceptions escape across the ABI.
+- **Rust (`cdylib`)**: Mirror `include/lmframe_core.h` with `#[repr(C)]` types (see `templates/rust/src/abi.rs`), export `#[unsafe(no_mangle)] pub extern "C" fn lmf_core_export_v1()`, and wrap any fallible code so panics never unwind across FFI.
+- **Zig**: Use `b.addTranslateC(.{ .root_source_file = b.path("include/lmframe_core.h"), ... })` as in `templates/zig/build.zig` and `export fn lmf_core_export_v1() callconv(.c)`.
+- **Go / Swift / Mojo / Cython**: See the 1-page [Any-Language C11 ABI Spec](../agent/any-language-abi.md).

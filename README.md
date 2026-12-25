@@ -1,20 +1,106 @@
 # LmFrame (`recipe-kit`)
 
-Inference engine framework for building custom model cores in any language (C, C++, Rust, Zig) over a zero-overhead C11 ABI (`include/lmframe_core.h`), paired with a Rust HTTP/SSE serving shell, engine-agnostic verification harness (`recipe_testkit`), hardware profiles, and strictly opt-in kernel primitives.
+**LmFrame** (working title) is an inference engine framework for building custom model cores in **any language** behind a zero-overhead C11 ABI (`include/lmframe_core.h`), paired with a Rust HTTP/SSE serving shell, continuous-batching scheduler, engine-agnostic verification harness (`recipe_testkit`), and strictly opt-in kernel primitives.
 
-## Components
+> **Using an AI coding agent?** Point it to [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), [docs/agent/](docs/agent/abi-contract.md), and [skills/](skills/lmframe-new-core/SKILL.md).
 
-- **C11 Model Core ABI (`include/lmframe_core.h`)**: backend-agnostic v1 ABI (`lmf_core_export_v1`) across CPU, CUDA, HIP, and Metal with zero per-op dynamic dispatch or hot-path heap allocations.
-- **Unified CLI (`lmf`) & Manifest (`lmframe.toml`)**: `lmf new` (C, C++, Rust, Zig starter templates), `lmf check-abi`, `lmf serve`, `lmf bench-decode`, `lmf kl-eval`, `lmf capabilities`, `lmf inspect`, `lmf gate`, and `lmf info`.
-- **Rust Umbrella Crate (`crates/lmframe`)**: library-mode embedding via `lmframe::Server::builder(core)` plus ergonomic re-exports of the serving shell (`rk-abi`, `rk-server`, `rk-scheduler`, `rk-tokenizer`, `rk-weights`, `rk-kv`, `rk-telemetry`).
-- **Verification Harness (`testkit/`)**: stdlib-only Python 3.11+ package (`recipe_testkit`) providing served correctness gates with planted faults, ABBA benchmarking, soak testing, scorecards, roofline probing, receipt validation, and privacy scanning.
-- **Opt-In Primitives (`primitives/`)** and **Starter Templates (`templates/{c,cpp,rust,zig}/`)**: strictly opt-in runtime/kernel building blocks and CI-verified multi-language starter cores.
+## Why LmFrame
 
-## Quickstart
+Most serving stacks force custom kernels through Python wrappers, dynamic op registries, or framework-owned graph abstractions. LmFrame splits responsibility cleanly at a single coarse-grained batch step boundary:
+
+- **Your model core owns the hot path**: forward pass, custom CUDA/HIP/Metal/CPU kernels, quantization, KV/recurrent state layout, and graph capture. One C11 entrypoint (`lmf_core_export_v1`) — zero per-op dynamic dispatch.
+- **LmFrame owns the outer shell**: OpenAI-compatible HTTP/SSE serving (`axum`), continuous batching & speculative decode orchestration (`Auto`/`Off`/`Mtp`/`Draft` + CopyIndex), HF tokenization & chat templates, safetensors inspection, KV prefix cache metadata, Prometheus metrics, and verification gates.
+- **Zero steady-state scheduler heap allocations**: verified by counting-allocator tests (`ZERO_ALLOC_SCHEDULER_RECEIPT`) across plain decode, speculative `VERIFY_REPLAY`, native MTP, and seeded stochastic sampling.
+- **Strictly opt-in primitives**: headers under `primitives/{common,cuda,hip,metal}` compile cleanly on CPU-only hosts with zero GPU SDK lock-in. Adopt any subset — or none at all.
+
+## Two Ways to Run
+
+### 1. Plugin Mode (`lmf` CLI + `lmframe.toml`, any language)
+
+Build a shared library (`.so` / `.dylib`) exporting `const LmfCoreVtableV1 *lmf_core_export_v1(void)` in C, C++, Rust, Zig — or Go, Swift, Mojo, or Cython — and let `lmf` validate, benchmark, evaluate KL, and serve it.
 
 ```sh
-make check
-cargo run --bin lmf -- new my-core --lang c
-PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
-PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check .
+# Build the LmFrame CLI
+cargo build --bin lmf
+
+# 60-second quickstart: scaffold, build, ABI-check, and serve a C11 core
+./target/debug/lmf new my-core --lang c --backend cpu
+cd my-core
+make
+../target/debug/lmf check-abi
+../target/debug/lmf bench-decode --steps 64 --profile
+../target/debug/lmf serve --port 8080
 ```
+
+Test the running server:
+
+```sh
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/v1/capabilities
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"my-core","messages":[{"role":"user","content":"hello"}],"max_tokens":16,"temperature":0.0,"stream":true}'
+```
+
+### 2. Library Mode (Rust `lmframe::Server::builder(core)`)
+
+Embed the full serving shell directly into a Rust binary with static linking (zero `dlopen`) or dynamic loading (`CoreSource::dynamic`):
+
+```rust
+use lmframe::{Server, SpecMode};
+use tokio::net::TcpListener;
+
+let listener = TcpListener::bind("127.0.0.1:8080").await?;
+let running = Server::builder(my_core::vtable())
+    .model_dir("path/to/weights")
+    .model_name("my-served-model")
+    .max_batch_size(16)
+    .max_context_tokens(8192)
+    .spec_mode(SpecMode::Auto)
+    .build()?
+    .spawn_on(listener)?;
+// ...
+running.shutdown().await?;
+```
+
+See [docs/guide/rust-embedding.md](docs/guide/rust-embedding.md) and [crates/lmframe/tests/library_mode.rs](crates/lmframe/tests/library_mode.rs) for a complete runnable example.
+
+## First-Class Starter Templates (`lmf new`)
+
+All four starter templates are scaffolded, compiled with their native toolchains, and validated with `lmf check-abi` on every `make check`:
+
+| Language | Command | Supported `--backend` | Build Command | Output Library |
+| --- | --- | --- | --- | --- |
+| **C11** | `lmf new my-core --lang c` | `cpu`, `cuda` | `make` (`make BACKEND=cuda`) | `./libmy_core.{so,dylib}` |
+| **C++17** | `lmf new my-core --lang cpp` | `cpu`, `cuda`, `hip`, `metal` | `make` (`make BACKEND=hip`) | `./libmy_core.{so,dylib}` |
+| **Rust** | `lmf new my-core --lang rust` | `cpu`, `cuda`, `hip`, `metal` | `cargo build` | `target/debug/libmy_core.{so,dylib}` |
+| **Zig** | `lmf new my-core --lang zig` | `cpu`, `cuda`, `hip`, `metal` | `zig build` | `zig-out/lib/libmy_core.{so,dylib}` |
+
+Writing a core in **Go, Swift, Mojo, or Python/Cython**? Follow the 1-page [Any-Language C11 ABI Spec](docs/agent/any-language-abi.md).
+
+## `lmf` CLI & HTTP Surface
+
+- **CLI subcommands**: `new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`.
+- **Canonical HTTP/SSE endpoints**: `GET /health`, `GET /metrics`, `GET /v1/load`, `GET /v1/models`, `GET /v1/capabilities`, `POST /tokenize`, `POST /v1/completions`, `POST /v1/chat/completions`, `POST /v1/internal/teacher_force`, `POST /v1/internal/reload` (requires `--allow-reload`).
+
+## Verification & Local CI
+
+```sh
+# Full local CI (Rust, ABI header, primitives, all 4 templates, testkit, selftest, hygiene)
+make check
+
+# Run every verification gate on clean + planted-fault stand-in
+PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
+
+# Full tree + git history public-identifier hygiene check
+PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
+```
+
+## Documentation
+
+| Track | Files |
+| --- | --- |
+| **Agent-First Reference** | [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [ABI Contract](docs/agent/abi-contract.md) · [Any-Language ABI](docs/agent/any-language-abi.md) · [CLI & Manifest](docs/agent/cli-and-manifest.md) · [Failure Modes](docs/agent/failure-modes.md) · [Verification](docs/agent/verification.md) |
+| **Drop-In Agent Skills** | [lmframe-new-core](skills/lmframe-new-core/SKILL.md) · [lmframe-verify](skills/lmframe-verify/SKILL.md) · [lmframe-primitives](skills/lmframe-primitives/SKILL.md) · [lmframe-rust-embed](skills/lmframe-rust-embed/SKILL.md) |
+| **Hand-Coder Guides** | [Getting Started](docs/guide/getting-started.md) · [Writing a Core](docs/guide/writing-a-core.md) · [Rust Embedding](docs/guide/rust-embedding.md) · [Opt-In Primitives](docs/guide/primitives.md) · [Verification & Benchmarking](docs/guide/verification-and-benchmarking.md) |
+| **Subsystem Docs** | [CONTRIBUTING.md](CONTRIBUTING.md) · [primitives/README.md](primitives/README.md) · [hardware/README.md](hardware/README.md) |

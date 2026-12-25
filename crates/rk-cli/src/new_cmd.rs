@@ -69,7 +69,7 @@ impl Lang {
             "so"
         };
         match self {
-            Self::C | Self::Cpp => format!("lib{lib_name}.{ext}"),
+            Self::C | Self::Cpp => format!("./lib{lib_name}.{ext}"),
             Self::Rust => format!("target/debug/lib{lib_name}.{ext}"),
             Self::Zig => format!("zig-out/lib/lib{lib_name}.{ext}"),
         }
@@ -347,6 +347,13 @@ mod tests {
             assert!(dir.join("lmframe.toml").is_file());
             assert!(dir.join("include/lmframe_core.h").is_file());
             assert!(dir.join(expected_file).is_file());
+            if matches!(lang, "c" | "cpp") {
+                let manifest = fs::read_to_string(dir.join("lmframe.toml")).unwrap();
+                assert!(
+                    manifest.contains("library = \"./lib"),
+                    "expected ./lib prefix in C/C++ manifest, got:\n{manifest}"
+                );
+            }
 
             // Second run without --force fails with actionable hint.
             let err = cmd_new(&args).unwrap_err();

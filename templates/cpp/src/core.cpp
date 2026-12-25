@@ -158,7 +158,6 @@ LmfStatus core_capabilities_json(
     if (core == nullptr || out_len == nullptr) {
         return LMF_ERR_INVALID_ARG;
     }
-    char tmp[192];
     const char *prefix = "{\"backend\":\"";
     const char *mid = "\",\"lang\":\"cpp\",\"model_id\":\"{{NAME}}\"}";
     const size_t p_len = std::strlen(prefix);
@@ -166,7 +165,7 @@ LmfStatus core_capabilities_json(
     const size_t m_len = std::strlen(mid);
     const size_t len = p_len + b_len + m_len;
     *out_len = len;
-    if (buf == nullptr || buf_cap < len + 1u || len + 1u > sizeof(tmp)) {
+    if (buf == nullptr || buf_cap < len + 1u) {
         return LMF_ERR_BUFFER_TOO_SMALL;
     }
     std::memcpy(buf, prefix, p_len);
@@ -302,6 +301,12 @@ LmfStatus core_step(
 ) noexcept {
     if (core == nullptr || in == nullptr || out == nullptr) {
         return LMF_ERR_INVALID_ARG;
+    }
+    if ((in->flags & (LMF_STEP_FLAG_RETURN_TOPK | LMF_STEP_FLAG_USE_MTP)) != 0u) {
+        return core->fail(
+            LMF_ERR_UNSUPPORTED,
+            "LMF_STEP_FLAG_RETURN_TOPK and LMF_STEP_FLAG_USE_MTP are not implemented in starter core"
+        );
     }
     if (in->num_slots > 0u
         && (in->slot_ids == nullptr || in->pos_offsets == nullptr || in->row_counts == nullptr)) {

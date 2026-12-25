@@ -72,6 +72,12 @@ impl Manifest {
             }
             if line.starts_with('[') && line.ends_with(']') {
                 section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                if !matches!(section.as_str(), "project" | "core" | "serve") {
+                    return Err(format!(
+                        "line {}: unknown section `[{section}]` (allowed: [project], [core], [serve])",
+                        idx + 1
+                    ));
+                }
                 continue;
             }
             let Some((raw_key, raw_val)) = line.split_once('=') else {
@@ -87,10 +93,16 @@ impl Manifest {
                 ("project", "backend") => m.backend = Some(parse_string(val, line_no)?),
                 ("core", "library") => {
                     let s = parse_string(val, line_no)?;
+                    if s.trim().is_empty() {
+                        return Err(format!("line {line_no}: [core].library must not be empty"));
+                    }
                     m.core_library = Some(resolve_special_path(&s, base_dir, &["mock"]));
                 }
                 ("core", "model") => {
                     let s = parse_string(val, line_no)?;
+                    if s.trim().is_empty() {
+                        return Err(format!("line {line_no}: [core].model must not be empty"));
+                    }
                     m.model = Some(resolve_special_path(
                         &s,
                         base_dir,
@@ -121,7 +133,16 @@ impl Manifest {
                     m.max_context_tokens = Some(parse_usize(val, line_no)?);
                 }
                 ("serve", "allow_reload") => m.allow_reload = Some(parse_bool(val, line_no)?),
-                _ => {}
+                ("", _) => {
+                    return Err(format!(
+                        "line {line_no}: key `{key}` must appear under a section ([project], [core], or [serve])"
+                    ));
+                }
+                (sec, _) => {
+                    return Err(format!(
+                        "line {line_no}: unknown key `{key}` in section `[{sec}]`"
+                    ));
+                }
             }
         }
         Ok(m)
@@ -152,20 +173,23 @@ fn resolve_special_path(raw: &str, base_dir: &Path, keep_literal: &[&str]) -> St
 }
 
 fn strip_comment(line: &str) -> &str {
-    let mut in_quotes = false;
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
         if escaped {
             escaped = false;
             continue;
         }
-        if ch == '\\' && in_quotes {
+        if ch == '\\' && in_double {
             escaped = true;
             continue;
         }
-        if ch == '"' {
-            in_quotes = !in_quotes;
-        } else if ch == '#' && !in_quotes {
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
             return &line[..idx];
         }
     }
@@ -173,13 +197,49 @@ fn strip_comment(line: &str) -> &str {
 }
 
 fn parse_string(val: &str, line_no: usize) -> Result<String, String> {
-    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
-        Ok(val[1..val.len() - 1].to_string())
-    } else {
-        Err(format!(
-            "line {line_no}: expected quoted string, got `{val}`"
-        ))
+    if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
+        let inner = &val[1..val.len() - 1];
+        if inner.contains('\'') {
+            return Err(format!(
+                "line {line_no}: unexpected `'` inside single-quoted string"
+            ));
+        }
+        return Ok(inner.to_string());
     }
+    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+        let inner = &val[1..val.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                let esc = chars.next().ok_or_else(|| {
+                    format!("line {line_no}: trailing backslash in quoted string")
+                })?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => {
+                        return Err(format!(
+                            "line {line_no}: unsupported escape sequence `\\{other}`"
+                        ));
+                    }
+                }
+            } else if ch == '"' {
+                return Err(format!(
+                    "line {line_no}: unescaped `\"` inside quoted string"
+                ));
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    Err(format!(
+        "line {line_no}: expected quoted string, got `{val}`"
+    ))
 }
 
 fn parse_u32(val: &str, line_no: usize) -> Result<u32, String> {
@@ -257,5 +317,36 @@ mod tests {
     fn rejects_malformed_manifest_lines() {
         let err = Manifest::parse_with_base("[serve]\nport = nope\n", Path::new(".")).unwrap_err();
         assert!(err.contains("line 2"));
+
+        let err =
+            Manifest::parse_with_base("[unknown]\nfoo = \"bar\"\n", Path::new(".")).unwrap_err();
+        assert!(err.contains("unknown section"));
+
+        let err =
+            Manifest::parse_with_base("[core]\nbogus_key = \"x\"\n", Path::new(".")).unwrap_err();
+        assert!(err.contains("unknown key `bogus_key`"));
+
+        let err =
+            Manifest::parse_with_base("[core]\nlibrary = \"\"\n", Path::new(".")).unwrap_err();
+        assert!(err.contains("[core].library must not be empty"));
+
+        let err =
+            Manifest::parse_with_base("[core]\nmodel = \"  \"\n", Path::new(".")).unwrap_err();
+        assert!(err.contains("[core].model must not be empty"));
+    }
+
+    #[test]
+    fn parses_single_quoted_and_escaped_double_quoted_strings() {
+        let toml = r#"
+            [project]
+            name = 'literal#name' # trailing comment
+            [core]
+            library = "./libdemo.so"
+            model_name = "my \"quoted\" \\ model"
+        "#;
+        let m = Manifest::parse_with_base(toml, Path::new(".")).unwrap();
+        assert_eq!(m.project_name.as_deref(), Some("literal#name"));
+        assert_eq!(m.core_library.as_deref(), Some("./libdemo.so"));
+        assert_eq!(m.model_name.as_deref(), Some("my \"quoted\" \\ model"));
     }
 }

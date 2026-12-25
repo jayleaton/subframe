@@ -11,6 +11,7 @@ MAX_LINES := 600
 SHELL_SCRIPTS := $(wildcard scripts/*.sh)
 TESTKIT_PYTHONPATH := testkit/src
 LMF_BIN := ./target/debug/lmf
+LMF_ABS := $(CURDIR)/target/debug/lmf
 
 .PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check py-lint py-test selftest scrub shell names lines whitespace
 
@@ -65,25 +66,26 @@ templates-check:
 	@mkdir -p target/templates-check
 	$(LMF_BIN) new c-core --lang c --backend cpu --dir target/templates-check/c-core
 	$(MAKE) -C target/templates-check/c-core CC="$(CC)"
-	$(LMF_BIN) check-abi --manifest target/templates-check/c-core/lmframe.toml
+	cd target/templates-check/c-core && $(LMF_ABS) check-abi
+	if (cd target/templates-check/c-core && $(LMF_ABS) kl-eval --tokens 4 >/dev/null 2>&1); then echo "expected kl-eval to reject core without LMF_CORE_CAP_LOGITS_TOPK"; exit 1; fi
 	$(MAKE) -C target/templates-check/c-core clean
 	$(MAKE) -C target/templates-check/c-core CC="$(CC)" BACKEND=cuda
-	$(LMF_BIN) check-abi --manifest target/templates-check/c-core/lmframe.toml
+	cd target/templates-check/c-core && $(LMF_ABS) check-abi
 	$(LMF_BIN) new cpp-core --lang cpp --backend cuda --dir target/templates-check/cpp-core
 	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)"
-	$(LMF_BIN) check-abi --manifest target/templates-check/cpp-core/lmframe.toml
+	cd target/templates-check/cpp-core && $(LMF_ABS) check-abi
 	$(MAKE) -C target/templates-check/cpp-core clean
 	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)" BACKEND=hip
-	$(LMF_BIN) check-abi --manifest target/templates-check/cpp-core/lmframe.toml
+	cd target/templates-check/cpp-core && $(LMF_ABS) check-abi
 	$(MAKE) -C target/templates-check/cpp-core clean
 	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)" BACKEND=metal
-	$(LMF_BIN) check-abi --manifest target/templates-check/cpp-core/lmframe.toml
-	$(LMF_BIN) new rust-core --lang rust --dir target/templates-check/rust-core
+	cd target/templates-check/cpp-core && $(LMF_ABS) check-abi
+	$(LMF_BIN) new rust-core --lang rust --backend cuda --dir target/templates-check/rust-core
 	cargo build --manifest-path target/templates-check/rust-core/Cargo.toml
-	$(LMF_BIN) check-abi --manifest target/templates-check/rust-core/lmframe.toml
-	$(LMF_BIN) new zig-core --lang zig --dir target/templates-check/zig-core
+	cd target/templates-check/rust-core && $(LMF_ABS) check-abi
+	$(LMF_BIN) new zig-core --lang zig --backend metal --dir target/templates-check/zig-core
 	cd target/templates-check/zig-core && $(ZIG) build
-	$(LMF_BIN) check-abi --manifest target/templates-check/zig-core/lmframe.toml
+	cd target/templates-check/zig-core && $(LMF_ABS) check-abi
 
 py-lint:
 	$(RUFF) check testkit scripts

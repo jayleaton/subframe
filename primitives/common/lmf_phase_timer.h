@@ -2,7 +2,7 @@
  * lmf_phase_timer.h — Strictly opt-in compile-time & flag-gated phase waterfall timer.
  *
  * Properties:
- *   - Compile with -DRK_ENABLE_PHASE_TIMER=0 for literally zero instructions and zero
+ *   - Compile with -DLMF_ENABLE_PHASE_TIMER=0 for literally zero instructions and zero
  *     clock/telemetry overhead on hot decode paths.
  *   - When compiled in (default LMF_ENABLE_PHASE_TIMER=1), runtime capture is gated
  *     strictly by LMF_STEP_FLAG_CAPTURE_PHASE (CLI --profile). Zero env vars.

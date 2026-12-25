@@ -26,7 +26,7 @@ struct RawShardIndex {
     weight_map: BTreeMap<String, String>,
 }
 
-/// Serializable tensor summary entry emitted by `rk inspect`.
+/// Serializable tensor summary entry emitted by `lmf inspect`.
 #[derive(Debug, Clone, Serialize)]
 pub struct TensorSummary {
     pub name: String,

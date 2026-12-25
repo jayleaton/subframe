@@ -11,7 +11,7 @@ use std::path::Path;
 
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// Parsed subset of a `hardware/*.toml` profile relevant to `rk serve`.
+/// Parsed subset of a `hardware/*.toml` profile relevant to `lmf serve`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct HardwareProfile {
     pub sku: Option<String>,

@@ -3,12 +3,13 @@
 mod abi;
 
 use abi::{
-    LMF_ABI_VERSION, LMF_ABI_VERSION_MAJOR, LMF_BACKEND_CPU_MOCK, LMF_CORE_CAP_DETERMINISTIC,
-    LMF_ERR_ABI_MISMATCH, LMF_ERR_BUFFER_TOO_SMALL, LMF_ERR_INVALID_ARG, LMF_ERR_INVALID_SLOT,
-    LMF_ERR_NO_FREE_SLOTS, LMF_ERR_UNSUPPORTED, LMF_EXEC_CAUSAL_LM, LMF_FMT_CUSTOM, LMF_OK,
-    LMF_STEP_FLAG_PREFILL_NO_LOGITS, LMF_STEP_VERIFY_REPLAY, LmfCoreCreateParams, LmfCoreVtableV1,
-    LmfDeviceCaps, LmfIsaCaps, LmfModelDesc, LmfSlotStats, LmfStepInput, LmfStepOutput,
-    LmfStepTelemetry, LmfWeightLoadParams,
+    LMF_ABI_VERSION, LMF_ABI_VERSION_MAJOR, LMF_BACKEND_CPU_MOCK, LMF_BACKEND_CUDA,
+    LMF_BACKEND_HIP, LMF_BACKEND_METAL, LMF_CORE_CAP_DETERMINISTIC, LMF_ERR_ABI_MISMATCH,
+    LMF_ERR_BUFFER_TOO_SMALL, LMF_ERR_INVALID_ARG, LMF_ERR_INVALID_SLOT, LMF_ERR_NO_FREE_SLOTS,
+    LMF_ERR_UNSUPPORTED, LMF_EXEC_CAUSAL_LM, LMF_FMT_CUSTOM, LMF_OK,
+    LMF_STEP_FLAG_PREFILL_NO_LOGITS, LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP,
+    LMF_STEP_VERIFY_REPLAY, LmfCoreCreateParams, LmfCoreVtableV1, LmfDeviceCaps, LmfIsaCaps,
+    LmfModelDesc, LmfSlotStats, LmfStepInput, LmfStepOutput, LmfStepTelemetry, LmfWeightLoadParams,
 };
 use core::cell::RefCell;
 use core::ffi::c_char;
@@ -18,6 +19,39 @@ use core::ptr;
 const MAX_SLOTS: usize = 16;
 const VOCAB_SIZE: u32 = 32_000;
 const MAX_SEQ_LEN: u32 = 4096;
+const SELECTED_BACKEND: &str = "{{BACKEND}}";
+
+const fn selected_backend_kind() -> u32 {
+    match SELECTED_BACKEND.as_bytes() {
+        b"cuda" => LMF_BACKEND_CUDA,
+        b"hip" => LMF_BACKEND_HIP,
+        b"metal" => LMF_BACKEND_METAL,
+        _ => LMF_BACKEND_CPU_MOCK,
+    }
+}
+
+const fn selected_wave_size() -> u32 {
+    match SELECTED_BACKEND.as_bytes() {
+        b"cuda" | b"hip" | b"metal" => 32,
+        _ => 1,
+    }
+}
+
+const fn selected_device_name() -> &'static str {
+    match SELECTED_BACKEND.as_bytes() {
+        b"cuda" => "cuda-rust-template-device",
+        b"hip" => "hip-rust-template-device",
+        b"metal" => "metal-rust-template-device",
+        _ => "cpu-rust-template-device",
+    }
+}
+
+const CAPABILITIES_JSON: &[u8] = match SELECTED_BACKEND.as_bytes() {
+    b"cuda" => b"{\"backend\":\"cuda\",\"lang\":\"rust\",\"model_id\":\"{{NAME}}\"}",
+    b"hip" => b"{\"backend\":\"hip\",\"lang\":\"rust\",\"model_id\":\"{{NAME}}\"}",
+    b"metal" => b"{\"backend\":\"metal\",\"lang\":\"rust\",\"model_id\":\"{{NAME}}\"}",
+    _ => b"{\"backend\":\"cpu_mock\",\"lang\":\"rust\",\"model_id\":\"{{NAME}}\"}",
+};
 
 #[repr(C)]
 pub struct LmfCore {
@@ -67,10 +101,10 @@ unsafe extern "C" fn probe_caps(
         *out_isa = LmfIsaCaps {
             struct_size: size_of::<LmfIsaCaps>() as u32,
             abi_version: LMF_ABI_VERSION,
-            backend_kind: LMF_BACKEND_CPU_MOCK,
+            backend_kind: selected_backend_kind(),
             arch_id: 0,
             arch_variant: 0,
-            wave_size: 1,
+            wave_size: selected_wave_size(),
             feature_flags: 0,
         };
         let mut dev = LmfDeviceCaps {
@@ -87,7 +121,7 @@ unsafe extern "C" fn probe_caps(
             runtime_flags: 0,
             device_name: [0; 64],
         };
-        write_c_str(&mut dev.device_name, "rust-template-device");
+        write_c_str(&mut dev.device_name, selected_device_name());
         *out_dev = dev;
     }
     LMF_OK
@@ -175,17 +209,20 @@ unsafe extern "C" fn core_capabilities_json(
     buf_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    const JSON: &[u8] = b"{\"backend\":\"cpu_mock\",\"lang\":\"rust\",\"model_id\":\"{{NAME}}\"}";
     if core.is_null() || out_len.is_null() {
         return LMF_ERR_INVALID_ARG;
     }
-    unsafe { *out_len = JSON.len() };
-    if buf.is_null() || buf_cap < JSON.len() + 1 {
+    unsafe { *out_len = CAPABILITIES_JSON.len() };
+    if buf.is_null() || buf_cap < CAPABILITIES_JSON.len() + 1 {
         return LMF_ERR_BUFFER_TOO_SMALL;
     }
     unsafe {
-        ptr::copy_nonoverlapping(JSON.as_ptr().cast::<c_char>(), buf, JSON.len());
-        *buf.add(JSON.len()) = 0;
+        ptr::copy_nonoverlapping(
+            CAPABILITIES_JSON.as_ptr().cast::<c_char>(),
+            buf,
+            CAPABILITIES_JSON.len(),
+        );
+        *buf.add(CAPABILITIES_JSON.len()) = 0;
     }
     LMF_OK
 }
@@ -291,7 +328,8 @@ unsafe extern "C" fn slot_commit_batch(
         if id >= c.max_slots {
             return LMF_ERR_INVALID_SLOT;
         }
-        c.seq_lens[id as usize] = c.snap_lens[id as usize] + unsafe { *accepted.add(i) };
+        c.seq_lens[id as usize] =
+            c.snap_lens[id as usize].saturating_add(unsafe { *accepted.add(i) });
     }
     LMF_OK
 }
@@ -363,13 +401,20 @@ unsafe extern "C" fn step(
     let c = unsafe { &mut *core };
     let inp = unsafe { &*input };
     let out = unsafe { &mut *output };
+    if (inp.flags & (LMF_STEP_FLAG_RETURN_TOPK | LMF_STEP_FLAG_USE_MTP)) != 0 {
+        return fail_core(
+            c,
+            LMF_ERR_UNSUPPORTED,
+            "LMF_STEP_FLAG_RETURN_TOPK and LMF_STEP_FLAG_USE_MTP are not implemented in starter core",
+        );
+    }
     let n = inp.num_slots as usize;
     if n > 0 && (inp.slot_ids.is_null() || inp.pos_offsets.is_null() || inp.row_counts.is_null()) {
         return fail_core(c, LMF_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");
     }
     let mut total_rows: u64 = 0;
     for i in 0..n {
-        total_rows += u64::from(unsafe { *inp.row_counts.add(i) });
+        total_rows = total_rows.saturating_add(u64::from(unsafe { *inp.row_counts.add(i) }));
     }
     if total_rows > u64::from(inp.total_tokens) {
         return fail_core(c, LMF_ERR_INVALID_ARG, "sum of row_counts exceeds total_tokens");
@@ -388,15 +433,15 @@ unsafe extern "C" fn step(
         if inp.mode == LMF_STEP_VERIFY_REPLAY {
             c.snap_lens[id as usize] = c.seq_lens[id as usize];
             for r in 0..rc {
-                let idx = cursor + r;
+                let idx = cursor.wrapping_add(r);
                 if !out.out_tokens.is_null() && idx < out.out_tokens_cap as usize {
                     let tok = unsafe { *inp.token_ids.add(idx) };
-                    unsafe { *out.out_tokens.add(idx) = (tok + 1) % VOCAB_SIZE };
+                    unsafe { *out.out_tokens.add(idx) = tok.wrapping_add(1) % VOCAB_SIZE };
                 }
             }
         } else {
             let last_tok = if rc > 0 {
-                unsafe { *inp.token_ids.add(cursor + rc - 1) }
+                unsafe { *inp.token_ids.add(cursor.wrapping_add(rc - 1)) }
             } else {
                 0
             };
@@ -404,11 +449,11 @@ unsafe extern "C" fn step(
                 && !out.out_tokens.is_null()
                 && i < out.out_tokens_cap as usize
             {
-                unsafe { *out.out_tokens.add(i) = (last_tok + 1) % VOCAB_SIZE };
+                unsafe { *out.out_tokens.add(i) = last_tok.wrapping_add(1) % VOCAB_SIZE };
             }
         }
-        c.seq_lens[id as usize] = unsafe { *inp.pos_offsets.add(i) } + rc as u32;
-        cursor += rc;
+        c.seq_lens[id as usize] = unsafe { *inp.pos_offsets.add(i) }.saturating_add(rc as u32);
+        cursor = cursor.saturating_add(rc);
     }
 
     if !opt_tel.is_null() {

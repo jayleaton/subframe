@@ -16,10 +16,15 @@ pub const LMF_ERR_UNSUPPORTED: i32 = -6;
 pub const LMF_ERR_BUFFER_TOO_SMALL: i32 = -11;
 
 pub const LMF_BACKEND_CPU_MOCK: u32 = 0;
+pub const LMF_BACKEND_CUDA: u32 = 1;
+pub const LMF_BACKEND_HIP: u32 = 2;
+pub const LMF_BACKEND_METAL: u32 = 3;
 pub const LMF_EXEC_CAUSAL_LM: u32 = 0;
 pub const LMF_FMT_CUSTOM: u32 = 255;
 pub const LMF_CORE_CAP_DETERMINISTIC: u64 = 1 << 7;
 pub const LMF_STEP_VERIFY_REPLAY: u32 = 2;
+pub const LMF_STEP_FLAG_USE_MTP: u32 = 1 << 1;
+pub const LMF_STEP_FLAG_RETURN_TOPK: u32 = 1 << 2;
 pub const LMF_STEP_FLAG_PREFILL_NO_LOGITS: u32 = 1 << 5;
 
 #[repr(C)]

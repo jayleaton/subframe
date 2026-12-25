@@ -4,6 +4,35 @@ const abi = @import("lmframe_abi");
 const MAX_SLOTS: usize = 16;
 const VOCAB_SIZE: u32 = 32_000;
 const MAX_SEQ_LEN: u32 = 4096;
+const SELECTED_BACKEND: []const u8 = "{{BACKEND}}";
+
+const BACKEND_KIND: u32 = if (std.mem.eql(u8, SELECTED_BACKEND, "cuda"))
+    abi.LMF_BACKEND_CUDA
+else if (std.mem.eql(u8, SELECTED_BACKEND, "hip"))
+    abi.LMF_BACKEND_HIP
+else if (std.mem.eql(u8, SELECTED_BACKEND, "metal"))
+    abi.LMF_BACKEND_METAL
+else
+    abi.LMF_BACKEND_CPU_MOCK;
+
+const BACKEND_NAME: []const u8 = if (std.mem.eql(u8, SELECTED_BACKEND, "cuda"))
+    "cuda"
+else if (std.mem.eql(u8, SELECTED_BACKEND, "hip"))
+    "hip"
+else if (std.mem.eql(u8, SELECTED_BACKEND, "metal"))
+    "metal"
+else
+    "cpu_mock";
+
+const WAVE_SIZE: u32 = if (std.mem.eql(u8, SELECTED_BACKEND, "cuda") or
+    std.mem.eql(u8, SELECTED_BACKEND, "hip") or
+    std.mem.eql(u8, SELECTED_BACKEND, "metal"))
+    32
+else
+    1;
+
+const DEVICE_NAME: []const u8 = BACKEND_NAME ++ "-zig-template-device";
+const CAPABILITIES_JSON: []const u8 = "{\"backend\":\"" ++ BACKEND_NAME ++ "\",\"lang\":\"zig\",\"model_id\":\"{{NAME}}\"}";
 
 comptime {
     if (@sizeOf(abi.LmfIsaCaps) != 32) @compileError("LmfIsaCaps size mismatch");
@@ -66,15 +95,15 @@ fn probeCaps(
     isa.* = std.mem.zeroes(abi.LmfIsaCaps);
     isa.struct_size = @sizeOf(abi.LmfIsaCaps);
     isa.abi_version = abi.LMF_ABI_VERSION;
-    isa.backend_kind = abi.LMF_BACKEND_CPU_MOCK;
-    isa.wave_size = 1;
+    isa.backend_kind = BACKEND_KIND;
+    isa.wave_size = WAVE_SIZE;
 
     dev.* = std.mem.zeroes(abi.LmfDeviceCaps);
     dev.struct_size = @sizeOf(abi.LmfDeviceCaps);
     dev.abi_version = abi.LMF_ABI_VERSION;
     dev.device_index = 0;
     dev.sm_or_cu_count = 1;
-    writeCStr(&dev.device_name, "zig-template-device");
+    writeCStr(&dev.device_name, DEVICE_NAME);
     return abi.LMF_OK;
 }
 
@@ -149,14 +178,13 @@ fn coreCapabilitiesJson(
     buf_cap: usize,
     out_len: ?*usize,
 ) callconv(.c) abi.LmfStatus {
-    const json = "{\"backend\":\"cpu_mock\",\"lang\":\"zig\",\"model_id\":\"{{NAME}}\"}";
     _ = asConstState(core) orelse return abi.LMF_ERR_INVALID_ARG;
     const len_out = out_len orelse return abi.LMF_ERR_INVALID_ARG;
-    len_out.* = json.len;
+    len_out.* = CAPABILITIES_JSON.len;
     const dst = buf orelse return abi.LMF_ERR_BUFFER_TOO_SMALL;
-    if (buf_cap < json.len + 1) return abi.LMF_ERR_BUFFER_TOO_SMALL;
-    @memcpy(dst[0..json.len], json);
-    dst[json.len] = 0;
+    if (buf_cap < CAPABILITIES_JSON.len + 1) return abi.LMF_ERR_BUFFER_TOO_SMALL;
+    @memcpy(dst[0..CAPABILITIES_JSON.len], CAPABILITIES_JSON);
+    dst[CAPABILITIES_JSON.len] = 0;
     return abi.LMF_OK;
 }
 
@@ -238,7 +266,7 @@ fn slotCommitBatch(
     while (i < num_slots) : (i += 1) {
         const id = ids[i];
         if (id >= state.max_slots) return abi.LMF_ERR_INVALID_SLOT;
-        state.seq_lens[id] = state.snap_lens[id] + acc[i];
+        state.seq_lens[id] = state.snap_lens[id] +| acc[i];
     }
     return abi.LMF_OK;
 }
@@ -268,7 +296,7 @@ fn slotStats(core: ?*const abi.LmfCore, out_stats: ?*abi.LmfSlotStats) callconv(
     stats.struct_size = @sizeOf(abi.LmfSlotStats);
     stats.abi_version = abi.LMF_ABI_VERSION;
     stats.active_slots = active;
-    stats.free_slots = state.max_slots - active;
+    stats.free_slots = state.max_slots -| active;
     return abi.LMF_OK;
 }
 
@@ -282,6 +310,14 @@ fn step(
     const inp = in_ptr orelse return abi.LMF_ERR_INVALID_ARG;
     const out = out_ptr orelse return abi.LMF_ERR_INVALID_ARG;
 
+    if ((inp.flags & (abi.LMF_STEP_FLAG_RETURN_TOPK | abi.LMF_STEP_FLAG_USE_MTP)) != 0) {
+        return failCore(
+            state,
+            abi.LMF_ERR_UNSUPPORTED,
+            "LMF_STEP_FLAG_RETURN_TOPK and LMF_STEP_FLAG_USE_MTP are not implemented in starter core",
+        );
+    }
+
     if (inp.num_slots > 0) {
         if (inp.slot_ids == null or inp.pos_offsets == null or inp.row_counts == null) {
             return failCore(state, abi.LMF_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");
@@ -292,7 +328,7 @@ fn step(
 
         var total_rows: u64 = 0;
         for (0..inp.num_slots) |i| {
-            total_rows += row_counts[i];
+            total_rows +|= row_counts[i];
         }
         if (total_rows > inp.total_tokens) {
             return failCore(state, abi.LMF_ERR_INVALID_ARG, "sum of row_counts exceeds total_tokens");
@@ -312,25 +348,25 @@ fn step(
                 state.snap_lens[id] = state.seq_lens[id];
                 if (inp.token_ids != null and out.out_tokens != null) {
                     for (0..rc) |r| {
-                        const idx = cursor + r;
+                        const idx = cursor +% r;
                         if (idx < out.out_tokens_cap) {
-                            out.out_tokens[idx] = (inp.token_ids[idx] + 1) % VOCAB_SIZE;
+                            out.out_tokens[idx] = (inp.token_ids[idx] +% 1) % VOCAB_SIZE;
                         }
                     }
                 }
             } else {
                 const last_tok: u32 = if (rc > 0 and inp.token_ids != null)
-                    inp.token_ids[cursor + rc - 1]
+                    inp.token_ids[cursor +% (rc - 1)]
                 else
                     0;
                 if ((inp.flags & abi.LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0 and out.out_tokens != null) {
                     if (i < out.out_tokens_cap) {
-                        out.out_tokens[i] = (last_tok + 1) % VOCAB_SIZE;
+                        out.out_tokens[i] = (last_tok +% 1) % VOCAB_SIZE;
                     }
                 }
             }
-            state.seq_lens[id] = pos_offsets[i] + rc;
-            cursor += rc;
+            state.seq_lens[id] = pos_offsets[i] +| rc;
+            cursor +|= rc;
         }
     }
 

@@ -7,7 +7,7 @@ use crate::vtable::{LmfCoreExportV1Fn, LmfCoreVtableV1};
 use core::ffi::{CStr, c_char};
 use core::mem::size_of;
 use core::ptr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Loaded model core library (`dlopen` or statically linked) with a validated v1 vtable.
@@ -38,9 +38,9 @@ impl CoreLibrary {
     /// Loading a native shared library executes its platform initializers and trusts the
     /// exported `lmf_core_export_v1` function pointer table to conform to `lmframe_core.h` v1.
     pub unsafe fn load_dynamic(path: impl AsRef<Path>) -> Result<Arc<Self>, AbiError> {
-        let path_ref = path.as_ref();
+        let load_path = normalize_dynamic_load_path(path.as_ref());
         // SAFETY: Caller upholds shared-library loading safety contract.
-        let lib = unsafe { libloading::Library::new(path_ref) }
+        let lib = unsafe { libloading::Library::new(&load_path) }
             .map_err(|err| AbiError::LibraryLoad(err.to_string()))?;
 
         // SAFETY: `lmf_core_export_v1` has C signature `const LmfCoreVtableV1 *(*)(void)`.
@@ -192,4 +192,34 @@ fn validate_vtable_ptr(ptr: *const LmfCoreVtableV1) -> Result<(), AbiError> {
         return Err(AbiError::IncompleteOptionalGroup("vision_*"));
     }
     Ok(())
+}
+
+fn normalize_dynamic_load_path(path_ref: &Path) -> PathBuf {
+    if path_ref.parent().is_some_and(|p| p.as_os_str().is_empty()) && path_ref.exists() {
+        Path::new(".").join(path_ref)
+    } else {
+        path_ref.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_existing_filename_gets_dot_slash_prefix() {
+        // Cargo.toml exists in the crate directory during `cargo test`.
+        let normalized = normalize_dynamic_load_path(Path::new("Cargo.toml"));
+        assert_eq!(normalized, PathBuf::from("./Cargo.toml"));
+
+        // Non-existent bare names and paths with directories stay untouched.
+        assert_eq!(
+            normalize_dynamic_load_path(Path::new("libmissing_lmf_test.so")),
+            PathBuf::from("libmissing_lmf_test.so")
+        );
+        assert_eq!(
+            normalize_dynamic_load_path(Path::new("./Cargo.toml")),
+            PathBuf::from("./Cargo.toml")
+        );
+    }
 }

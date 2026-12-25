@@ -3,9 +3,10 @@
 use crate::manifest::Manifest;
 use crate::{load_core_library, next_arg, parse_u32};
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR, LMF_STEP_DECODE,
-    LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY, LmfDeviceCaps,
-    LmfIsaCaps, LmfModelDesc, StepInputView, StepOutputView, StepTelemetryView, WeightLoadConfig,
+    AbiError, CoreCreateConfig, CoreHandle, LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR,
+    LMF_STEP_DECODE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP,
+    LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY, LmfDeviceCaps, LmfIsaCaps, LmfModelDesc, StatusCode,
+    StepInputView, StepOutputView, StepTelemetryView, WeightLoadConfig,
 };
 use serde_json::{Value, json};
 use std::mem::size_of;
@@ -272,6 +273,87 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
     handle
         .slot_commit_batch(&[slot_id], &[1])
         .map_err(|e| format!("slot_commit_batch failed: {e}"))?;
+
+    // Verify unsupported optional step flags fail explicitly with LMF_ERR_UNSUPPORTED.
+    if !meta.supports_logits_topk() {
+        let mut tok = [0u32; 1];
+        let mut ids = [0u32; 4];
+        let mut logits = [0.0f32; 4];
+        let mut lse = [0.0f32; 1];
+        let res = handle.step(
+            &StepInputView {
+                mode: LMF_STEP_DECODE,
+                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_RETURN_TOPK,
+                top_k: 4,
+                slot_ids: &[slot_id],
+                pos_offsets: &[(prompt.len() + 2) as u32],
+                row_counts: &[1],
+                token_ids: &[decode_out[0]],
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut tok),
+                out_accepted_counts: None,
+                out_top_ids: Some(&mut ids),
+                out_top_logits: Some(&mut logits),
+                out_row_lse: Some(&mut lse),
+                out_topk_rows_cap: 1,
+            },
+            None,
+        );
+        match res {
+            Err(AbiError::Status {
+                code: StatusCode::Unsupported,
+                ..
+            }) => {}
+            other => {
+                return Err(format!(
+                    "core does not advertise LMF_CORE_CAP_LOGITS_TOPK, expected \
+                     LMF_ERR_UNSUPPORTED on LMF_STEP_FLAG_RETURN_TOPK, got {other:?}"
+                ));
+            }
+        }
+    }
+    if !meta.supports_in_model_mtp() {
+        let mut tok = [0u32; 4];
+        let mut accepted = [0u32; 1];
+        let res = handle.step(
+            &StepInputView {
+                mode: LMF_STEP_DECODE,
+                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_USE_MTP,
+                top_k: 0,
+                slot_ids: &[slot_id],
+                pos_offsets: &[(prompt.len() + 2) as u32],
+                row_counts: &[1],
+                token_ids: &[decode_out[0]],
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut tok),
+                out_accepted_counts: Some(&mut accepted),
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            None,
+        );
+        match res {
+            Err(AbiError::Status {
+                code: StatusCode::Unsupported,
+                ..
+            }) => {}
+            other => {
+                return Err(format!(
+                    "core does not advertise LMF_CORE_CAP_IN_MODEL_MTP, expected \
+                     LMF_ERR_UNSUPPORTED on LMF_STEP_FLAG_USE_MTP, got {other:?}"
+                ));
+            }
+        }
+    }
+
     handle
         .slot_reset(slot_id)
         .map_err(|e| format!("slot_reset failed: {e}"))?;

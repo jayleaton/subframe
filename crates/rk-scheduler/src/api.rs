@@ -325,7 +325,7 @@ pub enum TeacherForceMode {
     Prefill,
 }
 
-/// Teacher-forced top-K logit request for `rk kl-eval` / `/v1/internal/teacher_force`.
+/// Teacher-forced top-K logit request for `lmf kl-eval` / `/v1/internal/teacher_force`.
 #[derive(Debug, Clone)]
 pub struct TeacherForceRequest {
     pub token_ids: Vec<u32>,

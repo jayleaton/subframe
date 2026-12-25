@@ -34,6 +34,7 @@ struct KlArgs {
     mode: String,
     tokens: usize,
     top_k: u32,
+    device: Option<u32>,
     model: Option<String>,
     out: Option<String>,
 }
@@ -49,6 +50,7 @@ impl Default for KlArgs {
             mode: "decode16".to_string(),
             tokens: 256,
             top_k: 64,
+            device: None,
             model: None,
             out: None,
         }
@@ -70,6 +72,9 @@ fn parse_args(args: &[String]) -> Result<KlArgs, String> {
                 cfg.tokens = parse_usize(next_arg(args, &mut i, "--tokens")?, "--tokens")?;
             }
             "--top-k" => cfg.top_k = parse_u32(next_arg(args, &mut i, "--top-k")?, "--top-k")?,
+            "--device" => {
+                cfg.device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
+            }
             "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
             "--out" => cfg.out = Some(next_arg(args, &mut i, "--out")?.to_string()),
             "--help" | "-h" => {
@@ -77,7 +82,7 @@ fn parse_args(args: &[String]) -> Result<KlArgs, String> {
                     "usage: lmf kl-eval [--manifest <lmframe.toml>] [--core <path|mock>] \
                      [--ref-core <path|mock>] [--url <http://host:port>] \
                      [--ref-url <http://host:port>] [--mode <decode|decode16|prefill>] \
-                     [--tokens <n>] [--top-k <k>] [--model <dir>] [--out <path>]"
+                     [--tokens <n>] [--top-k <k>] [--device <idx>] [--model <dir>] [--out <path>]"
                         .to_string(),
                 );
             }
@@ -115,13 +120,27 @@ fn canonical_prompt_tokens(count: usize) -> Vec<u32> {
 fn trace_in_process(
     core_spec: &str,
     model_dir: &str,
+    device: u32,
     mode: &str,
     token_ids: &[u32],
     top_k: u32,
 ) -> Result<TeacherForceTrace, String> {
-    let (_lib, mut core) =
-        open_loaded_core(core_spec, model_dir, 0, 4, (token_ids.len() + 16) as u32)?;
+    let (_lib, mut core) = open_loaded_core(
+        core_spec,
+        model_dir,
+        device,
+        4,
+        (token_ids.len() + 16) as u32,
+    )?;
     let meta = core.snapshot_metadata().map_err(|e| e.to_string())?;
+    if !meta.supports_logits_topk() {
+        return Err(format!(
+            "core `{core_spec}` (model `{}`, backend `{}`) does not advertise \
+             LMF_CORE_CAP_LOGITS_TOPK required by `lmf kl-eval`",
+            meta.model_id(),
+            meta.backend_name()
+        ));
+    }
     let slot_id = core.slot_alloc().map_err(|e| e.to_string())?;
     let k = top_k.min(meta.model.vocab_size) as usize;
     let n = token_ids.len();
@@ -409,18 +428,31 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
         .model
         .or_else(|| manifest.and_then(|m| m.model.clone()))
         .unwrap_or_else(|| "mock/weights".to_string());
+    let device = cfg
+        .device
+        .or_else(|| manifest.and_then(|m| m.device))
+        .unwrap_or(0);
 
     let token_ids = canonical_prompt_tokens(cfg.tokens);
 
     let cand = if let Some(url) = &cfg.url {
         trace_via_http(url, &cfg.mode, &token_ids, cfg.top_k)?
     } else {
-        trace_in_process(&core_spec, &model_dir, &cfg.mode, &token_ids, cfg.top_k)?
+        trace_in_process(
+            &core_spec, &model_dir, device, &cfg.mode, &token_ids, cfg.top_k,
+        )?
     };
     let reference = if let Some(ref_url) = &cfg.ref_url {
         trace_via_http(ref_url, &cfg.mode, &token_ids, cfg.top_k)?
     } else {
-        trace_in_process(&cfg.ref_core, &model_dir, &cfg.mode, &token_ids, cfg.top_k)?
+        trace_in_process(
+            &cfg.ref_core,
+            &model_dir,
+            device,
+            &cfg.mode,
+            &token_ids,
+            cfg.top_k,
+        )?
     };
 
     if cand.rows.len() != reference.rows.len() || cand.rows.is_empty() {
@@ -519,5 +551,20 @@ mod tests {
 
         let decoded = decode_chunked_bytes(&wire).expect("chunked decode");
         assert_eq!(std::str::from_utf8(&decoded).unwrap(), "{\"sym\":\"€🚀\"}");
+    }
+
+    #[test]
+    fn parses_device_override_flag() {
+        let args = vec![
+            "--core".to_string(),
+            "mock".to_string(),
+            "--device".to_string(),
+            "2".to_string(),
+            "--tokens".to_string(),
+            "8".to_string(),
+        ];
+        let cfg = parse_args(&args).expect("parse kl-eval args");
+        assert_eq!(cfg.device, Some(2));
+        assert_eq!(cfg.tokens, 8);
     }
 }

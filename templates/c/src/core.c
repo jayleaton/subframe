@@ -285,6 +285,13 @@ static LmfStatus core_step(
     if (core == NULL || in == NULL || out == NULL) {
         return LMF_ERR_INVALID_ARG;
     }
+    if ((in->flags & (LMF_STEP_FLAG_RETURN_TOPK | LMF_STEP_FLAG_USE_MTP)) != 0u) {
+        return fail_core(
+            core,
+            LMF_ERR_UNSUPPORTED,
+            "LMF_STEP_FLAG_RETURN_TOPK and LMF_STEP_FLAG_USE_MTP are not implemented in starter core"
+        );
+    }
     if (in->num_slots > 0u
         && (in->slot_ids == NULL || in->pos_offsets == NULL || in->row_counts == NULL)) {
         return fail_core(core, LMF_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");

@@ -2,7 +2,7 @@
 
 use crate::{TensorDesc, WeightError};
 use memmap2::Mmap;
-use rk_abi::RkDType;
+use rk_abi::LmfDType;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -19,40 +19,40 @@ struct RawTensorHeader {
     data_offsets: [u64; 2],
 }
 
-/// Canonical string name for an `RkDType`.
+/// Canonical string name for an `LmfDType`.
 #[must_use]
-pub const fn dtype_name(dtype: RkDType) -> &'static str {
+pub const fn dtype_name(dtype: LmfDType) -> &'static str {
     match dtype {
-        RkDType::F32 => "F32",
-        RkDType::F16 => "F16",
-        RkDType::Bf16 => "BF16",
-        RkDType::Fp8E4M3 => "F8_E4M3",
-        RkDType::Fp4E2M1 => "F4_E2M1",
-        RkDType::Int8 => "I8",
-        RkDType::Int4 => "I4",
-        RkDType::Fp8E5M2 => "F8_E5M2",
-        RkDType::Int32 => "I32",
-        RkDType::Int64 => "I64",
-        RkDType::F64 => "F64",
-        RkDType::Bool => "BOOL",
+        LmfDType::F32 => "F32",
+        LmfDType::F16 => "F16",
+        LmfDType::Bf16 => "BF16",
+        LmfDType::Fp8E4M3 => "F8_E4M3",
+        LmfDType::Fp4E2M1 => "F4_E2M1",
+        LmfDType::Int8 => "I8",
+        LmfDType::Int4 => "I4",
+        LmfDType::Fp8E5M2 => "F8_E5M2",
+        LmfDType::Int32 => "I32",
+        LmfDType::Int64 => "I64",
+        LmfDType::F64 => "F64",
+        LmfDType::Bool => "BOOL",
     }
 }
 
-/// Map a safetensors dtype tag to `(RkDType, bit_width)`.
-pub fn parse_safetensors_dtype(tag: &str) -> Result<(RkDType, u64), WeightError> {
+/// Map a safetensors dtype tag to `(LmfDType, bit_width)`.
+pub fn parse_safetensors_dtype(tag: &str) -> Result<(LmfDType, u64), WeightError> {
     match tag {
-        "F32" => Ok((RkDType::F32, 32)),
-        "F16" => Ok((RkDType::F16, 16)),
-        "BF16" => Ok((RkDType::Bf16, 16)),
-        "F8_E4M3" | "FP8_E4M3" => Ok((RkDType::Fp8E4M3, 8)),
-        "F8_E5M2" | "FP8_E5M2" => Ok((RkDType::Fp8E5M2, 8)),
-        "F4" | "FP4" | "F4_E2M1" => Ok((RkDType::Fp4E2M1, 4)),
-        "I8" | "U8" => Ok((RkDType::Int8, 8)),
-        "I4" | "U4" => Ok((RkDType::Int4, 4)),
-        "I32" | "U32" => Ok((RkDType::Int32, 32)),
-        "I64" | "U64" => Ok((RkDType::Int64, 64)),
-        "F64" => Ok((RkDType::F64, 64)),
-        "BOOL" => Ok((RkDType::Bool, 8)),
+        "F32" => Ok((LmfDType::F32, 32)),
+        "F16" => Ok((LmfDType::F16, 16)),
+        "BF16" => Ok((LmfDType::Bf16, 16)),
+        "F8_E4M3" | "FP8_E4M3" => Ok((LmfDType::Fp8E4M3, 8)),
+        "F8_E5M2" | "FP8_E5M2" => Ok((LmfDType::Fp8E5M2, 8)),
+        "F4" | "FP4" | "F4_E2M1" => Ok((LmfDType::Fp4E2M1, 4)),
+        "I8" | "U8" => Ok((LmfDType::Int8, 8)),
+        "I4" | "U4" => Ok((LmfDType::Int4, 4)),
+        "I32" | "U32" => Ok((LmfDType::Int32, 32)),
+        "I64" | "U64" => Ok((LmfDType::Int64, 64)),
+        "F64" => Ok((LmfDType::F64, 64)),
+        "BOOL" => Ok((LmfDType::Bool, 8)),
         other => Err(WeightError::UnsupportedDtype(other.to_string())),
     }
 }
@@ -303,7 +303,7 @@ mod tests {
             Some("pt")
         );
         let desc = shard.tensor_desc("w.f32").expect("w.f32 desc");
-        assert_eq!(desc.dtype, RkDType::F32);
+        assert_eq!(desc.dtype, LmfDType::F32);
         assert_eq!(desc.shape, vec![2, 2]);
         assert_eq!(shard.tensor_bytes("w.f32"), Some(f32_bytes.as_slice()));
         assert_eq!(shard.tensor_bytes("w.bf16"), Some(bf16_bytes.as_slice()));
@@ -343,11 +343,11 @@ mod tests {
     #[test]
     fn supports_extended_safetensors_dtypes() {
         let cases = [
-            ("F8_E5M2", RkDType::Fp8E5M2, 8u64, "F8_E5M2"),
-            ("I32", RkDType::Int32, 32u64, "I32"),
-            ("I64", RkDType::Int64, 64u64, "I64"),
-            ("F64", RkDType::F64, 64u64, "F64"),
-            ("BOOL", RkDType::Bool, 8u64, "BOOL"),
+            ("F8_E5M2", LmfDType::Fp8E5M2, 8u64, "F8_E5M2"),
+            ("I32", LmfDType::Int32, 32u64, "I32"),
+            ("I64", LmfDType::Int64, 64u64, "I64"),
+            ("F64", LmfDType::F64, 64u64, "F64"),
+            ("BOOL", LmfDType::Bool, 8u64, "BOOL"),
         ];
         for (tag, expected_dt, expected_bits, canonical) in cases {
             let (dt, bits) = parse_safetensors_dtype(tag).expect("parse dtype");
@@ -369,11 +369,14 @@ mod tests {
         let path = temp_path("ext_dtypes");
         fs::write(&path, &raw).expect("write ext dtypes shard");
         let shard = SafetensorsShard::open(&path).expect("open ext dtypes shard");
-        assert_eq!(shard.tensor_desc("t.e5m2").unwrap().dtype, RkDType::Fp8E5M2);
-        assert_eq!(shard.tensor_desc("t.i32").unwrap().dtype, RkDType::Int32);
-        assert_eq!(shard.tensor_desc("t.i64").unwrap().dtype, RkDType::Int64);
-        assert_eq!(shard.tensor_desc("t.f64").unwrap().dtype, RkDType::F64);
-        assert_eq!(shard.tensor_desc("t.bool").unwrap().dtype, RkDType::Bool);
+        assert_eq!(
+            shard.tensor_desc("t.e5m2").unwrap().dtype,
+            LmfDType::Fp8E5M2
+        );
+        assert_eq!(shard.tensor_desc("t.i32").unwrap().dtype, LmfDType::Int32);
+        assert_eq!(shard.tensor_desc("t.i64").unwrap().dtype, LmfDType::Int64);
+        assert_eq!(shard.tensor_desc("t.f64").unwrap().dtype, LmfDType::F64);
+        assert_eq!(shard.tensor_desc("t.bool").unwrap().dtype, LmfDType::Bool);
         let _ = fs::remove_file(path);
     }
 }

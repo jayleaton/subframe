@@ -3,7 +3,7 @@
 //! Parses explicit hardware budgets and optional scheduler/serve defaults without introducing
 //! environment variables or external crate dependencies.
 
-use rk_abi::RkDeviceCaps;
+use rk_abi::LmfDeviceCaps;
 use rk_kv::KvBudget;
 use rk_scheduler::{DEFAULT_PREFILL_CHUNK_COLD, DEFAULT_PREFILL_CHUNK_MIXED, SpecMode};
 use std::fs;
@@ -11,7 +11,7 @@ use std::path::Path;
 
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// Parsed subset of a `hardware/*.toml` profile relevant to `rk serve`.
+/// Parsed subset of a `hardware/*.toml` profile relevant to `lmf serve`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct HardwareProfile {
     pub sku: Option<String>,
@@ -97,7 +97,7 @@ impl HardwareProfile {
 
     /// Derive a `KvBudget` by combining runtime probed device caps with profile budgets.
     #[must_use]
-    pub(crate) fn kv_budget(&self, dev: &RkDeviceCaps) -> KvBudget {
+    pub(crate) fn kv_budget(&self, dev: &LmfDeviceCaps) -> KvBudget {
         let mut device_bytes = dev.vram_bytes;
         if let Some(mem_gib) = self.memory_gib {
             let floor = self.floor_gib.unwrap_or(0.0).max(0.0);
@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(prof.spec_mode, Some(SpecMode::Mtp));
         assert_eq!(prof.drafter.as_deref(), Some("none"));
 
-        let small_dev = RkDeviceCaps {
+        let small_dev = LmfDeviceCaps {
             vram_bytes: 512 << 20,
             uma_carveout_bytes: 512 << 20,
             ..Default::default()

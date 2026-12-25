@@ -1,52 +1,33 @@
-//! `rk serve` subcommand: boot OpenAI-compatible HTTP/SSE server over `rk-scheduler`.
+//! `lmf serve` subcommand: boot OpenAI-compatible HTTP/SSE server via `lmframe::Server::builder`.
 
+use crate::manifest::Manifest;
 use crate::profile::HardwareProfile;
 use crate::{load_core_library, next_arg, parse_u16, parse_u32, parse_usize};
-use rk_abi::{CoreCreateConfig, WeightLoadConfig};
+use lmframe::Server;
 use rk_kv::KvBudget;
-use rk_scheduler::{DrafterLoadConfig, EngineConfig, SchedulerConfig, SpecMode};
-use rk_server::{AppState, InferenceBackend, SchedulerBackend, ServerConfig, serve};
-use rk_telemetry::MetricsRegistry;
-use rk_tokenizer::{MockTokenizer, Tokenizer, TokenizerConfig, load_from_dir};
+use rk_scheduler::{DrafterLoadConfig, SpecMode};
 use std::path::Path;
-use std::sync::Arc;
 
+const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_MAX_BATCH_SIZE: usize = 16;
 const DEFAULT_MAX_CONTEXT_TOKENS: usize = 49_152;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ServeArgs {
-    core: String,
-    model: String,
+    manifest: Option<String>,
+    core: Option<String>,
+    model: Option<String>,
     model_name: Option<String>,
     profile: Option<String>,
     drafter: Option<String>,
     spec_mode: Option<SpecMode>,
-    host: String,
-    port: u16,
-    allow_reload: bool,
+    host: Option<String>,
+    port: Option<u16>,
+    allow_reload: Option<bool>,
     max_batch_size: Option<usize>,
     max_context_tokens: Option<usize>,
-    device: u32,
-}
-
-impl Default for ServeArgs {
-    fn default() -> Self {
-        Self {
-            core: "mock".to_string(),
-            model: "mock/weights".to_string(),
-            model_name: None,
-            profile: None,
-            drafter: None,
-            spec_mode: None,
-            host: "127.0.0.1".to_string(),
-            port: 8080,
-            allow_reload: false,
-            max_batch_size: None,
-            max_context_tokens: None,
-            device: 0,
-        }
-    }
+    device: Option<u32>,
 }
 
 fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
@@ -54,8 +35,9 @@ fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--core" => cfg.core = next_arg(args, &mut i, "--core")?.to_string(),
-            "--model" => cfg.model = next_arg(args, &mut i, "--model")?.to_string(),
+            "--manifest" => cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
+            "--core" => cfg.core = Some(next_arg(args, &mut i, "--core")?.to_string()),
+            "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
             "--model-name" => {
                 cfg.model_name = Some(next_arg(args, &mut i, "--model-name")?.to_string());
             }
@@ -65,9 +47,9 @@ fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
                 let raw = next_arg(args, &mut i, "--spec-mode")?;
                 cfg.spec_mode = Some(SpecMode::parse(raw)?);
             }
-            "--host" => cfg.host = next_arg(args, &mut i, "--host")?.to_string(),
-            "--port" => cfg.port = parse_u16(next_arg(args, &mut i, "--port")?, "--port")?,
-            "--allow-reload" => cfg.allow_reload = true,
+            "--host" => cfg.host = Some(next_arg(args, &mut i, "--host")?.to_string()),
+            "--port" => cfg.port = Some(parse_u16(next_arg(args, &mut i, "--port")?, "--port")?),
+            "--allow-reload" => cfg.allow_reload = Some(true),
             "--max-batch-size" => {
                 cfg.max_batch_size = Some(parse_usize(
                     next_arg(args, &mut i, "--max-batch-size")?,
@@ -80,18 +62,24 @@ fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
                     "--max-context-tokens",
                 )?);
             }
-            "--device" => cfg.device = parse_u32(next_arg(args, &mut i, "--device")?, "--device")?,
+            "--device" => {
+                cfg.device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
+            }
             "--help" | "-h" => {
                 return Err(
-                    "usage: rk serve [--core <path|mock>] [--model <dir>] [--model-name <name>] \
-                     [--profile <hardware.toml>] [--drafter <path|mock|none>] \
-                     [--spec-mode <auto|off|mtp|draft>] [--host <addr>] [--port <port>] \
-                     [--allow-reload] [--max-batch-size <n>] [--max-context-tokens <n>] \
-                     [--device <idx>]"
+                    "usage: lmf serve [--manifest <lmframe.toml>] [--core <path|mock>] \
+                     [--model <dir>] [--model-name <name>] [--profile <hardware.toml>] \
+                     [--drafter <path|mock|none>] [--spec-mode <auto|off|mtp|draft>] \
+                     [--host <addr>] [--port <port>] [--allow-reload] \
+                     [--max-batch-size <n>] [--max-context-tokens <n>] [--device <idx>]"
                         .to_string(),
                 );
             }
-            other => return Err(format!("unknown `rk serve` option `{other}`")),
+            other => {
+                return Err(format!(
+                    "unknown `lmf serve` option `{other}`\n  fix: run `lmf serve --help`"
+                ));
+            }
         }
         i += 1;
     }
@@ -100,6 +88,13 @@ fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedServeConfig {
+    core: String,
+    model: String,
+    model_name: Option<String>,
+    host: String,
+    port: u16,
+    device: u32,
+    allow_reload: bool,
     max_batch_size: usize,
     max_context_tokens: usize,
     spec_mode: SpecMode,
@@ -110,10 +105,44 @@ struct ResolvedServeConfig {
 
 fn resolve_serve_config(
     args: &ServeArgs,
+    manifest: Option<&Manifest>,
     profile: Option<&HardwareProfile>,
 ) -> Result<ResolvedServeConfig, String> {
+    let core = args
+        .core
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.core_library.clone()))
+        .unwrap_or_else(|| "mock".to_string());
+    let model = args
+        .model
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.model.clone()))
+        .unwrap_or_else(|| "mock/weights".to_string());
+    let model_name = args
+        .model_name
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.model_name.clone()));
+    let host = args
+        .host
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.host.clone()))
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let port = args
+        .port
+        .or_else(|| manifest.and_then(|m| m.port))
+        .unwrap_or(DEFAULT_PORT);
+    let device = args
+        .device
+        .or_else(|| manifest.and_then(|m| m.device))
+        .unwrap_or(0);
+    let allow_reload = args
+        .allow_reload
+        .or_else(|| manifest.and_then(|m| m.allow_reload))
+        .unwrap_or(false);
+
     let max_batch_size = args
         .max_batch_size
+        .or_else(|| manifest.and_then(|m| m.max_batch_size))
         .or_else(|| profile.and_then(|p| p.max_batch_size))
         .unwrap_or(DEFAULT_MAX_BATCH_SIZE);
     if max_batch_size == 0 {
@@ -121,6 +150,7 @@ fn resolve_serve_config(
     }
     let max_context_tokens = args
         .max_context_tokens
+        .or_else(|| manifest.and_then(|m| m.max_context_tokens))
         .or_else(|| profile.and_then(|p| p.max_context_tokens))
         .unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS);
     if max_context_tokens == 0 {
@@ -128,11 +158,13 @@ fn resolve_serve_config(
     }
     let spec_mode = args
         .spec_mode
+        .or_else(|| manifest.and_then(|m| m.spec_mode))
         .or_else(|| profile.and_then(|p| p.spec_mode))
         .unwrap_or(SpecMode::Auto);
     let drafter_raw = args
         .drafter
         .clone()
+        .or_else(|| manifest.and_then(|m| m.drafter.clone()))
         .or_else(|| profile.and_then(|p| p.drafter.clone()));
     let drafter_spec = match drafter_raw.as_deref() {
         None => None,
@@ -150,6 +182,13 @@ fn resolve_serve_config(
     );
 
     Ok(ResolvedServeConfig {
+        core,
+        model,
+        model_name,
+        host,
+        port,
+        device,
+        allow_reload,
         max_batch_size,
         max_context_tokens,
         spec_mode,
@@ -179,31 +218,39 @@ fn build_drafter_config(
     })
 }
 
-fn load_tokenizer_for_model(
-    model_dir: &str,
-) -> Result<(Arc<dyn Tokenizer>, TokenizerConfig), String> {
-    let dir = Path::new(model_dir);
-    let tok_json = dir.join("tokenizer.json");
-    if tok_json.is_file() {
-        let (tok, cfg) =
-            load_from_dir(dir).map_err(|e| format!("failed to load tokenizer: {e}"))?;
-        Ok((Arc::from(tok), cfg))
-    } else {
-        Ok((Arc::new(MockTokenizer), TokenizerConfig::default()))
-    }
-}
-
 pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     let cfg = parse_args(args)?;
-    let profile = match &cfg.profile {
+    let manifest_opt = Manifest::discover(cfg.manifest.as_deref())?;
+    let manifest = manifest_opt.as_ref().map(|(_, m)| m);
+
+    let profile_path = cfg
+        .profile
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.profile.clone()));
+    let profile = match &profile_path {
         Some(path) => Some(HardwareProfile::load(Path::new(path))?),
         None => None,
     };
-    let resolved = resolve_serve_config(&cfg, profile.as_ref())?;
+    let resolved = resolve_serve_config(&cfg, manifest, profile.as_ref())?;
 
-    let lib = load_core_library(&cfg.core)?;
+    if resolved.core != "mock" && !Path::new(&resolved.core).exists() {
+        let hint = manifest.map_or("make / cargo build / zig build", Manifest::build_hint);
+        return Err(format!(
+            "core library `{}` not found\n  \
+             fix: build your core (`{hint}`) or pass `--core <path|mock>`",
+            resolved.core
+        ));
+    }
+
+    let lib = load_core_library(&resolved.core).map_err(|e| {
+        format!(
+            "failed to load core `{}`: {e}\n  \
+             fix: verify the library with `lmf check-abi --core {}`",
+            resolved.core, resolved.core
+        )
+    })?;
     let (_, dev_caps) = lib
-        .probe_caps(cfg.device)
+        .probe_caps(resolved.device)
         .map_err(|e| format!("probe_caps failed: {e}"))?;
     let kv_budget = match &profile {
         Some(prof) => prof.kv_budget(&dev_caps),
@@ -213,65 +260,29 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
             nvme_bytes: 0,
         },
     };
-
-    let (tokenizer, tokenizer_config) = load_tokenizer_for_model(&cfg.model)?;
-    let metrics = Arc::new(MetricsRegistry::new());
-
-    let create_cfg = CoreCreateConfig {
-        device_index: cfg.device,
-        max_batch_slots: resolved.max_batch_size as u32,
-        max_seq_len: resolved.max_context_tokens.min(u32::MAX as usize) as u32,
-        ..Default::default()
-    };
-    let weight_cfg = WeightLoadConfig {
-        model_dir: cfg.model.clone(),
-        ..Default::default()
-    };
     let drafter_cfg = build_drafter_config(resolved.spec_mode, resolved.drafter_spec.as_deref());
+    let bind_addr = format!("{}:{}", resolved.host, resolved.port);
 
-    let sched_cfg = SchedulerConfig {
-        max_batch_size: resolved.max_batch_size,
-        max_context_tokens: resolved.max_context_tokens,
-        kv_budget,
-    };
-    let mut engine_cfg = EngineConfig::from_scheduler(sched_cfg);
-    engine_cfg.spec_mode = resolved.spec_mode;
-    engine_cfg.enable_speculation = resolved.spec_mode != SpecMode::Off;
-    engine_cfg.prefill_chunk_cold = resolved.prefill_chunk_cold;
-    engine_cfg.prefill_chunk_mixed = resolved.prefill_chunk_mixed;
-    engine_cfg.eos_token_ids = tokenizer.eos_token_ids();
+    let mut builder = Server::builder(lib)
+        .model_dir(resolved.model.clone())
+        .bind_addr(bind_addr.clone())
+        .device(resolved.device)
+        .max_batch_size(resolved.max_batch_size)
+        .max_context_tokens(resolved.max_context_tokens)
+        .spec_mode(resolved.spec_mode)
+        .kv_budget(kv_budget)
+        .prefill_chunks(resolved.prefill_chunk_cold, resolved.prefill_chunk_mixed)
+        .allow_reload(resolved.allow_reload);
+    if let Some(name) = resolved.model_name.clone() {
+        builder = builder.model_name(name);
+    }
+    if let Some(drafter) = drafter_cfg.clone() {
+        builder = builder.drafter(drafter);
+    }
 
-    let backend = Arc::new(
-        SchedulerBackend::start(
-            lib,
-            create_cfg,
-            weight_cfg,
-            drafter_cfg.clone(),
-            engine_cfg,
-            Arc::clone(&metrics),
-        )
-        .map_err(|e| format!("failed to start scheduler backend: {e}"))?,
-    );
-    let meta = backend.metadata();
-    let model_name = cfg
-        .model_name
-        .unwrap_or_else(|| meta.model_id().to_string());
-
-    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
-    let mut server_cfg = ServerConfig::new(
-        bind_addr.clone(),
-        model_name.clone(),
-        SchedulerConfig {
-            max_batch_size: resolved.max_batch_size,
-            max_context_tokens: resolved
-                .max_context_tokens
-                .min(meta.model.max_seq_len as usize),
-            kv_budget,
-        },
-    );
-    server_cfg.allow_reload = cfg.allow_reload;
-
-    let state = AppState::new(server_cfg, backend, tokenizer, tokenizer_config, metrics);
+    let server = builder.build().map_err(|e| e.to_string())?;
+    let meta = server.metadata();
+    let model_name = server.state().config.model_name.clone();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -284,22 +295,28 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&bind_addr)
             .await
-            .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "failed to bind {bind_addr}: {e}\n  \
+                     fix: pass a free port with `--port <port>`"
+                )
+            })?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("failed to query local addr: {e}"))?;
         eprintln!(
-            "rk serve listening on http://{local_addr} (backend={}, model={model_name}, \
+            "lmf serve listening on http://{local_addr} (backend={}, model={model_name}, \
              spec_mode={}, drafter={drafter_label}, allow_reload={})",
             meta.backend_name(),
             resolved.spec_mode.as_str(),
-            cfg.allow_reload
+            resolved.allow_reload
         );
-        serve(listener, state, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .map_err(|e| format!("server exited with error: {e}"))
+        server
+            .serve_on(listener, async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .map_err(|e| e.to_string())
     })?;
 
     Ok(String::new())
@@ -331,14 +348,26 @@ mod tests {
         assert_eq!(args.drafter.as_deref(), Some("mock"));
         assert_eq!(args.spec_mode, Some(SpecMode::Draft));
         assert_eq!(args.max_batch_size, Some(8));
-        assert_eq!(args.port, 9090);
+        assert_eq!(args.port, Some(9090));
 
         let err = parse_args(&s(&["--spec-mode", "bogus"])).unwrap_err();
         assert!(err.contains("invalid spec mode"));
     }
 
     #[test]
-    fn cli_flags_override_profile_defaults() {
+    fn cli_flags_override_manifest_and_profile_defaults() {
+        let manifest = Manifest::parse_with_base(
+            r#"
+            [core]
+            library = "libdemo.so"
+            spec_mode = "draft"
+            [serve]
+            port = 8123
+            max_batch_size = 6
+            "#,
+            Path::new("."),
+        )
+        .unwrap();
         let prof = HardwareProfile::parse(
             r#"
             [scheduler]
@@ -350,17 +379,19 @@ mod tests {
         )
         .unwrap();
 
-        // Profile defaults apply when CLI flags are omitted.
-        let r1 = resolve_serve_config(&ServeArgs::default(), Some(&prof)).unwrap();
-        assert_eq!(r1.max_batch_size, 4);
+        // Manifest wins over profile, profile fills unset values.
+        let r1 = resolve_serve_config(&ServeArgs::default(), Some(&manifest), Some(&prof)).unwrap();
+        assert_eq!(r1.core, "libdemo.so");
+        assert_eq!(r1.port, 8123);
+        assert_eq!(r1.max_batch_size, 6);
         assert_eq!(r1.max_context_tokens, 8192);
-        assert_eq!(r1.spec_mode, SpecMode::Mtp);
+        assert_eq!(r1.spec_mode, SpecMode::Draft);
         assert_eq!(r1.drafter_spec.as_deref(), Some("mock"));
-        // MTP mode intentionally does not load an external drafter.
-        assert!(build_drafter_config(r1.spec_mode, r1.drafter_spec.as_deref()).is_none());
 
-        // Explicit CLI flags win over profile values.
+        // Explicit CLI flags win over both manifest and profile.
         let cli = parse_args(&s(&[
+            "--core",
+            "mock",
             "--max-batch-size",
             "12",
             "--spec-mode",
@@ -369,14 +400,14 @@ mod tests {
             "none",
         ]))
         .unwrap();
-        let r2 = resolve_serve_config(&cli, Some(&prof)).unwrap();
+        let r2 = resolve_serve_config(&cli, Some(&manifest), Some(&prof)).unwrap();
+        assert_eq!(r2.core, "mock");
         assert_eq!(r2.max_batch_size, 12);
         assert_eq!(r2.max_context_tokens, 8192);
         assert_eq!(r2.spec_mode, SpecMode::Off);
         assert_eq!(r2.drafter_spec, None);
         assert!(build_drafter_config(r2.spec_mode, r2.drafter_spec.as_deref()).is_none());
 
-        // Auto mode + mock drafter maps to `mock/drafter`.
         let d = build_drafter_config(SpecMode::Auto, Some("mock")).expect("drafter cfg");
         assert_eq!(d.drafter_dir, "mock/drafter");
     }

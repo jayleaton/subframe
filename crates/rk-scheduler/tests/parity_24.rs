@@ -207,7 +207,7 @@ fn run_parity_suite(label: &str, lib: Arc<CoreLibrary>) {
     verify_24_prompt_parity(&plain_digests, &spec_digests)
         .expect("24/24 plain vs VERIFY_REPLAY parity must pass");
 
-    // 3. Native in-model MTP decode (`RK_STEP_DECODE | RK_STEP_FLAG_USE_MTP`, no external drafter)
+    // 3. Native in-model MTP decode (`LMF_STEP_DECODE | LMF_STEP_FLAG_USE_MTP`, no external drafter)
     let mtp_engine = spawn_engine(Arc::clone(&lib), true, false);
     let mtp_streams: Vec<_> = prompts
         .iter()

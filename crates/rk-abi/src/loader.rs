@@ -1,19 +1,19 @@
 //! Dynamic (`libloading`) and static core library loader with vtable validation.
 
-use crate::consts::{RK_ABI_VERSION_MAJOR, RK_OK};
+use crate::consts::{LMF_ABI_VERSION_MAJOR, LMF_OK};
 use crate::error::{AbiError, StatusCode};
-use crate::types::{RkDeviceCaps, RkIsaCaps};
-use crate::vtable::{RkCoreExportV1Fn, RkCoreVtableV1};
+use crate::types::{LmfDeviceCaps, LmfIsaCaps};
+use crate::vtable::{LmfCoreExportV1Fn, LmfCoreVtableV1};
 use core::ffi::{CStr, c_char};
 use core::mem::size_of;
 use core::ptr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Loaded model core library (`dlopen` or statically linked) with a validated v1 vtable.
 pub struct CoreLibrary {
     _dynamic: Option<libloading::Library>,
-    vtable: *const RkCoreVtableV1,
+    vtable: *const LmfCoreVtableV1,
 }
 
 // SAFETY: `CoreLibrary` only owns the immutable vtable pointer and OS shared-library
@@ -32,20 +32,20 @@ impl core::fmt::Debug for CoreLibrary {
 }
 
 impl CoreLibrary {
-    /// Dynamically open a shared library and resolve `rk_core_export_v1`.
+    /// Dynamically open a shared library and resolve `lmf_core_export_v1`.
     ///
     /// # Safety
     /// Loading a native shared library executes its platform initializers and trusts the
-    /// exported `rk_core_export_v1` function pointer table to conform to `recipe_core.h` v1.
+    /// exported `lmf_core_export_v1` function pointer table to conform to `lmframe_core.h` v1.
     pub unsafe fn load_dynamic(path: impl AsRef<Path>) -> Result<Arc<Self>, AbiError> {
-        let path_ref = path.as_ref();
+        let load_path = normalize_dynamic_load_path(path.as_ref());
         // SAFETY: Caller upholds shared-library loading safety contract.
-        let lib = unsafe { libloading::Library::new(path_ref) }
+        let lib = unsafe { libloading::Library::new(&load_path) }
             .map_err(|err| AbiError::LibraryLoad(err.to_string()))?;
 
-        // SAFETY: `rk_core_export_v1` has C signature `const RkCoreVtableV1 *(*)(void)`.
-        let export_fn: libloading::Symbol<'_, RkCoreExportV1Fn> = unsafe {
-            lib.get(b"rk_core_export_v1\0")
+        // SAFETY: `lmf_core_export_v1` has C signature `const LmfCoreVtableV1 *(*)(void)`.
+        let export_fn: libloading::Symbol<'_, LmfCoreExportV1Fn> = unsafe {
+            lib.get(b"lmf_core_export_v1\0")
                 .map_err(|err| AbiError::SymbolNotFound(err.to_string()))?
         };
         // SAFETY: Invoking the resolved entrypoint returns a static vtable pointer or NULL.
@@ -59,7 +59,7 @@ impl CoreLibrary {
     }
 
     /// Construct a `CoreLibrary` from a statically linked vtable reference.
-    pub fn from_static_vtable(vtable: &'static RkCoreVtableV1) -> Result<Arc<Self>, AbiError> {
+    pub fn from_static_vtable(vtable: &'static LmfCoreVtableV1) -> Result<Arc<Self>, AbiError> {
         let ptr = ptr::from_ref(vtable);
         validate_vtable_ptr(ptr)?;
         Ok(Arc::new(Self {
@@ -69,7 +69,7 @@ impl CoreLibrary {
     }
 
     #[must_use]
-    pub fn vtable(&self) -> &RkCoreVtableV1 {
+    pub fn vtable(&self) -> &LmfCoreVtableV1 {
         // SAFETY: Validated non-null on construction and backed by `_dynamic` or `'static`.
         unsafe { &*self.vtable }
     }
@@ -95,16 +95,16 @@ impl CoreLibrary {
     }
 
     /// Probe ISA and runtime device capabilities for `device_index`.
-    pub fn probe_caps(&self, device_index: u32) -> Result<(RkIsaCaps, RkDeviceCaps), AbiError> {
+    pub fn probe_caps(&self, device_index: u32) -> Result<(LmfIsaCaps, LmfDeviceCaps), AbiError> {
         let probe = self
             .vtable()
             .probe_caps
             .ok_or(AbiError::MissingRequiredFn("probe_caps"))?;
-        let mut isa = RkIsaCaps::default();
-        let mut dev = RkDeviceCaps::default();
+        let mut isa = LmfIsaCaps::default();
+        let mut dev = LmfDeviceCaps::default();
         // SAFETY: `isa` and `dev` are valid initialized `#[repr(C)]` out structs.
         let status = unsafe { probe(device_index, &mut isa, &mut dev) };
-        if status != RK_OK {
+        if status != LMF_OK {
             return Err(AbiError::Status {
                 code: StatusCode::from_raw(status),
                 message: self.last_thread_error(),
@@ -124,28 +124,28 @@ pub(crate) fn c_error_ptr_to_string(ptr: *const c_char) -> String {
         .into_owned()
 }
 
-fn validate_vtable_ptr(ptr: *const RkCoreVtableV1) -> Result<(), AbiError> {
+fn validate_vtable_ptr(ptr: *const LmfCoreVtableV1) -> Result<(), AbiError> {
     if ptr.is_null() {
         return Err(AbiError::NullVtable);
     }
     // SAFETY: Reading leading `struct_size` before dereferencing full table.
     let header_size = unsafe { ptr::addr_of!((*ptr).struct_size).read() };
-    let expected = size_of::<RkCoreVtableV1>() as u32;
+    let expected = size_of::<LmfCoreVtableV1>() as u32;
     if header_size < expected {
         return Err(AbiError::VtableTooSmall {
             found: header_size,
             expected,
         });
     }
-    // SAFETY: `header_size >= size_of::<RkCoreVtableV1>()`.
+    // SAFETY: `header_size >= size_of::<LmfCoreVtableV1>()`.
     let vt = unsafe { &*ptr };
     let found_major = vt.abi_version >> 16;
     let found_minor = vt.abi_version & 0xffff;
-    if found_major != RK_ABI_VERSION_MAJOR {
+    if found_major != LMF_ABI_VERSION_MAJOR {
         return Err(AbiError::AbiVersionMismatch {
             found_major,
             found_minor,
-            expected_major: RK_ABI_VERSION_MAJOR,
+            expected_major: LMF_ABI_VERSION_MAJOR,
         });
     }
 
@@ -192,4 +192,34 @@ fn validate_vtable_ptr(ptr: *const RkCoreVtableV1) -> Result<(), AbiError> {
         return Err(AbiError::IncompleteOptionalGroup("vision_*"));
     }
     Ok(())
+}
+
+fn normalize_dynamic_load_path(path_ref: &Path) -> PathBuf {
+    if path_ref.parent().is_some_and(|p| p.as_os_str().is_empty()) && path_ref.exists() {
+        Path::new(".").join(path_ref)
+    } else {
+        path_ref.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_existing_filename_gets_dot_slash_prefix() {
+        // Cargo.toml exists in the crate directory during `cargo test`.
+        let normalized = normalize_dynamic_load_path(Path::new("Cargo.toml"));
+        assert_eq!(normalized, PathBuf::from("./Cargo.toml"));
+
+        // Non-existent bare names and paths with directories stay untouched.
+        assert_eq!(
+            normalize_dynamic_load_path(Path::new("libmissing_lmf_test.so")),
+            PathBuf::from("libmissing_lmf_test.so")
+        );
+        assert_eq!(
+            normalize_dynamic_load_path(Path::new("./Cargo.toml")),
+            PathBuf::from("./Cargo.toml")
+        );
+    }
 }

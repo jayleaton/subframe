@@ -1,37 +1,40 @@
-//! `rk bench-decode` subcommand: direct in-process decode microbenchmark over `CoreHandle`.
+//! `lmf bench-decode` subcommand: direct in-process decode microbenchmark over `CoreHandle`.
 
+use crate::manifest::Manifest;
 use crate::{next_arg, open_loaded_core, parse_u32, parse_usize};
 use rk_abi::{
-    RK_STEP_DECODE, RK_STEP_FLAG_CAPTURE_PHASE, RK_STEP_FLAG_DETERMINISTIC, RK_STEP_PREFILL,
-    RkPhaseSample, StepInputView, StepOutputView, StepTelemetryView,
+    LMF_STEP_DECODE, LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_PREFILL,
+    LmfPhaseSample, StepInputView, StepOutputView, StepTelemetryView,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 struct BenchArgs {
-    core: String,
-    model: String,
+    manifest: Option<String>,
+    core: Option<String>,
+    model: Option<String>,
     batch_size: usize,
     prompt_tokens: usize,
     steps: usize,
     warmup: usize,
     profile: bool,
-    device: u32,
+    device: Option<u32>,
     json_out: bool,
 }
 
 impl Default for BenchArgs {
     fn default() -> Self {
         Self {
-            core: "mock".to_string(),
-            model: "mock/weights".to_string(),
+            manifest: None,
+            core: None,
+            model: None,
             batch_size: 1,
             prompt_tokens: 64,
             steps: 64,
             warmup: 8,
             profile: false,
-            device: 0,
+            device: None,
             json_out: false,
         }
     }
@@ -42,8 +45,9 @@ fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--core" => cfg.core = next_arg(args, &mut i, "--core")?.to_string(),
-            "--model" => cfg.model = next_arg(args, &mut i, "--model")?.to_string(),
+            "--manifest" => cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
+            "--core" => cfg.core = Some(next_arg(args, &mut i, "--core")?.to_string()),
+            "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
             "--batch-size" => {
                 cfg.batch_size =
                     parse_usize(next_arg(args, &mut i, "--batch-size")?, "--batch-size")?;
@@ -59,17 +63,19 @@ fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
                 cfg.warmup = parse_usize(next_arg(args, &mut i, "--warmup")?, "--warmup")?;
             }
             "--profile" => cfg.profile = true,
-            "--device" => cfg.device = parse_u32(next_arg(args, &mut i, "--device")?, "--device")?,
+            "--device" => {
+                cfg.device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
+            }
             "--json" => cfg.json_out = true,
             "--help" | "-h" => {
                 return Err(
-                    "usage: rk bench-decode [--core <path|mock>] [--model <dir>] \
-                     [--batch-size <n>] [--prompt-tokens <n>] [--steps <n>] [--warmup <n>] \
-                     [--profile] [--device <idx>] [--json]"
+                    "usage: lmf bench-decode [--manifest <lmframe.toml>] [--core <path|mock>] \
+                     [--model <dir>] [--batch-size <n>] [--prompt-tokens <n>] [--steps <n>] \
+                     [--warmup <n>] [--profile] [--device <idx>] [--json]"
                         .to_string(),
                 );
             }
-            other => return Err(format!("unknown `rk bench-decode` option `{other}`")),
+            other => return Err(format!("unknown `lmf bench-decode` option `{other}`")),
         }
         i += 1;
     }
@@ -89,11 +95,26 @@ fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
 
 pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     let cfg = parse_args(args)?;
+    let manifest_opt = Manifest::discover(cfg.manifest.as_deref())?;
+    let manifest = manifest_opt.as_ref().map(|(_, m)| m);
+    let core_spec = cfg
+        .core
+        .or_else(|| manifest.and_then(|m| m.core_library.clone()))
+        .unwrap_or_else(|| "mock".to_string());
+    let model_dir = cfg
+        .model
+        .or_else(|| manifest.and_then(|m| m.model.clone()))
+        .unwrap_or_else(|| "mock/weights".to_string());
+    let device = cfg
+        .device
+        .or_else(|| manifest.and_then(|m| m.device))
+        .unwrap_or(0);
+
     let min_seq = (cfg.prompt_tokens + cfg.warmup + cfg.steps + 16) as u32;
     let (_lib, mut core) = open_loaded_core(
-        &cfg.core,
-        &cfg.model,
-        cfg.device,
+        &core_spec,
+        &model_dir,
+        device,
         (cfg.batch_size + 2) as u32,
         min_seq.max(256),
     )?;
@@ -116,8 +137,8 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         let rows_arr = [prompt.len() as u32];
         let mut out = [0u32; 1];
         let step_in = StepInputView {
-            mode: RK_STEP_PREFILL,
-            flags: RK_STEP_FLAG_DETERMINISTIC,
+            mode: LMF_STEP_PREFILL,
+            flags: LMF_STEP_FLAG_DETERMINISTIC,
             top_k: 0,
             slot_ids: &slot_arr,
             pos_offsets: &pos_arr,
@@ -143,15 +164,15 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     let row_counts = vec![1u32; cfg.batch_size];
     let mut out_tokens = vec![0u32; cfg.batch_size];
     let flags = if cfg.profile {
-        RK_STEP_FLAG_DETERMINISTIC | RK_STEP_FLAG_CAPTURE_PHASE
+        LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_CAPTURE_PHASE
     } else {
-        RK_STEP_FLAG_DETERMINISTIC
+        LMF_STEP_FLAG_DETERMINISTIC
     };
 
     // Warmup decode steps.
     for _ in 0..cfg.warmup {
         let step_in = StepInputView {
-            mode: RK_STEP_DECODE,
+            mode: LMF_STEP_DECODE,
             flags,
             top_k: 0,
             slot_ids: &slots,
@@ -179,13 +200,13 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
 
     let mut host_ns = Vec::with_capacity(cfg.steps);
     let mut gpu_ns_sum = 0u64;
-    let mut phase_buf = [RkPhaseSample::default(); 16];
+    let mut phase_buf = [LmfPhaseSample::default(); 16];
     let mut phase_totals_ns: BTreeMap<String, u64> = BTreeMap::new();
 
     let t0 = Instant::now();
     for _ in 0..cfg.steps {
         let step_in = StepInputView {
-            mode: RK_STEP_DECODE,
+            mode: LMF_STEP_DECODE,
             flags,
             top_k: 0,
             slot_ids: &slots,

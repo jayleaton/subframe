@@ -3,13 +3,14 @@ name = "rk-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Command-line entrypoint for the recipe-kit Rust shell"
+description = "Unified LmFrame CLI (`lmf`) for scaffolding, verifying, benchmarking, and serving model cores"
 
 [[bin]]
-name = "rk"
+name = "lmf"
 path = "src/main.rs"
 
 [dependencies]
+lmframe = { path = "../lmframe" }
 rk-abi = { path = "../rk-abi" }
 rk-kv = { path = "../rk-kv" }
 rk-mock-core = { path = "../rk-mock-core" }

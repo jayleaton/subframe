@@ -4,8 +4,8 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, RK_STEP_DECODE, RK_STEP_FLAG_RETURN_TOPK,
-    RK_STEP_PREFILL, RK_STEP_VERIFY_REPLAY, StepInputView, StepOutputView, WeightLoadConfig,
+    CoreCreateConfig, CoreHandle, CoreLibrary, LMF_STEP_DECODE, LMF_STEP_FLAG_RETURN_TOPK,
+    LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY, StepInputView, StepOutputView, WeightLoadConfig,
 };
 use std::alloc::System;
 use std::path::PathBuf;
@@ -93,7 +93,7 @@ fn setup_core(lib: Arc<CoreLibrary>) -> (CoreHandle, u32, u32) {
     let mut first_tok = [0u32; 1];
     core.step(
         &StepInputView {
-            mode: RK_STEP_PREFILL,
+            mode: LMF_STEP_PREFILL,
             flags: 0,
             top_k: 0,
             slot_ids: &[slot],
@@ -135,7 +135,7 @@ fn steady_state_hot_path_performs_zero_heap_allocations() {
         for _ in 0..200 {
             core.step(
                 &StepInputView {
-                    mode: RK_STEP_DECODE,
+                    mode: LMF_STEP_DECODE,
                     flags: 0,
                     top_k: 0,
                     slot_ids: &[slot],
@@ -170,8 +170,8 @@ fn steady_state_hot_path_performs_zero_heap_allocations() {
         for _ in 0..50 {
             core.step(
                 &StepInputView {
-                    mode: RK_STEP_DECODE,
-                    flags: RK_STEP_FLAG_RETURN_TOPK,
+                    mode: LMF_STEP_DECODE,
+                    flags: LMF_STEP_FLAG_RETURN_TOPK,
                     top_k: 8,
                     slot_ids: &[slot],
                     pos_offsets: &[pos],
@@ -226,7 +226,7 @@ fn steady_state_hot_path_performs_zero_heap_allocations() {
             verify_in[1..=k].copy_from_slice(&draft_toks[..k]);
             core.step(
                 &StepInputView {
-                    mode: RK_STEP_VERIFY_REPLAY,
+                    mode: LMF_STEP_VERIFY_REPLAY,
                     flags: 0,
                     top_k: 0,
                     slot_ids: &[slot],
@@ -280,7 +280,7 @@ fn bench_ffi_latency(label: &str, lib: Arc<CoreLibrary>) {
         }
         core.step(
             &StepInputView {
-                mode: RK_STEP_DECODE,
+                mode: LMF_STEP_DECODE,
                 flags: 0,
                 top_k: 0,
                 slot_ids: &[slot],
@@ -315,7 +315,7 @@ fn bench_ffi_latency(label: &str, lib: Arc<CoreLibrary>) {
         let t0 = Instant::now();
         core.step(
             &StepInputView {
-                mode: RK_STEP_DECODE,
+                mode: LMF_STEP_DECODE,
                 flags: 0,
                 top_k: 0,
                 slot_ids: &[slot],

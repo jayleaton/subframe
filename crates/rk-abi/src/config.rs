@@ -1,19 +1,19 @@
 //! High-level configuration, startup metadata snapshot, and zero-alloc step slice views.
 
 use crate::consts::{
-    RK_ABI_VERSION_MAJOR, RK_CORE_CAP_EXT_DRAFTER, RK_CORE_CAP_IN_MODEL_MTP,
-    RK_CORE_CAP_LOGITS_TOPK, RK_CORE_CAP_SLOT_COW, RK_CORE_CAP_SLOT_SPILL,
-    RK_CORE_CAP_VISION_ENCODE, backend_kind_str, fixed_c_str,
+    LMF_ABI_VERSION_MAJOR, LMF_CORE_CAP_EXT_DRAFTER, LMF_CORE_CAP_IN_MODEL_MTP,
+    LMF_CORE_CAP_LOGITS_TOPK, LMF_CORE_CAP_SLOT_COW, LMF_CORE_CAP_SLOT_SPILL,
+    LMF_CORE_CAP_VISION_ENCODE, backend_kind_str, fixed_c_str,
 };
 use crate::ext_handles::VisionSpanHandle;
-use crate::types::{RkDeviceCaps, RkIsaCaps, RkModelDesc, RkPhaseSample};
+use crate::types::{LmfDeviceCaps, LmfIsaCaps, LmfModelDesc, LmfPhaseSample};
 
 /// Immutable startup metadata snapshot safe to share across HTTP/telemetry threads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreMetadata {
-    pub isa: RkIsaCaps,
-    pub device: RkDeviceCaps,
-    pub model: RkModelDesc,
+    pub isa: LmfIsaCaps,
+    pub device: LmfDeviceCaps,
+    pub model: LmfModelDesc,
     pub capabilities_json: String,
 }
 
@@ -35,37 +35,37 @@ impl CoreMetadata {
 
     #[must_use]
     pub const fn is_compatible(&self) -> bool {
-        (self.model.abi_version >> 16) == RK_ABI_VERSION_MAJOR
+        (self.model.abi_version >> 16) == LMF_ABI_VERSION_MAJOR
     }
 
     #[must_use]
     pub const fn supports_slot_cow(&self) -> bool {
-        (self.model.core_cap_flags & RK_CORE_CAP_SLOT_COW) != 0
+        (self.model.core_cap_flags & LMF_CORE_CAP_SLOT_COW) != 0
     }
 
     #[must_use]
     pub const fn supports_slot_spill(&self) -> bool {
-        (self.model.core_cap_flags & RK_CORE_CAP_SLOT_SPILL) != 0
+        (self.model.core_cap_flags & LMF_CORE_CAP_SLOT_SPILL) != 0
     }
 
     #[must_use]
     pub const fn supports_in_model_mtp(&self) -> bool {
-        (self.model.core_cap_flags & RK_CORE_CAP_IN_MODEL_MTP) != 0
+        (self.model.core_cap_flags & LMF_CORE_CAP_IN_MODEL_MTP) != 0
     }
 
     #[must_use]
     pub const fn supports_ext_drafter(&self) -> bool {
-        (self.model.core_cap_flags & RK_CORE_CAP_EXT_DRAFTER) != 0
+        (self.model.core_cap_flags & LMF_CORE_CAP_EXT_DRAFTER) != 0
     }
 
     #[must_use]
     pub const fn supports_vision_encode(&self) -> bool {
-        (self.model.core_cap_flags & RK_CORE_CAP_VISION_ENCODE) != 0
+        (self.model.core_cap_flags & LMF_CORE_CAP_VISION_ENCODE) != 0
     }
 
     #[must_use]
     pub const fn supports_logits_topk(&self) -> bool {
-        (self.model.core_cap_flags & RK_CORE_CAP_LOGITS_TOPK) != 0
+        (self.model.core_cap_flags & LMF_CORE_CAP_LOGITS_TOPK) != 0
     }
 }
 
@@ -161,13 +161,13 @@ pub struct StepTelemetryView<'a> {
     pub core_host_ns: u64,
     pub gpu_step_ns: u64,
     pub phases_written: u32,
-    pub phases: Option<&'a mut [RkPhaseSample]>,
+    pub phases: Option<&'a mut [LmfPhaseSample]>,
 }
 
 impl<'a> StepTelemetryView<'a> {
     /// Create a zeroed telemetry view optionally backed by a caller-owned phase slice.
     #[must_use]
-    pub fn new(phases: Option<&'a mut [RkPhaseSample]>) -> Self {
+    pub fn new(phases: Option<&'a mut [LmfPhaseSample]>) -> Self {
         Self {
             phases,
             ..Self::default()
@@ -176,7 +176,7 @@ impl<'a> StepTelemetryView<'a> {
 
     /// Slice of phase samples actually written by the core in the most recent `step`.
     #[must_use]
-    pub fn written_phases(&self) -> &[RkPhaseSample] {
+    pub fn written_phases(&self) -> &[LmfPhaseSample] {
         match self.phases.as_deref() {
             Some(buf) => {
                 let len = (self.phases_written as usize).min(buf.len());

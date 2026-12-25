@@ -1,24 +1,24 @@
 //! Safe `!Send + !Sync` RAII handles for optional external drafters and vision spans.
 
-use crate::consts::{RK_ABI_VERSION, RkDrafter, RkVisionSpan};
+use crate::consts::{LMF_ABI_VERSION, LmfDrafter, LmfVisionSpan};
 use crate::error::AbiError;
 use crate::handle::CoreInner;
-use crate::types::{RkDraftProposeInput, RkDraftProposeOutput, RkDrafterDesc};
+use crate::types::{LmfDraftProposeInput, LmfDraftProposeOutput, LmfDrafterDesc};
 use core::mem::size_of;
 use core::ptr::{self, NonNull};
 use std::rc::Rc;
 
 /// Engine-thread-exclusive (`!Send`, `!Sync`) RAII handle to an external drafter.
 pub struct DrafterHandle {
-    pub(crate) raw: NonNull<RkDrafter>,
+    pub(crate) raw: NonNull<LmfDrafter>,
     pub(crate) core: Rc<CoreInner>,
-    pub(crate) desc: RkDrafterDesc,
+    pub(crate) desc: LmfDrafterDesc,
 }
 
 impl DrafterHandle {
     /// Static descriptor populated by `draft_load`.
     #[must_use]
-    pub const fn desc(&self) -> &RkDrafterDesc {
+    pub const fn desc(&self) -> &LmfDrafterDesc {
         &self.desc
     }
 
@@ -124,9 +124,9 @@ impl DrafterHandle {
         let out_tokens_cap = u32::try_from(out_draft_tokens.len())
             .map_err(|_| AbiError::InvalidArgument("out_tokens_cap exceeds u32::MAX"))?;
 
-        let raw_in = RkDraftProposeInput {
-            struct_size: size_of::<RkDraftProposeInput>() as u32,
-            abi_version: RK_ABI_VERSION,
+        let raw_in = LmfDraftProposeInput {
+            struct_size: size_of::<LmfDraftProposeInput>() as u32,
+            abi_version: LMF_ABI_VERSION,
             num_slots,
             flags,
             slot_ids: slot_ids.as_ptr(),
@@ -134,9 +134,9 @@ impl DrafterHandle {
             anchor_tokens: anchor_tokens.as_ptr(),
             target_widths: target_widths.as_ptr(),
         };
-        let mut raw_out = RkDraftProposeOutput {
-            struct_size: size_of::<RkDraftProposeOutput>() as u32,
-            abi_version: RK_ABI_VERSION,
+        let mut raw_out = LmfDraftProposeOutput {
+            struct_size: size_of::<LmfDraftProposeOutput>() as u32,
+            abi_version: LMF_ABI_VERSION,
             out_tokens_cap,
             _pad0: 0,
             out_draft_tokens: out_draft_tokens.as_mut_ptr(),
@@ -173,14 +173,14 @@ impl Drop for DrafterHandle {
 
 /// Engine-thread-exclusive (`!Send`, `!Sync`) RAII handle to a pre-encoded vision span.
 pub struct VisionSpanHandle {
-    pub(crate) raw: NonNull<RkVisionSpan>,
+    pub(crate) raw: NonNull<LmfVisionSpan>,
     pub(crate) core: Rc<CoreInner>,
 }
 
 impl VisionSpanHandle {
     /// Raw opaque span pointer for passing inside `StepInputView.vision_spans`.
     #[must_use]
-    pub const fn as_raw(&self) -> *mut RkVisionSpan {
+    pub const fn as_raw(&self) -> *mut LmfVisionSpan {
         self.raw.as_ptr()
     }
 }

@@ -1,18 +1,20 @@
-# recipe-kit
+# LmFrame (`recipe-kit`)
 
-Standalone Rust inference shell, engine-agnostic verification harness (`recipe_testkit`), hardware profiles, and strictly opt-in kernel primitives for local AI recipes.
+Inference engine framework for building custom model cores in any language (C, C++, Rust, Zig) over a zero-overhead C11 ABI (`include/lmframe_core.h`), paired with a Rust HTTP/SSE serving shell, engine-agnostic verification harness (`recipe_testkit`), hardware profiles, and strictly opt-in kernel primitives.
 
 ## Components
 
-- **Rust Shell Workspace (`crates/`)**: backend-agnostic C-ABI boundary (`rk-abi`) for CUDA, HIP, Metal, and CPU model cores, plus HTTP/SSE serving (`rk-server`), batch scheduler (`rk-scheduler`), tokenizer (`rk-tokenizer`), weight loader (`rk-weights`), tiered KV manager (`rk-kv`), telemetry (`rk-telemetry`), CLI (`rk-cli`), and offline deterministic stand-in (`rk-mock-core`).
-- **Verification Harness (`testkit/`)**: stdlib-only Python 3.11+ package (`recipe_testkit`) providing served correctness gates with planted faults (`hashes`, `cache_parity`, `long_context`, `nondeterminism`, `canary`, `mmlu`, `grounded`, `tools`, `readiness`, `coding_acceptance`, `kl_eval`), ABBA benchmarking (`abba`, `decide`), mixed-traffic soak testing (`soak`), scorecards (`scorecard`), receipt-backed Markdown results (`results`), GPU roofline probing (`roofline-probe`), receipt validation (`receipt`), and repository privacy scanning (`publish-check`).
-- **Hardware Profiles (`hardware/`)**: hardware-only specifications for single- and multi-device targets.
-- **Opt-In Primitives (`primitives/`)** and **Model Core Template (`templates/model-core/`)**: building blocks for custom model cores with zero mandatory hot-path overhead.
+- **C11 Model Core ABI (`include/lmframe_core.h`)**: backend-agnostic v1 ABI (`lmf_core_export_v1`) across CPU, CUDA, HIP, and Metal with zero per-op dynamic dispatch or hot-path heap allocations.
+- **Unified CLI (`lmf`) & Manifest (`lmframe.toml`)**: `lmf new` (C, C++, Rust, Zig starter templates), `lmf check-abi`, `lmf serve`, `lmf bench-decode`, `lmf kl-eval`, `lmf capabilities`, `lmf inspect`, `lmf gate`, and `lmf info`.
+- **Rust Umbrella Crate (`crates/lmframe`)**: library-mode embedding via `lmframe::Server::builder(core)` plus ergonomic re-exports of the serving shell (`rk-abi`, `rk-server`, `rk-scheduler`, `rk-tokenizer`, `rk-weights`, `rk-kv`, `rk-telemetry`).
+- **Verification Harness (`testkit/`)**: stdlib-only Python 3.11+ package (`recipe_testkit`) providing served correctness gates with planted faults, ABBA benchmarking, soak testing, scorecards, roofline probing, receipt validation, and privacy scanning.
+- **Opt-In Primitives (`primitives/`)** and **Starter Templates (`templates/{c,cpp,rust,zig}/`)**: strictly opt-in runtime/kernel building blocks and CI-verified multi-language starter cores.
 
 ## Quickstart
 
 ```sh
 make check
+cargo run --bin lmf -- new my-core --lang c
 PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
 PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check .
 ```

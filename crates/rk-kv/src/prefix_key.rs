@@ -1,7 +1,7 @@
 //! Content-addressed prefix keys, configuration, and multimodal prefix-match helpers.
 
-use crate::{KvBlockId, KvBudget, KvTier, RK_CORE_CAP_SLOT_CLONE, VisionHashSpan};
-use rk_abi::{RK_CORE_CAP_SLOT_SPILL, RK_STATE_RECURRENT_SSM, RkModelDesc};
+use crate::{KvBlockId, KvBudget, KvTier, LMF_CORE_CAP_SLOT_CLONE, VisionHashSpan};
+use rk_abi::{LMF_CORE_CAP_SLOT_SPILL, LMF_STATE_RECURRENT_SSM, LmfModelDesc};
 use rk_telemetry::Sha256;
 
 const DEFAULT_KV_PAGE_TOKENS: u32 = 16;
@@ -21,9 +21,9 @@ pub struct PrefixCacheConfig {
 }
 
 impl PrefixCacheConfig {
-    /// Derive cache configuration directly from `RkModelDesc` and a configured `KvBudget`.
+    /// Derive cache configuration directly from `LmfModelDesc` and a configured `KvBudget`.
     #[must_use]
-    pub fn from_model_desc(desc: &RkModelDesc, budget: KvBudget) -> Self {
+    pub fn from_model_desc(desc: &LmfModelDesc, budget: KvBudget) -> Self {
         let page = if desc.kv_page_tokens == 0 {
             DEFAULT_KV_PAGE_TOKENS
         } else {
@@ -43,9 +43,9 @@ impl PrefixCacheConfig {
             kv_page_tokens: page,
             max_cached_slots,
             bytes_per_token,
-            hybrid_ssm: (desc.state_flags & RK_STATE_RECURRENT_SSM) != 0,
-            supports_slot_cow: (desc.core_cap_flags & RK_CORE_CAP_SLOT_CLONE) != 0,
-            supports_slot_spill: (desc.core_cap_flags & RK_CORE_CAP_SLOT_SPILL) != 0,
+            hybrid_ssm: (desc.state_flags & LMF_STATE_RECURRENT_SSM) != 0,
+            supports_slot_cow: (desc.core_cap_flags & LMF_CORE_CAP_SLOT_CLONE) != 0,
+            supports_slot_spill: (desc.core_cap_flags & LMF_CORE_CAP_SLOT_SPILL) != 0,
             min_prefix_tokens: 1,
         }
     }

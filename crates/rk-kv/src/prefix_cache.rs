@@ -1,13 +1,13 @@
 //! Content-addressed prefix cache with hybrid-SSM slot cloning, vision disambiguation,
-//! tiered accounting, spill/restore, and LRU eviction before `RK_ERR_NO_FREE_SLOTS`.
+//! tiered accounting, spill/restore, and LRU eviction before `LMF_ERR_NO_FREE_SLOTS`.
 
 pub use crate::prefix_key::{
     CachedPrefixInfo, PrefixCacheConfig, PrefixKey, PrefixMatch, common_prefix_len_with_vision,
 };
 use crate::{KvBlockId, KvTier, TierUsage, VisionHashSpan};
 use rk_abi::{
-    AbiError, CoreHandle, DrafterHandle, RK_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
-    RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, StatusCode,
+    AbiError, CoreHandle, DrafterHandle, LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
+    LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, StatusCode,
 };
 use rk_telemetry::MetricsRegistry;
 
@@ -126,8 +126,8 @@ impl PrefixCache {
         }
         if let Some(d) = drafter.as_deref() {
             let flags = d.desc().drafter_flags;
-            let supports_clone = (flags & RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0;
-            let requires_absorb = (flags & RK_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0;
+            let supports_clone = (flags & LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0;
+            let requires_absorb = (flags & LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0;
             if !supports_clone && requires_absorb {
                 if let Some(m) = metrics {
                     m.record_prefix_miss();
@@ -239,7 +239,7 @@ impl PrefixCache {
         };
 
         if let Some(d) = drafter {
-            if (d.desc().drafter_flags & RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0 {
+            if (d.desc().drafter_flags & LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0 {
                 if let Err(err) = d.clone_slot(src_slot, dst_slot_id, matched_tokens as u32) {
                     let _ = core.slot_free(dst_slot_id);
                     return Err(err);
@@ -345,7 +345,7 @@ impl PrefixCache {
         };
 
         if let Some(d) = drafter
-            && (d.desc().drafter_flags & RK_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0
+            && (d.desc().drafter_flags & LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0
             && d.clone_slot(src_slot_id, cache_slot, tokens.len() as u32)
                 .is_err()
         {

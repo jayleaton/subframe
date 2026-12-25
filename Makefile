@@ -1,17 +1,21 @@
-# make check: full local CI for Rust workspace, C11/C++17 ABI header, Python testkit, selftest, and hygiene gates.
+# make check: full local CI for Rust workspace, C11/C++17 ABI header, primitives,
+# all 4 `lmf new` templates (C, C++, Rust, Zig), Python testkit, selftest, and hygiene gates.
 RUFF ?= uvx ruff@0.17.6
 CC ?= cc
 CXX ?= c++
+ZIG ?= zig
 ABI_WARN_FLAGS := -Wall -Wextra -Werror -Wpedantic -Wpadded
 PRIMITIVES_INC := -Iinclude -Iprimitives/common -Iprimitives/cuda -Iprimitives/hip -Iprimitives/metal
 PRIMITIVES_HEADERS := $(sort $(wildcard primitives/common/*.h primitives/cuda/*.h primitives/hip/*.h primitives/metal/*.h))
 MAX_LINES := 600
 SHELL_SCRIPTS := $(wildcard scripts/*.sh)
 TESTKIT_PYTHONPATH := testkit/src
+LMF_BIN := ./target/debug/lmf
+LMF_ABS := $(CURDIR)/target/debug/lmf
 
-.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check py-lint py-test selftest scrub shell names lines whitespace
+.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check py-lint py-test selftest scrub shell names lines whitespace
 
-check: rust-check abi-check primitives-check py-lint py-test selftest scrub shell names lines whitespace
+check: rust-check abi-check primitives-check templates-check py-lint py-test selftest scrub shell names lines whitespace
 
 rust-check: rust-fmt rust-clippy rust-test
 
@@ -26,12 +30,10 @@ rust-test:
 
 abi-check:
 	@mkdir -p target/abi-check
-	printf '#include "recipe_core.h"\nint main(void) { return (int)RK_ABI_VERSION; }\n' \
+	printf '#include "lmframe_core.h"\nint main(void) { return (int)LMF_ABI_VERSION; }\n' \
 		| $(CC) -std=c11 $(ABI_WARN_FLAGS) -Iinclude -x c - -fsyntax-only
-	printf '#include "recipe_core.h"\nint main() { return static_cast<int>(RK_ABI_VERSION); }\n' \
+	printf '#include "lmframe_core.h"\nint main() { return static_cast<int>(LMF_ABI_VERSION); }\n' \
 		| $(CXX) -std=c++17 $(ABI_WARN_FLAGS) -Iinclude -x c++ - -fsyntax-only
-	$(CC) -std=c11 $(ABI_WARN_FLAGS) -fPIC -shared -Iinclude \
-		templates/model-core/src/core.c -o target/abi-check/libtemplate_core.so
 
 primitives-check:
 	@mkdir -p target/primitives-check
@@ -42,21 +44,48 @@ primitives-check:
 			| $(CXX) -std=c++17 $(ABI_WARN_FLAGS) -I. $(PRIMITIVES_INC) -x c++ - -fsyntax-only; \
 	done
 	$(CC) -std=c11 $(ABI_WARN_FLAGS) -fPIC $(PRIMITIVES_INC) -c \
-		primitives/cuda/rk_cuda_loader.c -o target/primitives-check/rk_cuda_loader.o
+		primitives/cuda/lmf_cuda_loader.c -o target/primitives-check/lmf_cuda_loader.o
 	$(CC) -std=c11 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
 		primitives/tests/test_common.c -o target/primitives-check/test_common
 	$(CC) -std=c11 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
 		primitives/tests/test_phase_timer_disabled.c -o target/primitives-check/test_phase_timer_disabled
 	$(CC) -std=c11 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
-		primitives/tests/test_backends.c target/primitives-check/rk_cuda_loader.o -ldl \
+		primitives/tests/test_backends.c target/primitives-check/lmf_cuda_loader.o -ldl \
 		-o target/primitives-check/test_backends
 	$(CXX) -std=c++17 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
-		primitives/tests/test_cxx17.cpp target/primitives-check/rk_cuda_loader.o -ldl \
+		primitives/tests/test_cxx17.cpp target/primitives-check/lmf_cuda_loader.o -ldl \
 		-o target/primitives-check/test_cxx17
 	./target/primitives-check/test_common
 	./target/primitives-check/test_phase_timer_disabled
 	./target/primitives-check/test_backends
 	./target/primitives-check/test_cxx17
+
+templates-check:
+	cargo build --bin lmf
+	rm -rf target/templates-check
+	@mkdir -p target/templates-check
+	$(LMF_BIN) new c-core --lang c --backend cpu --dir target/templates-check/c-core
+	$(MAKE) -C target/templates-check/c-core CC="$(CC)"
+	cd target/templates-check/c-core && $(LMF_ABS) check-abi
+	if (cd target/templates-check/c-core && $(LMF_ABS) kl-eval --tokens 4 >/dev/null 2>&1); then echo "expected kl-eval to reject core without LMF_CORE_CAP_LOGITS_TOPK"; exit 1; fi
+	$(MAKE) -C target/templates-check/c-core clean
+	$(MAKE) -C target/templates-check/c-core CC="$(CC)" BACKEND=cuda
+	cd target/templates-check/c-core && $(LMF_ABS) check-abi
+	$(LMF_BIN) new cpp-core --lang cpp --backend cuda --dir target/templates-check/cpp-core
+	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)"
+	cd target/templates-check/cpp-core && $(LMF_ABS) check-abi
+	$(MAKE) -C target/templates-check/cpp-core clean
+	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)" BACKEND=hip
+	cd target/templates-check/cpp-core && $(LMF_ABS) check-abi
+	$(MAKE) -C target/templates-check/cpp-core clean
+	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)" BACKEND=metal
+	cd target/templates-check/cpp-core && $(LMF_ABS) check-abi
+	$(LMF_BIN) new rust-core --lang rust --backend cuda --dir target/templates-check/rust-core
+	cargo build --manifest-path target/templates-check/rust-core/Cargo.toml
+	cd target/templates-check/rust-core && $(LMF_ABS) check-abi
+	$(LMF_BIN) new zig-core --lang zig --backend metal --dir target/templates-check/zig-core
+	cd target/templates-check/zig-core && $(ZIG) build
+	cd target/templates-check/zig-core && $(LMF_ABS) check-abi
 
 py-lint:
 	$(RUFF) check testkit scripts

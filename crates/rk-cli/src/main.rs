@@ -1,13 +1,18 @@
-//! `rk` CLI entrypoint: `serve`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `info`, `check-abi`.
+//! `lmf` CLI entrypoint: `new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`,
+//! `capabilities`, `inspect`, `gate`, and `info`.
 
 mod bench;
+mod check_abi;
+mod gate;
 mod inspect;
 mod kl_eval;
+mod manifest;
+mod new_cmd;
 mod profile;
 mod serve;
 
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, RK_ABI_VERSION_MAJOR, RK_ABI_VERSION_MINOR,
+    CoreCreateConfig, CoreHandle, CoreLibrary, LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR,
     WeightLoadConfig,
 };
 use rk_server::ENDPOINTS;
@@ -18,7 +23,7 @@ pub(crate) fn load_core_library(spec: &str) -> Result<Arc<CoreLibrary>, String> 
     if spec == "mock" {
         CoreLibrary::from_static_vtable(rk_mock_core::vtable()).map_err(|e| e.to_string())
     } else {
-        // SAFETY: Caller explicitly selected a core shared library path via `--core`.
+        // SAFETY: Caller explicitly selected a core shared library path via `--core` or `lmframe.toml`.
         unsafe { CoreLibrary::load_dynamic(spec) }.map_err(|e| e.to_string())
     }
 }
@@ -76,18 +81,20 @@ pub(crate) fn parse_u16(val: &str, flag: &str) -> Result<u16, String> {
 
 fn usage() -> String {
     [
-        "recipe-kit CLI (`rk`)",
+        "LmFrame CLI (`lmf`)",
         "",
-        "Usage: rk <subcommand> [options]",
+        "Usage: lmf <subcommand> [options]",
         "",
         "Subcommands:",
-        "  serve          Boot OpenAI-compatible HTTP/SSE server over a model core",
+        "  new            Scaffold a new C, C++, Rust, or Zig model core with lmframe.toml",
+        "  check-abi      Validate a model core against include/lmframe_core.h v1",
+        "  serve          Boot OpenAI-compatible HTTP/SSE server (reads ./lmframe.toml if present)",
         "  bench-decode   Run in-process decode microbenchmark directly over CoreHandle",
         "  kl-eval        Run Top-and-KLD teacher-forced KL evaluation",
         "  capabilities   Print merged ISA, device, model, and core capabilities JSON",
         "  inspect        Inspect safetensors model directory or shard file",
+        "  gate           Run verification gates via `recipe_testkit gate`",
         "  info           Print CLI version, ABI version, mock backend, and endpoints",
-        "  check-abi      Validate C ABI compatibility against the default mock core",
     ]
     .join("\n")
 }
@@ -102,34 +109,27 @@ fn run(args: &[String]) -> Result<String, String> {
         None | Some("info") => {
             let meta = load_mock_metadata()?;
             Ok(format!(
-                "recipe-kit {} (abi v{}.{}, default mock backend={}, model={}, endpoints={})",
+                "lmframe {} (abi v{}.{}, default mock backend={}, model={}, endpoints={})",
                 env!("CARGO_PKG_VERSION"),
-                RK_ABI_VERSION_MAJOR,
-                RK_ABI_VERSION_MINOR,
+                LMF_ABI_VERSION_MAJOR,
+                LMF_ABI_VERSION_MINOR,
                 meta.backend_name(),
                 meta.model_id(),
                 ENDPOINTS.join(",")
             ))
         }
-        Some("--version" | "-V") => Ok(format!("rk {}", env!("CARGO_PKG_VERSION"))),
+        Some("--version" | "-V") => Ok(format!("lmf {}", env!("CARGO_PKG_VERSION"))),
         Some("--help" | "-h" | "help") => Ok(usage()),
-        Some("check-abi") => {
-            let meta = load_mock_metadata()?;
-            if meta.is_compatible() {
-                Ok(format!(
-                    "abi v{RK_ABI_VERSION_MAJOR}.{RK_ABI_VERSION_MINOR}: ok"
-                ))
-            } else {
-                Err("mock core ABI mismatch".to_string())
-            }
-        }
+        Some("new") => new_cmd::cmd_new(&args[1..]),
+        Some("check-abi") => check_abi::cmd_check_abi(&args[1..]),
         Some("serve") => serve::cmd_serve(&args[1..]),
         Some("bench-decode") => bench::cmd_bench_decode(&args[1..]),
         Some("kl-eval") => kl_eval::cmd_kl_eval(&args[1..]),
         Some("capabilities") => inspect::cmd_capabilities(&args[1..]),
         Some("inspect") => inspect::cmd_inspect(&args[1..]),
+        Some("gate") => gate::cmd_gate(&args[1..]),
         Some(other) => Err(format!(
-            "unknown subcommand '{other}' (run `rk --help` for available subcommands)"
+            "unknown subcommand `{other}`\n  fix: run `lmf --help` for available subcommands"
         )),
     }
 }
@@ -144,7 +144,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("rk: {err}");
+            eprintln!("lmf: {err}");
             ExitCode::from(2)
         }
     }
@@ -175,8 +175,13 @@ mod tests {
         assert!(info.contains("cpu_mock"));
         assert!(info.contains("/v1/chat/completions"));
 
-        let abi = run(&["check-abi".to_string()]).expect("check-abi succeeds");
-        assert_eq!(abi, "abi v1.0: ok");
+        let abi = run(&[
+            "check-abi".to_string(),
+            "--core".to_string(),
+            "mock".to_string(),
+        ])
+        .expect("check-abi succeeds");
+        assert!(abi.starts_with("abi v1.0: ok"));
 
         let caps_str = run(&[
             "capabilities".to_string(),

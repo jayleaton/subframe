@@ -6,7 +6,7 @@ use crate::api::{
 };
 use crate::scheduler::Scheduler;
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, RkSlotStats, WeightLoadConfig,
+    CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, LmfSlotStats, WeightLoadConfig,
 };
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use std::sync::atomic::Ordering;
@@ -24,7 +24,7 @@ enum EngineCommand {
         reply: SyncSender<Result<TeacherForceResponse, EngineError>>,
     },
     SlotStats {
-        reply: SyncSender<Result<RkSlotStats, EngineError>>,
+        reply: SyncSender<Result<LmfSlotStats, EngineError>>,
     },
     Reload {
         cfg: ReloadConfig,
@@ -165,7 +165,7 @@ impl EngineHandle {
     }
 
     /// Query live core slot pool statistics on the engine thread.
-    pub fn slot_stats(&self) -> Result<RkSlotStats, EngineError> {
+    pub fn slot_stats(&self) -> Result<LmfSlotStats, EngineError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.cmd_tx
             .send(EngineCommand::SlotStats { reply: reply_tx })

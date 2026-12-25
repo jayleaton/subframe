@@ -2,15 +2,15 @@
 
 use crate::config::{CoreCreateConfig, CoreMetadata, WeightLoadConfig};
 use crate::consts::{
-    RK_ABI_VERSION, RK_ERR_BUFFER_TOO_SMALL, RK_INVALID_SLOT_ID, RK_OK, RkCore, RkDrafter,
-    RkStatus, RkVisionSpan,
+    LMF_ABI_VERSION, LMF_ERR_BUFFER_TOO_SMALL, LMF_INVALID_SLOT_ID, LMF_OK, LmfCore, LmfDrafter,
+    LmfStatus, LmfVisionSpan,
 };
 use crate::error::{AbiError, StatusCode};
 use crate::ext_handles::{DrafterHandle, VisionSpanHandle};
 use crate::loader::{CoreLibrary, c_error_ptr_to_string};
 use crate::types::{
-    RkCoreCreateParams, RkDraftLoadParams, RkDrafterDesc, RkModelDesc, RkSlotStats,
-    RkTopologyConfig, RkVisionInput, RkWeightLoadParams,
+    LmfCoreCreateParams, LmfDraftLoadParams, LmfDrafterDesc, LmfModelDesc, LmfSlotStats,
+    LmfTopologyConfig, LmfVisionInput, LmfWeightLoadParams,
 };
 use core::ffi::{c_char, c_void};
 use core::mem::size_of;
@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) struct CoreInner {
-    pub(crate) raw: NonNull<RkCore>,
+    pub(crate) raw: NonNull<LmfCore>,
     pub(crate) library: Arc<CoreLibrary>,
 }
 
@@ -29,7 +29,7 @@ impl CoreInner {
         let Some(f) = self.library.vtable().core_last_error else {
             return String::new();
         };
-        // SAFETY: `self.raw` is a live `RkCore*` owned by `CoreInner`.
+        // SAFETY: `self.raw` is a live `LmfCore*` owned by `CoreInner`.
         let msg = c_error_ptr_to_string(unsafe { f(self.raw.as_ptr()) });
         if msg.is_empty() {
             // SAFETY: ABI defines `core_last_error(NULL)` as thread-local error fallback.
@@ -39,8 +39,8 @@ impl CoreInner {
     }
 
     #[inline]
-    pub(crate) fn check(&self, status: RkStatus) -> Result<(), AbiError> {
-        if status == RK_OK {
+    pub(crate) fn check(&self, status: LmfStatus) -> Result<(), AbiError> {
+        if status == LMF_OK {
             return Ok(());
         }
         Err(AbiError::Status {
@@ -81,9 +81,9 @@ impl CoreHandle {
             .map(|s| CString::new(s).map_err(|_| AbiError::InteriorNul("rendezvous_addr")))
             .transpose()?;
 
-        let raw_topo = cfg.topology.as_ref().map(|t| RkTopologyConfig {
-            struct_size: size_of::<RkTopologyConfig>() as u32,
-            abi_version: RK_ABI_VERSION,
+        let raw_topo = cfg.topology.as_ref().map(|t| LmfTopologyConfig {
+            struct_size: size_of::<LmfTopologyConfig>() as u32,
+            abi_version: LMF_ABI_VERSION,
             tp_size: t.tp_size,
             pp_size: t.pp_size,
             ep_size: t.ep_size,
@@ -102,9 +102,9 @@ impl CoreHandle {
             comm_ext: ptr::null(),
         });
 
-        let params = RkCoreCreateParams {
-            struct_size: size_of::<RkCoreCreateParams>() as u32,
-            abi_version: RK_ABI_VERSION,
+        let params = LmfCoreCreateParams {
+            struct_size: size_of::<LmfCoreCreateParams>() as u32,
+            abi_version: LMF_ABI_VERSION,
             device_index: cfg.device_index,
             max_batch_slots: cfg.max_batch_slots,
             max_seq_len: cfg.max_seq_len,
@@ -113,10 +113,10 @@ impl CoreHandle {
             core_options_json: c_opts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
         };
 
-        let mut raw_core: *mut RkCore = ptr::null_mut();
+        let mut raw_core: *mut LmfCore = ptr::null_mut();
         // SAFETY: All pointers in `params` stay valid for the duration of `core_create`.
         let status = unsafe { create_fn(&params, &mut raw_core) };
-        if status != RK_OK {
+        if status != LMF_OK {
             return Err(AbiError::Status {
                 code: StatusCode::from_raw(status),
                 message: library.last_thread_error(),
@@ -150,9 +150,9 @@ impl CoreHandle {
             CString::new(cfg.model_dir.as_str()).map_err(|_| AbiError::InteriorNul("model_dir"))?;
         let c_aux = opt_cstring(cfg.aux_dir.as_deref(), "aux_dir")?;
         let c_spill = opt_cstring(cfg.spill_dir.as_deref(), "spill_dir")?;
-        let params = RkWeightLoadParams {
-            struct_size: size_of::<RkWeightLoadParams>() as u32,
-            abi_version: RK_ABI_VERSION,
+        let params = LmfWeightLoadParams {
+            struct_size: size_of::<LmfWeightLoadParams>() as u32,
+            abi_version: LMF_ABI_VERSION,
             flags: cfg.flags,
             _pad0: 0,
             model_dir: c_model.as_ptr(),
@@ -164,14 +164,14 @@ impl CoreHandle {
         self.inner.check(status)
     }
 
-    pub fn describe(&self) -> Result<RkModelDesc, AbiError> {
+    pub fn describe(&self) -> Result<LmfModelDesc, AbiError> {
         let f = self
             .inner
             .library
             .vtable()
             .core_describe
             .ok_or(AbiError::MissingRequiredFn("core_describe"))?;
-        let mut desc = RkModelDesc::default();
+        let mut desc = LmfModelDesc::default();
         // SAFETY: `desc` is initialized with `struct_size` and `abi_version`.
         let status = unsafe { f(self.inner.raw.as_ptr(), &mut desc) };
         self.inner.check(status)?;
@@ -196,7 +196,7 @@ impl CoreHandle {
                 &mut out_len,
             )
         };
-        if status == RK_ERR_BUFFER_TOO_SMALL && out_len > buf.len() {
+        if status == LMF_ERR_BUFFER_TOO_SMALL && out_len > buf.len() {
             buf.resize(out_len + 1, 0);
             // SAFETY: `buf` was resized to hold the full output plus NUL terminator.
             status = unsafe {
@@ -214,7 +214,7 @@ impl CoreHandle {
         Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
     }
 
-    /// Snapshot immutable startup metadata (`RkIsaCaps`, `RkDeviceCaps`, `RkModelDesc`, JSON).
+    /// Snapshot immutable startup metadata (`LmfIsaCaps`, `LmfDeviceCaps`, `LmfModelDesc`, JSON).
     pub fn snapshot_metadata(&self) -> Result<CoreMetadata, AbiError> {
         let (isa, device) = self.inner.library.probe_caps(self.device_index)?;
         let model = self.describe()?;
@@ -235,7 +235,7 @@ impl CoreHandle {
             .vtable()
             .slot_alloc
             .ok_or(AbiError::MissingRequiredFn("slot_alloc"))?;
-        let mut slot_id = RK_INVALID_SLOT_ID;
+        let mut slot_id = LMF_INVALID_SLOT_ID;
         // SAFETY: `self.inner.raw` and `slot_id` are valid.
         let status = unsafe { f(self.inner.raw.as_ptr(), &mut slot_id) };
         self.inner.check(status)?;
@@ -280,7 +280,7 @@ impl CoreHandle {
             .vtable()
             .slot_clone_cow
             .ok_or(AbiError::MissingRequiredFn("slot_clone_cow"))?;
-        let mut dst = RK_INVALID_SLOT_ID;
+        let mut dst = LMF_INVALID_SLOT_ID;
         // SAFETY: `self.inner.raw` and `dst` are valid.
         let status = unsafe {
             f(
@@ -378,14 +378,14 @@ impl CoreHandle {
     }
 
     #[inline]
-    pub fn slot_stats(&self) -> Result<RkSlotStats, AbiError> {
+    pub fn slot_stats(&self) -> Result<LmfSlotStats, AbiError> {
         let f = self
             .inner
             .library
             .vtable()
             .slot_stats
             .ok_or(AbiError::MissingRequiredFn("slot_stats"))?;
-        let mut stats = RkSlotStats::default();
+        let mut stats = LmfSlotStats::default();
         // SAFETY: `stats` is initialized with `struct_size` and `abi_version`.
         let status = unsafe { f(self.inner.raw.as_ptr(), &mut stats) };
         self.inner.check(status)?;
@@ -406,15 +406,15 @@ impl CoreHandle {
             .draft_load
             .ok_or(AbiError::Unsupported("draft_load"))?;
         let c_dir = CString::new(drafter_dir).map_err(|_| AbiError::InteriorNul("drafter_dir"))?;
-        let params = RkDraftLoadParams {
-            struct_size: size_of::<RkDraftLoadParams>() as u32,
-            abi_version: RK_ABI_VERSION,
+        let params = LmfDraftLoadParams {
+            struct_size: size_of::<LmfDraftLoadParams>() as u32,
+            abi_version: LMF_ABI_VERSION,
             max_draft_width,
             flags,
             drafter_dir: c_dir.as_ptr(),
         };
-        let mut raw_drafter: *mut RkDrafter = ptr::null_mut();
-        let mut desc = RkDrafterDesc::default();
+        let mut raw_drafter: *mut LmfDrafter = ptr::null_mut();
+        let mut desc = LmfDrafterDesc::default();
         // SAFETY: All pointers remain valid for `draft_load`.
         let status = unsafe {
             f(
@@ -449,9 +449,9 @@ impl CoreHandle {
             .vtable()
             .vision_encode
             .ok_or(AbiError::Unsupported("vision_encode"))?;
-        let input = RkVisionInput {
-            struct_size: size_of::<RkVisionInput>() as u32,
-            abi_version: RK_ABI_VERSION,
+        let input = LmfVisionInput {
+            struct_size: size_of::<LmfVisionInput>() as u32,
+            abi_version: LMF_ABI_VERSION,
             dtype,
             width,
             height,
@@ -461,7 +461,7 @@ impl CoreHandle {
             data_bytes: data.len() as u64,
             data: data.as_ptr().cast::<c_void>(),
         };
-        let mut raw_span: *mut RkVisionSpan = ptr::null_mut();
+        let mut raw_span: *mut LmfVisionSpan = ptr::null_mut();
         // SAFETY: `input.data` points to `data` for `data.len()` bytes.
         let status = unsafe { f(self.inner.raw.as_ptr(), &input, &mut raw_span) };
         self.inner.check(status)?;

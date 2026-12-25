@@ -3,8 +3,8 @@
 //! zero EOS leakage in JSON/SSE `/v1/chat/completions`, and `ignore_eos: true` bypass.
 
 use rk_abi::{
-    CoreCreateConfig, CoreLibrary, RK_OK, RK_STEP_PREFILL, RkCore, RkCoreVtableV1, RkStatus,
-    RkStepInput, RkStepOutput, RkStepTelemetry, WeightLoadConfig,
+    CoreCreateConfig, CoreLibrary, LMF_OK, LMF_STEP_PREFILL, LmfCore, LmfCoreVtableV1, LmfStatus,
+    LmfStepInput, LmfStepOutput, LmfStepTelemetry, WeightLoadConfig,
 };
 use rk_kv::KvBudget;
 use rk_scheduler::{EngineConfig, SchedulerConfig, SpecMode};
@@ -32,19 +32,19 @@ static STEP_SEQ_POS: AtomicUsize = AtomicUsize::new(0);
 static EMIT_SECONDARY_EOS: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" fn scripted_step(
-    core: *mut RkCore,
-    step_in: *const RkStepInput,
-    step_out: *mut RkStepOutput,
-    telemetry: *mut RkStepTelemetry,
-) -> RkStatus {
+    core: *mut LmfCore,
+    step_in: *const LmfStepInput,
+    step_out: *mut LmfStepOutput,
+    telemetry: *mut LmfStepTelemetry,
+) -> LmfStatus {
     let base = rk_mock_core::vtable().step.expect("base step");
     let st = unsafe { base(core, step_in, step_out, telemetry) };
-    if st != RK_OK || step_in.is_null() || step_out.is_null() {
+    if st != LMF_OK || step_in.is_null() || step_out.is_null() {
         return st;
     }
     let sin = unsafe { &*step_in };
     let sout = unsafe { &mut *step_out };
-    if sin.mode == RK_STEP_PREFILL && !sin.token_ids.is_null() && sin.total_tokens > 0 {
+    if sin.mode == LMF_STEP_PREFILL && !sin.token_ids.is_null() && sin.total_tokens > 0 {
         let toks = unsafe { std::slice::from_raw_parts(sin.token_ids, sin.total_tokens as usize) };
         if toks.contains(&TOK_IM_START) {
             SAW_IM_START_IN_PREFILL.store(true, Ordering::Release);
@@ -67,11 +67,11 @@ unsafe extern "C" fn scripted_step(
             *sout.out_tokens = next_tok;
         }
     }
-    RK_OK
+    LMF_OK
 }
 
-fn scripted_vtable() -> &'static RkCoreVtableV1 {
-    static VT: std::sync::OnceLock<RkCoreVtableV1> = std::sync::OnceLock::new();
+fn scripted_vtable() -> &'static LmfCoreVtableV1 {
+    static VT: std::sync::OnceLock<LmfCoreVtableV1> = std::sync::OnceLock::new();
     VT.get_or_init(|| {
         let mut vt = *rk_mock_core::vtable();
         vt.step = Some(scripted_step);

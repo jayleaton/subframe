@@ -5,6 +5,7 @@ mod handlers;
 pub mod routes;
 mod sse;
 pub mod tools;
+mod tools_xml;
 pub mod types;
 
 pub use backend::{

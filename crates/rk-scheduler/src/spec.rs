@@ -3,6 +3,9 @@
 //! and zero-allocation water-filling batch width allocation.
 
 pub use crate::copy_index::CopyIndex;
+pub use crate::verify_budget::{
+    VERIFY_ROW_BUCKETS, VerifyLatencyCurve, allocate_batch_widths_marginal,
+};
 
 /// Canonical discrete speculative draft width ladder.
 pub const VL3_LADDER: [u32; 6] = [1, 3, 5, 7, 10, 14];
@@ -326,6 +329,13 @@ impl Vl3Calibrator {
     #[must_use]
     pub const fn bin_ema(&self, bin: usize) -> f32 {
         self.bin_accept_ema[bin]
+    }
+
+    /// Calibrated single-position acceptance probability for a raw drafter confidence score.
+    #[inline]
+    #[must_use]
+    pub fn prob_for(&self, conf: f32) -> f32 {
+        self.bin_accept_ema[Self::bin_for(conf)].clamp(0.01, 0.995)
     }
 }
 

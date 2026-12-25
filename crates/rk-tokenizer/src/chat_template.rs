@@ -1,6 +1,7 @@
 //! Offline `tokenizer_config.json` loader and deterministic chat template formatter.
 
 use crate::TokenizerError;
+use crate::chatml::render_chatml_prompt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -38,6 +39,8 @@ pub struct TokenizerConfig {
     pub pad_token: Option<String>,
     pub chat_template: Option<String>,
     pub template_kind: ChatTemplateKind,
+    /// True when the loaded chat template defines `<function=...><parameter=...>` XML tool calls.
+    pub xml_function_tool_calls: bool,
     /// Numeric EOS/stop token IDs resolved from `tokenizer_config.json`, `added_tokens_decoder`,
     /// and sibling `generation_config.json`.
     pub eos_token_ids: Vec<u32>,
@@ -69,6 +72,7 @@ impl TokenizerConfig {
                 let jinja = fs::read_to_string(&jinja_path)?;
                 if !jinja.trim().is_empty() {
                     self.template_kind = detect_template_kind(Some(&jinja));
+                    self.xml_function_tool_calls = detect_xml_function_tool_calls(Some(&jinja));
                     self.chat_template = Some(jinja);
                 }
             }
@@ -97,6 +101,7 @@ impl TokenizerConfig {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         let template_kind = detect_template_kind(chat_template.as_deref());
+        let xml_function_tool_calls = detect_xml_function_tool_calls(chat_template.as_deref());
 
         let mut added_token_ids = Vec::new();
         if let Some(map) = doc.get("added_tokens_decoder").and_then(Value::as_object) {
@@ -135,6 +140,7 @@ impl TokenizerConfig {
             pad_token,
             chat_template,
             template_kind,
+            xml_function_tool_calls,
             eos_token_ids: Vec::new(),
             added_token_ids,
             extra_stop_tokens,
@@ -223,6 +229,10 @@ fn detect_template_kind(tpl: Option<&str>) -> ChatTemplateKind {
     }
 }
 
+fn detect_xml_function_tool_calls(tpl: Option<&str>) -> bool {
+    tpl.is_some_and(|t| t.contains("<function=") && t.contains("<parameter="))
+}
+
 /// OpenAI multimodal content part.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -272,6 +282,7 @@ pub struct ChatFormatOptions {
     pub add_generation_prompt: bool,
     pub enable_thinking: Option<bool>,
     pub tools_json: Option<String>,
+    pub tool_choice_required: bool,
 }
 
 /// Render chat messages into a strictly prefix-preserving prompt string.
@@ -282,13 +293,14 @@ pub fn render_chat_prompt(
     config: &TokenizerConfig,
 ) -> String {
     let mut out = String::new();
+    if config.template_kind == ChatTemplateKind::ChatMl {
+        render_chatml_prompt(&mut out, messages, options, config);
+        return out;
+    }
+
     if let Some(tools_json) = &options.tools_json {
         match config.template_kind {
-            ChatTemplateKind::ChatMl => {
-                out.push_str("<|im_start|>system\nAvailable tools: ");
-                out.push_str(tools_json);
-                out.push_str("\n<|im_end|>\n");
-            }
+            ChatTemplateKind::ChatMl => unreachable!(),
             ChatTemplateKind::Llama3 => {
                 out.push_str("<|start_header_id|>system<|end_header_id|>\n\nAvailable tools: ");
                 out.push_str(tools_json);
@@ -322,13 +334,7 @@ pub fn render_chat_prompt(
             body = format!("[tool_call_id={tc_id}] {body}");
         }
         match config.template_kind {
-            ChatTemplateKind::ChatMl => {
-                out.push_str("<|im_start|>");
-                out.push_str(&msg.role);
-                out.push('\n');
-                out.push_str(&body);
-                out.push_str("<|im_end|>\n");
-            }
+            ChatTemplateKind::ChatMl => unreachable!(),
             ChatTemplateKind::Llama3 => {
                 out.push_str("<|start_header_id|>");
                 out.push_str(&msg.role);
@@ -347,12 +353,7 @@ pub fn render_chat_prompt(
 
     if options.add_generation_prompt {
         match config.template_kind {
-            ChatTemplateKind::ChatMl => {
-                out.push_str("<|im_start|>assistant\n");
-                if options.enable_thinking == Some(false) {
-                    out.push_str("<think>\n\n</think>\n");
-                }
-            }
+            ChatTemplateKind::ChatMl => unreachable!(),
             ChatTemplateKind::Llama3 => {
                 out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
             }
@@ -395,6 +396,7 @@ mod tests {
                 add_generation_prompt: true,
                 enable_thinking: Some(false),
                 tools_json: None,
+                tool_choice_required: false,
             },
             &cfg,
         );

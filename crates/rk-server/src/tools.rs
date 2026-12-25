@@ -1,5 +1,6 @@
 //! OpenAI tool-call extractor/sanitizer and re-exported `rk-telemetry` SHA-256 helpers.
 
+use crate::tools_xml::parse_xml_function_calls;
 pub use rk_telemetry::{Sha256, TokenHashDigest, TokenHasher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,11 +36,14 @@ const CONTROL_TAGS: &[&str] = &[
     "</tool_call>",
     "<|tool_call|>",
     "<|tool_calls_section_begin|>",
+    "<function=",
+    "</function>",
     "<|python_tag|>",
 ];
 
-/// Extract structured tool calls from `<tool_call>{...}</tool_call>` or `[TOOL_CALLS][...]`
-/// markup and strip any leaked control tags from remaining text.
+/// Extract structured tool calls from `<tool_call>{...}</tool_call>`,
+/// `<tool_call><function=...>...</function></tool_call>`, bare `<function=...>...</function>`,
+/// or `[TOOL_CALLS][...]` markup and strip any leaked control tags from remaining text.
 #[must_use]
 pub fn extract_tool_calls(raw: &str, allow_tools: bool) -> (String, Vec<ToolCallOutput>) {
     let mut calls = Vec::new();
@@ -64,6 +68,30 @@ pub fn extract_tool_calls(raw: &str, allow_tools: bool) -> (String, Vec<ToolCall
     }
     cleaned.push_str(rest);
 
+    if cleaned.contains("<function=") {
+        let mut without_fn = String::with_capacity(cleaned.len());
+        let mut fn_rest = cleaned.as_str();
+        while let Some(start) = fn_rest.find("<function=") {
+            without_fn.push_str(&fn_rest[..start]);
+            let after = &fn_rest[start..];
+            if let Some(end) = after.find("</function>") {
+                let block = &after[..end + "</function>".len()];
+                if allow_tools {
+                    parse_tool_payload(block, &mut calls);
+                }
+                fn_rest = &after[end + "</function>".len()..];
+            } else {
+                if allow_tools {
+                    parse_tool_payload(after, &mut calls);
+                }
+                fn_rest = "";
+                break;
+            }
+        }
+        without_fn.push_str(fn_rest);
+        cleaned = without_fn;
+    }
+
     if let Some(idx) = cleaned.find("[TOOL_CALLS]") {
         let before = cleaned[..idx].to_string();
         let after = cleaned[idx + "[TOOL_CALLS]".len()..].trim();
@@ -84,25 +112,11 @@ pub fn extract_tool_calls(raw: &str, allow_tools: bool) -> (String, Vec<ToolCall
 }
 
 fn parse_tool_payload(payload: &str, out: &mut Vec<ToolCallOutput>) {
-    let Ok(val) = serde_json::from_str::<Value>(payload) else {
-        return;
-    };
     let mut next_idx = out.len();
-    match val {
-        Value::Object(_) => {
-            if let Some(call) = parse_tool_obj(&val, next_idx) {
-                out.push(call);
-            }
-        }
-        Value::Array(items) => {
-            for item in &items {
-                if let Some(call) = parse_tool_obj(item, next_idx) {
-                    next_idx += 1;
-                    out.push(call);
-                }
-            }
-        }
-        _ => {}
+    let mut indexed = Vec::new();
+    parse_tool_payload_indexed(payload, &mut next_idx, &mut indexed);
+    for (_, call) in indexed {
+        out.push(call);
     }
 }
 
@@ -111,6 +125,10 @@ fn parse_tool_payload_indexed(
     next_idx: &mut usize,
     out: &mut Vec<(usize, ToolCallOutput)>,
 ) {
+    if payload.contains("<function=") {
+        parse_xml_function_calls(payload, next_idx, out);
+        return;
+    }
     let Ok(val) = serde_json::from_str::<Value>(payload) else {
         return;
     };
@@ -181,6 +199,7 @@ impl StreamToolDelta {
 enum ParserState {
     Normal,
     InXmlToolCall,
+    InXmlFunction,
     InBracketToolCalls,
 }
 
@@ -235,6 +254,8 @@ impl StreamingToolParser {
                         self.buf.drain(..pos + tag.len());
                         if tag == "<tool_call>" {
                             self.state = ParserState::InXmlToolCall;
+                        } else if tag == "<function=" {
+                            self.state = ParserState::InXmlFunction;
                         } else if tag == "[TOOL_CALLS]" {
                             self.state = ParserState::InBracketToolCalls;
                         }
@@ -271,6 +292,34 @@ impl StreamingToolParser {
                         let payload = self.buf.trim().to_string();
                         self.buf.clear();
                         if self.allow_tools && !payload.is_empty() {
+                            parse_tool_payload_indexed(
+                                &payload,
+                                &mut self.next_call_index,
+                                &mut out.tool_calls,
+                            );
+                        }
+                        self.state = ParserState::Normal;
+                    }
+                    break;
+                }
+                ParserState::InXmlFunction => {
+                    if let Some(end) = self.buf.find("</function>") {
+                        let payload = format!("<function={}</function>", &self.buf[..end]);
+                        self.buf.drain(..end + "</function>".len());
+                        if self.allow_tools {
+                            parse_tool_payload_indexed(
+                                &payload,
+                                &mut self.next_call_index,
+                                &mut out.tool_calls,
+                            );
+                        }
+                        self.state = ParserState::Normal;
+                        continue;
+                    }
+                    if is_final {
+                        let payload = format!("<function={}", self.buf.trim());
+                        self.buf.clear();
+                        if self.allow_tools {
                             parse_tool_payload_indexed(
                                 &payload,
                                 &mut self.next_call_index,
@@ -421,5 +470,53 @@ mod tests {
         assert_eq!(calls2[0].0, 0);
         assert_eq!(calls2[1].0, 1);
         assert_eq!(calls2[1].1.function.name, "b");
+    }
+
+    #[test]
+    fn extracts_xml_function_tool_calls_typed_multiline_and_streaming() {
+        let raw = concat!(
+            "<tool_call>\n<function=configure_service>\n",
+            "<parameter=service>\nworker-api\n</parameter>\n",
+            "<parameter=port>\n8443\n</parameter>\n",
+            "<parameter=dry_run>\nTrue\n</parameter>\n",
+            "<parameter=tags>\n[\"blue\", \"canary\"]\n</parameter>\n",
+            "<parameter=limits>\n{\"retries\": 3, \"mode\": \"strict\"}\n</parameter>\n",
+            "</function>\n</tool_call>\n",
+            "<tool_call>\n<function=apply_patch>\n",
+            "<parameter=path>\nparser.py\n</parameter>\n",
+            "<parameter=patch>\nline1 \"q\"\nre.compile(r\"\\d+\\n\")\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
+        let (content, calls) = extract_tool_calls(raw, true);
+        assert!(content.is_empty());
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "configure_service");
+        let a0: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(a0["service"], "worker-api");
+        assert_eq!(a0["port"], 8443);
+        assert_eq!(a0["dry_run"], true);
+        assert_eq!(a0["tags"], serde_json::json!(["blue", "canary"]));
+        assert_eq!(a0["limits"]["retries"], 3);
+
+        assert_eq!(calls[1].function.name, "apply_patch");
+        let a1: Value = serde_json::from_str(&calls[1].function.arguments).unwrap();
+        let patch = a1["patch"].as_str().unwrap();
+        assert!(patch.contains('\n') && patch.contains('"') && patch.contains('\\'));
+
+        let mut p = StreamingToolParser::new(true);
+        let mut streamed_calls = Vec::new();
+        let mut streamed_text = String::new();
+        for chunk in raw.as_bytes().chunks(7) {
+            let d = p.push(std::str::from_utf8(chunk).unwrap());
+            streamed_text.push_str(&d.content);
+            streamed_calls.extend(d.tool_calls);
+        }
+        let tail = p.finish();
+        streamed_text.push_str(&tail.content);
+        streamed_calls.extend(tail.tool_calls);
+        assert!(streamed_text.trim().is_empty());
+        assert_eq!(streamed_calls.len(), 2);
+        assert_eq!(streamed_calls[0].1.function.name, "configure_service");
+        assert_eq!(streamed_calls[1].1.function.name, "apply_patch");
     }
 }

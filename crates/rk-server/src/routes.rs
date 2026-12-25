@@ -243,6 +243,7 @@ async fn tokenize_handler(
                 add_generation_prompt: true,
                 enable_thinking: None,
                 tools_json: None,
+                tool_choice_required: false,
             },
             &tokenizer_config,
         )

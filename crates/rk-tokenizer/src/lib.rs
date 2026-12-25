@@ -2,6 +2,7 @@
 //! and `<think>...</think>` reasoning-content splitting outside the GPU hot path.
 
 pub mod chat_template;
+mod chatml;
 pub mod hf;
 pub mod stream;
 

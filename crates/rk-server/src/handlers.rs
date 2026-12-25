@@ -232,8 +232,10 @@ pub(crate) async fn chat_completions_handler(
         .as_ref()
         .filter(|t| !t.is_empty())
         .and_then(|t| serde_json::to_string(t).ok());
-    let allow_tools =
-        tools_json.is_some() && req.tool_choice.as_ref().and_then(Value::as_str) != Some("none");
+    let tool_choice_str = req.tool_choice.as_ref().and_then(Value::as_str);
+    let allow_tools = tools_json.is_some() && tool_choice_str != Some("none");
+    let prompt_tools_json = allow_tools.then_some(tools_json).flatten();
+    let tool_choice_required = allow_tools && tool_choice_str == Some("required");
 
     let tokenizer = state.tokenizer();
     let tokenizer_config = state.tokenizer_config();
@@ -243,7 +245,8 @@ pub(crate) async fn chat_completions_handler(
         &ChatFormatOptions {
             add_generation_prompt: true,
             enable_thinking,
-            tools_json,
+            tools_json: prompt_tools_json,
+            tool_choice_required,
         },
         &tokenizer_config,
     );

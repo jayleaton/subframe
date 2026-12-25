@@ -41,6 +41,9 @@ pub struct StepScratchBuffers {
     pub draft_out_confidences: Vec<f32>,
     /// Fixed-stride (`slot_idx * max_draft_width`) staging buffer for zero-alloc `graft_tail`.
     pub verify_draft_grid: Vec<u32>,
+    /// Fixed-stride (`slot_idx * max_draft_width`) cumulative survival probabilities for water-filling.
+    pub verify_step_surv: Vec<f32>,
+    pub verify_avail_widths: Vec<u32>,
     pub verify_draft_widths: Vec<u32>,
     pub verify_calibrated_widths: Vec<u32>,
     pub commit_slot_ids: Vec<u32>,
@@ -99,6 +102,8 @@ impl StepScratchBuffers {
             draft_out_widths: vec![0u32; slots],
             draft_out_confidences: vec![0.0f32; slots.saturating_mul(draft_w)],
             verify_draft_grid: vec![0u32; slots.saturating_mul(draft_w)],
+            verify_step_surv: vec![0.0f32; slots.saturating_mul(draft_w)],
+            verify_avail_widths: vec![0u32; slots],
             verify_draft_widths: vec![0u32; slots],
             verify_calibrated_widths: vec![0u32; slots],
             commit_slot_ids: Vec::with_capacity(slots),

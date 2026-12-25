@@ -8,12 +8,13 @@ use crate::api::{
 use crate::sampler::{DEFAULT_SAMPLING_SEED, SplitMix64};
 use crate::scheduler_prefill::encode_vision_spans;
 use crate::scratch::StepScratchBuffers;
-use crate::spec::{CopyIndex, PairState, Vl3Calibrator};
+use crate::spec::{CopyIndex, PairState, VerifyLatencyCurve, Vl3Calibrator};
 use rk_abi::{
     AbiError, CoreHandle, CoreMetadata, DrafterHandle, LMF_CORE_CAP_BATCHED_PREFILL,
     LMF_CORE_CAP_IN_MODEL_MTP, LMF_CORE_CAP_LOGITS_TOPK, LMF_CORE_CAP_VISION_ENCODE,
-    LMF_DRAFTER_FLAG_EMITS_CONFIDENCES, LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
-    LMF_STATE_RECURRENT_REPLAY, LmfModelDesc, StatusCode, VisionSpanHandle,
+    LMF_DRAFTER_FLAG_EMITS_CONFIDENCES, LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
+    LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LMF_STATE_RECURRENT_REPLAY, LmfModelDesc, StatusCode,
+    VisionSpanHandle,
 };
 use rk_kv::{PrefixCache, PrefixCacheConfig, VisionHashSpan};
 use rk_telemetry::{MetricsRegistry, PhaseRing, TokenHasher};
@@ -54,6 +55,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) hasher: TokenHasher,
     pub(crate) spec_drafted: u64,
     pub(crate) spec_accepted: u64,
+    pub(crate) spec_accept_ema: f32,
     pub(crate) cancel_flag: Arc<AtomicBool>,
     pub(crate) tx: SyncSender<TokenEvent>,
     pub(crate) on_event: Option<EventNotifier>,
@@ -82,6 +84,7 @@ pub struct Scheduler {
     pub(crate) scratch: StepScratchBuffers,
     pub(crate) pair_state: PairState,
     pub(crate) vl3: Vl3Calibrator,
+    pub(crate) verify_curve: VerifyLatencyCurve,
     pub(crate) copy_indices: Vec<CopyIndex>,
     pub(crate) active: Vec<Option<ActiveSlot>>,
     pub(crate) active_count: usize,
@@ -94,6 +97,7 @@ pub struct Scheduler {
     pub(crate) core_supports_replay: bool,
     pub(crate) core_supports_vision: bool,
     pub(crate) drafter_emits_confidences: bool,
+    pub(crate) drafter_requires_prefill_absorb: bool,
 }
 
 impl Scheduler {
@@ -121,6 +125,9 @@ impl Scheduler {
         let drafter_emits_confidences = drafter
             .as_ref()
             .is_some_and(|d| (d.desc().drafter_flags & LMF_DRAFTER_FLAG_EMITS_CONFIDENCES) != 0);
+        let drafter_requires_prefill_absorb = drafter.as_ref().is_some_and(|d| {
+            (d.desc().drafter_flags & LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0
+        });
 
         let kv_cfg = config.prefix_cache_override.unwrap_or_else(|| {
             PrefixCacheConfig::from_model_desc(&model_desc, config.scheduler.kv_budget)
@@ -161,6 +168,7 @@ impl Scheduler {
             ),
             pair_state: PairState::new(max_draft_width.max(1), step1_width.max(1), est_draft_us),
             vl3: Vl3Calibrator::new(),
+            verify_curve: VerifyLatencyCurve::new(100.0),
             copy_indices,
             active,
             active_count: 0,
@@ -176,6 +184,7 @@ impl Scheduler {
             core_supports_replay: (model_desc.state_flags & LMF_STATE_RECURRENT_REPLAY) != 0,
             core_supports_vision: (model_desc.core_cap_flags & LMF_CORE_CAP_VISION_ENCODE) != 0,
             drafter_emits_confidences,
+            drafter_requires_prefill_absorb,
         })
     }
 
@@ -552,6 +561,7 @@ impl Scheduler {
                 hasher: TokenHasher::new(),
                 spec_drafted: 0,
                 spec_accepted: 0,
+                spec_accept_ema: 0.65,
                 cancel_flag: waiting.cancel_flag,
                 tx: waiting.tx,
                 on_event: waiting.req.on_event,

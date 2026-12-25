@@ -11,6 +11,7 @@ mod scheduler_steps;
 mod scheduler_verify;
 pub mod scratch;
 pub mod spec;
+mod verify_budget;
 
 pub use api::{
     CompletedGeneration, DEFAULT_PREFILL_CHUNK_COLD, DEFAULT_PREFILL_CHUNK_MIXED,
@@ -24,7 +25,8 @@ pub use sampler::{DEFAULT_SAMPLING_SEED, SplitMix64, sample_from_topk};
 pub use scheduler::Scheduler;
 pub use scratch::StepScratchBuffers;
 pub use spec::{
-    CopyIndex, LiveWindow, PairState, VL3_LADDER, Vl3Calibrator, allocate_batch_widths_with_draft,
+    CopyIndex, LiveWindow, PairState, VERIFY_ROW_BUCKETS, VL3_LADDER, VerifyLatencyCurve,
+    Vl3Calibrator, allocate_batch_widths_marginal, allocate_batch_widths_with_draft,
 };
 
 #[cfg(test)]

@@ -147,6 +147,8 @@ fn pair_state_mid_acceptance_selects_intermediate_width_without_thrashing() {
 
 static PERFECT_LOCK: Mutex<()> = Mutex::new(());
 static MAX_PROPOSED_WIDTH: AtomicU32 = AtomicU32::new(0);
+static MAX_ABSORB_SLOTS_ON_PREFILL: AtomicU32 = AtomicU32::new(0);
+static ABSORB_CALLS: AtomicU32 = AtomicU32::new(0);
 static LAST_ABSORBED_STATE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 struct PerfectDrafter {
@@ -197,8 +199,10 @@ unsafe extern "C" fn perfect_draft_absorb(
     _drafter: *mut LmfDrafter,
     _slot_ids: *const u32,
     _accepted_counts: *const u32,
-    _num_slots: u32,
+    num_slots: u32,
 ) -> LmfStatus {
+    ABSORB_CALLS.fetch_add(1, Ordering::AcqRel);
+    MAX_ABSORB_SLOTS_ON_PREFILL.fetch_max(num_slots, Ordering::AcqRel);
     LMF_OK
 }
 
@@ -341,5 +345,71 @@ fn scheduler_with_high_acceptance_drafter_reaches_target_width_14() {
         sched.pair_state().last_selected_width,
         14,
         "PairState must settle at k=14 on high-acceptance stream"
+    );
+}
+
+#[test]
+fn prefill_absorb_drafter_absorbs_each_concurrent_slot_immediately() {
+    let _guard = PERFECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    MAX_ABSORB_SLOTS_ON_PREFILL.store(0, Ordering::Release);
+    ABSORB_CALLS.store(0, Ordering::Release);
+
+    let lib = CoreLibrary::from_static_vtable(perfect_vtable()).expect("perfect lib");
+    let mut core = CoreHandle::create(
+        lib,
+        &CoreCreateConfig {
+            max_batch_slots: 8,
+            max_seq_len: 512,
+            ..Default::default()
+        },
+    )
+    .expect("create");
+    core.load_weights(&WeightLoadConfig {
+        model_dir: "mock/weights".to_string(),
+        ..Default::default()
+    })
+    .expect("load");
+    let drafter = core.load_drafter("mock/drafter", 14, 0).expect("drafter");
+
+    let mut cfg = EngineConfig::from_scheduler(SchedulerConfig {
+        max_batch_size: 8,
+        max_context_tokens: 512,
+        kv_budget: KvBudget {
+            device_bytes: 16 << 20,
+            host_ram_bytes: 0,
+            nvme_bytes: 0,
+        },
+    });
+    cfg.spec_mode = SpecMode::Draft;
+    cfg.enable_speculation = true;
+    cfg.enable_prefix_cache = false;
+
+    let mut sched = Scheduler::new(core, Some(drafter), cfg, None).expect("sched");
+    let _streams: Vec<_> = (0u32..4)
+        .map(|i| {
+            sched
+                .submit(SubmitRequest::new(
+                    vec![10 + i, 20 + i, 30 + i, 40 + i],
+                    SamplingParams {
+                        max_tokens: 1,
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        seed: None,
+                        ignore_eos: true,
+                    },
+                ))
+                .expect("submit")
+        })
+        .collect();
+    sched.tick().expect("prefill tick");
+    assert_eq!(
+        ABSORB_CALLS.load(Ordering::Acquire),
+        4,
+        "each of the 4 concurrent prefills must trigger its own immediate draft_absorb"
+    );
+    assert_eq!(
+        MAX_ABSORB_SLOTS_ON_PREFILL.load(Ordering::Acquire),
+        1,
+        "prefill with LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB must never overwrite shared taps across slots"
     );
 }

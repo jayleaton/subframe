@@ -12,10 +12,17 @@ SHELL_SCRIPTS := $(wildcard scripts/*.sh)
 TESTKIT_PYTHONPATH := testkit/src
 LMF_BIN := ./target/debug/lmf
 LMF_ABS := $(CURDIR)/target/debug/lmf
+EXAMPLE_DIRS := $(sort $(patsubst %/Makefile,%,$(wildcard examples/*/Makefile)))
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+LIB_EXT := dylib
+else
+LIB_EXT := so
+endif
 
-.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check py-lint py-test selftest scrub shell names lines whitespace
+.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check examples-check py-lint py-test selftest scrub shell names lines whitespace
 
-check: rust-check abi-check primitives-check templates-check py-lint py-test selftest scrub shell names lines whitespace
+check: rust-check abi-check primitives-check templates-check examples-check py-lint py-test selftest scrub shell names lines whitespace
 
 rust-check: rust-fmt rust-clippy rust-test
 
@@ -87,6 +94,16 @@ templates-check:
 	cd target/templates-check/zig-core && $(ZIG) build
 	cd target/templates-check/zig-core && $(LMF_ABS) check-abi
 
+examples-check:
+	cargo build --bin lmf
+	@set -e; for dir in $(EXAMPLE_DIRS); do \
+		$(MAKE) -C "$$dir" clean; \
+		$(MAKE) -C "$$dir" CC="$(CC)" BACKEND=cpu; \
+		lib="$$(awk -F'"' '/library/ {print $$2; exit}' "$$dir/lmframe.toml" | sed 's/\.\(so\|dylib\)$$/.$(LIB_EXT)/')"; \
+		(cd "$$dir" && $(LMF_ABS) check-abi --core "$$lib" && $(LMF_ABS) kl-eval --core "$$lib" --mode decode --tokens 8 --ref-core "$$lib" >/dev/null); \
+		$(MAKE) -C "$$dir" clean; \
+	done
+
 py-lint:
 	$(RUFF) check testkit scripts
 	$(RUFF) format --check testkit scripts
@@ -104,6 +121,7 @@ shell:
 	@if [ -n "$(SHELL_SCRIPTS)" ]; then shellcheck $(SHELL_SCRIPTS); fi
 
 names:
+	python3 scripts/real_names.py --selftest
 	python3 scripts/real_names.py
 
 lines:

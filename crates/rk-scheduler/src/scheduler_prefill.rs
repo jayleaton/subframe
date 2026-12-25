@@ -172,51 +172,81 @@ impl Scheduler {
             }
         }
 
+        // When an external drafter requires immediate prefill tap absorption, prefill one slot
+        // at a time and absorb its hidden-state taps before the next slot overwrites tap scratch.
+        let serial_prefill_absorb = self.drafter_requires_prefill_absorb;
+
         // 1. Intermediate prefill chunks (LMF_STEP_FLAG_PREFILL_NO_LOGITS — skips HC/LM-head).
         if !self.scratch.prefill_nonfinal_idx.is_empty() {
-            let count = if self.core_supports_batched_prefill {
-                self.scratch.prefill_nonfinal_idx.len()
+            let total = self.scratch.prefill_nonfinal_idx.len();
+            if serial_prefill_absorb {
+                for k in 0..total {
+                    self.execute_prefill_nonfinal_range(k, k + 1, chunk_budget)?;
+                }
             } else {
-                1
-            };
-            self.execute_prefill_nonfinal(count, chunk_budget)?;
+                let count = if self.core_supports_batched_prefill {
+                    total
+                } else {
+                    1
+                };
+                self.execute_prefill_nonfinal_range(0, count, chunk_budget)?;
+            }
         }
 
         // 2. Final greedy prefill chunks.
         if !self.scratch.prefill_final_greedy_idx.is_empty() {
-            let count = if self.core_supports_batched_prefill {
-                self.scratch.prefill_final_greedy_idx.len()
+            let total = self.scratch.prefill_final_greedy_idx.len();
+            if serial_prefill_absorb {
+                for k in 0..total {
+                    self.execute_prefill_final_range(k, k + 1, false)?;
+                }
             } else {
-                1
-            };
-            self.execute_prefill_final(count, false)?;
+                let count = if self.core_supports_batched_prefill {
+                    total
+                } else {
+                    1
+                };
+                self.execute_prefill_final_range(0, count, false)?;
+            }
         }
 
         // 3. Final stochastic prefill chunks (RETURN_TOPK for seeded host sampling).
         if !self.scratch.prefill_final_sampled_idx.is_empty() {
-            let count = if self.core_supports_batched_prefill {
-                self.scratch.prefill_final_sampled_idx.len()
+            let total = self.scratch.prefill_final_sampled_idx.len();
+            if serial_prefill_absorb {
+                for k in 0..total {
+                    self.execute_prefill_final_range(k, k + 1, true)?;
+                }
             } else {
-                1
-            };
-            self.execute_prefill_final(count, true)?;
+                let count = if self.core_supports_batched_prefill {
+                    total
+                } else {
+                    1
+                };
+                self.execute_prefill_final_range(0, count, true)?;
+            }
         }
 
         Ok(())
     }
 
-    fn execute_prefill_nonfinal(
+    fn execute_prefill_nonfinal_range(
         &mut self,
-        count: usize,
+        start_k: usize,
+        end_k: usize,
         chunk_budget: usize,
     ) -> Result<(), EngineError> {
+        let count = end_k.saturating_sub(start_k);
+        if count == 0 {
+            return Ok(());
+        }
         self.scratch.clear_step_inputs();
         let mut vision_refs: Vec<&VisionSpanHandle> = Vec::new();
         let per_slot_cap = (self.scratch.max_step_tokens / count.max(1))
             .min(chunk_budget)
             .max(1);
 
-        for k in 0..count {
+        for k in start_k..end_k {
             let idx = self.scratch.prefill_nonfinal_idx[k];
             let slot = self.active[idx].as_ref().expect("active slot");
             let start = slot.prefill_cursor;
@@ -298,7 +328,7 @@ impl Scheduler {
         }
 
         for k in 0..count {
-            let idx = self.scratch.prefill_nonfinal_idx[k];
+            let idx = self.scratch.prefill_nonfinal_idx[start_k + k];
             let take = self.scratch.row_counts[k] as usize;
             let slot = self.active[idx].as_mut().expect("active slot");
             slot.prefill_cursor += take;
@@ -307,11 +337,19 @@ impl Scheduler {
         Ok(())
     }
 
-    fn execute_prefill_final(&mut self, count: usize, sampled: bool) -> Result<(), EngineError> {
+    fn execute_prefill_final_range(
+        &mut self,
+        start_k: usize,
+        end_k: usize,
+        sampled: bool,
+    ) -> Result<(), EngineError> {
+        if end_k <= start_k {
+            return Ok(());
+        }
         self.scratch.clear_step_inputs();
         let mut vision_refs: Vec<&VisionSpanHandle> = Vec::new();
 
-        for k in 0..count {
+        for k in start_k..end_k {
             let idx = if sampled {
                 self.scratch.prefill_final_sampled_idx[k]
             } else {
@@ -321,7 +359,7 @@ impl Scheduler {
             let start = slot.prefill_cursor;
             let end = slot.prompt_tokens.len();
             let take = end - start;
-            if k > 0 && self.scratch.token_ids.len() + take > self.scratch.max_step_tokens {
+            if k > start_k && self.scratch.token_ids.len() + take > self.scratch.max_step_tokens {
                 break;
             }
 
@@ -410,9 +448,9 @@ impl Scheduler {
         let top_k_usize = top_k as usize;
         for k in 0..admitted {
             let idx = if sampled {
-                self.scratch.prefill_final_sampled_idx[k]
+                self.scratch.prefill_final_sampled_idx[start_k + k]
             } else {
-                self.scratch.prefill_final_greedy_idx[k]
+                self.scratch.prefill_final_greedy_idx[start_k + k]
             };
             let greedy_tok = self.scratch.out_tokens[k];
             let first_tok = if sampled {

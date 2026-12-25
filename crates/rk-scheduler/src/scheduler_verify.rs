@@ -5,7 +5,7 @@
 use crate::api::EngineError;
 use crate::scheduler::Scheduler;
 use crate::scheduler_steps::record_step_telemetry_parts;
-use crate::spec::allocate_batch_widths_with_draft;
+use crate::spec::{allocate_batch_widths_marginal, allocate_batch_widths_with_draft};
 use rk_abi::{
     LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_VERIFY_REPLAY,
     StepInputView, StepOutputView, StepTelemetryView,
@@ -24,6 +24,7 @@ impl Scheduler {
         self.scratch.draft_desired_widths.clear();
         self.scratch.draft_max_rem.clear();
 
+        let batched_cap = self.pair_state.step1_width.min(max_w as u32).max(1);
         for i in 0..n {
             let idx = self.scratch.decode_verify_idx[i];
             let slot = self.active[idx].as_ref().expect("active slot");
@@ -31,7 +32,17 @@ impl Scheduler {
                 .max_tokens
                 .saturating_sub(slot.generated_tokens)
                 .min(max_seq.saturating_sub(slot.pos));
-            let desired = self.pair_state.select_width(rem, slot.first_decode_step);
+            let desired = if n == 1 {
+                self.pair_state.select_width(rem, slot.first_decode_step)
+            } else if self.drafter_emits_confidences {
+                // Batched confidence-emitting drafters propose at step1_width in one GPU pass,
+                // then marginal dE(k)/dT water-filling selects the optimal per-slot verify width.
+                batched_cap.min(rem.saturating_sub(1))
+            } else {
+                self.pair_state
+                    .select_width(rem, slot.first_decode_step)
+                    .min(batched_cap)
+            };
             self.scratch.draft_slot_ids.push(slot.core_slot_id);
             self.scratch.draft_pos_offsets.push(slot.pos);
             self.scratch.draft_anchors.push(slot.anchor_token);
@@ -39,11 +50,16 @@ impl Scheduler {
             self.scratch.draft_max_rem.push(rem);
         }
 
+        let draft_budget = if n > 1 {
+            self.scratch.max_step_tokens.min(256).max(n)
+        } else {
+            self.scratch.max_step_tokens
+        };
         allocate_batch_widths_with_draft(
             &self.scratch.draft_desired_widths,
             &self.scratch.draft_max_rem,
             max_w as u32,
-            self.scratch.max_step_tokens,
+            draft_budget,
             &mut self.scratch.draft_target_widths[..n],
         );
 
@@ -78,7 +94,7 @@ impl Scheduler {
                 let grid_base = i * max_w;
                 let max_for_slot = (self.scratch.draft_target_widths[i] as usize).min(max_w);
 
-                let calibrated_k = if have_confs && raw_k > 0 {
+                let calibrated_k = if n == 1 && have_confs && raw_k > 0 {
                     let conf_end = (cursor + raw_k).min(conf_buf_len);
                     let conf_slice = &self.scratch.draft_out_confidences[cursor..conf_end];
                     let vl3_k = self.vl3.select_width(
@@ -113,6 +129,26 @@ impl Scheduler {
                     calibrated_k
                 };
 
+                if n > 1 {
+                    let slot_p = self.active[idx]
+                        .as_ref()
+                        .map_or(0.65, |s| s.spec_accept_ema.clamp(0.10, 0.92));
+                    let mut surv = 1.0f32;
+                    for j in 0..final_k {
+                        let step_p = if have_confs && j < calibrated_k && cursor + j < conf_buf_len
+                        {
+                            self.vl3
+                                .prob_for(self.scratch.draft_out_confidences[cursor + j])
+                        } else if j >= calibrated_k {
+                            0.72
+                        } else {
+                            slot_p
+                        };
+                        surv *= step_p;
+                        self.scratch.verify_step_surv[grid_base + j] = surv;
+                    }
+                    self.scratch.verify_avail_widths[i] = final_k as u32;
+                }
                 self.scratch.verify_draft_widths[i] = final_k as u32;
                 cursor = cursor.saturating_add(raw_reported).min(draft_buf_len);
             }
@@ -127,9 +163,39 @@ impl Scheduler {
                     &mut self.scratch.verify_draft_grid[grid_base..grid_base + max_w],
                     cap,
                 );
+                if n > 1 {
+                    let slot_p = self.active[idx]
+                        .as_ref()
+                        .map_or(0.65, |s| s.spec_accept_ema.clamp(0.10, 0.92));
+                    let mut surv = 1.0f32;
+                    for j in 0..k {
+                        surv *= slot_p;
+                        self.scratch.verify_step_surv[grid_base + j] = surv;
+                    }
+                    self.scratch.verify_avail_widths[i] = k as u32;
+                }
                 self.scratch.verify_calibrated_widths[i] = 0;
                 self.scratch.verify_draft_widths[i] = k as u32;
             }
+        }
+
+        if n > 1 {
+            let max_batch_rows = self.scratch.max_step_tokens.min(256).max(n);
+            let min_k_floor = if self.drafter.is_some() {
+                if n >= 16 { 2 } else { 3 }
+            } else {
+                0
+            };
+            let _ = allocate_batch_widths_marginal(
+                &self.verify_curve,
+                &self.scratch.verify_avail_widths[..n],
+                &self.scratch.verify_step_surv,
+                max_w,
+                max_batch_rows,
+                draft_us,
+                min_k_floor,
+                &mut self.scratch.verify_draft_widths[..n],
+            );
         }
 
         // Flatten `[anchor, d_0..d_{k-1}]` into `StepScratchBuffers` for one `VERIFY_REPLAY` step.
@@ -190,6 +256,8 @@ impl Scheduler {
         )?;
         let caller_ns = t_verify.elapsed().as_nanos() as u64;
         let verify_us = (caller_ns as f32) / 1000.0;
+        self.verify_curve
+            .observe(n as u32, total_tokens as u32, verify_us);
         record_step_telemetry_parts(
             &mut self.phase_ring,
             self.metrics.as_deref(),
@@ -241,19 +309,24 @@ impl Scheduler {
                 .push(commit_count as u32);
 
             if k > 0 {
-                self.pair_state
-                    .observe(k as u32, accepted_drafts as u32, draft_us, verify_us);
-                if have_confs && calibrated_k > 0 {
-                    let c_end = (conf_offset + calibrated_k).min(conf_buf_len);
+                if n == 1 {
+                    self.pair_state
+                        .observe(k as u32, accepted_drafts as u32, draft_us, verify_us);
+                }
+                let observed_k = k.min(calibrated_k);
+                if have_confs && observed_k > 0 {
+                    let c_end = (conf_offset + observed_k).min(conf_buf_len);
                     self.vl3.observe(
                         &self.scratch.draft_out_confidences[conf_offset..c_end],
-                        accepted_drafts.min(calibrated_k),
+                        accepted_drafts.min(observed_k),
                     );
                 }
                 if let Some(m) = &self.metrics {
                     m.record_speculative(k as u64, accepted_drafts as u64);
                 }
                 if let Some(slot) = self.active[idx].as_mut() {
+                    let rate = (accepted_drafts as f32) / (k as f32);
+                    slot.spec_accept_ema = 0.80 * slot.spec_accept_ema + 0.20 * rate;
                     slot.spec_drafted += k as u64;
                     slot.spec_accepted += accepted_drafts as u64;
                 }

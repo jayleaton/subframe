@@ -1,0 +1,19 @@
+[project]
+name = "qwen35b-cuda"
+language = "c"
+backend = "cuda"
+
+[core]
+library = "libqwen35b_cuda.so"
+model = "mock/weights"
+model_name = "qwen35b-cuda"
+device = 0
+spec_mode = "off"
+drafter = "none"
+
+[serve]
+host = "127.0.0.1"
+port = 8080
+max_batch_size = 8
+max_context_tokens = 32768
+allow_reload = false

@@ -1,0 +1,121 @@
+# LmFrame Verification Recipes
+
+Every command below is verified against the real `lmf` binary and `make check` targets.
+
+## 1. Full Repository CI (`make check`)
+
+Run before every commit (`scripts/ci-local.sh` invokes this in pre-commit):
+
+```sh
+make check
+```
+
+| Target | What It Proves |
+| --- | --- |
+| `rust-check` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
+| `abi-check` | `include/lmframe_core.h` compiles cleanly under strict C11 & C++17 (`-Wall -Wextra -Werror -Wpedantic -Wpadded`) |
+| `primitives-check` | All headers in `primitives/{common,cuda,hip,metal}` pass C11/C++17 syntax checks + host unit tests (`test_common`, `test_phase_timer_disabled`, `test_backends`, `test_cxx17`) |
+| `templates-check` | Scaffolds `c` (`cpu`+`cuda`), `cpp` (`cuda`+`hip`+`metal`), `rust`, and `zig` via `lmf new`, compiles each with its native toolchain, runs `lmf check-abi`, and verifies `kl-eval` rejects cores without `LMF_CORE_CAP_LOGITS_TOPK` |
+| `py-lint` | `uvx ruff@0.17.6 check` and `format --check` on `testkit` and `scripts` |
+| `py-test` | `PYTHONPATH=testkit/src pytest -q testkit/tests` |
+| `selftest` | `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest` (all 11 gates green clean, red on planted fault) |
+| `scrub` | `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check .` |
+| `shell` | `shellcheck scripts/*.sh` |
+| `names` | `python3 scripts/real_names.py` (no real model/recipe/machine names in shared code) |
+| `lines` | `python3 scripts/max_lines.py 600` (no text file > 600 lines) |
+| `whitespace` | `git diff --check` on working tree and staged changes |
+
+## 2. Public-Identifier Hygiene (Tree + Full Git History)
+
+Required before opening or updating any PR:
+
+```sh
+PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
+```
+
+Expected: `publish-check: PASS (<N> files and <M> commit(s) clean)`.
+
+## 3. Core ABI Validation (`lmf check-abi`)
+
+```sh
+# Against built-in mock core
+lmf check-abi --core mock --json
+
+# Against a project with ./lmframe.toml
+cd my-core && lmf check-abi
+
+# Against an explicit compiled shared library
+lmf check-abi --core ./libmy_core.so --model /path/to/weights --device 0 --json
+```
+
+Expected (text): `abi v1.0: ok (core=..., backend=..., model=..., vocab=..., slots=...)`.
+
+## 4. In-Process Decode Microbenchmark & Phase Waterfall (`lmf bench-decode`)
+
+```sh
+# Plain decode throughput + host overhead percentiles
+lmf bench-decode --core ./libmy_core.so --batch-size 1 --prompt-tokens 64 --steps 64 --warmup 8
+
+# With per-phase waterfall profiling (LMF_STEP_FLAG_CAPTURE_PHASE) + JSON receipt
+lmf bench-decode --core ./libmy_core.so --steps 64 --warmup 8 --profile --json
+```
+
+JSON fields: `tokens_per_sec`, `ms_per_token`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, `phase_mean_us`.
+
+## 5. Exact Float64 Teacher-Forced KL Evaluation (`lmf kl-eval`)
+
+Requires `LMF_CORE_CAP_LOGITS_TOPK` (`out_top_ids`, raw FP32 `out_top_logits`, full-vocab FP32 `out_row_lse`):
+
+```sh
+# In-process candidate core vs reference core (decode16 / decode / prefill)
+lmf kl-eval --core ./libmy_core.so --ref-core ./libref_core.so \
+  --mode decode16 --tokens 256 --top-k 64 --out kl_decode16.json
+
+# Live HTTP servers via POST /v1/internal/teacher_force
+lmf kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
+  --mode prefill --tokens 256 --top-k 64 --out kl_prefill.json
+```
+
+Self-consistency check (`--core mock --ref-core mock`) must report `mean_kl == 0.0`, `peak_kl == 0.0`, `top1_match_rate == 1.0`.
+
+## 6. Zero-Allocation Scheduler Receipt (`ZERO_ALLOC_SCHEDULER_RECEIPT`)
+
+Proves zero heap allocations across steady-state plain decode, speculative `VERIFY_REPLAY` + Option B + VL3 + CopyIndex, native MTP, and seeded SplitMix64 `RETURN_TOPK` sampling:
+
+```sh
+cargo test -p rk-scheduler --test zero_alloc_scheduler -- --nocapture
+```
+
+Expected receipt line:
+```text
+ZERO_ALLOC_SCHEDULER_RECEIPT: plain=0 verify_replay=0 mtp=0 sampled=0
+```
+
+## 7. Served Correctness Gates & Testkit Verification
+
+```sh
+# Quick smoke gate on stand-in mock server via lmf wrapper
+lmf gate --mock --quick
+
+# Full 11-gate selftest (clean PASS + planted-fault FAIL for every gate)
+PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
+
+# Gate a running OpenAI-compatible server and emit a signed receipt
+lmf gate --url http://127.0.0.1:8080 --model my-core \
+  --hashes gates/hashes.json --mmlu testkit:mmlu200 \
+  --grounded testkit:office-grounded --tool-chains testkit:office-tools \
+  --kl-cmd "lmf kl-eval --url {url} --ref-url http://127.0.0.1:8081 --out {out}" \
+  --receipt receipts/gate.json
+
+# Verify any generated receipt
+PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
+```
+
+## 8. Roofline & ABBA Benchmarking (`recipe_testkit`)
+
+- **Measured roofline ceiling** (never substitute vendor specs):
+  `PYTHONPATH=testkit/src python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml`
+- **Same-host ABBA comparison**:
+  `PYTHONPATH=testkit/src python3 -m recipe_testkit abba --help` (and `decide` for recorded cell directories).
+- **Soak test**:
+  `PYTHONPATH=testkit/src python3 -m recipe_testkit soak --url http://127.0.0.1:8080 --model my-core --minutes 30`

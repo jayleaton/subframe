@@ -1,0 +1,96 @@
+# Verification & Benchmarking Guide
+
+LmFrame ships an end-to-end verification and measurement stack spanning the C11 ABI, in-process decode latency, float64 KL divergence, served OpenAI correctness gates with planted faults, ABBA benchmarks, soak testing, and measured hardware rooflines.
+
+## 1. Local CI (`make check`)
+
+Before committing any change to `recipe-kit`, run:
+
+```sh
+make check
+```
+
+This runs all 12 checks in one command: Rust formatting/clippy/tests, strict C11/C++17 ABI header compilation, primitive header + host unit tests, scaffolding + building + ABI-checking all 4 `lmf new` templates (`c`, `cpp`, `rust`, `zig`), Python ruff lint/format, `pytest`, `recipe_testkit selftest`, `publish-check`, `shellcheck`, `real_names.py`, `max_lines.py 600`, and `git diff --check`.
+
+Before opening a pull request, also scan full commit history:
+
+```sh
+PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
+```
+
+## 2. Validating a Model Core (`lmf check-abi`, `lmf bench-decode`, `lmf kl-eval`)
+
+### ABI Contract Check
+```sh
+lmf check-abi --core ./libmy_core.so --model /path/to/weights --json
+```
+Verifies vtable layout, `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, valid JSON object from `core_capabilities_json`, slot lifecycle, `PREFILL`, `DECODE`, `VERIFY_REPLAY` + `slot_commit_batch`, explicit `LMF_ERR_UNSUPPORTED` on unadvertised optional flags, and zero slot leaks.
+
+### In-Process Decode Microbenchmark & Phase Waterfall
+```sh
+lmf bench-decode --core ./libmy_core.so --model /path/to/weights \
+  --batch-size 1 --prompt-tokens 64 --steps 64 --warmup 8 --profile --json
+```
+Measures decode throughput directly through `CoreHandle` with zero HTTP/tokenizer noise, reporting `tokens_per_sec`, `ms_per_token`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, and per-phase `phase_mean_us`.
+
+### Teacher-Forced Float64 KL Divergence (`lmf kl-eval`)
+Once your core advertises `LMF_CORE_CAP_LOGITS_TOPK` and populates `out_top_ids`, raw FP32 `out_top_logits`, and full-vocab `out_row_lse`:
+
+```sh
+# In-process core vs reference core
+lmf kl-eval --core ./libmy_core.so --ref-core ./libref_core.so \
+  --model /path/to/weights --mode decode16 --tokens 256 --top-k 64 --out kl_decode16.json
+
+# Live HTTP servers (uses POST /v1/internal/teacher_force)
+lmf kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
+  --mode prefill --tokens 256 --top-k 64 --out kl_prefill.json
+```
+
+`--mode` supports `decode`, `decode16`, and `prefill`. The output JSON reports `mean_kl`, `peak_kl`, `p95_kl`, `p99_kl`, and `top1_match_rate`.
+
+## 3. Served Correctness Gates (`lmf gate` & `recipe_testkit`)
+
+Every gate in `recipe_testkit` must prove both a green pass on a clean server and a red failure on its planted fault. Verify the harness itself with:
+
+```sh
+PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
+```
+
+To gate your running server (11 gates: `hashes`, `cache_parity`, `long_context`, `nondeterminism`, `canary`, `mmlu`, `grounded`, `tools`, `readiness`, `coding_acceptance`, `kl_eval`):
+
+```sh
+lmf gate --url http://127.0.0.1:8080 --model my-core \
+  --hashes gates/hashes.json \
+  --mmlu testkit:mmlu200 \
+  --grounded testkit:office-grounded \
+  --tool-chains testkit:office-tools \
+  --kl-cmd "lmf kl-eval --url {url} --ref-url http://127.0.0.1:8081 --out {out}" \
+  --receipt receipts/gate.json
+```
+
+Validate any receipt with:
+
+```sh
+PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
+```
+
+## 4. Measured Rooflines, ABBA Benchmarks & Soak Tests
+
+- **Roofline Probe**: Never copy TFLOP/s or GB/s numbers from marketing spec sheets. Measure the actual machine and write a receipt-backed `[roofline]` section into `hardware/<name>.toml`:
+  ```sh
+  PYTHONPATH=testkit/src python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml
+  ```
+- **ABBA Comparison**: Compare two builds or cores on the same host with interleaved fresh servers (`abba`) and replay cell directories into a statistical verdict (`decide`):
+  ```sh
+  PYTHONPATH=testkit/src python3 -m recipe_testkit abba --help
+  PYTHONPATH=testkit/src python3 -m recipe_testkit decide --help
+  ```
+- **Soak Test**: Verify memory floors, thermal ceilings, and long-horizon stability:
+  ```sh
+  PYTHONPATH=testkit/src python3 -m recipe_testkit soak --url http://127.0.0.1:8080 \
+    --model my-core --minutes 30 --workers 4 --floor-gib 4.0 --hard-c 90
+  ```
+- **Zero-Allocation Scheduler Check**: Prove zero heap allocations across steady-state decode, speculative `VERIFY_REPLAY`, native MTP, and seeded sampling:
+  ```sh
+  cargo test -p rk-scheduler --test zero_alloc_scheduler -- --nocapture
+  ```

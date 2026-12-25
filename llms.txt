@@ -1,0 +1,37 @@
+# LmFrame (`recipe-kit`)
+
+> Zero-overhead inference engine framework: write a custom model core in any language behind a single C11 ABI (`include/lmframe_core.h` v1.0), and pair it with a Rust HTTP/SSE serving shell (`lmf` CLI or embedded `lmframe::Server::builder(core)`), opt-in kernel primitives, and an engine-agnostic verification harness.
+
+## Start Here (Agents)
+- [AGENTS.md](AGENTS.md): Repository rules, layout, invariants, and required verification commands.
+- [docs/agent/abi-contract.md](docs/agent/abi-contract.md): Exact `include/lmframe_core.h` v1.0 C11 ABI contract, vtable layout, struct sizes/offsets, status codes, flags, and zero-alloc hot-path rules.
+- [docs/agent/any-language-abi.md](docs/agent/any-language-abi.md): 1-page "Any Language" C11 ABI specification with FFI checklists for Go (cgo), Swift, Mojo, and Python/Cython.
+- [docs/agent/cli-and-manifest.md](docs/agent/cli-and-manifest.md): Exact `lmf` CLI subcommands, flags, `lmframe.toml` schema, precedence rules, hardware profiles, and HTTP endpoints.
+- [docs/agent/failure-modes.md](docs/agent/failure-modes.md): Real failure modes, exact error strings, root causes, and exact fix commands.
+- [docs/agent/verification.md](docs/agent/verification.md): Copy-pasteable verification recipes (`make check`, `lmf check-abi`, `lmf bench-decode`, `lmf kl-eval`, `lmf gate`, `ZERO_ALLOC_SCHEDULER_RECEIPT`, `publish-check --history .`).
+
+## Drop-In Skills (`skills/`)
+- [skills/lmframe-new-core/SKILL.md](skills/lmframe-new-core/SKILL.md): Scaffold, implement, compile, ABI-validate, and serve a new model core (C, C++, Rust, Zig, or any C11-ABI language).
+- [skills/lmframe-verify/SKILL.md](skills/lmframe-verify/SKILL.md): Run full ABI, KL, decode-bench, zero-alloc, testkit gate, and privacy verification with receipts.
+- [skills/lmframe-primitives/SKILL.md](skills/lmframe-primitives/SKILL.md): Adopt strictly opt-in `primitives/{common,cuda,hip,metal}` headers without hot-path overhead or SDK lock-in.
+- [skills/lmframe-rust-embed/SKILL.md](skills/lmframe-rust-embed/SKILL.md): Embed LmFrame in Rust via `lmframe::Server::builder(core)` (static vtable, dynamic `.so`/`.dylib`, or Axum router).
+
+## Source of Truth Files
+- [include/lmframe_core.h](include/lmframe_core.h): Canonical C11/C++17 v1.0 ABI header (`lmf_core_export_v1`, `LmfCoreVtableV1`).
+- [crates/lmframe/src/lib.rs](crates/lmframe/src/lib.rs): Rust umbrella crate re-exports.
+- [crates/lmframe/src/server.rs](crates/lmframe/src/server.rs): `Server::builder`, `CoreSource`, `Server`, `RunningServer`.
+- [crates/rk-cli/src/main.rs](crates/rk-cli/src/main.rs): `lmf` CLI dispatch and subcommands.
+- [crates/rk-cli/src/manifest.rs](crates/rk-cli/src/manifest.rs): `lmframe.toml` parser and path resolution.
+- [primitives/README.md](primitives/README.md): Inventory of strictly opt-in common/CUDA/HIP/Metal primitives.
+- [hardware/README.md](hardware/README.md): Hardware-only profile schema (`hardware/*.toml`).
+- [templates/c/src/core.c](templates/c/src/core.c): C11 starter core template.
+- [templates/cpp/src/core.cpp](templates/cpp/src/core.cpp): C++17 starter core template.
+- [templates/rust/src/lib.rs](templates/rust/src/lib.rs): Rust `cdylib` starter core template.
+- [templates/zig/src/core.zig](templates/zig/src/core.zig): Zig starter core template.
+
+## Hand-Coder Guides (`docs/guide/`)
+- [docs/guide/getting-started.md](docs/guide/getting-started.md): 5-minute walkthrough from `lmf new` to live OpenAI-compatible SSE streaming.
+- [docs/guide/writing-a-core.md](docs/guide/writing-a-core.md): Implementing a custom model core in C, C++, Rust, or Zig.
+- [docs/guide/rust-embedding.md](docs/guide/rust-embedding.md): Library-mode Rust serving with `lmframe::Server::builder(core)`.
+- [docs/guide/primitives.md](docs/guide/primitives.md): Using opt-in `primitives/` headers on CPU, CUDA, HIP, and Metal.
+- [docs/guide/verification-and-benchmarking.md](docs/guide/verification-and-benchmarking.md): Gates, KL eval, decode profiling, ABBA benchmarking, soak tests, and roofline receipts.

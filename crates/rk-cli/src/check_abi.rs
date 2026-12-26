@@ -257,7 +257,9 @@ pub(crate) fn verify_core_library_with_launch(
         .slot_rollback(slot_id)
         .map_err(|e| format!("slot_rollback failed: {e}"))?;
 
-    let verify_toks = [decode_out[0], (decode_out[0] + 1) % meta.model.vocab_size];
+    let verify_rows: usize = if meta.model.max_draft_width > 0 { 2 } else { 1 };
+    let verify_toks_buf = [decode_out[0], (decode_out[0] + 1) % meta.model.vocab_size];
+    let verify_toks = &verify_toks_buf[..verify_rows];
     let mut verify_out = [0u32; 2];
     handle
         .step(
@@ -267,13 +269,13 @@ pub(crate) fn verify_core_library_with_launch(
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[(prompt.len() + 1) as u32],
-                row_counts: &[2],
-                token_ids: &verify_toks,
+                row_counts: &[verify_rows as u32],
+                token_ids: verify_toks,
                 vision_span_counts: None,
                 vision_spans: None,
             },
             &mut StepOutputView {
-                out_tokens: Some(&mut verify_out),
+                out_tokens: Some(&mut verify_out[..verify_rows]),
                 out_accepted_counts: None,
                 out_top_ids: None,
                 out_top_logits: None,

@@ -80,6 +80,17 @@ pub(crate) unsafe extern "C" fn mock_step(
     if let Err(code) = check_header(out.struct_size, out.abi_version, size_of::<LmfStepOutput>()) {
         return fail_core(c, code, "invalid LmfStepOutput header");
     }
+    if !opt_tel.is_null() {
+        // SAFETY: `opt_tel` is non-null.
+        let tel = unsafe { &*opt_tel };
+        if let Err(code) = check_header(
+            tel.struct_size,
+            tel.abi_version,
+            size_of::<LmfStepTelemetry>(),
+        ) {
+            return fail_core(c, code, "invalid LmfStepTelemetry header");
+        }
+    }
 
     let n = inp.num_slots as usize;
     let total = inp.total_tokens as usize;
@@ -243,6 +254,7 @@ pub(crate) unsafe extern "C" fn mock_step(
                     );
                 }
             }
+            let mut total_planned_mtp = 0usize;
             for i in 0..n {
                 if row_counts[i] != 1 {
                     return fail_core(c, LMF_ERR_INVALID_ARG, "decode requires row_counts[i] == 1");
@@ -257,6 +269,18 @@ pub(crate) unsafe extern "C" fn mock_step(
                 if pos0 != slot.seq_len || pos0 + 1 > c.max_seq_len {
                     return fail_core(c, LMF_ERR_INVALID_ARG, "decode pos_offset out of bounds");
                 }
+                if use_mtp {
+                    let remaining_seq = c.max_seq_len - pos0;
+                    let desired = 1 + ((slot.state_history[pos0] >> 48) as usize % 4);
+                    total_planned_mtp += desired.min(remaining_seq);
+                }
+            }
+            if use_mtp && (out.out_tokens_cap as usize) < total_planned_mtp {
+                return fail_core(
+                    c,
+                    LMF_ERR_BUFFER_TOO_SMALL,
+                    "MTP out_tokens_cap smaller than planned batch emission",
+                );
             }
 
             for i in 0..n {
@@ -283,12 +307,8 @@ pub(crate) unsafe extern "C" fn mock_step(
                     }
                 } else {
                     let remaining_seq = c.max_seq_len - pos0;
-                    let remaining_cap = (out.out_tokens_cap as usize).saturating_sub(out_cursor);
-                    if remaining_cap == 0 {
-                        return fail_core(c, LMF_ERR_BUFFER_TOO_SMALL, "MTP out_tokens exhausted");
-                    }
                     let desired = 1 + ((slot.state_history[pos0] >> 48) as usize % 4);
-                    let emitted = desired.min(remaining_seq).min(remaining_cap);
+                    let emitted = desired.min(remaining_seq);
 
                     let mut cur_state = slot.state_history[pos0];
                     let mut feed_tok = first_tok;
@@ -296,7 +316,7 @@ pub(crate) unsafe extern "C" fn mock_step(
                         cur_state = advance_state(cur_state, (pos0 + m) as u32, feed_tok, 0);
                         slot.state_history[pos0 + 1 + m] = cur_state;
                         let pred = argmax_token(cur_state);
-                        // SAFETY: `out_cursor + m < out_tokens_cap`.
+                        // SAFETY: Preflight verified `sum(emitted) <= out_tokens_cap`.
                         unsafe {
                             *out.out_tokens.add(out_cursor + m) = pred;
                         }
@@ -387,15 +407,8 @@ pub(crate) unsafe extern "C" fn mock_step(
     }
 
     if !opt_tel.is_null() {
-        // SAFETY: `opt_tel` is non-null.
+        // SAFETY: `opt_tel` is non-null and header was validated in preflight.
         let tel = unsafe { &mut *opt_tel };
-        if let Err(code) = check_header(
-            tel.struct_size,
-            tel.abi_version,
-            size_of::<LmfStepTelemetry>(),
-        ) {
-            return fail_core(c, code, "invalid LmfStepTelemetry header");
-        }
         let elapsed_ns = start.map_or(0, |t| t.elapsed().as_nanos() as u64);
         tel.graphs_replayed = u32::from(inp.mode != LMF_STEP_PREFILL);
         tel.total_launches = 1;

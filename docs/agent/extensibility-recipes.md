@@ -41,12 +41,12 @@ typedef struct LmfExtensionHeader {
     uint32_t abi_version;
 } LmfExtensionHeader;
 
-const void *lmf_core_query_extension_v1(const char *ext_name, uint32_t min_abi_version);
+const void *lmf_core_query_extension_v1(const char *ext_id);
 ```
 
 - Cores remain valid v1.0 libraries without exporting `lmf_core_query_extension_v1`.
 - `CoreLibrary::load_dynamic` resolves the symbol optionally; static Rust cores pass it via `CoreLibrary::from_static_vtable_with_extensions` / `CoreSource::static_vtable_with_extensions`.
-- `CoreLibrary::query_extension_raw` checks `ext_name` NUL safety, non-NULL return, `struct_size >= min_struct_size`, and `abi_version` major/minor compatibility.
+- `CoreLibrary::query_extension_raw` checks `ext_id` NUL safety, non-NULL return, `struct_size >= min_size`, and major-version equality (`(abi_version >> 16) == LMF_ABI_VERSION_MAJOR`).
 
 ## 4. Extensibility Matrix
 

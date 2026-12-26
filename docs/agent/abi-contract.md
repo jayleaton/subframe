@@ -14,9 +14,9 @@ const LmfCoreVtableV1 *lmf_core_export_v1(void);
 - Returned pointer must be non-NULL and valid for the lifetime of the loaded library.
 - **Frozen v1.0 layout & minor evolution**: `LmfCoreVtableV1` v1.0 is frozen at `LMF_CORE_VTABLE_V1_0_MIN_SIZE = 216` bytes on 64-bit (`8 + 26 * sizeof(void*)`). The loader requires `vtable->struct_size >= LMF_CORE_VTABLE_V1_0_MIN_SIZE` and `(vtable->abi_version >> 16u) == LMF_ABI_VERSION_MAJOR`. Future v1.x extensions MUST NOT alter v1.0 struct offsets; instead, cores may export the optional symbol:
   ```c
-  const void *lmf_core_query_extension_v1(const char *ext_name, uint32_t min_abi_version);
+  const void *lmf_core_query_extension_v1(const char *ext_id);
   ```
-  returning a pointer to an extension table prefixed with `{ uint32_t struct_size; uint32_t abi_version; }` (or `NULL` if unsupported).
+  returning a pointer to an extension table prefixed with `{ uint32_t struct_size; uint32_t abi_version; }` (or `NULL` if unsupported), validated by the loader for `struct_size >= min_size` and major-version equality `(abi_version >> 16u) == LMF_ABI_VERSION_MAJOR`.
 - Every versioned struct (`LmfIsaCaps`, `LmfDeviceCaps`, `LmfTopologyConfig`, `LmfModelDesc`, `LmfCoreCreateParams`, `LmfWeightLoadParams`, `LmfSlotStats`, `LmfStepInput`, `LmfStepOutput`, `LmfStepTelemetry`, `LmfDraftLoadParams`, `LmfDrafterDesc`, `LmfDraftProposeInput`, `LmfDraftProposeOutput`, `LmfVisionInput`, `LmfCoreVtableV1`) begins with `{ uint32_t struct_size; uint32_t abi_version; }`. Cores must validate `struct_size >= sizeof(T)` and `(abi_version >> 16u) == LMF_ABI_VERSION_MAJOR` on inputs and populate both on outputs.
 - **Startup metadata validation**: `CoreHandle::snapshot_metadata()` validates `LmfIsaCaps`, `LmfDeviceCaps`, and `LmfModelDesc` headers, checks `vocab_size > 0`, `max_batch_slots > 0`, `max_seq_len > 0`, and verifies capability/hook consistency (`EXT_DRAFTER` requires `draft_*` hooks, `VISION_ENCODE` requires `vision_*` hooks, `IN_MODEL_MTP` requires `max_draft_width > 0`) into shell-authoritative `ValidatedCoreFeatures`.
 

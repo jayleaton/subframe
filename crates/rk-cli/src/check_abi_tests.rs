@@ -346,3 +346,66 @@ fn planted_short_decode_buffer_state_advance_fails_check_abi() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn strict_zero_draft_width_core_passes_check_abi() {
+    unsafe extern "C" fn zero_draft_describe(
+        core: *const LmfCore,
+        out_desc: *mut rk_abi::LmfModelDesc,
+    ) -> LmfStatus {
+        let base_desc = rk_mock_core::vtable().core_describe.unwrap();
+        let st = unsafe { base_desc(core, out_desc) };
+        if st == rk_abi::LMF_OK && !out_desc.is_null() {
+            unsafe {
+                (*out_desc).max_draft_width = 0;
+                (*out_desc).core_cap_flags &= !rk_abi::LMF_CORE_CAP_IN_MODEL_MTP;
+            }
+        }
+        st
+    }
+
+    unsafe extern "C" fn zero_draft_step(
+        core: *mut LmfCore,
+        input: *const LmfStepInput,
+        output: *mut LmfStepOutput,
+        opt_tel: *mut LmfStepTelemetry,
+    ) -> LmfStatus {
+        if !input.is_null() {
+            let inp = unsafe { &*input };
+            if (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 {
+                return rk_abi::LMF_ERR_UNSUPPORTED;
+            }
+            if inp.mode == LMF_STEP_VERIFY_REPLAY && !inp.row_counts.is_null() {
+                let rows =
+                    unsafe { core::slice::from_raw_parts(inp.row_counts, inp.num_slots as usize) };
+                if rows.iter().any(|&rc| rc > 1) {
+                    return rk_abi::LMF_ERR_INVALID_ARG;
+                }
+            }
+        }
+        let base_step = rk_mock_core::vtable().step.unwrap();
+        unsafe { base_step(core, input, output, opt_tel) }
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.core_describe = Some(zero_draft_describe);
+    vt.step = Some(zero_draft_step);
+    let lib = leak_vtable(vt);
+    let out = verify_core_library(lib, "zero-draft-core", "mock/weights".to_string(), 0, true)
+        .expect("strict max_draft_width=0 core must pass check-abi");
+    let doc: Value = serde_json::from_str(&out).expect("valid json");
+    let checks: Vec<&str> = doc["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        checks.contains(&"step_buffer_and_geometry"),
+        "expected step_buffer_and_geometry in {checks:?}"
+    );
+    assert!(
+        !checks.contains(&"in_model_mtp"),
+        "in_model_mtp should not run when cap is cleared: {checks:?}"
+    );
+}

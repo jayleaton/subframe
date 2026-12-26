@@ -238,6 +238,156 @@ pub(crate) fn check_positive_logits_topk(
     Ok(())
 }
 
+pub(crate) fn check_positive_in_model_mtp(
+    handle: &mut CoreHandle,
+    meta: &CoreMetadata,
+    slot_id: u32,
+    prompt: &[u32],
+) -> Result<(), String> {
+    if meta.model.max_draft_width == 0 {
+        return Err(
+            "core advertises LMF_CORE_CAP_IN_MODEL_MTP but reports max_draft_width=0".to_string(),
+        );
+    }
+    let max_emit = meta.model.max_draft_width as usize + 1;
+    let vocab_size = meta.model.vocab_size;
+
+    let mut prefill_tok = [0u32; 1];
+    handle
+        .step(
+            &StepInputView {
+                mode: LMF_STEP_PREFILL,
+                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                top_k: 0,
+                slot_ids: &[slot_id],
+                pos_offsets: &[0],
+                row_counts: &[prompt.len() as u32],
+                token_ids: prompt,
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut prefill_tok),
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            None,
+        )
+        .map_err(|e| format!("PREFILL before IN_MODEL_MTP probe failed: {e}"))?;
+
+    let mut mtp_out = vec![0u32; max_emit];
+    let mut accepted = [0u32; 1];
+    handle
+        .step(
+            &StepInputView {
+                mode: LMF_STEP_DECODE,
+                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_USE_MTP,
+                top_k: 0,
+                slot_ids: &[slot_id],
+                pos_offsets: &[prompt.len() as u32],
+                row_counts: &[1],
+                token_ids: &prefill_tok,
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut mtp_out),
+                out_accepted_counts: Some(&mut accepted),
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            None,
+        )
+        .map_err(|e| format!("DECODE|USE_MTP failed despite LMF_CORE_CAP_IN_MODEL_MTP: {e}"))?;
+
+    let emitted = accepted[0] as usize;
+    if emitted == 0 || emitted > max_emit {
+        return Err(format!(
+            "DECODE|USE_MTP returned out_accepted_counts[0]={emitted}, expected 1..={max_emit}"
+        ));
+    }
+    for (j, &tok) in mtp_out.iter().enumerate().take(emitted) {
+        if tok >= vocab_size {
+            return Err(format!(
+                "DECODE|USE_MTP emitted out-of-range token[{j}]={tok} >= vocab_size {vocab_size}"
+            ));
+        }
+    }
+
+    if (meta.model.core_cap_flags & LMF_CORE_CAP_DETERMINISTIC) != 0 {
+        handle
+            .slot_reset(slot_id)
+            .map_err(|e| format!("slot_reset for MTP parity check failed: {e}"))?;
+        let mut ref_prefill = [0u32; 1];
+        handle
+            .step(
+                &StepInputView {
+                    mode: LMF_STEP_PREFILL,
+                    flags: LMF_STEP_FLAG_DETERMINISTIC,
+                    top_k: 0,
+                    slot_ids: &[slot_id],
+                    pos_offsets: &[0],
+                    row_counts: &[prompt.len() as u32],
+                    token_ids: prompt,
+                    vision_span_counts: None,
+                    vision_spans: None,
+                },
+                &mut StepOutputView {
+                    out_tokens: Some(&mut ref_prefill),
+                    out_accepted_counts: None,
+                    out_top_ids: None,
+                    out_top_logits: None,
+                    out_row_lse: None,
+                    out_topk_rows_cap: 0,
+                },
+                None,
+            )
+            .map_err(|e| format!("reference PREFILL for MTP parity failed: {e}"))?;
+
+        let mut feed = ref_prefill[0];
+        let mut plain_tok = [0u32; 1];
+        for (j, &mtp_tok) in mtp_out.iter().enumerate().take(emitted) {
+            handle
+                .step(
+                    &StepInputView {
+                        mode: LMF_STEP_DECODE,
+                        flags: LMF_STEP_FLAG_DETERMINISTIC,
+                        top_k: 0,
+                        slot_ids: &[slot_id],
+                        pos_offsets: &[(prompt.len() + j) as u32],
+                        row_counts: &[1],
+                        token_ids: &[feed],
+                        vision_span_counts: None,
+                        vision_spans: None,
+                    },
+                    &mut StepOutputView {
+                        out_tokens: Some(&mut plain_tok),
+                        out_accepted_counts: None,
+                        out_top_ids: None,
+                        out_top_logits: None,
+                        out_row_lse: None,
+                        out_topk_rows_cap: 0,
+                    },
+                    None,
+                )
+                .map_err(|e| format!("reference DECODE step {j} for MTP parity failed: {e}"))?;
+            if plain_tok[0] != mtp_tok {
+                return Err(format!(
+                    "DECODE|USE_MTP diverged from plain DECODE at offset {j}: mtp={mtp_tok} != plain={}",
+                    plain_tok[0]
+                ));
+            }
+            feed = plain_tok[0];
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_unsupported_flags(
     handle: &mut CoreHandle,
     meta: &CoreMetadata,

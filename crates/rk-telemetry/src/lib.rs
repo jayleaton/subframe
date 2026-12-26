@@ -104,9 +104,13 @@ impl LoadTracker {
 
 #[inline]
 fn dec_saturating(counter: &AtomicU64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        Some(cur.saturating_sub(1))
-    });
+    let mut cur = counter.load(Ordering::Relaxed);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
 }
 
 /// Process-wide lock-free atomic telemetry registry rendered on `/metrics` and `/v1/load`.

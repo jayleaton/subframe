@@ -12,6 +12,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rk_abi::{
+    decode_core_cap_flags, decode_dev_runtime_flags, decode_isa_feature_flags, decode_state_flags,
+};
 use rk_telemetry::MetricsRegistry;
 use rk_tokenizer::{
     ChatFormatOptions, Tokenizer, TokenizerConfig, load_from_dir, render_chat_prompt,
@@ -195,6 +198,7 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
             "arch_variant": meta.isa.arch_variant,
             "wave_size": meta.isa.wave_size,
             "feature_flags": meta.isa.feature_flags,
+            "feature_flag_names": decode_isa_feature_flags(meta.isa.feature_flags),
         },
         "device": {
             "device_index": meta.device.device_index,
@@ -207,6 +211,7 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
             "l2_bytes": meta.device.l2_bytes,
             "mem_bw_gbps_x10": meta.device.mem_bw_gbps_x10,
             "runtime_flags": meta.device.runtime_flags,
+            "runtime_flag_names": decode_dev_runtime_flags(meta.device.runtime_flags),
         },
         "model": {
             "execution_kind": meta.model.execution_kind,
@@ -219,7 +224,13 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
             "max_batch_slots": meta.model.max_batch_slots,
             "max_draft_width": meta.model.max_draft_width,
             "state_flags": meta.model.state_flags,
+            "state_flag_names": decode_state_flags(meta.model.state_flags),
             "core_cap_flags": meta.model.core_cap_flags,
+            "core_cap_flag_names": decode_core_cap_flags(meta.model.core_cap_flags),
+            "weights_bytes": meta.model.weights_bytes,
+            "kv_pool_bytes": meta.model.kv_pool_bytes,
+            "recurrent_pool_bytes": meta.model.recurrent_pool_bytes,
+            "scratch_arena_bytes": meta.model.scratch_arena_bytes,
         }
     }))
 }

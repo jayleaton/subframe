@@ -2,8 +2,8 @@
 
 use super::*;
 use rk_abi::{
-    LMF_STEP_FLAG_RETURN_TOPK, LmfCore, LmfCoreVtableV1, LmfStatus, LmfStepInput, LmfStepOutput,
-    LmfStepTelemetry,
+    LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP, LmfCore, LmfCoreVtableV1, LmfStatus,
+    LmfStepInput, LmfStepOutput, LmfStepTelemetry,
 };
 
 fn leak_vtable(vt: LmfCoreVtableV1) -> Arc<CoreLibrary> {
@@ -27,6 +27,10 @@ fn mock_core_reports_positive_slot_cow_and_logits_topk_checks() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert!(checks.contains(&"slot_cow"), "missing slot_cow: {checks:?}");
+    assert!(
+        checks.contains(&"in_model_mtp"),
+        "missing in_model_mtp: {checks:?}"
+    );
     assert!(
         checks.contains(&"logits_topk"),
         "missing logits_topk: {checks:?}"
@@ -159,6 +163,111 @@ fn planted_topk_argmax_mismatch_fails_check_abi() {
         .expect_err("planted top_ids[0] != argmax must fail");
     assert!(
         err.contains("top_ids[0]") && err.contains("argmax"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn planted_mtp_zero_accepted_count_fails_check_abi() {
+    unsafe extern "C" fn bad_step_mtp_zero(
+        core: *mut LmfCore,
+        input: *const LmfStepInput,
+        output: *mut LmfStepOutput,
+        opt_tel: *mut LmfStepTelemetry,
+    ) -> LmfStatus {
+        let base_step = rk_mock_core::vtable().step.unwrap();
+        let st = unsafe { base_step(core, input, output, opt_tel) };
+        if st == rk_abi::LMF_OK {
+            let inp = unsafe { &*input };
+            let out = unsafe { &mut *output };
+            if (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 && !out.out_accepted_counts.is_null() {
+                unsafe {
+                    *out.out_accepted_counts = 0;
+                }
+            }
+        }
+        st
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.step = Some(bad_step_mtp_zero);
+    let lib = leak_vtable(vt);
+    let err = verify_core_library(lib, "bad-mtp-zero", "mock/weights".to_string(), 0, false)
+        .expect_err("planted zero out_accepted_counts must fail");
+    assert!(
+        err.contains("out_accepted_counts[0]=0"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn planted_mtp_overflow_accepted_count_fails_check_abi() {
+    unsafe extern "C" fn bad_step_mtp_overflow(
+        core: *mut LmfCore,
+        input: *const LmfStepInput,
+        output: *mut LmfStepOutput,
+        opt_tel: *mut LmfStepTelemetry,
+    ) -> LmfStatus {
+        let base_step = rk_mock_core::vtable().step.unwrap();
+        let st = unsafe { base_step(core, input, output, opt_tel) };
+        if st == rk_abi::LMF_OK {
+            let inp = unsafe { &*input };
+            let out = unsafe { &mut *output };
+            if (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 && !out.out_accepted_counts.is_null() {
+                unsafe {
+                    *out.out_accepted_counts = 999;
+                }
+            }
+        }
+        st
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.step = Some(bad_step_mtp_overflow);
+    let lib = leak_vtable(vt);
+    let err = verify_core_library(
+        lib,
+        "bad-mtp-overflow",
+        "mock/weights".to_string(),
+        0,
+        false,
+    )
+    .expect_err("planted overflow out_accepted_counts must fail");
+    assert!(
+        err.contains("out_accepted_counts[0]=999"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn planted_mtp_token_divergence_fails_check_abi() {
+    unsafe extern "C" fn bad_step_mtp_diverge(
+        core: *mut LmfCore,
+        input: *const LmfStepInput,
+        output: *mut LmfStepOutput,
+        opt_tel: *mut LmfStepTelemetry,
+    ) -> LmfStatus {
+        let base_step = rk_mock_core::vtable().step.unwrap();
+        let st = unsafe { base_step(core, input, output, opt_tel) };
+        if st == rk_abi::LMF_OK {
+            let inp = unsafe { &*input };
+            let out = unsafe { &mut *output };
+            if (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 && !out.out_tokens.is_null() {
+                unsafe {
+                    *out.out_tokens = (*out.out_tokens + 1) % 32_768;
+                }
+            }
+        }
+        st
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.step = Some(bad_step_mtp_diverge);
+    let lib = leak_vtable(vt);
+    let err = verify_core_library(lib, "bad-mtp-diverge", "mock/weights".to_string(), 0, false)
+        .expect_err("planted MTP vs plain decode token divergence must fail");
+    assert!(
+        err.contains("DECODE|USE_MTP diverged from plain DECODE"),
         "unexpected error: {err}"
     );
 }

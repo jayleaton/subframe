@@ -12,7 +12,7 @@ Use this skill before declaring any model core, ABI change, shell change, or PR 
 Run directly against the compiled `lmf` binary (`cargo build --bin lmf`):
 
 ```sh
-# 1. ABI contract + slot lifecycle + positive SLOT_COW/LOGITS_TOPK + negative unsupported-flag checks
+# 1. ABI contract + slot lifecycle + positive SLOT_COW/IN_MODEL_MTP/LOGITS_TOPK + negative unsupported-flag checks
 lmf check-abi --core ./libmy_core.so --model /path/to/weights --json
 
 # 2. Merged ISA / device / model / core capability snapshot
@@ -22,7 +22,7 @@ lmf capabilities --core ./libmy_core.so --model /path/to/weights
 lmf bench-decode --core ./libmy_core.so --model /path/to/weights \
   --batch-size 1 --prompt-tokens 64 --steps 64 --warmup 8 --profile --json
 
-# 4. Exact float64 Top-and-KLD (requires LMF_CORE_CAP_LOGITS_TOPK)
+# 4. Exact float64 Top-and-KLD (requires LMF_CORE_CAP_LOGITS_TOPK and vocab_size >= 4096)
 lmf kl-eval --core ./libmy_core.so --ref-core ./libref_core.so \
   --model /path/to/weights --mode decode16 --tokens 256 --top-k 64 --out kl_decode16.json
 ```
@@ -57,7 +57,8 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 | Gate | Required Flag | Notes |
 | --- | --- | --- |
 | `hashes`, `nondeterminism` | `--hashes <path>` | Both require a Schema 1 hashes table (`nondeterminism` uses its first prompt + `seeds[0]`) |
-| `cache_parity`, `canary` | *(none)* | Run on any core (`max_context_tokens >= 4096`) |
+| `cache_parity` | *(none)* | Runs on any core (`max_context_tokens >= 4096`) |
+| `canary` | *(none)* | Requires instruction-tuned weights (checks for `U+FFFD` and repetition loops; random-weight synthetic cores with `MockTokenizer` can emit bytes `128..255` -> `U+FFFD`) |
 | `long_context` | `--long-context <N,...>` | Requires `max_context_tokens >= max(N)` |
 | `kl_eval` | `--kl-cmd "<cmd>"` | Placeholders `{url}`, `{model}`, `{out}`; core needs `LMF_CORE_CAP_LOGITS_TOPK` |
 | `mmlu`, `grounded`, `tools` | `--mmlu`, `--grounded`, `--tool-chains` | Built-ins: `testkit:mmlu200`, `testkit:office-grounded`, `testkit:office-tools` (instruction-tuned weights) |

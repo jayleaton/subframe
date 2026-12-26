@@ -14,7 +14,7 @@
 namespace {
 
 constexpr uint32_t kMaxSlots = 16u;
-constexpr uint32_t kVocabSize = 32000u;
+constexpr uint32_t kVocabSize = 32768u;
 constexpr uint32_t kMaxSeqLen = 4096u;
 
 #if defined(LMF_TEMPLATE_BACKEND_CUDA)

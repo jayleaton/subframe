@@ -186,6 +186,14 @@ mod tests {
         let caps: Value = serde_json::from_str(&caps_str).unwrap();
         assert_eq!(caps["backend"], "cpu_mock");
         assert_eq!(caps["core_capabilities"]["supports_logits_topk"], true);
+        assert!(caps["model"]["weights_bytes"].is_u64());
+        assert!(caps["model"]["kv_pool_bytes"].is_u64());
+        assert!(caps["model"]["recurrent_pool_bytes"].is_u64());
+        assert!(caps["model"]["scratch_arena_bytes"].is_u64());
+        assert!(caps["model"]["core_cap_flag_names"].is_array());
+        assert!(caps["model"]["state_flag_names"].is_array());
+        assert!(caps["device"]["runtime_flag_names"].is_array());
+        assert!(caps["isa"]["feature_flag_names"].is_array());
 
         let bench_str = run(&[
             "bench-decode".to_string(),
@@ -202,6 +210,11 @@ mod tests {
         let bench: Value = serde_json::from_str(&bench_str).unwrap();
         assert_eq!(bench["steps"], 16);
         assert!(bench["tokens_per_sec"].as_f64().unwrap() > 0.0);
+        assert!(bench["wall_step_p50_us"].as_f64().unwrap() >= 0.0);
+        assert!(bench["wall_step_p99_us"].as_f64().unwrap() >= 0.0);
+        assert!(bench["graphs_replayed_total"].is_u64());
+        assert!(bench["graphs_replayed_per_step"].as_f64().unwrap() >= 0.0);
+        assert!(bench["launches_per_step"].as_f64().unwrap() >= 0.0);
 
         let dir = tmp_dir("rk_cli_kl");
         let out_path = dir.join("kl.json");

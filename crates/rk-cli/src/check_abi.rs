@@ -291,6 +291,14 @@ pub(crate) fn verify_core_library(
             .map_err(|e| format!("slot_reset after logits_topk failed: {e}"))?;
     }
 
+    if meta.supports_in_model_mtp() {
+        probes::check_positive_in_model_mtp(&mut handle, &meta, slot_id, &prompt)?;
+        checks.push("in_model_mtp");
+        handle
+            .slot_reset(slot_id)
+            .map_err(|e| format!("slot_reset after in_model_mtp failed: {e}"))?;
+    }
+
     handle
         .slot_free(slot_id)
         .map_err(|e| format!("slot_free failed: {e}"))?;

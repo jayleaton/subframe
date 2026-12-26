@@ -1,6 +1,7 @@
 # make check: full local CI for Rust workspace, C11/C++17 ABI header, primitives,
 # all 4 `lmf new` templates (C, C++, Rust, Zig), Python testkit, selftest, and hygiene gates.
 RUFF ?= uvx ruff@0.17.6
+PYTEST ?= $(shell command -v pytest >/dev/null 2>&1 && echo pytest || echo "uvx pytest")
 CC ?= cc
 CXX ?= c++
 ZIG ?= zig
@@ -99,7 +100,7 @@ examples-check:
 	@set -e; for dir in $(EXAMPLE_DIRS); do \
 		$(MAKE) -C "$$dir" clean; \
 		$(MAKE) -C "$$dir" CC="$(CC)" BACKEND=cpu; \
-		lib="$$(awk -F'"' '/library/ {print $$2; exit}' "$$dir/lmframe.toml" | sed 's/\.\(so\|dylib\)$$/.$(LIB_EXT)/')"; \
+		lib="$$(awk -F'"' '/library/ {print $$2; exit}' "$$dir/lmframe.toml" | sed -E 's/\.(so|dylib)$$/.$(LIB_EXT)/')"; \
 		(cd "$$dir" && $(LMF_ABS) check-abi --core "$$lib" && $(LMF_ABS) kl-eval --core "$$lib" --mode decode --tokens 8 --ref-core "$$lib" >/dev/null); \
 		$(MAKE) -C "$$dir" clean; \
 	done
@@ -109,7 +110,7 @@ py-lint:
 	$(RUFF) format --check testkit scripts
 
 py-test:
-	PYTHONPATH=$(TESTKIT_PYTHONPATH) pytest -q testkit/tests
+	PYTHONPATH=$(TESTKIT_PYTHONPATH) $(PYTEST) -q testkit/tests
 
 selftest:
 	PYTHONPATH=$(TESTKIT_PYTHONPATH) python3 -m recipe_testkit selftest

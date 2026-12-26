@@ -125,4 +125,6 @@ let app = lmframe::axum::Router::new()
     .merge(lmf_router);
 ```
 
+Unlike `RunningServer::shutdown().await` (returned by `server.spawn_on(listener)`), `Server` itself does not expose a `.shutdown()` method: when mounting `server.router()`, both `Server` and any cloned `Router` hold an `Arc` to the scheduler backend, and the dedicated engine thread shuts down cleanly on drop once both `Server` and the mounted router are dropped.
+
 See the full runnable integration test in [`crates/lmframe/tests/library_mode.rs`](../../crates/lmframe/tests/library_mode.rs) (`cargo test -p lmframe`).

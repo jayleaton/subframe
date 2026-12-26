@@ -230,7 +230,7 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 pub struct TokenHashDigest(pub [u8; 32]);
 
 impl TokenHashDigest {
-    /// Full 64-character lowercase hexadecimal digest (`recipe_kit.token_sha256`).
+    /// Full 64-character lowercase hexadecimal digest (`subframe.token_sha256`).
     #[must_use]
     pub fn hex64(&self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -242,7 +242,7 @@ impl TokenHashDigest {
         out
     }
 
-    /// 12-character lowercase hexadecimal prefix (`recipe_kit.token_sha`).
+    /// 12-character lowercase hexadecimal prefix (`subframe.token_sha`).
     #[must_use]
     pub fn hex12(&self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";

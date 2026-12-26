@@ -10,6 +10,7 @@
 | `include/subframe_core.h` | Zero-dependency C11/C++17 Model Core ABI (`sf_core_export_v1`) |
 | `primitives/` | Strictly opt-in backend/runtime kernel primitives (CUDA, HIP, Metal, CPU) |
 | `templates/` | CI-verified starter templates for `subframe new` (`c`, `cpp`, `rust`, `zig`) |
+| `examples/` | Reference model cores (Zig 0.17 hybrid GQA + Gated DeltaNet core and C11/CUDA hybrid MoE core) |
 | `testkit/` | Engine-agnostic Python verification harness (`recipe_testkit`, stdlib-only runtime) |
 | `hardware/` | Shared hardware profiles (`*.toml`) holding hardware-only facts |
 | `apps/web/` | Go + Datastar + `templ` web application serving `subframe.sh` and `docs/` |
@@ -31,7 +32,8 @@ make check
 | `abi-check` | Strict C11 and C++17 compile checks on `include/subframe_core.h` |
 | `primitives-check` | Strict C11 and C++17 header checks and host unit tests under `primitives/` |
 | `templates-check` | Scaffolds `c`, `cpp`, `rust`, and `zig` cores via `subframe new`, compiles each with its native toolchain, and runs `subframe check-abi` |
-| `examples-check` | Builds example cores in CPU mock mode and runs `subframe check-abi` smoke checks (hardware GPU kernels are not executed on CPU CI hosts) |
+| `examples-check` | Builds example cores in CPU mock mode and runs `subframe check-abi` and self-reference `subframe kl-eval` smoke checks (hardware GPU kernels are not executed on CPU CI hosts) |
+| `web-check` | Runs Go `gofmt`, `golangci-lint`, `namelint`, layering/UI boundary checks, `go test -race ./...`, and static `CGO_ENABLED=0` `bin/server` build |
 | `py-lint` | `ruff check` and `ruff format --check` (pinned via `uvx`) |
 | `py-test` | `pytest` on `testkit/tests` |
 | `selftest` | `python3 -m recipe_testkit selftest` (every gate passes clean and fails on its planted fault) |
@@ -41,7 +43,7 @@ make check
 | `lines` | `python3 scripts/max_lines.py 600` (no source file over 600 lines) |
 | `whitespace` | `git diff --check` on staged and working changes |
 
-Requirements: Rust (`rustc` / `cargo`), C/C++ compiler (`cc` / `c++`), `zig`, Python 3.11+, `uv` (`uvx`), `pytest`, `shellcheck`, and `git`. Runtime code inside `testkit/src/recipe_testkit` uses only the Python standard library. See [docs/agent/verification.md](docs/agent/verification.md) for tier breakdowns and verification recipes.
+Requirements: Rust (`rustc` / `cargo`), C/C++ compiler (`cc` / `c++`), `zig`, `go`, Python 3.11+, `uv` (`uvx`), `pytest`, `shellcheck`, and `git`. Runtime code inside `testkit/src/recipe_testkit` uses only the Python standard library. See [docs/agent/verification.md](docs/agent/verification.md) for tier breakdowns and verification recipes.
 
 ## Code standards
 

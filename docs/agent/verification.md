@@ -2,9 +2,9 @@
 
 Every command below is verified against the real `subframe` binary and `make check` targets.
 
-## 1. Full Repository CI (`make check` — 13 Targets)
+## 1. Full Repository CI (`make check` — 14 Targets)
 
-Run before every commit (`scripts/ci-local.sh` invokes this in pre-commit). Prerequisites: `cargo`/`rustc`, `cc`, `c++`, `zig` (for `templates-check`), Python 3.11+, `uv` (`uvx`), `pytest`, `shellcheck`, and `git`.
+Run before every commit (`scripts/ci-local.sh` invokes this in pre-commit). Prerequisites: `cargo`/`rustc`, `cc`, `c++`, `zig` (for `templates-check` and Zig examples), `go` (for `web-check`), Python 3.11+, `uv` (`uvx`), `pytest`, `shellcheck`, and `git`.
 
 ```sh
 make check
@@ -17,6 +17,7 @@ make check
 | **Static / Lint / Parity** | `primitives-check` | All headers in `primitives/{common,cuda,hip,metal}` pass C11/C++17 syntax checks + host unit tests (`test_common`, `test_phase_timer_disabled`, `test_backends`, `test_cxx17`) |
 | **Starter & CPU Smoke** | `templates-check` | Scaffolds `c` (`cpu`+`cuda`), `cpp` (`cuda`+`hip`+`metal`), `rust`, and `zig` via `subframe new`, compiles each with its native toolchain (requires `zig`), runs `subframe check-abi`, and verifies `kl-eval` rejects cores without `SF_CORE_CAP_LOGITS_TOPK` |
 | **Starter & CPU Smoke** | `examples-check` | Compiles each `examples/*/Makefile` with `BACKEND=cpu`, runs `subframe check-abi`, and runs a self-reference `subframe kl-eval` (`--core lib --ref-core lib`, proving CPU plumbing & determinism — not cross-engine accuracy; real GPU accuracy requires an independent reference core) |
+| **Web / Docs** | `web-check` | `gofmt`, `golangci-lint` (`depguard`/`forbidigo`/`mnd`), `namelint`, test-boundary & UI API-path checks, `go test -race ./...`, and static `CGO_ENABLED=0` `bin/server` build |
 | **Static / Lint / Parity** | `py-lint` | `uvx ruff@0.17.6 check` and `format --check` on `testkit` and `scripts` |
 | **Synthetic Selftest** | `py-test` | `PYTHONPATH=testkit/src pytest -q testkit/tests` |
 | **Synthetic Selftest** | `selftest` | `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest` (all 11 gates green clean, red on planted fault) |

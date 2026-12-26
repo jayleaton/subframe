@@ -1,6 +1,6 @@
 # Writing a Custom Model Core
 
-SubFrame separates serving infrastructure from model execution at one C11 boundary: [`include/subframe_core.h`](../../include/subframe_core.h). Your core owns weights, KV/recurrent memory layouts, and kernels; the Rust shell handles HTTP/SSE, continuous batching, tokenization, prefix-cache lookup, and metrics.
+SubFrame separates serving infrastructure from model execution at one C11 boundary: [`include/subframe_core.h`](../../include/subframe_core.h) (`v1.0-candidate`, `0.x` pre-freeze). Your core owns weights, KV/recurrent memory layouts, and kernels; the Rust shell handles HTTP/SSE, continuous batching, tokenization, prefix-cache lookup, and metrics.
 
 ## 1. Architecture at a Glance
 
@@ -79,3 +79,10 @@ Both optional groups are **all-or-nothing** in `SfCoreVtableV1`:
 - **Rust (`cdylib`)**: Mirror `include/subframe_core.h` with `#[repr(C)]` types (see `templates/rust/src/abi.rs`), export `#[unsafe(no_mangle)] pub extern "C" fn sf_core_export_v1()`, and wrap any fallible code so panics never unwind across FFI.
 - **Zig**: Use `b.addTranslateC(.{ .root_source_file = b.path("include/subframe_core.h"), ... })` as in `templates/zig/build.zig` and `export fn sf_core_export_v1() callconv(.c)`.
 - **Go / Swift / Mojo / Cython**: Any language with C11 FFI can target the same ABI; see the unverified FFI checklists in [Any-Language C11 ABI Spec](../agent/any-language-abi.md) (only C, C++, Rust, and Zig starter templates are verified in CI).
+
+## 7. Studying the Shipped Reference Cores (`examples/`)
+
+When moving from a `subframe new` starter template to a real model architecture, inspect the two complete reference cores in [`examples/`](../../examples/) (both compiled and ABI/KL smoke-tested on CPU by `make examples-check`):
+
+- **Zig 0.17 Hybrid GQA + Gated DeltaNet Core**: demonstrates a 24-layer 3:1 hybrid architecture in pure Zig with zero-copy POSIX `mmap` single/multi-shard `.safetensors` loading (BF16/F16/F32 dense and MLX affine 4-bit/8-bit), exact FP64-LSE `SF_CORE_CAP_LOGITS_TOPK`, hybrid KV + recurrent `slot_clone_cow`, exact `SF_STATE_RECURRENT_REPLAY` partial-accept replay in `slot_commit_batch()`, per-phase timing breakdown, and deterministic synthetic smoke weights for CI.
+- **C11/CUDA Hybrid Sparse MoE Core**: demonstrates a 40-layer hybrid Gated DeltaNet + GQA + 256-expert Sparse MoE + hashed Per-Layer Embedding core adopting strictly opt-in [`primitives/`](primitives.md) headers (`sf_cuda_loader`, `sf_cuda_caps`, `sf_cuda_graph_cache`, `sf_mmap_weights`, `sf_arena`, `sf_phase_timer`) with dual `BACKEND=cpu` ABI smoke and `BACKEND=cuda` FP8/BF16 builds.

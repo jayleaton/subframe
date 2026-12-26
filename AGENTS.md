@@ -16,6 +16,7 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 | `crates/rk-server/` | Axum OpenAI-compatible HTTP/SSE shell (`/health`, `/metrics`, `/v1/load`, `/v1/models`, `/v1/capabilities`, `/tokenize`, `/v1/completions`, `/v1/chat/completions`, `/v1/internal/teacher_force`, `/v1/internal/reload`) |
 | `crates/rk-kv/`, `rk-tokenizer/`, `rk-weights/`, `rk-telemetry/`, `rk-mock-core/` | KV prefix cache metadata & spill hooks, Hugging Face `tokenizers` + `minijinja` Jinja chat templates, Rust safetensors header/index reader (`subframe inspect`), Prometheus/phase telemetry, reference mock core |
 | `templates/{c,cpp,rust,zig}/` | CI-verified starter cores scaffolded by `subframe new <name> --lang <c\|cpp\|rust\|zig>` |
+| `examples/` | Reference model cores (Zig 0.17 hybrid GQA + Gated DeltaNet core and C11/CUDA hybrid MoE core; CPU smoke-verified by `make examples-check`) |
 | `primitives/{common,cuda,hip,metal}/` | Strictly opt-in header-only/C11 runtime & kernel building blocks (zero compile-time GPU SDK lock-in) |
 | `hardware/*.toml` | Hardware-only profiles (chip, memory floors, NVMe cache, `[comm]` transport metadata; use `roofline-probe` to capture measured `[roofline]` receipts) |
 | `testkit/` | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (gates with planted faults, ABBA, soak, roofline-probe, `publish-check`) |
@@ -37,8 +38,8 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 
 ## Workflow & Verification
 
-- Run `make check` before every commit (`scripts/ci-local.sh` invokes it in pre-commit). All 13 gates must be green:
-  `rust-check`, `abi-check`, `primitives-check`, `templates-check`, `examples-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`.
+- Run `make check` before every commit (`scripts/ci-local.sh` invokes it in pre-commit). All 14 gates must be green:
+  `rust-check`, `abi-check`, `primitives-check`, `templates-check`, `examples-check`, `web-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`.
 - Before opening or updating a PR, also verify full git history hygiene:
   `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .`
 - Verify any new or modified model core against the compiled `subframe` binary:

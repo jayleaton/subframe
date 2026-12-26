@@ -1,4 +1,4 @@
-//! Incremental UTF-8 streaming detokenizer and `<think>...</think>` reasoning splitter.
+//! Incremental UTF-8 streaming detokenizer and opt-in reasoning-block splitter.
 
 use crate::Tokenizer;
 
@@ -38,7 +38,6 @@ impl StreamingDetokenizer {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        // SAFETY: `from_utf8` verified `..valid_up_to` is valid UTF-8.
                         let prefix = std::str::from_utf8(&self.pending[..valid_up_to])
                             .expect("valid UTF-8 prefix");
                         out.push_str(prefix);
@@ -68,6 +67,29 @@ impl StreamingDetokenizer {
     }
 }
 
+/// Configured opening/closing tags for opt-in reasoning-block splitting.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ThinkTags {
+    pub open: String,
+    pub close: String,
+}
+
+impl ThinkTags {
+    #[must_use]
+    pub fn new(open: impl Into<String>, close: impl Into<String>) -> Self {
+        Self {
+            open: open.into(),
+            close: close.into(),
+        }
+    }
+
+    /// Standard `<think>` / `</think>` reasoning markers.
+    #[must_use]
+    pub fn angle_think() -> Self {
+        Self::new("<think>", "</think>")
+    }
+}
+
 /// Output delta emitted by `ThinkSplitter`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ThinkDelta {
@@ -82,20 +104,50 @@ impl ThinkDelta {
     }
 }
 
-const OPEN_TAG: &str = "<think>";
-const CLOSE_TAG: &str = "</think>";
-
-/// Streaming `<think>...</think>` splitter handling arbitrary tag splits across chunks.
+/// Streaming opt-in reasoning splitter handling arbitrary tag splits across chunks.
+///
+/// Defaults to disabled (pass-through): no characters are stripped or buffered unless
+/// explicit [`ThinkTags`] are configured.
 #[derive(Debug, Default, Clone)]
 pub struct ThinkSplitter {
+    tags: Option<ThinkTags>,
     in_think: bool,
     pending: String,
 }
 
 impl ThinkSplitter {
+    /// Create a disabled pass-through splitter that never strips reasoning markers.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Create an enabled splitter using explicit opening/closing tags.
+    #[must_use]
+    pub fn with_tags(tags: ThinkTags) -> Self {
+        if tags.open.is_empty() || tags.close.is_empty() {
+            return Self::disabled();
+        }
+        Self {
+            tags: Some(tags),
+            in_think: false,
+            pending: String::new(),
+        }
+    }
+
+    /// Create a splitter enabled when `tags` is `Some`, or disabled pass-through when `None`.
+    #[must_use]
+    pub fn from_option(tags: Option<ThinkTags>) -> Self {
+        match tags {
+            Some(t) => Self::with_tags(t),
+            None => Self::disabled(),
+        }
+    }
+
+    /// Create a splitter using `<think>` / `</think>` markers explicitly.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_tags(ThinkTags::angle_think())
     }
 
     /// Push a newly decoded UTF-8 text chunk and receive separated reasoning/content deltas.
@@ -104,10 +156,16 @@ impl ThinkSplitter {
         if chunk.is_empty() {
             return delta;
         }
+        let Some(tags) = self.tags.as_ref() else {
+            delta.content.push_str(chunk);
+            return delta;
+        };
+        let open_tag = tags.open.as_str();
+        let close_tag = tags.close.as_str();
         self.pending.push_str(chunk);
 
         loop {
-            let tag = if self.in_think { CLOSE_TAG } else { OPEN_TAG };
+            let tag = if self.in_think { close_tag } else { open_tag };
             if let Some(pos) = self.pending.find(tag) {
                 let before = self.pending[..pos].to_string();
                 if self.in_think {
@@ -150,10 +208,15 @@ impl ThinkSplitter {
     }
 }
 
-/// One-shot `<think>...</think>` separation for non-streaming responses.
+/// One-shot opt-in reasoning separation for non-streaming responses.
+///
+/// When `tags` is `None`, returns `(None, text.to_string())` with zero modifications.
 #[must_use]
-pub fn split_think(text: &str) -> (Option<String>, String) {
-    let mut splitter = ThinkSplitter::new();
+pub fn split_think_with_tags(text: &str, tags: Option<&ThinkTags>) -> (Option<String>, String) {
+    let Some(tags) = tags else {
+        return (None, text.to_string());
+    };
+    let mut splitter = ThinkSplitter::with_tags(tags.clone());
     let mut d1 = splitter.push(text);
     let d2 = splitter.finish();
     d1.reasoning.push_str(&d2.reasoning);
@@ -164,6 +227,12 @@ pub fn split_think(text: &str) -> (Option<String>, String) {
         Some(d1.reasoning)
     };
     (reasoning, d1.content)
+}
+
+/// One-shot `<think>...</think>` separation helper when angle-bracket markers are explicitly desired.
+#[must_use]
+pub fn split_think(text: &str) -> (Option<String>, String) {
+    split_think_with_tags(text, Some(&ThinkTags::angle_think()))
 }
 
 fn trailing_tag_prefix_len(buf: &str, tag: &str) -> usize {
@@ -191,8 +260,26 @@ mod tests {
     }
 
     #[test]
-    fn think_splitter_handles_fragmented_tags_across_chunks() {
-        let mut splitter = ThinkSplitter::new();
+    fn disabled_think_splitter_passes_think_tags_through_unchanged() {
+        let sample = "Explain <think>step one</think> in detail.";
+        let (r, c) = split_think_with_tags(sample, None);
+        assert_eq!(r, None);
+        assert_eq!(c, sample);
+
+        let mut splitter = ThinkSplitter::disabled();
+        let d1 = splitter.push("Explain <thi");
+        let d2 = splitter.push("nk>step one</think> in detail.");
+        let d3 = splitter.finish();
+        assert!(d1.reasoning.is_empty() && d2.reasoning.is_empty() && d3.reasoning.is_empty());
+        assert_eq!(
+            format!("{}{}{}", d1.content, d2.content, d3.content),
+            sample
+        );
+    }
+
+    #[test]
+    fn think_splitter_handles_fragmented_tags_and_custom_markers() {
+        let mut splitter = ThinkSplitter::with_tags(ThinkTags::angle_think());
         let mut reasoning = String::new();
         let mut content = String::new();
         for piece in [
@@ -212,6 +299,11 @@ mod tests {
         content.push_str(&tail.content);
         assert_eq!(reasoning, "step one");
         assert_eq!(content, "pre final answer");
+
+        let custom = ThinkTags::new("[THINK]", "[/THINK]");
+        let (r, c) = split_think_with_tags("[THINK]draft[/THINK]done", Some(&custom));
+        assert_eq!(r.as_deref(), Some("draft"));
+        assert_eq!(c, "done");
     }
 
     #[test]

@@ -247,6 +247,7 @@ pub struct CompletedGeneration {
 pub struct RequestStream {
     request_id: RequestId,
     cancel_flag: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
     rx: Receiver<TokenEvent>,
 }
 
@@ -254,11 +255,13 @@ impl RequestStream {
     pub(crate) fn new(
         request_id: RequestId,
         cancel_flag: Arc<AtomicBool>,
+        stop_flag: Arc<AtomicBool>,
         rx: Receiver<TokenEvent>,
     ) -> Self {
         Self {
             request_id,
             cancel_flag,
+            stop_flag,
             rx,
         }
     }
@@ -273,9 +276,15 @@ impl RequestStream {
         Arc::clone(&self.cancel_flag)
     }
 
-    /// Request cooperative chunk/step-boundary cancellation.
+    /// Request cooperative chunk/step-boundary cancellation (client disconnect).
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::Release);
+    }
+
+    /// Request cooperative chunk/step-boundary stop (e.g., text stop sequence matched).
+    /// Finishes the slot with `FinishReason::Stop` without counting a client disconnect.
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
     }
 
     pub fn recv(&self) -> Result<TokenEvent, RecvError> {
@@ -330,7 +339,9 @@ impl RequestStream {
 
 impl Drop for RequestStream {
     fn drop(&mut self) {
-        self.cancel_flag.store(true, Ordering::Release);
+        if !self.stop_flag.load(Ordering::Acquire) {
+            self.cancel_flag.store(true, Ordering::Release);
+        }
     }
 }
 

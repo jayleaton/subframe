@@ -6,6 +6,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Auto-generated dependency lockfiles are exempt from the source line-count limit.
+SKIP_NAMES = frozenset({"Cargo.lock"})
+
 
 def main() -> int:
     limit = int(sys.argv[1])
@@ -18,6 +21,8 @@ def main() -> int:
     too_long = []
     for name in filter(None, files.split("\0")):
         path = Path(name)
+        if path.name in SKIP_NAMES:
+            continue
         if not path.is_file() or b"\0" in (data := path.read_bytes())[:8192]:
             continue
         if (count := data.count(b"\n")) > limit:

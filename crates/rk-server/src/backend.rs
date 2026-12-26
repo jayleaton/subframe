@@ -127,10 +127,21 @@ impl InferenceStream {
         }
     }
 
-    /// Trigger cooperative chunk/step-boundary cancellation.
+    /// Trigger cooperative chunk/step-boundary cancellation (client disconnect).
     pub fn cancel(&self) {
         match &self.inner {
             StreamInner::Scheduler { stream, .. } => stream.cancel(),
+            StreamInner::Channel { cancel_flag, .. } => {
+                cancel_flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Trigger cooperative chunk/step-boundary stop (e.g., text stop sequence matched)
+    /// without recording a client disconnect in scheduler metrics.
+    pub fn stop(&self) {
+        match &self.inner {
+            StreamInner::Scheduler { stream, .. } => stream.stop(),
             StreamInner::Channel { cancel_flag, .. } => {
                 cancel_flag.store(true, Ordering::Release);
             }

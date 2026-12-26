@@ -10,7 +10,7 @@ use rk_kv::KvBudget;
 use rk_scheduler::{EngineConfig, SchedulerConfig, SpecMode};
 use rk_server::{AppState, SchedulerBackend, ServerConfig, build_router};
 use rk_telemetry::MetricsRegistry;
-use rk_tokenizer::{ChatTemplateKind, Tokenizer, load_from_dir};
+use rk_tokenizer::{Tokenizer, load_from_dir};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -117,21 +117,23 @@ impl TempModelDir {
         std::fs::write(
             dir.join("tokenizer.json"),
             r#"{
+                "version": "1.0",
                 "added_tokens": [
-                    {"id": 10, "content": "<|im_start|>", "special": true},
-                    {"id": 11, "content": "<|im_end|>", "special": true},
-                    {"id": 12, "content": "<|endoftext|>", "special": true}
+                    {"id": 10, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                    {"id": 11, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                    {"id": 12, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
                 ],
-                "pre_tokenizer": {"type": "ByteLevel"},
-                "decoder": {"type": "ByteLevel"},
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
                 "model": {
                     "type": "BPE",
                     "vocab": {
                         "N": 0, "o": 1, "No": 2, "!": 3,
                         "u": 4, "s": 5, "e": 6, "r": 7, "h": 8, "i": 9,
+                        "<|im_start|>": 10, "<|im_end|>": 11, "<|endoftext|>": 12,
                         "a": 13, "t": 14, "n": 15, "Ċ": 16
                     },
-                    "merges": ["N o"]
+                    "merges": [["N", "o"]]
                 }
             }"#,
         )
@@ -161,7 +163,7 @@ impl Drop for LiveTestServer {
 
 async fn boot_hf_server(model_dir: &TempModelDir) -> LiveTestServer {
     let (tok, tok_cfg) = load_from_dir(&model_dir.0).expect("load_from_dir");
-    assert_eq!(tok_cfg.template_kind, ChatTemplateKind::ChatMl);
+    assert!(tok_cfg.validate_chat_template().is_ok());
     let tokenizer: Arc<dyn Tokenizer> = Arc::from(tok);
 
     let lib = CoreLibrary::from_static_vtable(scripted_vtable()).expect("scripted lib");

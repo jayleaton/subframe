@@ -5,6 +5,7 @@ use crate::backend::{InferenceBackend, ReloadRequest, TeacherForceRequest};
 use crate::handlers::{chat_completions_handler, completions_handler};
 use crate::types::{
     ApiError, HttpActiveLoad, LoadResponse, TokenizeRequest, TokenizeResponse, normalize_messages,
+    parse_chat_template_kwargs,
 };
 use axum::body::Bytes;
 use axum::extract::State;
@@ -17,7 +18,7 @@ use rk_abi::{
 };
 use rk_telemetry::MetricsRegistry;
 use rk_tokenizer::{
-    ChatFormatOptions, Tokenizer, TokenizerConfig, load_from_dir, render_chat_prompt,
+    ChatFormatOptions, ThinkTags, Tokenizer, TokenizerConfig, load_from_dir, render_chat_prompt,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -42,9 +43,15 @@ impl AppState {
         config: ServerConfig,
         backend: Arc<dyn InferenceBackend>,
         tokenizer: Arc<dyn Tokenizer>,
-        tokenizer_config: TokenizerConfig,
+        mut tokenizer_config: TokenizerConfig,
         metrics: Arc<MetricsRegistry>,
     ) -> Self {
+        if tokenizer_config.chat_template.is_none()
+            && !tokenizer_config.is_explicit_config()
+            && let Some(mock_tpl) = tokenizer.mock_chat_template()
+        {
+            tokenizer_config.chat_template = Some(mock_tpl.to_string());
+        }
         Self {
             config: Arc::new(config),
             backend,
@@ -53,6 +60,15 @@ impl AppState {
             metrics,
             next_req_id: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Return the configured opt-in reasoning markers (server config overrides tokenizer config).
+    #[must_use]
+    pub fn effective_think_tags(&self) -> Option<ThinkTags> {
+        self.config
+            .think_tags
+            .clone()
+            .or_else(|| self.tokenizer_config().think_tags.clone())
     }
 
     #[must_use]
@@ -167,6 +183,7 @@ async fn load_handler(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let thinking_enabled = state.effective_think_tags().is_some();
     Json(json!({
         "object": "list",
         "data": [{
@@ -175,8 +192,8 @@ async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
             "created": 0,
             "owned_by": "recipe-kit",
             "capabilities": {
-                "thinking_switch": true,
-                "thinking_applicable": true
+                "thinking_switch": thinking_enabled,
+                "thinking_applicable": thinking_enabled
             }
         }]
     }))
@@ -247,17 +264,24 @@ async fn tokenize_handler(
     } else if let Some(text) = req.text {
         text
     } else if let Some(msgs) = req.messages {
-        let normalized = normalize_messages(&msgs);
+        let chat_template_kwargs = parse_chat_template_kwargs(req.chat_template_kwargs.as_ref())?;
+        let enable_thinking = chat_template_kwargs
+            .as_ref()
+            .and_then(|m| m.get("enable_thinking"))
+            .and_then(Value::as_bool);
+        let tools = req.tools.filter(|t| !t.is_empty());
+        let normalized = normalize_messages(&msgs)?;
         render_chat_prompt(
             &normalized,
             &ChatFormatOptions {
                 add_generation_prompt: true,
-                enable_thinking: None,
-                tools_json: None,
-                tool_choice_required: false,
+                enable_thinking,
+                tools,
+                chat_template_kwargs,
             },
             &tokenizer_config,
         )
+        .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?
     } else {
         return Err(ApiError::bad_request(
             "expected one of `prompt`, `text`, or `messages`",

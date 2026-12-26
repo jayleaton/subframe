@@ -4,9 +4,11 @@ pub mod backend;
 mod handlers;
 pub mod routes;
 mod sse;
+mod stop;
 pub mod tools;
 mod tools_xml;
 pub mod types;
+mod validate;
 
 pub use backend::{
     BackendError, InferenceBackend, InferenceRequest, InferenceStream, MockCoreBackend,
@@ -23,6 +25,7 @@ pub use types::ApiError;
 use rk_abi::CoreMetadata;
 use rk_scheduler::SchedulerConfig;
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
+use rk_tokenizer::ThinkTags;
 
 /// Canonical HTTP endpoints exposed by every `recipe-kit` server.
 pub const ENDPOINTS: &[&str] = &[
@@ -45,10 +48,12 @@ pub struct ServerConfig {
     pub model_name: String,
     pub scheduler: SchedulerConfig,
     pub allow_reload: bool,
+    /// Optional reasoning/think tag markers (opt-in; disabled by default).
+    pub think_tags: Option<ThinkTags>,
 }
 
 impl ServerConfig {
-    /// Create a server configuration with hot-reload disabled by default.
+    /// Create a server configuration with hot-reload and reasoning splitting disabled by default.
     #[must_use]
     pub fn new(bind_addr: String, model_name: String, scheduler: SchedulerConfig) -> Self {
         Self {
@@ -56,6 +61,7 @@ impl ServerConfig {
             model_name,
             scheduler,
             allow_reload: false,
+            think_tags: None,
         }
     }
 }
@@ -113,6 +119,7 @@ mod tests {
                 },
             },
             allow_reload: false,
+            think_tags: None,
         }
     }
 

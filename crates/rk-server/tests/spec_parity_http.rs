@@ -156,7 +156,7 @@ fn sse_final_sha256(body: &str) -> String {
         .collect();
     assert_eq!(events.last().copied(), Some("[DONE]"));
     let final_ev: Value = serde_json::from_str(events[events.len() - 2]).expect("final sse json");
-    final_ev["recipe_kit"]["token_sha256"]
+    final_ev["subframe"]["token_sha256"]
         .as_str()
         .expect("sse token_sha256")
         .to_string()
@@ -233,7 +233,7 @@ async fn http_and_sse_24_prompt_plain_vs_speculative_sha256_parity() {
                 sse_final_sha256(&body)
             } else {
                 let doc: Value = serde_json::from_str(&body).expect("json response");
-                doc["recipe_kit"]["token_sha256"]
+                doc["subframe"]["token_sha256"]
                     .as_str()
                     .expect("token_sha256")
                     .to_string()

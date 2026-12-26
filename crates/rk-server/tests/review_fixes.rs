@@ -166,7 +166,7 @@ async fn spawn_scripted(
         cfg,
         backend,
         tokenizer,
-        TokenizerConfig::default(),
+        TokenizerConfig::mock_default(),
         Arc::new(MetricsRegistry::new()),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -337,15 +337,22 @@ async fn b4_sse_extracts_xml_and_bracket_tool_calls_without_leaking_tags() {
 
 #[tokio::test]
 async fn s7_done_tail_includes_assistant_role_and_load_reports_scheduler_running() {
-    // 1. All content buffered until Done (partial tag prefix "<tool_" flushed at Done) -> role included.
+    // 1. All content buffered until Done (partial tag prefix "<tool_" with tools offered) -> role included.
     let srv = spawn_scripted(vec!["", "<tool_"], vec![1], false, 0).await;
-    let req = json!({
+    let req_with_tools = json!({
         "model": "mock-reference-0.1b",
         "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "noop", "parameters": {}}}],
         "stream": true
     })
     .to_string();
-    let (st, body) = http_raw(srv.addr, "POST", "/v1/chat/completions", Some(&req)).await;
+    let (st, body) = http_raw(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&req_with_tools),
+    )
+    .await;
     assert_eq!(st, 200);
     let events = parse_sse(&body);
     assert!(
@@ -354,6 +361,13 @@ async fn s7_done_tail_includes_assistant_role_and_load_reports_scheduler_running
             .any(|ev| ev["choices"][0]["delta"]["role"].as_str() == Some("assistant")),
         "Done-tail-only SSE stream must emit role=assistant: {events:?}"
     );
+
+    let req = json!({
+        "model": "mock-reference-0.1b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true
+    })
+    .to_string();
 
     // 2. /v1/load must report snap.running directly (0) even while an HTTP request is active (1).
     let srv_load = spawn_scripted(vec!["", "hi"], vec![1], true, 0).await;
@@ -459,11 +473,14 @@ async fn s6_reload_refreshes_tokenizer_and_n4_rejects_unsupported_sampling_field
     std::fs::write(
         tmp.join("tokenizer.json"),
         r###"{
+            "version": "1.0",
             "pre_tokenizer": {"type": "Whitespace"},
+            "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": true},
             "model": {
                 "type": "WordPiece",
                 "unk_token": "[UNK]",
                 "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
                 "vocab": {"[UNK]": 0, "alpha": 77, "beta": 88}
             }
         }"###,

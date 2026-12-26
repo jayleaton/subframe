@@ -231,9 +231,9 @@ async fn completions_chat_sse_prefix_cache_and_seeded_parity() {
     assert_eq!(st1, 200, "body={b1}");
     let r1: Value = serde_json::from_str(&b1).unwrap();
     assert_eq!(r1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
-    let sha1 = r1["recipe_kit"]["token_sha"].as_str().unwrap().to_string();
+    let sha1 = r1["subframe"]["token_sha"].as_str().unwrap().to_string();
     assert_eq!(sha1.len(), 12);
-    assert_eq!(r1["recipe_kit"]["token_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(r1["subframe"]["token_sha256"].as_str().unwrap().len(), 64);
 
     // Repeat identical prompt -> prefix cache hit + bit-exact token SHA parity.
     let (st2, _, b2) = http_raw(srv.addr, "POST", "/v1/completions", Some(&req_body)).await;
@@ -245,7 +245,7 @@ async fn completions_chat_sse_prefix_cache_and_seeded_parity() {
             .unwrap()
             > 0
     );
-    assert_eq!(r2["recipe_kit"]["token_sha"], sha1);
+    assert_eq!(r2["subframe"]["token_sha"], sha1);
 
     // Streaming SSE must emit [DONE], usage, and identical token_sha.
     let sse_req = json!({
@@ -263,7 +263,7 @@ async fn completions_chat_sse_prefix_cache_and_seeded_parity() {
     let events = parse_sse_events(&b3);
     assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
     let final_ev: Value = serde_json::from_str(&events[events.len() - 2]).unwrap();
-    assert_eq!(final_ev["recipe_kit"]["token_sha"], sha1);
+    assert_eq!(final_ev["subframe"]["token_sha"], sha1);
     assert_eq!(final_ev["usage"]["completion_tokens"], 16);
 
     // Seeded stochastic sampling must be deterministic across repeats and match SSE.
@@ -304,8 +304,8 @@ async fn completions_chat_sse_prefix_cache_and_seeded_parity() {
     assert_eq!(cevents.last().map(String::as_str), Some("[DONE]"));
     let cfinal: Value = serde_json::from_str(&cevents[cevents.len() - 2]).unwrap();
     assert_eq!(
-        cr1["recipe_kit"]["token_sha256"],
-        cfinal["recipe_kit"]["token_sha256"]
+        cr1["subframe"]["token_sha256"],
+        cfinal["subframe"]["token_sha256"]
     );
 }
 

@@ -47,6 +47,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) mtp_bonus_delivered: u64,
     pub(crate) spec_accept_ema: f32,
     pub(crate) cancel_flag: Arc<AtomicBool>,
+    pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) tx: SyncSender<TokenEvent>,
     pub(crate) on_event: Option<EventNotifier>,
     pub(crate) submitted_at: Instant,
@@ -57,6 +58,7 @@ pub(crate) struct WaitingRequest {
     pub(crate) request_id: RequestId,
     pub(crate) req: SubmitRequest,
     pub(crate) cancel_flag: Arc<AtomicBool>,
+    pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) tx: SyncSender<TokenEvent>,
     pub(crate) submitted_at: Instant,
 }

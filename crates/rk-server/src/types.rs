@@ -1,10 +1,15 @@
-//! OpenAI HTTP/SSE request/response DTOs and strict validation.
+//! OpenAI HTTP/SSE request/response DTOs.
 
-use crate::tools::{ToolCallOutput, sha256_bytes};
+pub use crate::validate::{
+    extract_content_text, extract_prompt_text, normalize_messages, parse_chat_template_kwargs,
+    parse_stop_sequences, validate_common, validate_unsupported_params,
+};
+
+use crate::tools::ToolCallOutput;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use rk_tokenizer::{ChatMessage, ToolCallRef};
+use rk_tokenizer::ToolCallRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -114,6 +119,16 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub min_p: Option<f32>,
     #[serde(default)]
+    pub top_k: Option<Value>,
+    #[serde(default)]
+    pub repetition_penalty: Option<Value>,
+    #[serde(default)]
+    pub logit_bias: Option<Value>,
+    #[serde(default)]
+    pub response_format: Option<Value>,
+    #[serde(default)]
+    pub stop: Option<Value>,
+    #[serde(default)]
     pub n: Option<i64>,
     #[serde(default)]
     pub stream: bool,
@@ -136,6 +151,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub tool_choice: Option<Value>,
     #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default)]
     pub chat_template_kwargs: Option<Value>,
 }
 
@@ -152,6 +169,14 @@ pub struct CompletionRequest {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub min_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<Value>,
+    #[serde(default)]
+    pub repetition_penalty: Option<Value>,
+    #[serde(default)]
+    pub logit_bias: Option<Value>,
+    #[serde(default)]
+    pub stop: Option<Value>,
     #[serde(default)]
     pub n: Option<i64>,
     #[serde(default)]
@@ -180,6 +205,10 @@ pub struct TokenizeRequest {
     pub text: Option<String>,
     #[serde(default)]
     pub messages: Option<Vec<IncomingChatMessage>>,
+    #[serde(default)]
+    pub tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub chat_template_kwargs: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -202,7 +231,7 @@ pub struct UsageInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct RecipeKitRuntimeInfo {
+pub struct SubframeRuntimeInfo {
     pub token_sha: String,
     pub token_sha256: String,
 }
@@ -232,7 +261,7 @@ pub struct ChatCompletionResponse {
     pub model: String,
     pub choices: Vec<ChatChoice>,
     pub usage: UsageInfo,
-    pub recipe_kit: RecipeKitRuntimeInfo,
+    pub subframe: SubframeRuntimeInfo,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -250,7 +279,7 @@ pub struct CompletionResponse {
     pub model: String,
     pub choices: Vec<CompletionChoice>,
     pub usage: UsageInfo,
-    pub recipe_kit: RecipeKitRuntimeInfo,
+    pub subframe: SubframeRuntimeInfo,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -277,200 +306,4 @@ pub struct ValidatedSampling {
     pub min_p: f32,
     pub seed: Option<u64>,
     pub ignore_eos: bool,
-}
-
-/// Validate common OpenAI request fields and return normalized sampling config.
-#[allow(clippy::too_many_arguments)]
-pub fn validate_common(
-    requested_model: Option<&str>,
-    served_model: &str,
-    core_model_id: &str,
-    max_tokens_opt: Option<i64>,
-    temperature_opt: Option<f32>,
-    top_p_opt: Option<f32>,
-    min_p_opt: Option<f32>,
-    n_opt: Option<i64>,
-    presence_penalty: Option<f32>,
-    frequency_penalty: Option<f32>,
-    top_logprobs: Option<i64>,
-    logprobs_enabled: bool,
-    seed: Option<u64>,
-    ignore_eos: bool,
-) -> Result<ValidatedSampling, ApiError> {
-    if let Some(m) = requested_model
-        && !m.is_empty()
-        && m != served_model
-        && m != core_model_id
-        && m != "default"
-    {
-        return Err(ApiError::bad_request(
-            format!("unknown model `{m}` (served model is `{served_model}`)"),
-            Some("model"),
-        ));
-    }
-    if let Some(n) = n_opt
-        && n != 1
-    {
-        return Err(ApiError::bad_request(
-            "n must be 1; multiple choices are not supported",
-            Some("n"),
-        ));
-    }
-    if top_logprobs.is_some() && !logprobs_enabled {
-        return Err(ApiError::bad_request(
-            "top_logprobs requires logprobs: true",
-            Some("top_logprobs"),
-        ));
-    }
-    if logprobs_enabled {
-        return Err(ApiError::bad_request(
-            "logprobs are not yet supported",
-            Some("logprobs"),
-        ));
-    }
-    if let Some(p) = presence_penalty {
-        if !p.is_finite() || !(-2.0..=2.0).contains(&p) {
-            return Err(ApiError::bad_request(
-                "presence_penalty must be between -2 and 2",
-                Some("presence_penalty"),
-            ));
-        }
-        if p != 0.0 {
-            return Err(ApiError::bad_request(
-                "non-zero presence_penalty is not yet supported",
-                Some("presence_penalty"),
-            ));
-        }
-    }
-    if let Some(p) = frequency_penalty {
-        if !p.is_finite() || !(-2.0..=2.0).contains(&p) {
-            return Err(ApiError::bad_request(
-                "frequency_penalty must be between -2 and 2",
-                Some("frequency_penalty"),
-            ));
-        }
-        if p != 0.0 {
-            return Err(ApiError::bad_request(
-                "non-zero frequency_penalty is not yet supported",
-                Some("frequency_penalty"),
-            ));
-        }
-    }
-    let max_tokens = match max_tokens_opt {
-        None => 256u32,
-        Some(v) if v <= 0 => {
-            return Err(ApiError::bad_request(
-                "max_tokens must be a positive integer",
-                Some("max_tokens"),
-            ));
-        }
-        Some(v) => u32::try_from(v).map_err(|_| {
-            ApiError::bad_request("max_tokens exceeds u32 range", Some("max_tokens"))
-        })?,
-    };
-    let temperature = temperature_opt.unwrap_or(0.0);
-    if !temperature.is_finite() || temperature < 0.0 {
-        return Err(ApiError::bad_request(
-            "temperature must be finite and >= 0",
-            Some("temperature"),
-        ));
-    }
-    let top_p = top_p_opt.unwrap_or(1.0);
-    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-        return Err(ApiError::bad_request(
-            "top_p must be in (0, 1]",
-            Some("top_p"),
-        ));
-    }
-    let min_p = min_p_opt.unwrap_or(0.0);
-    if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
-        return Err(ApiError::bad_request(
-            "min_p must be in [0, 1]",
-            Some("min_p"),
-        ));
-    }
-    Ok(ValidatedSampling {
-        max_tokens,
-        temperature,
-        top_p,
-        min_p,
-        seed,
-        ignore_eos,
-    })
-}
-
-/// Convert OpenAI chat message JSON into normalized `rk_tokenizer::ChatMessage`s.
-pub fn normalize_messages(incoming: &[IncomingChatMessage]) -> Vec<ChatMessage> {
-    incoming
-        .iter()
-        .map(|m| ChatMessage {
-            role: m.role.clone(),
-            content: extract_content_text(m.content.as_ref()),
-            tool_call_id: m.tool_call_id.clone(),
-            tool_calls: m.tool_calls.clone().unwrap_or_default(),
-        })
-        .collect()
-}
-
-/// Flatten string or multimodal content array into deterministic text with image content digests.
-#[must_use]
-pub fn extract_content_text(content: Option<&Value>) -> String {
-    let Some(val) = content else {
-        return String::new();
-    };
-    match val {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => {
-            let mut pieces = Vec::new();
-            for part in parts {
-                if let Some(s) = part.as_str() {
-                    pieces.push(s.to_string());
-                    continue;
-                }
-                let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
-                if kind == "text" {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
-                        pieces.push(t.to_string());
-                    }
-                } else if kind == "image_url" {
-                    let url = part
-                        .get("image_url")
-                        .and_then(|v| v.get("url"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let digest = sha256_bytes(url.as_bytes());
-                    let mut hex = String::with_capacity(12);
-                    for byte in &digest[..6] {
-                        use std::fmt::Write;
-                        let _ = write!(&mut hex, "{byte:02x}");
-                    }
-                    pieces.push(format!("[image:{hex}]"));
-                }
-            }
-            pieces.join(" ")
-        }
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-/// Extract prompt text from `/v1/completions` `prompt` (string or array of strings).
-pub fn extract_prompt_text(prompt: &Value) -> Result<String, ApiError> {
-    match prompt {
-        Value::String(s) => Ok(s.clone()),
-        Value::Array(items) if !items.is_empty() => {
-            let mut parts = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::String(s) => parts.push(s.clone()),
-                    other => parts.push(other.to_string()),
-                }
-            }
-            Ok(parts.join(" "))
-        }
-        _ => Err(ApiError::bad_request(
-            "prompt must be a string or non-empty array",
-            Some("prompt"),
-        )),
-    }
 }

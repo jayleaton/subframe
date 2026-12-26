@@ -46,6 +46,9 @@ const CONTROL_TAGS: &[&str] = &[
 /// or `[TOOL_CALLS][...]` markup and strip any leaked control tags from remaining text.
 #[must_use]
 pub fn extract_tool_calls(raw: &str, allow_tools: bool) -> (String, Vec<ToolCallOutput>) {
+    if !allow_tools {
+        return (raw.to_string(), Vec::new());
+    }
     let mut calls = Vec::new();
     let mut cleaned = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -234,6 +237,12 @@ impl StreamingToolParser {
     /// Push the next visible text fragment and return sanitized content plus any complete tool calls.
     #[must_use]
     pub fn push(&mut self, piece: &str) -> StreamToolDelta {
+        if !self.allow_tools {
+            return StreamToolDelta {
+                content: piece.to_string(),
+                tool_calls: Vec::new(),
+            };
+        }
         self.buf.push_str(piece);
         self.drain(false)
     }
@@ -241,6 +250,9 @@ impl StreamingToolParser {
     /// Flush any buffered tail at end-of-stream.
     #[must_use]
     pub fn finish(&mut self) -> StreamToolDelta {
+        if !self.allow_tools {
+            return StreamToolDelta::default();
+        }
         self.drain(true)
     }
 
@@ -518,5 +530,28 @@ mod tests {
         assert_eq!(streamed_calls.len(), 2);
         assert_eq!(streamed_calls[0].1.function.name, "configure_service");
         assert_eq!(streamed_calls[1].1.function.name, "apply_patch");
+    }
+
+    #[test]
+    fn preserves_exact_content_when_allow_tools_is_false() {
+        let raw = "Hermes format example:\n<tool_call>{\"name\":\"x\"}</tool_call>\nand XML: <function=foo> done. Mistral uses [TOOL_CALLS] [{}]";
+        let (content, calls) = extract_tool_calls(raw, false);
+        assert!(calls.is_empty());
+        assert_eq!(content, raw);
+
+        let mut p = StreamingToolParser::new(false);
+        let mut streamed = String::new();
+        let mut streamed_calls = Vec::new();
+        for chunk in raw.as_bytes().chunks(5) {
+            let d = p.push(std::str::from_utf8(chunk).unwrap());
+            streamed.push_str(&d.content);
+            streamed_calls.extend(d.tool_calls);
+        }
+        let tail = p.finish();
+        streamed.push_str(&tail.content);
+        streamed_calls.extend(tail.tool_calls);
+        assert!(streamed_calls.is_empty());
+        assert!(!p.has_tool_calls());
+        assert_eq!(streamed, raw);
     }
 }

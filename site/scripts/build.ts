@@ -2,10 +2,11 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { build } from 'esbuild';
-import { absoluteUrl, basePath, brand } from '../src/brand.ts';
+import { absoluteUrl, basePath, brand, siteUrlIsPlaceholder } from '../src/brand.ts';
+import { labelRepoLinks } from '../src/html.ts';
 import { docsPage, markdownPath, notFoundPage } from '../src/pages/docs.ts';
 import { landingPage } from '../src/pages/landing.ts';
-import { checkSite } from './check.ts';
+import { checkCoverage, checkSite } from './check.ts';
 import { loadDocs, metaDescription, searchIndex } from './docs.ts';
 import { ogSvg, renderPng } from './og.ts';
 import { loadSnippets } from './snippets.ts';
@@ -62,7 +63,17 @@ const fonts = {
 };
 for (const [name, source] of Object.entries(fonts)) files.set(`fonts/${name}`, readFileSync(require.resolve(source)));
 
+if (brand.repoPrivate) {
+  for (const [path, body] of files) {
+    if (typeof body !== 'string') continue;
+    if (path.endsWith('.html')) files.set(path, labelRepoLinks(body, brand.repoUrl));
+    else if (/\.md$|^llms\.txt$/.test(path) && body.includes(brand.repoUrl)) {
+      files.set(path, `${body.trimEnd()}\n\n> The repository is private for now. Links to ${brand.repoUrl} need access.\n`);
+    }
+  }
+}
 checkSite(files);
+checkCoverage(readFileSync(join(root, 'llms.txt'), 'utf8'), docs, files);
 
 rmSync(dist, { recursive: true, force: true });
 for (const [path, body] of files) {
@@ -70,3 +81,4 @@ for (const [path, body] of files) {
   writeFileSync(join(dist, path), body);
 }
 console.log(`${brand.name}: ${docs.length} docs pages, ${files.size} files, base "${basePath}/" -> dist/`);
+if (siteUrlIsPlaceholder) console.warn(`Not ready to deploy: siteUrl in src/brand.ts is still ${brand.siteUrl}`);

@@ -1,4 +1,11 @@
-/** Recorded output. Re-record with the command named beside each export when it changes. */
+import { brand } from '../brand.ts';
+
+/** Where a recorded number came from: the exact command, and the repo revision it ran at. */
+export interface Source {
+  command: string;
+  revision: string;
+  date: string;
+}
 
 export interface Gate {
   name: string;
@@ -7,7 +14,13 @@ export interface Gate {
   planted: string;
 }
 
-/** `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest`, long hashes trimmed. */
+export const gatesSource: Source = {
+  command: 'PYTHONPATH=testkit/src python3 -m recipe_testkit selftest',
+  revision: '4560346',
+  date: '2026-12-26',
+};
+
+/** Long lines are trimmed. The cache_parity and long_context digests differ on every run. */
 export const gates: Gate[] = [
   {
     name: 'hashes',
@@ -18,14 +31,14 @@ export const gates: Gate[] = [
   {
     name: 'cache_parity',
     proves: 'A cached prefix answers the same as a cold one.',
-    clean: 'resumed == fresh (8324af9e2a2a, cached 170 tokens)',
-    planted: 'repeat 3a68dacb7e64 differs from fresh 84ead1dc58e8',
+    clean: 'resumed == fresh (d564abd25fb3, cached 170 tokens)',
+    planted: 'repeat 30efb9648c4d differs from fresh dac05f5ff3c9',
   },
   {
     name: 'long_context',
     proves: 'Resuming a long context changes nothing.',
-    clean: '256 (c3928145a996)',
-    planted: '256: resumed bb8f1fd365da differs from fresh cd150a72399a',
+    clean: '256 (bda11838c276)',
+    planted: '256: resumed dd99a63209ab differs from fresh 125790a5630e',
   },
   {
     name: 'nondeterminism',
@@ -77,7 +90,13 @@ export const gates: Gate[] = [
   },
 ];
 
-/** `cargo test -p rk-scheduler --test zero_alloc_scheduler -- --nocapture` */
+/** Printed `ZERO_ALLOC_SCHEDULER_RECEIPT: plain=0 verify_replay=0 mtp=0 sampled=0`. */
+export const zeroAllocSource: Source = {
+  command: 'cargo test --offline --locked -p rk-scheduler --test zero_alloc_scheduler -- --nocapture',
+  revision: '4560346',
+  date: '2026-12-26',
+};
+
 export const zeroAlloc = [
   { key: 'plain', label: 'Plain decode' },
   { key: 'verify_replay', label: 'Speculative verify' },
@@ -85,8 +104,18 @@ export const zeroAlloc = [
   { key: 'sampled', label: 'Seeded sampling' },
 ];
 
-/** `lmf bench-decode --steps 64 --profile --json` on the dogfood Zig core, CPU only. */
+/**
+ * Recorded once, not re-recorded: the numbers are quoted from that run, rounded to two decimals.
+ * The core was built with `zig build -Doptimize=ReleaseFast`. `revision` is the tip of main when
+ * the CLI it used was built.
+ */
 export const dogfood = {
+  source: {
+    command: `${brand.cli} bench-decode --steps 64 --profile --json`,
+    revision: '7521b11',
+    date: '2026-12-26',
+  } satisfies Source,
+  klCommand: `${brand.cli} kl-eval --ref-core zig-out/lib/libtiny_tfm.so --mode decode16 --tokens 64 --top-k 64`,
   tokensPerSecond: '6,284',
   phases: [
     { name: 'embed', us: 0.04 },

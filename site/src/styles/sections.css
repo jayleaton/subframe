@@ -19,6 +19,21 @@
   margin-top: 28px;
   color: var(--soft);
 }
+.recorded {
+  margin-top: 12px;
+  font-size: 0.875rem;
+}
+.recorded code {
+  overflow-wrap: anywhere;
+}
+.zeroes-foot a,
+.agents .recorded a {
+  color: inherit;
+}
+.access {
+  margin-top: 12px;
+  font-size: 0.875rem;
+}
 
 #quickstart .tabs,
 .crossing .tabs {

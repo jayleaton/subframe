@@ -39,6 +39,7 @@ export function hero(snippets: Snippets): string {
 <p class="h1" aria-hidden="true">You write step().</p>
 <p class="lead">Your kernels, your quantization, your KV layout, in the language you like. Export one C symbol and nothing sits between you and the hardware.</p>
 ${codeBlock(command, 'sh')}
+${brand.repoPrivate ? '<p class="access">The repository is private for now, so cloning needs access.</p>' : ''}
 </div>
 <div class="hero-code">
 ${languageTabs('core', 'Core language')}

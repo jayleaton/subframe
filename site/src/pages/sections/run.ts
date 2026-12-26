@@ -1,22 +1,8 @@
 import { codeBlock } from '../../../scripts/highlight.ts';
 import type { Snippets } from '../../../scripts/snippets.ts';
 import { brand, manifest, sourceUrl, url } from '../../brand.ts';
+import { pluginManifest } from '../../data/languages.ts';
 import { each, esc } from '../../html.ts';
-
-const pluginManifest = `[project]
-name = "my-core"
-language = "zig"
-backend = "cpu"
-
-[core]
-library = "zig-out/lib/libmy_core.so"
-model = "mock/weights"
-spec_mode = "auto"
-
-[serve]
-host = "127.0.0.1"
-port = 8080
-max_batch_size = 16`;
 
 export function modes(snippets: Snippets): string {
   const tab = (id: string, label: string, selected: boolean) =>
@@ -43,5 +29,5 @@ export const primitives = () => `<section class="band" id="primitives"><div clas
 <div class="section-head"><h2>Borrow a part, or don't</h2>
 <p>Small C headers for the pieces every core ends up rewriting. Take one, take none. They all compile on a machine with no GPU SDK installed.</p></div>
 <div class="backends">${each(backends, (backend) => `<div><h3><a href="${sourceUrl(`primitives/${backend.dir}`)}">${esc(backend.name)}</a></h3><ul>${each(backend.items, (item) => `<li>${esc(item)}</li>`)}</ul></div>`)}</div>
-<p class="note"><a href="${url('/docs/guide/primitives/')}">Primitives guide</a></p>
+<p class="note"><a href="${url('/docs/guide/primitives/')}">Primitives guide</a> or <a href="${url('/docs/agent/extensibility-recipes/')}">add a backend, gate or language</a></p>
 </div></section>`;

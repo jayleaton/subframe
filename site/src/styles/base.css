@@ -156,6 +156,13 @@ kbd {
   overflow: hidden;
   clip-path: inset(50%);
 }
+.lock {
+  display: inline-block;
+  width: 0.65em;
+  height: 0.76em;
+  margin-left: 0.35em;
+  vertical-align: -0.02em;
+}
 .skip {
   position: absolute;
   left: 8px;

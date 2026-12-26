@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ctype, macro, rebrand } from '../src/brand.ts';
+import { STARTER_VOCAB } from '../src/data/languages.ts';
 
 /** Repo text is rebranded here and nowhere else, so generated brand names are never rewritten. */
 const read = (root: string, path: string) => rebrand(readFileSync(join(root, path), 'utf8'));
@@ -100,6 +101,10 @@ export interface Snippet {
 
 function fromTemplate(root: string, spec: TemplateSpec): Snippet {
   const text = read(root, spec.file);
+  const vocab = capture(text, /vocab_?size\b[^=\n;]*?[ =]+([\d_]+)u?;?$/im, `${spec.file} vocabulary size`);
+  if (Number(vocab.replaceAll('_', '')) !== STARTER_VOCAB) {
+    throw new Error(`${spec.file} has vocabulary ${vocab}, the site says ${STARTER_VOCAB}`);
+  }
   const code = [
     `${capture(text, spec.step, `${spec.file} step`)}\n${spec.body}`,
     shortenVtable(capture(text, spec.vtable, `${spec.file} vtable`), spec.comment),

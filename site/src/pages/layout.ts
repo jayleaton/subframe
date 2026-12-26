@@ -66,5 +66,5 @@ export function siteHeader(options: { docs: boolean }): string {
 export const siteFooter = () => `<footer class="site-footer"><div class="wrap">
 <a class="wordmark" href="${url('/')}">${mark}${esc(brand.name)}</a>
 <nav aria-label="Footer"><a href="${url('/docs/guide/getting-started/')}">Get started</a><a href="${url('/docs/')}">Docs</a><a href="${url('/llms.txt')}">llms.txt</a><a href="${brand.repoUrl}">GitHub</a></nav>
-<p>${esc(brand.license)} licensed</p>
+<p>${esc(brand.license)} licensed</p>${brand.repoPrivate ? '\n<p class="access">The GitHub repository is private for now. Links with a lock need access.</p>' : ''}
 </div></footer>`;

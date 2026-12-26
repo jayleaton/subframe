@@ -17,17 +17,41 @@ export const languages: Language[] = [
   { id: 'any', label: 'Any C ABI', build: '', library: './libmy_core.so' },
 ];
 
+/** Vocabulary size of every starter template. The build checks it against their source. */
+export const STARTER_VOCAB = 32768;
+
+/** The manifest the Zig starter is created with. */
+export const pluginManifest = `[project]
+name = "my-core"
+language = "zig"
+backend = "cpu"
+
+[core]
+library = "zig-out/lib/libmy_core.so"
+model = "mock/weights"
+device = 0
+spec_mode = "auto"
+
+[serve]
+host = "127.0.0.1"
+port = 8080
+max_batch_size = 16
+max_context_tokens = 4096`;
+
 export interface Step {
   title: string;
   command: string;
   output: string;
 }
 
-/** Commands and the output they printed when run against each starter template. */
+/**
+ * Commands and the output they printed when run against each starter template.
+ * `npm run check:scaffolds` runs them again on fresh scaffolds and fails on any difference.
+ */
 export function quickstart(language: Language, anyBuild: Record<string, string>): Step[] {
   const any = language.id === 'any';
   const core = any ? ` --core ${language.library}` : '';
-  const abiOk = `abi v1.0: ok (core=${language.library}, backend=cpu_mock, model=my-core, vocab=32000, slots=4)`;
+  const abiOk = `abi v1.0: ok (core=${language.library}, backend=cpu_mock, model=my-core, vocab=${STARTER_VOCAB}, slots=4)`;
   const first: Step[] = any
     ? [
         {

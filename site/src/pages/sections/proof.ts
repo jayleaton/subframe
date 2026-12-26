@@ -1,13 +1,14 @@
 import { codeBlock } from '../../../scripts/highlight.ts';
 import { brand, url } from '../../brand.ts';
-import { gates, zeroAlloc } from '../../data/receipts.ts';
+import { gates, gatesSource, zeroAlloc, zeroAllocSource } from '../../data/receipts.ts';
 import { each, esc } from '../../html.ts';
+import { recorded } from '../recorded.ts';
 
 export const zeroes = () => `<section class="zeroes" id="receipts"><div class="wrap">
 <h2>Heap allocations per steady-state scheduler tick</h2>
 <dl>${each(zeroAlloc, (row) => `<div><dt>${esc(row.label)}</dt><dd>0</dd></div>`)}</dl>
-<div class="zeroes-foot"><p>Counted by a test with a counting allocator, not estimated. It covers the scheduler tick; HTTP handling and the inside of your <code>step()</code> are outside the count.</p>
-${codeBlock('cargo test -p rk-scheduler --test zero_alloc_scheduler -- --nocapture', 'sh')}</div>
+<div class="zeroes-foot"><p>Counted by a test with a counting allocator, not estimated. It covers decode and verify ticks on the engine thread. Admitting and finishing requests, HTTP handling and the inside of your <code>step()</code> are outside the count. <a href="${url('/docs/agent/request-lifecycle/')}">Exact scope</a></p>
+<div>${codeBlock(zeroAllocSource.command, 'sh')}<p class="recorded">${recorded(zeroAllocSource, { command: false })}</p></div></div>
 </div></section>`;
 
 export const faults = () => `<section class="band" id="gates"><div class="wrap">
@@ -20,4 +21,5 @@ export const faults = () => `<section class="band" id="gates"><div class="wrap">
     (gate, index) => `<li style="--i:${index}"><b class="verdict"><span class="when-clean">PASS</span><span class="when-planted">FAIL</span></b><div><h3>${esc(gate.name)}</h3><p>${esc(gate.proves)}</p></div><code><span class="when-clean">${esc(gate.clean)}</span><span class="when-planted">${esc(gate.planted)}</span></code></li>`,
   )}</ul></div>
 <p class="note">Recorded from the harness checking itself against a stand-in server. Point <code>${brand.cli} gate</code> at your own server for a real receipt. <code>${brand.cli} kl-eval</code> compares your logits with a reference in float64; a core measured against itself scores exactly <code>0.0</code>. <a href="${url('/docs/guide/verification-and-benchmarking/')}">Verification guide</a></p>
+<p class="note recorded">${recorded(gatesSource, { command: true })}</p>
 </div></section>`;

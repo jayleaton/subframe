@@ -2,6 +2,7 @@ import { codeBlock } from '../../../scripts/highlight.ts';
 import { brand, url } from '../../brand.ts';
 import { dogfood } from '../../data/receipts.ts';
 import { each, esc } from '../../html.ts';
+import { recorded } from '../recorded.ts';
 
 const skills = [
   { name: `${brand.crate}-new-core`, job: 'Scaffold, implement and serve a core' },
@@ -27,6 +28,7 @@ ${each(dogfood.phases, (phase) => `<div class="phase"><span>${esc(phase.name)}</
 </figure>
 </div>
 <p class="note">A toy model: 8.5 MB of seeded random weights, so this shows the contract is learnable, not that the model is good. The agent opened our source once, for a file format the docs had missed. That format is documented now.</p>
+<p class="note recorded">${recorded(dogfood.source, { command: true })} KL from <code>${esc(dogfood.klCommand)}</code>. <code>${brand.cli} check-abi</code> has become stricter since, and this core has not been updated to pass its new output-buffer check.</p>
 <div class="agent-start"><div><h3>Hand it to yours</h3>${codeBlock(prompt, 'text')}</div>
 <ul class="skills">${each(skills, (skill) => `<li><a href="${url(`/docs/skills/${skill.name}/`)}"><b>${esc(skill.name)}</b><span>${esc(skill.job)}</span></a></li>`)}</ul></div>
 </div></section>`;

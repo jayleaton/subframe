@@ -30,23 +30,35 @@ interface Entry {
   group: string;
 }
 
-/** Reading order for guides; new files are appended automatically. */
+/** Reading order; new files are appended automatically. */
 const GUIDE_ORDER = ['getting-started', 'writing-a-core', 'rust-embedding', 'primitives'];
+const REFERENCE_ORDER = [
+  'abi-contract',
+  'any-language-abi',
+  'cli-and-manifest',
+  'request-lifecycle',
+  'extensibility-recipes',
+  'failure-modes',
+  'verification',
+];
 
 function listEntries(root: string): Entry[] {
-  const markdownIn = (dir: string) =>
-    readdirSync(join(root, dir))
+  const markdownIn = (dir: string, order: string[]) => {
+    const rank = (slug: string) => order.indexOf(slug) + 1 || order.length + 1;
+    return readdirSync(join(root, dir))
       .filter((name) => name.endsWith('.md'))
-      .map((name) => basename(name, '.md'));
-  const rank = (slug: string) => GUIDE_ORDER.indexOf(slug) + 1 || GUIDE_ORDER.length + 1;
-  const guides = markdownIn('docs/guide').sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+      .map((name) => basename(name, '.md'))
+      .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  };
   const skills = readdirSync(join(root, 'skills')).filter((name) => existsSync(join(root, 'skills', name, 'SKILL.md')));
   return [
     { source: 'README.md', path: '/docs/', group: 'Start' },
-    ...guides.map((slug) => ({ source: `docs/guide/${slug}.md`, path: `/docs/guide/${slug}/`, group: 'Guides' })),
-    ...markdownIn('docs/agent')
-      .sort()
-      .map((slug) => ({ source: `docs/agent/${slug}.md`, path: `/docs/agent/${slug}/`, group: 'Reference' })),
+    ...markdownIn('docs/guide', GUIDE_ORDER).map((slug) => ({ source: `docs/guide/${slug}.md`, path: `/docs/guide/${slug}/`, group: 'Guides' })),
+    ...markdownIn('docs/agent', REFERENCE_ORDER).map((slug) => ({
+      source: `docs/agent/${slug}.md`,
+      path: `/docs/agent/${slug}/`,
+      group: 'Reference',
+    })),
     ...skills.sort().map((name) => ({
       source: `skills/${name}/SKILL.md`,
       path: `/docs/skills/${rebrand(name)}/`,

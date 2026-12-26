@@ -10,7 +10,7 @@ Before committing any change to `recipe-kit`, run:
 make check
 ```
 
-This runs all 13 checks in one command: Rust formatting/clippy/tests, strict C11/C++17 ABI header compilation, primitive header + host unit tests, scaffolding + building + ABI-checking all 4 `subframe new` templates (`c`, `cpp`, `rust`, `zig`), CPU mock-mode smoke checks on example cores (`examples-check`), Python ruff lint/format, `pytest`, `recipe_testkit selftest`, `publish-check`, `shellcheck`, `real_names.py`, `max_lines.py 600`, and `git diff --check`.
+This runs all 14 checks in one command: Rust formatting/clippy/tests (`rust-check`), strict C11/C++17 ABI header compilation (`abi-check`), primitive header + host unit tests (`primitives-check`), scaffolding + building + ABI-checking all 4 `subframe new` templates (`templates-check`), CPU mock-mode ABI and self-reference KL smoke checks on reference cores (`examples-check`), Go web linting, boundary checks, race-tested docs/link verification, and static binary build (`web-check`), Python ruff lint/format (`py-lint`), `pytest` (`py-test`), `recipe_testkit selftest` (`selftest`), `publish-check` (`scrub`), `shellcheck` (`shell`), `real_names.py` (`names`), `max_lines.py 600` (`lines`), and `git diff --check` (`whitespace`).
 
 Before opening a pull request, also scan full commit history:
 
@@ -81,7 +81,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 
 - **`--hashes <path>`** is required by both `hashes` and `nondeterminism` (otherwise they report `SKIP: needs --hashes`). `gate` fails closed (exits non-zero) if `0` gates execute or if any gate explicitly requested via `--only` / `--quick` is skipped due to missing inputs.
 - **`--long-context <N,...>`**, **`--mmlu`**, **`--grounded`**, **`--tool-chains`**, and **`--kl-cmd`** unlock `long_context`, `mmlu`, `grounded`, `tools`, and `kl_eval` respectively.
-- **`cache_parity`**, **`canary`**, **`hashes`**, **`nondeterminism`**, and **`kl_eval`** work on synthetic or toy cores (`max_context_tokens >= 4096`), whereas **`readiness`** (`max_context_tokens >= 8192`), **`coding_acceptance`**, **`mmlu`**, **`grounded`**, and **`tools`** require real instruction-tuned weights.
+- **`cache_parity`**, **`hashes`**, **`nondeterminism`**, and **`kl_eval`** work on synthetic or toy cores (`max_context_tokens >= 4096`). **`canary`** works on clean text-emitting mock cores (such as `rk-mock-core`), while random-weight synthetic cores using `MockTokenizer` can emit bytes `128..255` that decode to `U+FFFD` and fail `canary`. **`readiness`** (`max_context_tokens >= 8192`), **`coding_acceptance`**, **`mmlu`**, **`grounded`**, and **`tools`** require real instruction-tuned weights.
 
 Minimal Schema 1 `gates/hashes.json` (copy 12- or 64-char lowercase hex digests from `subframe.token_sha` / `subframe.token_sha256` in completion responses; `recipe_testkit` also accepts legacy `recipe_kit.*` keys):
 

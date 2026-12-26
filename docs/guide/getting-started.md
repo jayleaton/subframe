@@ -1,6 +1,8 @@
 # Getting Started with SubFrame
 
-This walkthrough takes you from a fresh checkout to building, validating, benchmarking, and serving your own model core over OpenAI-compatible HTTP/SSE in under 5 minutes.
+This walkthrough takes you from a fresh checkout to building, validating, benchmarking, gating, and serving your own model core over OpenAI-compatible HTTP/SSE in under 5 minutes.
+
+> **Status (`0.x` pre-freeze):** The C11 Model Core ABI ([`include/subframe_core.h`](../../include/subframe_core.h)) is `v1.0-candidate` (`0.x` pre-freeze) until a full-weight production model recipe is ported with reference parity.
 
 ## Prerequisites
 
@@ -36,9 +38,9 @@ cd my-core
 - `subframe.toml` — project manifest discovered automatically by `subframe check-abi`, `subframe serve`, `subframe bench-decode`, `subframe kl-eval`, and `subframe capabilities`.
 - `src/core.c` + `Makefile` (or `src/core.cpp`, `Cargo.toml` + `src/lib.rs` + `src/abi.rs`, or `build.zig` + `src/core.zig`).
 
-## 3. Compile & Validate the ABI (`subframe check-abi`)
+## 3. Compile, Validate the ABI & Inspect Capabilities
 
-Compile using your language's native toolchain and run `subframe check-abi`:
+Compile using your language's native toolchain, validate the ABI contract, and inspect the merged hardware + core capability JSON:
 
 ```sh
 # C / C++:
@@ -47,19 +49,18 @@ make
 # Zig:  zig build
 
 ../target/debug/subframe check-abi
+../target/debug/subframe capabilities
 ```
 
-You should see:
+`subframe check-abi` prints:
 
 ```text
-abi v1.0: ok (core=./libmy_core.so, backend=cpu_mock, model=my-core, vocab=32000, slots=4)
+abi v1.0: ok (core=./libmy_core.so, backend=cpu_mock, model=my-core, vocab=32768, slots=4)
 ```
 
-`subframe check-abi` exercises `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, `core_capabilities_json`, slot allocation/stats, `PREFILL`, `DECODE`, `slot_snapshot`/`slot_rollback`, `VERIFY_REPLAY` + `slot_commit_batch`, explicit `SF_ERR_UNSUPPORTED` rejection of unadvertised optional flags, and zero-leak `slot_free`.
+It exercises `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, `core_capabilities_json`, slot allocation/stats, `PREFILL`, `DECODE`, `slot_snapshot`/`slot_rollback`, `VERIFY_REPLAY` + `slot_commit_batch`, explicit `SF_ERR_UNSUPPORTED` rejection of unadvertised optional flags, and zero-leak `slot_free`. Pass `--json` for structured output.
 
-Pass `--json` for structured output, or run `subframe capabilities` to inspect the full merged ISA, device, model, and core capability JSON.
-
-## 4. Microbenchmark In-Process Decode (`subframe bench-decode`)
+## 4. Microbenchmark Decode & Check KL / Gates
 
 Measure decode throughput and host overhead directly over `CoreHandle` with zero HTTP layer involved (for real kernels, build in release mode first: `zig build -Doptimize=ReleaseFast` for Zig, or `cargo build --release` with `--core target/release/lib<name>.so` for Rust):
 
@@ -68,6 +69,18 @@ Measure decode throughput and host overhead directly over `CoreHandle` with zero
 ```
 
 Add `--json` to capture machine-readable latency percentiles (`host_overhead_p50_us`, `host_overhead_p99_us`) and per-phase means (`phase_mean_us`).
+
+To verify float64 teacher-forced KL evaluation and the `recipe_testkit` gate harness before adding `SF_CORE_CAP_LOGITS_TOPK` to your own core, run them against the built-in reference mock core:
+
+```sh
+# Teacher-forced float64 KL self-consistency (mean_kl=0.0, top1_match_rate=1.0)
+../target/debug/subframe kl-eval --core mock --ref-core mock --mode decode --tokens 64
+
+# Quick correctness gate against the stand-in mock server
+../target/debug/subframe gate --mock --quick
+```
+
+Once your core implements `SF_CORE_CAP_LOGITS_TOPK` (as both shipped cores in [`examples/`](../../examples/) do), run `subframe kl-eval --core ./libmy_core.so --ref-core <ref>` directly against it.
 
 ## 5. Serve OpenAI-Compatible HTTP/SSE (`subframe serve`)
 
@@ -111,6 +124,7 @@ curl -N -s http://127.0.0.1:8080/v1/chat/completions \
 
 ## Next Steps
 
+- Study the two complete reference cores under [`examples/`](../../examples/) (Zig 0.17 hybrid GQA + Gated DeltaNet with `mmap` safetensors/MLX-4bit, and C11/CUDA hybrid MoE with opt-in `primitives/`) or build and validate them on CPU with `make examples-check`
 - Implement real weights and kernels: [Writing a Custom Model Core](writing-a-core.md)
 - Embed SubFrame inside a Rust application: [Rust Library-Mode Embedding](rust-embedding.md)
 - Opt into CUDA/HIP/Metal/common helpers: [Adopting Opt-In Primitives](primitives.md)

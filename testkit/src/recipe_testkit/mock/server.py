@@ -461,7 +461,7 @@ def handler(mock: Mock):
                         "object": "chat.completion" if chat else "text_completion",
                         "choices": [choice],
                         "usage": usage,
-                        "recipe_kit": runtime,
+                        "subframe": runtime,
                         "speculative": spec,
                     },
                 )
@@ -516,7 +516,7 @@ def handler(mock: Mock):
                     self.event({"choices": [choice]})
                     time.sleep(max(0.0, start + (i + 1) * mock.chunk_delay - time.perf_counter()))
             last = {"index": 0, "finish_reason": out["finish"], **({"delta": {}} if chat else {"text": ""})}
-            self.event({"choices": [last], "usage": usage, "recipe_kit": runtime, "speculative": spec})
+            self.event({"choices": [last], "usage": usage, "subframe": runtime, "speculative": spec})
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
 

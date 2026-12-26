@@ -81,10 +81,12 @@ Add `-Iinclude -Iprimitives/metal`:
 - **`sf_metal_residency.h`**: Fixed-capacity wired-residency tracker enforcing the unified-memory ceiling.
 - **`sf_metal_cb.h`**: Triple-buffered command-buffer ring (`FREE -> ENCODING -> COMMITTED -> FREE`).
 
-## 5. Verifying Primitives
+## 5. Verifying Primitives & Real Usage
 
 Run the full C11 + C++17 host test suite for all primitives:
 
 ```sh
 make primitives-check
 ```
+
+For an end-to-end example wiring `sf_arena.h`, `sf_mmap_weights.h`, `sf_phase_timer.h`, `sf_cuda_loader.h`, `sf_cuda_caps.h`, and `sf_cuda_graph_cache.h` into a real model core (with a CPU-safe `BACKEND=cpu` ABI smoke mode verified by `make examples-check`), inspect the C11/CUDA hybrid MoE reference core under [`examples/`](../../examples/).

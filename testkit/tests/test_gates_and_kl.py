@@ -21,6 +21,12 @@ def test_selftest_all_eleven_gates_pass_clean_and_fail_planted():
         assert not planted[res.gate].passed, f"{res.gate} stayed green under planted fault"
 
 
+def test_gate_help_documents_head_machine_schema():
+    gate_help = cli.parser()._subparsers._group_actions[0].choices["gate"].format_help()
+    for key in ("kit", "dev", "recipe", "gpu_sku", "gpu_count", "card_topology"):
+        assert key in gate_help, f"gate --help missing {key!r}: {gate_help}"
+
+
 def test_gate_mock_writes_verified_receipt(tmp_path: Path):
     out = tmp_path / "gate.json"
     head = json.dumps(

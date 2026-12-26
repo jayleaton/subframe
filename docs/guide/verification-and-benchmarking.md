@@ -24,7 +24,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
 ```sh
 lmf check-abi --core ./libmy_core.so --model /path/to/weights --json
 ```
-Verifies vtable layout, `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, valid JSON object from `core_capabilities_json`, slot lifecycle, `PREFILL`, `DECODE`, `VERIFY_REPLAY` + `slot_commit_batch`, explicit `LMF_ERR_UNSUPPORTED` on unadvertised optional flags, and zero slot leaks.
+Verifies vtable layout, `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, valid JSON object from `core_capabilities_json`, slot lifecycle, `PREFILL`, `DECODE`, `VERIFY_REPLAY` + `slot_commit_batch`, positive-path `slot_clone_cow` (when `LMF_CORE_CAP_SLOT_COW` is advertised) and `RETURN_TOPK` / `ALL_ROW_LOGITS` invariants (when `LMF_CORE_CAP_LOGITS_TOPK` is advertised), explicit `LMF_ERR_UNSUPPORTED` on unadvertised optional flags, and zero slot leaks.
 
 ### In-Process Decode Microbenchmark & Phase Waterfall
 ```sh
@@ -65,13 +65,44 @@ lmf gate --url http://127.0.0.1:8080 --model my-core \
   --grounded testkit:office-grounded \
   --tool-chains testkit:office-tools \
   --kl-cmd "lmf kl-eval --url {url} --ref-url http://127.0.0.1:8081 --out {out}" \
+  --head '{"kit":"lmframe-0.1","dev":"cpu","recipe":"my-core","machine":{"gpu_sku":"cpu","gpu_count":0,"card_topology":"none"}}' \
   --receipt receipts/gate.json
 ```
+
+When `--receipt` is passed, `--head` must provide `kit`, `dev`, and `recipe`; if `machine` is present, it must be an object with `gpu_sku`, `gpu_count`, and `card_topology`.
 
 Validate any receipt with:
 
 ```sh
 PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
+```
+
+### Gate Prerequisites & Minimal `gates/hashes.json` (Schema 1)
+
+- **`--hashes <path>`** is required by both `hashes` and `nondeterminism` (otherwise they report `SKIP: needs --hashes`).
+- **`--long-context <N,...>`**, **`--mmlu`**, **`--grounded`**, **`--tool-chains`**, and **`--kl-cmd`** unlock `long_context`, `mmlu`, `grounded`, `tools`, and `kl_eval` respectively.
+- **`cache_parity`**, **`canary`**, **`hashes`**, **`nondeterminism`**, and **`kl_eval`** work on synthetic or toy cores (`max_context_tokens >= 4096`), whereas **`readiness`** (`max_context_tokens >= 8192`), **`coding_acceptance`**, **`mmlu`**, **`grounded`**, and **`tools`** require real instruction-tuned weights.
+
+Minimal Schema 1 `gates/hashes.json` (copy 12- or 64-char lowercase hex digests from `recipe_kit.token_sha` / `recipe_kit.token_sha256` in completion responses):
+
+```json
+{
+  "schema": 1,
+  "tokens": 16,
+  "greedy_seed": 1234,
+  "sampled": {"temperature": 0.7, "top_p": 0.95},
+  "seeds": [101, 202],
+  "prompts": {
+    "fibonacci-raw": {"kind": "completion", "prompt": "Write an iterative Fibonacci function in Python."},
+    "gpu-chat-no-think": {"kind": "chat", "prompt": "Explain GPU memory bandwidth in two short sentences.", "thinking": false}
+  },
+  "expected": {
+    "*": {
+      "fibonacci-raw": {"greedy": "<12-or-64-hex>", "sampled": ["<hex-101>", "<hex-202>"]},
+      "gpu-chat-no-think": {"greedy": "<12-or-64-hex>", "sampled": ["<hex-101>", "<hex-202>"]}
+    }
+  }
+}
 ```
 
 ## 4. Measured Rooflines, ABBA Benchmarks & Soak Tests

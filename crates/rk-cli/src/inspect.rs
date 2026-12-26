@@ -1,7 +1,7 @@
 //! `lmf capabilities` and `lmf inspect` subcommands.
 
 use crate::manifest::Manifest;
-use crate::{next_arg, open_loaded_core, parse_u32};
+use crate::{help, next_arg, open_loaded_core, parse_u32};
 use rk_weights::WeightStore;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -21,13 +21,7 @@ pub(crate) fn cmd_capabilities(args: &[String]) -> Result<String, String> {
             "--device" => {
                 device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
             }
-            "--help" | "-h" => {
-                return Err(
-                    "usage: lmf capabilities [--manifest <lmframe.toml>] [--core <path|mock>] \
-                     [--model <dir>] [--device <idx>]"
-                        .to_string(),
-                );
-            }
+            "--help" | "-h" => return Ok(help::capabilities_help()),
             other => return Err(format!("unknown `lmf capabilities` option `{other}`")),
         }
         i += 1;
@@ -102,12 +96,7 @@ pub(crate) fn cmd_inspect(args: &[String]) -> Result<String, String> {
         match args[i].as_str() {
             "--tensors" => show_tensors = true,
             "--json" => json_out = true,
-            "--help" | "-h" => {
-                return Err(
-                    "usage: lmf inspect <model-dir|file.safetensors> [--tensors] [--json]"
-                        .to_string(),
-                );
-            }
+            "--help" | "-h" => return Ok(help::inspect_help()),
             arg if arg.starts_with('-') => {
                 return Err(format!("unknown `lmf inspect` option `{arg}`"));
             }

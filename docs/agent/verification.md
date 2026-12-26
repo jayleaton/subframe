@@ -100,16 +100,61 @@ lmf gate --mock --quick
 # Full 11-gate selftest (clean PASS + planted-fault FAIL for every gate)
 PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
 
-# Gate a running OpenAI-compatible server and emit a signed receipt
+# Gate a running OpenAI-compatible server and emit a verified receipt
 lmf gate --url http://127.0.0.1:8080 --model my-core \
   --hashes gates/hashes.json --mmlu testkit:mmlu200 \
   --grounded testkit:office-grounded --tool-chains testkit:office-tools \
   --kl-cmd "lmf kl-eval --url {url} --ref-url http://127.0.0.1:8081 --out {out}" \
+  --head '{"kit":"lmframe-0.1","dev":"cpu","recipe":"my-core","machine":{"gpu_sku":"cpu","gpu_count":0,"card_topology":"none"}}' \
   --receipt receipts/gate.json
 
 # Verify any generated receipt
 PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 ```
+
+**Receipt `--head` schema (required with `--receipt`):** JSON object containing `kit`, `dev`, and `recipe`; when `machine` is included, it MUST be an object with keys `gpu_sku`, `gpu_count`, and `card_topology`. Receipts reject private filesystem paths, IP addresses, URLs, and emails.
+
+### Gate Prerequisites & Context Requirements
+
+| Gate | Required CLI Flag | Weight / Context Requirement |
+| --- | --- | --- |
+| `hashes` | `--hashes <path>` | Deterministic core; works on synthetic cores (`max_context_tokens >= 4096`) |
+| `cache_parity` | *(none)* | Works on synthetic cores (`max_context_tokens >= 4096`) |
+| `long_context` | `--long-context <N,...>` | `max_context_tokens >= max(N)` |
+| `nondeterminism` | `--hashes <path>` | Uses first prompt & `seeds[0]` from `hashes.json`; works on synthetic cores |
+| `canary` | *(none)* | Works on synthetic cores |
+| `mmlu` | `--mmlu <path\|testkit:mmlu200>` | Real instruction-tuned weights |
+| `grounded` | `--grounded <path\|testkit:office-grounded>` | Real instruction-tuned weights |
+| `tools` | `--tool-chains <path\|testkit:office-tools>` | Real instruction-tuned weights |
+| `readiness` | *(none)* | `max_context_tokens >= 8192` + real instruction-tuned weights (tool calls, prefix cache, cold prefill) |
+| `coding_acceptance` | *(none)* | Real instruction-tuned weights |
+| `kl_eval` | `--kl-cmd "<cmd>"` | Core advertising `LMF_CORE_CAP_LOGITS_TOPK` (`{url}`, `{model}`, `{out}` placeholders) |
+
+### Minimal `gates/hashes.json` (Schema 1)
+
+Record `recipe_kit.token_sha` (12 lowercase hex) or `recipe_kit.token_sha256` (64 lowercase hex) from `/v1/completions` and `/v1/chat/completions` responses:
+
+```json
+{
+  "schema": 1,
+  "tokens": 16,
+  "greedy_seed": 1234,
+  "sampled": {"temperature": 0.7, "top_p": 0.95},
+  "seeds": [101, 202],
+  "prompts": {
+    "fibonacci-raw": {"kind": "completion", "prompt": "Write an iterative Fibonacci function in Python."},
+    "gpu-chat-no-think": {"kind": "chat", "prompt": "Explain GPU memory bandwidth in two short sentences.", "thinking": false}
+  },
+  "expected": {
+    "*": {
+      "fibonacci-raw": {"greedy": "<12-or-64-hex>", "sampled": ["<hex-seed-101>", "<hex-seed-202>"]},
+      "gpu-chat-no-think": {"greedy": "<12-or-64-hex>", "sampled": ["<hex-seed-101>", "<hex-seed-202>"]}
+    }
+  }
+}
+```
+
+`prompts.<name>.kind` is `"completion"`, `"chat"`, or `"image"` (with `"image"` path/data URL). `expected` layers `"*"`, `--profile <name>`, topology tag (`tpN`, `ppN`, `tpN-ppM`), and `<profile>@<tag>`. `sampled` hashes must match `len(seeds)` (or omit `sampled` for greedy-only `--quick`).
 
 ## 8. Roofline & ABBA Benchmarking (`recipe_testkit`)
 

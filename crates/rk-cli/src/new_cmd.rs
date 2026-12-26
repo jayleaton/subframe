@@ -1,6 +1,6 @@
 //! `lmf new` subcommand: scaffold first-class C, C++, Rust, and Zig model core projects.
 
-use crate::next_arg;
+use crate::{help, next_arg};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -127,7 +127,7 @@ fn validate_backend(lang: Lang, backend: &str) -> Result<String, String> {
     Ok(lower)
 }
 
-fn parse_args(args: &[String]) -> Result<NewArgs, String> {
+fn parse_args(args: &[String]) -> Result<Option<NewArgs>, String> {
     let mut name: Option<String> = None;
     let mut lang = Lang::C;
     let mut backend = "cpu".to_string();
@@ -141,11 +141,7 @@ fn parse_args(args: &[String]) -> Result<NewArgs, String> {
             "--backend" | "-b" => backend = next_arg(args, &mut i, "--backend")?.to_string(),
             "--dir" | "-o" => dir = Some(PathBuf::from(next_arg(args, &mut i, "--dir")?)),
             "--force" => force = true,
-            "--help" | "-h" => {
-                return Err("usage: lmf new <name> [--lang <c|cpp|rust|zig>] \
-                     [--backend <cpu|cuda|hip|metal>] [--dir <path>] [--force]"
-                    .to_string());
-            }
+            "--help" | "-h" => return Ok(None),
             arg if arg.starts_with('-') => {
                 return Err(format!(
                     "unknown `lmf new` option `{arg}` (run `lmf new --help`)"
@@ -166,13 +162,13 @@ fn parse_args(args: &[String]) -> Result<NewArgs, String> {
     })?;
     validate_name(&name)?;
     let backend = validate_backend(lang, &backend)?;
-    Ok(NewArgs {
+    Ok(Some(NewArgs {
         name,
         lang,
         backend,
         dir,
         force,
-    })
+    }))
 }
 
 fn render(template: &str, name: &str, lib_name: &str, backend: &str) -> String {
@@ -213,7 +209,9 @@ fn write_project_file(path: &Path, content: &str) -> Result<(), String> {
 }
 
 pub(crate) fn cmd_new(args: &[String]) -> Result<String, String> {
-    let cfg = parse_args(args)?;
+    let Some(cfg) = parse_args(args)? else {
+        return Ok(help::new_help());
+    };
     let target_dir = cfg.dir.unwrap_or_else(|| PathBuf::from(&cfg.name));
     if target_dir.exists() && !cfg.force {
         return Err(format!(

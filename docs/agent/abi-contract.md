@@ -49,6 +49,12 @@ const LmfCoreVtableV1 *lmf_core_export_v1(void);
 | | `slot_stats(core, out_stats)` | Report `active_slots`, `free_slots`, `kv_pages_used`, `kv_pages_total`, `spilled_slots` |
 | **Hot Path (1)** | `step(core, in, out, opt_tel)` | Unified batch prefill / decode / verify-replay execution |
 
+#### Slot State Edge Semantics
+
+- **`slot_clone_cow(core, src, prefix_tokens, out_dst)`**: allocates and returns a new opaque slot handle in `*out_dst` (unlike `draft_clone_slot`, which copies into an existing `dst_slot_id`) with sequence length set to `prefix_tokens`. Must reject `prefix_tokens > src_seq_len` with `LMF_ERR_INVALID_ARG` (or `LMF_ERR_STATE_NOT_REPLAYABLE` for hybrid/recurrent cores that only support exact-prefix cloning), full slot table with `LMF_ERR_NO_FREE_SLOTS`, and unadvertised `LMF_CORE_CAP_SLOT_COW` with `LMF_ERR_UNSUPPORTED`.
+- **`slot_commit_batch(core, slot_ids, accepted_tokens, num_slots)`**: `accepted_tokens[i]` is counted relative to the pre-`VERIFY_REPLAY` snapshot (`0` = full rollback to the snapshot; `1 + accepted_drafts` when the anchor token plus `accepted_drafts` verified drafts are retained).
+- **`slot_snapshot` / `slot_rollback`**: `LMF_STEP_VERIFY_REPLAY` auto-snapshots each slot before verification; callers may also snapshot/rollback explicitly around speculative updates.
+
 ### Optional Hook Groups (All-or-Nothing)
 
 `CoreLibrary` loader rejects partially populated groups with `IncompleteOptionalGroup`:
@@ -66,6 +72,20 @@ const LmfCoreVtableV1 *lmf_core_export_v1(void);
 | `LMF_STEP_PREFILL` (`0`) | Ragged prompt/chunk prefill (`row_counts[i] >= 1`) | `out_tokens[i]` = greedy next token for slot `i` (untouched if `LMF_STEP_FLAG_PREFILL_NO_LOGITS`) |
 | `LMF_STEP_DECODE` (`1`) | 1 token/slot decode (or native MTP with `USE_MTP`) | Plain: `out_tokens[i]`. With `USE_MTP`: compacted accepted+bonus tokens; `out_accepted_counts[i]` in `1..max_draft_width+1` |
 | `LMF_STEP_VERIFY_REPLAY` (`2`) | Auto-snapshotted verify of `[anchor, d_0..d_{k-1}]` (`row_counts[i] == k+1`) | ALL `total_tokens` target argmax tokens written 1:1 with `token_ids`; followed by `slot_commit_batch()` |
+
+### `LMF_STEP_FLAG_RETURN_TOPK` Row Indexing & Ordering Invariants
+
+| `in->mode` & Flags | `out->out_tokens` Layout | `out_top_ids` / `out_top_logits` / `out_row_lse` Rows |
+| --- | --- | --- |
+| `PREFILL` + `RETURN_TOPK` (without `ALL_ROW_LOGITS`) | `out_tokens[i]` = last-token argmax for slot `i` | `num_slots` rows indexed by slot `i` (last token of slot `i`; used for `temperature > 0` first-token sampling; skipped if `PREFILL_NO_LOGITS`) |
+| `PREFILL` + `RETURN_TOPK \| ALL_ROW_LOGITS` | `out_tokens[i]` = last-token argmax for slot `i` (unless `PREFILL_NO_LOGITS`) | `total_tokens` rows flattened 1:1 with `token_ids[0..total_tokens]` (used by `lmf kl-eval --mode prefill`) |
+| `DECODE` + `RETURN_TOPK` (plain, without `USE_MTP`) | `out_tokens[i]` = argmax for slot `i` | `num_slots` rows indexed by slot `i` |
+| `VERIFY_REPLAY` + `RETURN_TOPK` | `out_tokens[0..total_tokens]` = target argmax 1:1 with `token_ids` | `total_tokens` rows flattened 1:1 with `token_ids[0..total_tokens]` |
+
+**Ordering & exactness invariants:**
+- Deterministic tie-breaking MUST sort candidates by `(logit desc, token_id asc)`.
+- `out_top_ids[row * top_k + 0]` MUST equal the corresponding greedy `out_tokens` argmax for that row.
+- `out_top_logits[row * top_k + j]` MUST be finite and non-increasing (`[j - 1] >= [j]`), and `out_row_lse[row]` MUST be finite full-vocab log-sum-exp (`>= out_top_logits[row * top_k + 0]`).
 
 ### `LmfStepInput.flags` Bitmask
 

@@ -1,6 +1,6 @@
 //! `lmf gate` subcommand: thin wrapper invoking `python3 -m recipe_testkit gate`.
 
-use crate::next_arg;
+use crate::{help, next_arg};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -65,6 +65,26 @@ pub(crate) fn cmd_gate(args: &[String]) -> Result<String, String> {
 
     if let Some(src_dir) = locate_testkit_src(testkit_dir.as_deref()) {
         cmd.env("PYTHONPATH", build_pythonpath(&src_dir));
+    }
+
+    let wants_help = forward.iter().any(|a| a == "-h" || a == "--help");
+    if wants_help {
+        let output = cmd.output().map_err(|e| {
+            format!(
+                "failed to invoke `python3 -m recipe_testkit gate`: {e}\n  \
+                 fix: ensure Python 3.11+ is on PATH and either install `recipe_testkit` or pass `--testkit-dir <path/to/testkit/src>`"
+            )
+        })?;
+        if output.status.success() {
+            let body = String::from_utf8_lossy(&output.stdout);
+            return Ok(format!(
+                "{}\n\n{}",
+                help::gate_wrapper_header(),
+                body.trim_end()
+            ));
+        }
+        let code = output.status.code().unwrap_or(1);
+        return Err(format!("`recipe_testkit gate` exited with status {code}"));
     }
 
     let status = cmd.status().map_err(|e| {

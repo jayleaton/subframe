@@ -8,11 +8,14 @@ Add `lmframe` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lmframe = { path = "crates/lmframe" }
+lmframe = { path = "crates/lmframe" } # or "/path/to/recipe-kit/crates/lmframe" out-of-tree
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal"] }
+
+# Optional: add rk-mock-core for quick smoke tests using rk_mock_core::vtable()
+# rk-mock-core = { path = "crates/rk-mock-core" }
 ```
 
-`lmframe` also re-exports every subsystem crate under ergonomic module names:
+`lmframe` also re-exports `lmframe::axum` (matching the shell's exact `axum` version) and every subsystem crate under ergonomic module names:
 `lmframe::abi`, `lmframe::scheduler`, `lmframe::http`, `lmframe::kv`, `lmframe::tokenizer`, `lmframe::weights`, and `lmframe::telemetry`.
 
 ## 2. Static Linking vs. Dynamic Loading (`CoreSource`)
@@ -114,9 +117,11 @@ running.shutdown().await?;
 
 ### Pattern 3: Mount into an Existing Axum Service (`router`)
 
+Use the re-exported `lmframe::axum` to avoid `axum` version skew:
+
 ```rust
-let lmf_router: axum::Router = server.router();
-let app = axum::Router::new()
+let lmf_router: lmframe::axum::Router = server.router();
+let app = lmframe::axum::Router::new()
     .merge(lmf_router);
 ```
 

@@ -9,18 +9,34 @@ Use this skill when embedding LmFrame directly in a Rust binary (library mode) i
 
 Source of truth: [`crates/lmframe/src/lib.rs`](../../crates/lmframe/src/lib.rs), [`crates/lmframe/src/server.rs`](../../crates/lmframe/src/server.rs), and [`crates/lmframe/tests/library_mode.rs`](../../crates/lmframe/tests/library_mode.rs).
 
-## 1. Add Workspace Dependency
+## 1. Add Dependencies
 
 ```toml
 [dependencies]
+# In-workspace path (for external/out-of-tree crates, point to "<path-to-recipe-kit>/crates/lmframe")
 lmframe = { path = "crates/lmframe" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal"] }
+
+# Optional: only needed if you want to smoke-test with `rk_mock_core::vtable()`
+# (rk-mock-core is not re-exported by `lmframe` so production binaries stay lean)
+# rk-mock-core = { path = "crates/rk-mock-core" }
 ```
+
+Top-level `lmframe::*` re-exports:
+
+```rust
+use lmframe::{
+    CoreLibrary, CoreSource, DrafterLoadConfig, KvBudget, LmfCoreVtableV1,
+    MetricsRegistry, MockTokenizer, Server, SpecMode, Tokenizer, TokenizerConfig,
+};
+```
+
+`lmframe::axum` is also re-exported (use it with `server.router()` to avoid `axum` version skew).
 
 ## 2. Choose a `CoreSource`
 
 `Server::builder(core)` accepts anything implementing `Into<CoreSource>`:
-- **Static vtable (zero `dlopen`)**: pass `&'static LmfCoreVtableV1` (e.g. `my_core::vtable()` or `rk_mock_core::vtable()`).
+- **Static vtable (zero `dlopen`)**: pass `&'static LmfCoreVtableV1` (e.g. `my_core::vtable()`, or `rk_mock_core::vtable()` when `rk-mock-core` is added above).
 - **Dynamic shared library**: `let src = unsafe { lmframe::CoreSource::dynamic("./libmy_core.so") }?;`
 - **Pre-loaded `Arc<CoreLibrary>`**: pass `Arc<lmframe::CoreLibrary>`.
 
@@ -68,7 +84,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Mounting into an Existing Axum Application
 
-Call `let router: axum::Router = server.router();` to mount all 10 canonical endpoints (`/health`, `/metrics`, `/v1/load`, `/v1/models`, `/v1/capabilities`, `/tokenize`, `/v1/completions`, `/v1/chat/completions`, `/v1/internal/teacher_force`, `/v1/internal/reload`) inside your own Axum service.
+Use the re-exported `lmframe::axum` crate so router types match with zero version skew:
+
+```rust
+let lmf_router: lmframe::axum::Router = server.router();
+let app = lmframe::axum::Router::new().merge(lmf_router);
+```
+
+This mounts all 10 canonical endpoints (`/health`, `/metrics`, `/v1/load`, `/v1/models`, `/v1/capabilities`, `/tokenize`, `/v1/completions`, `/v1/chat/completions`, `/v1/internal/teacher_force`, `/v1/internal/reload`) inside your own Axum service.
 
 ## 4. Verification Checklist
 

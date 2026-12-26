@@ -2,7 +2,7 @@
 
 use crate::manifest::Manifest;
 use crate::profile::HardwareProfile;
-use crate::{load_core_library, next_arg, parse_u16, parse_u32, parse_usize};
+use crate::{help, load_core_library, next_arg, parse_u16, parse_u32, parse_usize};
 use lmframe::Server;
 use rk_kv::KvBudget;
 use rk_scheduler::{DrafterLoadConfig, SpecMode};
@@ -30,7 +30,7 @@ struct ServeArgs {
     device: Option<u32>,
 }
 
-fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
+fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
     let mut cfg = ServeArgs::default();
     let mut i = 0;
     while i < args.len() {
@@ -65,16 +65,7 @@ fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             "--device" => {
                 cfg.device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
             }
-            "--help" | "-h" => {
-                return Err(
-                    "usage: lmf serve [--manifest <lmframe.toml>] [--core <path|mock>] \
-                     [--model <dir>] [--model-name <name>] [--profile <hardware.toml>] \
-                     [--drafter <path|mock|none>] [--spec-mode <auto|off|mtp|draft>] \
-                     [--host <addr>] [--port <port>] [--allow-reload] \
-                     [--max-batch-size <n>] [--max-context-tokens <n>] [--device <idx>]"
-                        .to_string(),
-                );
-            }
+            "--help" | "-h" => return Ok(None),
             other => {
                 return Err(format!(
                     "unknown `lmf serve` option `{other}`\n  fix: run `lmf serve --help`"
@@ -83,7 +74,7 @@ fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         }
         i += 1;
     }
-    Ok(cfg)
+    Ok(Some(cfg))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,7 +210,9 @@ fn build_drafter_config(
 }
 
 pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
-    let cfg = parse_args(args)?;
+    let Some(cfg) = parse_args(args)? else {
+        return Ok(help::serve_help());
+    };
     let manifest_opt = Manifest::discover(cfg.manifest.as_deref())?;
     let manifest = manifest_opt.as_ref().map(|(_, m)| m);
 
@@ -344,7 +337,8 @@ mod tests {
             "--port",
             "9090",
         ]))
-        .expect("parse args");
+        .expect("parse args")
+        .expect("serve args");
         assert_eq!(args.drafter.as_deref(), Some("mock"));
         assert_eq!(args.spec_mode, Some(SpecMode::Draft));
         assert_eq!(args.max_batch_size, Some(8));
@@ -399,6 +393,7 @@ mod tests {
             "--drafter",
             "none",
         ]))
+        .unwrap()
         .unwrap();
         let r2 = resolve_serve_config(&cli, Some(&manifest), Some(&prof)).unwrap();
         assert_eq!(r2.core, "mock");

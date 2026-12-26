@@ -12,7 +12,7 @@ Use this skill before declaring any model core, ABI change, shell change, or PR 
 Run directly against the compiled `lmf` binary (`cargo build --bin lmf`):
 
 ```sh
-# 1. ABI contract + slot lifecycle + negative unsupported-flag checks
+# 1. ABI contract + slot lifecycle + positive SLOT_COW/LOGITS_TOPK + negative unsupported-flag checks
 lmf check-abi --core ./libmy_core.so --model /path/to/weights --json
 
 # 2. Merged ISA / device / model / core capability snapshot
@@ -42,12 +42,47 @@ lmf gate --mock --quick
 # Full 11-gate planted-fault selftest (every gate must pass clean AND fail red on its fault)
 PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
 
-# Gate a real running server and write a receipt
+# Gate a real running server and write a verified receipt (`--head` is required with `--receipt`)
 lmf gate --url http://127.0.0.1:8080 --model my-core \
-  --hashes gates/hashes.json --receipt receipts/gate.json
+  --hashes gates/hashes.json \
+  --head '{"kit":"lmframe-0.1","dev":"cpu","recipe":"my-core","machine":{"gpu_sku":"cpu","gpu_count":0,"card_topology":"none"}}' \
+  --receipt receipts/gate.json
 
 # Verify the receipt schema and public-identifier hygiene
 PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
+```
+
+### Gate Prerequisites & Minimal `gates/hashes.json` (Schema 1)
+
+| Gate | Required Flag | Notes |
+| --- | --- | --- |
+| `hashes`, `nondeterminism` | `--hashes <path>` | Both require a Schema 1 hashes table (`nondeterminism` uses its first prompt + `seeds[0]`) |
+| `cache_parity`, `canary` | *(none)* | Run on any core (`max_context_tokens >= 4096`) |
+| `long_context` | `--long-context <N,...>` | Requires `max_context_tokens >= max(N)` |
+| `kl_eval` | `--kl-cmd "<cmd>"` | Placeholders `{url}`, `{model}`, `{out}`; core needs `LMF_CORE_CAP_LOGITS_TOPK` |
+| `mmlu`, `grounded`, `tools` | `--mmlu`, `--grounded`, `--tool-chains` | Built-ins: `testkit:mmlu200`, `testkit:office-grounded`, `testkit:office-tools` (instruction-tuned weights) |
+| `readiness`, `coding_acceptance` | *(none)* | Require instruction-tuned weights (`readiness` also requires `max_context_tokens >= 8192`) |
+
+Minimal Schema 1 `gates/hashes.json` (populate hex digests from `recipe_kit.token_sha` or `recipe_kit.token_sha256` in completion responses):
+
+```json
+{
+  "schema": 1,
+  "tokens": 16,
+  "greedy_seed": 1234,
+  "sampled": {"temperature": 0.7, "top_p": 0.95},
+  "seeds": [101, 202],
+  "prompts": {
+    "fibonacci-raw": {"kind": "completion", "prompt": "Write an iterative Fibonacci function in Python."},
+    "gpu-chat-no-think": {"kind": "chat", "prompt": "Explain GPU memory bandwidth in two short sentences.", "thinking": false}
+  },
+  "expected": {
+    "*": {
+      "fibonacci-raw": {"greedy": "<12-or-64-hex>", "sampled": ["<hex-101>", "<hex-202>"]},
+      "gpu-chat-no-think": {"greedy": "<12-or-64-hex>", "sampled": ["<hex-101>", "<hex-202>"]}
+    }
+  }
+}
 ```
 
 ## 3. Zero-Allocation Hot-Path Proof

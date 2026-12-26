@@ -1,16 +1,20 @@
 //! `lmf check-abi` subcommand: validate any static or dynamic core against `lmframe_core.h` v1.
 
+#[path = "check_abi_probes.rs"]
+mod probes;
+
 use crate::manifest::Manifest;
-use crate::{load_core_library, next_arg, parse_u32};
+use crate::{help, load_core_library, next_arg, parse_u32};
 use rk_abi::{
-    AbiError, CoreCreateConfig, CoreHandle, LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR,
-    LMF_STEP_DECODE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP,
-    LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY, LmfDeviceCaps, LmfIsaCaps, LmfModelDesc, StatusCode,
-    StepInputView, StepOutputView, StepTelemetryView, WeightLoadConfig,
+    CoreCreateConfig, CoreHandle, CoreLibrary, LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR,
+    LMF_STEP_DECODE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY,
+    LmfDeviceCaps, LmfIsaCaps, LmfModelDesc, StepInputView, StepOutputView, StepTelemetryView,
+    WeightLoadConfig,
 };
 use serde_json::{Value, json};
 use std::mem::size_of;
 use std::path::Path;
+use std::sync::Arc;
 
 struct CheckAbiArgs {
     core: Option<String>,
@@ -20,7 +24,7 @@ struct CheckAbiArgs {
     json_out: bool,
 }
 
-fn parse_args(args: &[String]) -> Result<CheckAbiArgs, String> {
+fn parse_args(args: &[String]) -> Result<Option<CheckAbiArgs>, String> {
     let mut cfg = CheckAbiArgs {
         core: None,
         model: None,
@@ -40,11 +44,7 @@ fn parse_args(args: &[String]) -> Result<CheckAbiArgs, String> {
                 cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string());
             }
             "--json" => cfg.json_out = true,
-            "--help" | "-h" => {
-                return Err("usage: lmf check-abi [--core <path|mock>] [--model <dir>] \
-                     [--device <idx>] [--manifest <lmframe.toml>] [--json]"
-                    .to_string());
-            }
+            "--help" | "-h" => return Ok(None),
             other => {
                 return Err(format!(
                     "unknown `lmf check-abi` option `{other}` (run `lmf check-abi --help`)"
@@ -53,43 +53,16 @@ fn parse_args(args: &[String]) -> Result<CheckAbiArgs, String> {
         }
         i += 1;
     }
-    Ok(cfg)
+    Ok(Some(cfg))
 }
 
-pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
-    let cfg = parse_args(args)?;
-    let manifest_opt = Manifest::discover(cfg.manifest.as_deref())?;
-    let manifest = manifest_opt.as_ref().map(|(_, m)| m);
-
-    let core_spec = cfg
-        .core
-        .or_else(|| manifest.and_then(|m| m.core_library.clone()))
-        .unwrap_or_else(|| "mock".to_string());
-    let model_dir = cfg
-        .model
-        .or_else(|| manifest.and_then(|m| m.model.clone()))
-        .unwrap_or_else(|| "mock/weights".to_string());
-    let device = cfg
-        .device
-        .or_else(|| manifest.and_then(|m| m.device))
-        .unwrap_or(0);
-
-    if core_spec != "mock" && !Path::new(&core_spec).exists() {
-        let hint = manifest.map_or("make / cargo build / zig build", Manifest::build_hint);
-        return Err(format!(
-            "core library `{core_spec}` not found\n  \
-             fix: build your core first (`{hint}`) or pass `--core <path|mock>`"
-        ));
-    }
-
-    let lib = load_core_library(&core_spec).map_err(|e| {
-        format!(
-            "failed to load `{core_spec}`: {e}\n  \
-             fix: ensure the library exports `const LmfCoreVtableV1 *lmf_core_export_v1(void)` \
-             matching `include/lmframe_core.h` v{LMF_ABI_VERSION_MAJOR}.{LMF_ABI_VERSION_MINOR}"
-        )
-    })?;
-
+pub(crate) fn verify_core_library(
+    lib: Arc<CoreLibrary>,
+    core_spec: &str,
+    model_dir: String,
+    device: u32,
+    json_out: bool,
+) -> Result<String, String> {
     // 1. Probe ISA + device caps and verify struct sizes & ABI major version.
     let (isa, dev) = lib
         .probe_caps(device)
@@ -109,7 +82,7 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
         ));
     }
 
-    // 2. Create core, load weights, inspect descriptor & capabilities JSON.
+    // 2. Create core (4-slot probe instance), load weights, inspect descriptor & capabilities JSON.
     let mut handle = CoreHandle::create(
         lib,
         &CoreCreateConfig {
@@ -157,7 +130,16 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
         return Err("core_capabilities_json must return a JSON object".to_string());
     }
 
-    // 3. Slot lifecycle: alloc -> stats -> prefill -> decode -> snapshot -> verify/commit -> rollback -> reset -> free.
+    let mut checks: Vec<&'static str> = vec![
+        "vtable",
+        "probe_caps",
+        "create_and_load",
+        "describe_and_json",
+        "slot_lifecycle",
+        "prefill_decode_verify",
+    ];
+
+    // 3. Slot lifecycle + prefill/decode/verify + positive/negative capability checks.
     let slot_id = handle
         .slot_alloc()
         .map_err(|e| format!("slot_alloc failed: {e}"))?;
@@ -205,6 +187,9 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
         ));
     }
 
+    let cow_slot =
+        probes::clone_cow_if_supported(&mut handle, &meta, slot_id, prompt.len() as u32)?;
+
     let mut decode_out = [0u32; 1];
     handle
         .step(
@@ -235,6 +220,18 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
             "LMF_STEP_DECODE emitted out-of-range token {} >= vocab_size {}",
             decode_out[0], meta.model.vocab_size
         ));
+    }
+
+    if let Some(cloned) = cow_slot {
+        probes::verify_and_free_cow_slot(
+            &mut handle,
+            &meta,
+            cloned,
+            prompt.len() as u32,
+            prefill_out[0],
+            decode_out[0],
+        )?;
+        checks.push("slot_cow");
     }
 
     handle
@@ -274,89 +271,26 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
         .slot_commit_batch(&[slot_id], &[1])
         .map_err(|e| format!("slot_commit_batch failed: {e}"))?;
 
-    // Verify unsupported optional step flags fail explicitly with LMF_ERR_UNSUPPORTED.
-    if !meta.supports_logits_topk() {
-        let mut tok = [0u32; 1];
-        let mut ids = [0u32; 4];
-        let mut logits = [0.0f32; 4];
-        let mut lse = [0.0f32; 1];
-        let res = handle.step(
-            &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_RETURN_TOPK,
-                top_k: 4,
-                slot_ids: &[slot_id],
-                pos_offsets: &[(prompt.len() + 2) as u32],
-                row_counts: &[1],
-                token_ids: &[decode_out[0]],
-                vision_span_counts: None,
-                vision_spans: None,
-            },
-            &mut StepOutputView {
-                out_tokens: Some(&mut tok),
-                out_accepted_counts: None,
-                out_top_ids: Some(&mut ids),
-                out_top_logits: Some(&mut logits),
-                out_row_lse: Some(&mut lse),
-                out_topk_rows_cap: 1,
-            },
-            None,
-        );
-        match res {
-            Err(AbiError::Status {
-                code: StatusCode::Unsupported,
-                ..
-            }) => {}
-            other => {
-                return Err(format!(
-                    "core does not advertise LMF_CORE_CAP_LOGITS_TOPK, expected \
-                     LMF_ERR_UNSUPPORTED on LMF_STEP_FLAG_RETURN_TOPK, got {other:?}"
-                ));
-            }
-        }
-    }
-    if !meta.supports_in_model_mtp() {
-        let mut tok = [0u32; 4];
-        let mut accepted = [0u32; 1];
-        let res = handle.step(
-            &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_USE_MTP,
-                top_k: 0,
-                slot_ids: &[slot_id],
-                pos_offsets: &[(prompt.len() + 2) as u32],
-                row_counts: &[1],
-                token_ids: &[decode_out[0]],
-                vision_span_counts: None,
-                vision_spans: None,
-            },
-            &mut StepOutputView {
-                out_tokens: Some(&mut tok),
-                out_accepted_counts: Some(&mut accepted),
-                out_top_ids: None,
-                out_top_logits: None,
-                out_row_lse: None,
-                out_topk_rows_cap: 0,
-            },
-            None,
-        );
-        match res {
-            Err(AbiError::Status {
-                code: StatusCode::Unsupported,
-                ..
-            }) => {}
-            other => {
-                return Err(format!(
-                    "core does not advertise LMF_CORE_CAP_IN_MODEL_MTP, expected \
-                     LMF_ERR_UNSUPPORTED on LMF_STEP_FLAG_USE_MTP, got {other:?}"
-                ));
-            }
-        }
-    }
+    probes::check_unsupported_flags(
+        &mut handle,
+        &meta,
+        slot_id,
+        (prompt.len() + 2) as u32,
+        decode_out[0],
+    )?;
 
     handle
         .slot_reset(slot_id)
         .map_err(|e| format!("slot_reset failed: {e}"))?;
+
+    if meta.supports_logits_topk() {
+        probes::check_positive_logits_topk(&mut handle, slot_id, &prompt, meta.model.vocab_size)?;
+        checks.push("logits_topk");
+        handle
+            .slot_reset(slot_id)
+            .map_err(|e| format!("slot_reset after logits_topk failed: {e}"))?;
+    }
+
     handle
         .slot_free(slot_id)
         .map_err(|e| format!("slot_free failed: {e}"))?;
@@ -371,7 +305,7 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
         ));
     }
 
-    if cfg.json_out {
+    if json_out {
         let doc = json!({
             "status": "ok",
             "abi_version": format!("{LMF_ABI_VERSION_MAJOR}.{LMF_ABI_VERSION_MINOR}"),
@@ -381,14 +315,7 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
             "vocab_size": meta.model.vocab_size,
             "max_batch_slots": meta.model.max_batch_slots,
             "capabilities": caps_val,
-            "checks": [
-                "vtable",
-                "probe_caps",
-                "create_and_load",
-                "describe_and_json",
-                "slot_lifecycle",
-                "prefill_decode_verify"
-            ]
+            "checks": checks
         });
         return serde_json::to_string_pretty(&doc).map_err(|e| e.to_string());
     }
@@ -402,3 +329,46 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
         meta.model.max_batch_slots
     ))
 }
+
+pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
+    let Some(cfg) = parse_args(args)? else {
+        return Ok(help::check_abi_help());
+    };
+    let manifest_opt = Manifest::discover(cfg.manifest.as_deref())?;
+    let manifest = manifest_opt.as_ref().map(|(_, m)| m);
+
+    let core_spec = cfg
+        .core
+        .or_else(|| manifest.and_then(|m| m.core_library.clone()))
+        .unwrap_or_else(|| "mock".to_string());
+    let model_dir = cfg
+        .model
+        .or_else(|| manifest.and_then(|m| m.model.clone()))
+        .unwrap_or_else(|| "mock/weights".to_string());
+    let device = cfg
+        .device
+        .or_else(|| manifest.and_then(|m| m.device))
+        .unwrap_or(0);
+
+    if core_spec != "mock" && !Path::new(&core_spec).exists() {
+        let hint = manifest.map_or("make / cargo build / zig build", Manifest::build_hint);
+        return Err(format!(
+            "core library `{core_spec}` not found\n  \
+             fix: build your core first (`{hint}`) or pass `--core <path|mock>`"
+        ));
+    }
+
+    let lib = load_core_library(&core_spec).map_err(|e| {
+        format!(
+            "failed to load `{core_spec}`: {e}\n  \
+             fix: ensure the library exports `const LmfCoreVtableV1 *lmf_core_export_v1(void)` \
+             matching `include/lmframe_core.h` v{LMF_ABI_VERSION_MAJOR}.{LMF_ABI_VERSION_MINOR}"
+        )
+    })?;
+
+    verify_core_library(lib, &core_spec, model_dir, device, cfg.json_out)
+}
+
+#[cfg(test)]
+#[path = "check_abi_tests.rs"]
+mod tests;

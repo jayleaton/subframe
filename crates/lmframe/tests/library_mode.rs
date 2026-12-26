@@ -128,3 +128,47 @@ async fn library_mode_server_serves_health_models_and_chat_completions() {
 
     running.shutdown().await.expect("clean shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn library_mode_router_merges_with_reexported_axum() {
+    let server = Server::builder(rk_mock_core::vtable())
+        .model_name("router-merge-model")
+        .max_batch_size(2)
+        .max_context_tokens(1024)
+        .build()
+        .expect("build server");
+
+    let lmf_router: lmframe::axum::Router = server.router();
+    let app = lmframe::axum::Router::new()
+        .route(
+            "/custom-ping",
+            lmframe::axum::routing::get(|| async { "pong" }),
+        )
+        .merge(lmf_router);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let join = tokio::spawn(async move {
+        lmframe::axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await
+    });
+
+    let (status, ping) = http_request(addr, "GET", "/custom-ping", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(ping, "pong");
+
+    let (status, health) = http_request(addr, "GET", "/health", None).await;
+    assert_eq!(status, 200);
+    let health_doc: Value = serde_json::from_str(&health).expect("health json");
+    assert_eq!(health_doc["status"], "ok");
+    assert_eq!(health_doc["model"], "router-merge-model");
+
+    let _ = tx.send(());
+    join.await.expect("join").expect("axum serve clean exit");
+}

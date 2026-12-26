@@ -123,7 +123,15 @@ def parser() -> argparse.ArgumentParser:
     gate.add_argument("--fault", choices=FAULTS, help="With --mock: plant this fault in the stand-in")
     gate.add_argument("--output", type=Path, help="Write the results as JSON")
     gate.add_argument("--receipt", type=Path, help="Write a verified receipt of the run")
-    gate.add_argument("--head", default="{}", help="Receipt header JSON: kit, dev, recipe, machine")
+    gate.add_argument(
+        "--head",
+        default="{}",
+        help=(
+            "Receipt header JSON (required with --receipt): "
+            '{"kit":"...","dev":"...","recipe":"...",'
+            '"machine":{"gpu_sku":"...","gpu_count":0,"card_topology":"..."}}'
+        ),
+    )
 
     test = commands.add_parser("selftest", help="Every gate on the stand-in: green clean, red with its planted fault.")
     test.set_defaults(run=run_selftest)

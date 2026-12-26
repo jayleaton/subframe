@@ -52,9 +52,16 @@ The scheduler manages batch slots strictly through opaque `uint32_t` slot IDs:
 
 When `LMF_STEP_FLAG_RETURN_TOPK` is set:
 - Compute the exact full-vocabulary log-sum-exp (`lse = log(sum_v exp(logit_v))`, numerically stabilized with max subtraction) and write it to `out->out_row_lse[row]`.
-- Write the top `in->top_k` descending token IDs to `out->out_top_ids[row * top_k + k]` and their **raw unnormalized FP32 logits** to `out->out_top_logits[row * top_k + k]`.
-- On `LMF_STEP_PREFILL | LMF_STEP_FLAG_RETURN_TOPK | LMF_STEP_FLAG_ALL_ROW_LOGITS`, emit all `total_tokens` rows (used by `lmf kl-eval --mode prefill`).
+- Write the top `in->top_k` descending token IDs to `out->out_top_ids[row * top_k + k]` and their **raw unnormalized FP32 logits** to `out->out_top_logits[row * top_k + k]`, breaking ties deterministically by `(logit desc, token_id asc)` so `out_top_ids[row * top_k + 0]` always equals the greedy `out_tokens` argmax.
+- See the 4-row `(mode, flags)` row-indexing table in [`docs/agent/abi-contract.md`](../agent/abi-contract.md#4-step-modes-flags--output-layout) for exact row counts across `PREFILL` (last-token per slot vs. `ALL_ROW_LOGITS`), `DECODE`, and `VERIFY_REPLAY`.
 - If you do **not** implement `RETURN_TOPK` yet, keep `LMF_CORE_CAP_LOGITS_TOPK` cleared and return `LMF_ERR_UNSUPPORTED` whenever `LMF_STEP_FLAG_RETURN_TOPK` is set.
+
+### Tokenizer Fallback & Vocabulary Sizing (`MockTokenizer`)
+
+When `<model_dir>/tokenizer.json` is absent, the serving shell falls back to `MockTokenizer` (`vocab_size = 32_768`, `eos_token_id = 32_767`):
+- **Encoding**: IDs `0..256` are raw UTF-8 bytes (preserving lossless round-trips for arbitrary text); IDs `256..256+N` encode built-in ASCII words on word boundaries (unlisted words fall back to raw UTF-8 bytes).
+- **Decoding**: IDs `< 256` emit raw bytes, IDs `256..256+N` emit the wordlist entry, and higher IDs map deterministically modulo the wordlist size with a leading space.
+- Set `vocab_size >= 256` at minimum — and `>= 32_000` (`32_768` for exact `rk-mock-core` parity) when exercising `MockTokenizer`, `lmf kl-eval` against `mock`, or `CopyIndex` n-gram speculation.
 
 ### Recording Phase Telemetry (`LMF_STEP_FLAG_CAPTURE_PHASE`)
 

@@ -61,7 +61,7 @@ Pass `--json` for structured output, or run `lmf capabilities` to inspect the fu
 
 ## 4. Microbenchmark In-Process Decode (`lmf bench-decode`)
 
-Measure decode throughput and host overhead directly over `CoreHandle` with zero HTTP layer involved:
+Measure decode throughput and host overhead directly over `CoreHandle` with zero HTTP layer involved (for real kernels, build in release mode first: `zig build -Doptimize=ReleaseFast` for Zig, or `cargo build --release` with `--core target/release/lib<name>.so` for Rust):
 
 ```sh
 ../target/debug/lmf bench-decode --steps 64 --warmup 8 --profile

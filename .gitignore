@@ -17,3 +17,6 @@ build/
 *.gguf
 *.bin
 .env
+/.railway/
+/deploy/.railway/railway_iac_eval_main.go
+/deploy/*.local.yaml

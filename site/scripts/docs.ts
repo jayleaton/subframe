@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, normalize } from 'node:path';
 import { Marked } from 'marked';
 import { rebrand, sourceUrl, url } from '../src/brand.ts';
+import { esc } from '../src/html.ts';
 import { codeBlock } from './highlight.ts';
 
 export interface Heading {
@@ -83,9 +84,24 @@ function parseFrontmatter(text: string): { body: string; fields: Record<string, 
   return { body: text.slice(match[0].length), fields };
 }
 
+const SAFE_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+/**
+ * Parse as a browser would, so `java\nscript:` and similar spellings are caught too. Entities
+ * are refused because the browser decodes them after this check.
+ */
+function assertSafeUrl(href: string): void {
+  if (/&#?\w+;/.test(href)) throw new Error(`character entity in Markdown URL: ${href}`);
+  const { protocol } = new URL(href, 'https://site.invalid/');
+  if (!SAFE_PROTOCOLS.has(protocol)) throw new Error(`unsafe URL scheme in Markdown: ${href}`);
+}
+
 /** Point repo-relative links at site pages when we publish them, and at the repo otherwise. */
 function resolveLink(root: string, source: string, href: string, pages: Map<string, string>): string {
-  if (/^[a-z]+:/i.test(href)) return href;
+  if (/^[a-z][a-z\d+.-]*:/i.test(href)) {
+    assertSafeUrl(href);
+    return href;
+  }
   const [target = '', anchor] = href.split('#');
   const hash = anchor ? `#${rebrand(anchor)}` : '';
   if (!target) return hash;
@@ -107,11 +123,23 @@ function rewriteMarkdown(root: string, source: string, text: string, pages: Map<
     .join('');
 }
 
-function render(markdown: string) {
+export function render(markdown: string) {
   const headings: Heading[] = [];
   const seen = new Map<string, number>();
   const marked = new Marked({
     renderer: {
+      html({ raw }) {
+        return esc(raw);
+      },
+      // Autolinks, titled links and reference links never pass through resolveLink.
+      link({ href }) {
+        assertSafeUrl(href);
+        return false;
+      },
+      image({ href }) {
+        assertSafeUrl(href);
+        return false;
+      },
       heading({ tokens, depth }) {
         const html = this.parser.parseInline(tokens);
         const text = plain(html);
@@ -164,7 +192,7 @@ export function loadDocs(root: string): DocPage[] {
       ...entry,
       navTitle,
       title,
-      description: rebrand(fields['description'] ?? firstParagraph),
+      description: fields['description'] ? rebrand(fields['description']) : firstParagraph,
       markdown,
       html,
       headings,

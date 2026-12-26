@@ -2,7 +2,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ctype, macro, rebrand } from '../src/brand.ts';
 
-const read = (root: string, path: string) => readFileSync(join(root, path), 'utf8');
+/** Repo text is rebranded here and nowhere else, so generated brand names are never rewritten. */
+const read = (root: string, path: string) => rebrand(readFileSync(join(root, path), 'utf8'));
 
 function capture(text: string, pattern: RegExp, what: string): string {
   const match = text.match(pattern);
@@ -104,13 +105,20 @@ function fromTemplate(root: string, spec: TemplateSpec): Snippet {
     shortenVtable(capture(text, spec.vtable, `${spec.file} vtable`), spec.comment),
     capture(text, spec.exported, `${spec.file} export`),
   ].join('\n\n');
-  return { code: rebrand(code), language: spec.language, file: rebrand(spec.file) };
+  return { code, language: spec.language, file: rebrand(spec.file) };
 }
 
 function fromHeader(root: string): Snippet {
   const name = readdirSync(join(root, 'include')).find((entry) => entry.endsWith('_core.h'));
   const file = `include/${name}`;
   const text = read(root, file);
+  const hooks = [...text.matchAll(/^ {4}[\w ]+\*?\(\*(\w+)\)\(/gm)].map((match) => match[1] ?? '');
+  const draft = hooks.filter((hook) => hook.startsWith('draft_')).length;
+  const vision = hooks.filter((hook) => hook.startsWith('vision_')).length;
+  const required = hooks.length - draft - vision;
+  if (required !== 18 || draft !== 6 || vision !== 2) {
+    throw new Error(`vtable shape changed: ${required} required, ${draft} draft, ${vision} vision`);
+  }
   const grab = (name: string) => capture(text, new RegExp(`^    \\w+ \\(\\*${name}\\)\\([^;]*;`, 'm'), name);
   const wrap = (declaration: string) => declaration.replace(/, (?=const|\w+ \*)/g, ',\n        ');
   const code = [
@@ -122,12 +130,13 @@ function fromHeader(root: string): Snippet {
     '    uint32_t abi_version;',
     wrap(grab('probe_caps')),
     wrap(grab('core_create')),
-    '    /* 15 more required functions */',
+    `    /* ${required - 3} more required functions */`,
     wrap(grab('step')),
-    '    /* 8 optional hooks, all null or all set */',
+    `    /* ${draft} optional draft_* hooks: all set or all null */`,
+    `    /* ${vision} optional vision_* hooks: all set or all null */`,
     `} ${ctype('CoreVtableV1')};`,
   ].join('\n');
-  return { code: rebrand(code), language: 'c', file: rebrand(file) };
+  return { code, language: 'c', file: rebrand(file) };
 }
 
 export function loadSnippets(root: string) {
@@ -140,7 +149,7 @@ export function loadSnippets(root: string) {
   cores['any'] = fromHeader(root);
   return {
     cores,
-    libraryMode: rebrand(capture(readme, /```rust\n([\s\S]*?)```/, 'README library mode')),
+    libraryMode: capture(readme, /```rust\n([\s\S]*?)```/, 'README library mode'),
     anyBuild: { go: build('CGO_ENABLED'), swift: build('swift build'), mojo: build('mojo build') },
   };
 }

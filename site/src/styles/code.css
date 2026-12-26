@@ -5,8 +5,8 @@
   color: #dbe6f6;
 }
 .code pre {
-  margin: 0 76px 0 0;
-  padding: 16px 12px 16px 18px;
+  margin: 0;
+  padding: 16px 18px;
   overflow-x: auto;
   scrollbar-width: thin;
   scrollbar-color: #4d6a96 transparent;
@@ -18,8 +18,10 @@
   outline-offset: -3px;
   outline-color: var(--sky);
 }
-.code[data-labelled] pre {
-  margin: 0;
+.code.wrapped pre {
+  padding-right: 88px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .code-label {
   padding: 11px 90px 10px 18px;

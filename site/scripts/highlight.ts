@@ -36,8 +36,25 @@ export function highlight(code: string, language: string): string {
   return hljs.getLanguage(name) ? hljs.highlight(code, { language: name }).value : esc(code);
 }
 
-/** A highlighted, copyable code block. */
+const languageNames: Record<string, string> = {
+  bash: 'Shell',
+  c: 'C',
+  cpp: 'C++',
+  ini: 'TOML',
+  json: 'JSON',
+  rust: 'Rust',
+  zig: 'Zig',
+};
+
+const WRAPPED_LINES = 2;
+
+/**
+ * A highlighted, copyable code block. One or two lines wrap beside the copy button; anything
+ * longer scrolls at full width under a title bar that holds the button.
+ */
 export function codeBlock(code: string, language: string, label = ''): string {
   const text = code.replace(/\n$/, '');
-  return `<div class="code"${label ? ' data-labelled' : ''}>${label ? `<div class="code-label">${esc(label)}</div>` : ''}<button class="copy" type="button" data-copy aria-label="Copy code">Copy</button><pre tabindex="0"><code>${highlight(text, language)}</code></pre></div>`;
+  const wrapped = !label && text.split('\n').length <= WRAPPED_LINES;
+  const title = label || (languageNames[aliases[language] ?? language] ?? 'Text');
+  return `<div class="code${wrapped ? ' wrapped' : ''}">${wrapped ? '' : `<div class="code-label">${esc(title)}</div>`}<button class="copy" type="button" data-copy aria-label="Copy code">Copy</button><pre tabindex="0"><code>${highlight(text, language)}</code></pre></div>`;
 }

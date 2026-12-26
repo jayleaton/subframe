@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { extname, join, normalize } from 'node:path';
+import { extname, join, resolve, sep } from 'node:path';
 import { basePath } from '../src/brand.ts';
 
 const dist = join(import.meta.dirname, '../dist');
@@ -16,11 +16,25 @@ const types: Record<string, string> = {
   '.xml': 'application/xml',
 };
 
-createServer(async (request, response) => {
-  const path = decodeURIComponent(new URL(request.url ?? '/', 'http://localhost').pathname);
-  const file = normalize(path.slice(basePath.length)).replace(/\/$/, '/index.html');
+/** Map a request to a file inside dist, or undefined when it is malformed or points elsewhere. */
+function resolveRequest(requestUrl: string): string | undefined {
+  let path: string;
   try {
-    const body = await readFile(join(dist, file));
+    path = decodeURIComponent(new URL(requestUrl, 'http://localhost').pathname);
+  } catch {
+    return undefined;
+  }
+  if (path !== basePath && !path.startsWith(`${basePath}/`)) return undefined;
+  const relative = path.slice(basePath.length) || '/';
+  const file = resolve(dist, `.${relative.endsWith('/') ? `${relative}index.html` : relative}`);
+  return file.startsWith(dist + sep) ? file : undefined;
+}
+
+createServer(async (request, response) => {
+  const file = resolveRequest(request.url ?? '/');
+  try {
+    if (!file) throw new Error('not found');
+    const body = await readFile(file);
     response.writeHead(200, { 'content-type': types[extname(file)] ?? 'text/plain; charset=utf-8' }).end(body);
   } catch {
     response.writeHead(404, { 'content-type': 'text/html; charset=utf-8' }).end(await readFile(join(dist, '404.html')));

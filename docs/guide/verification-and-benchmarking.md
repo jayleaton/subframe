@@ -79,11 +79,11 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 
 ### Gate Prerequisites & Minimal `gates/hashes.json` (Schema 1)
 
-- **`--hashes <path>`** is required by both `hashes` and `nondeterminism` (otherwise they report `SKIP: needs --hashes`).
+- **`--hashes <path>`** is required by both `hashes` and `nondeterminism` (otherwise they report `SKIP: needs --hashes`). `gate` fails closed (exits non-zero) if `0` gates execute or if any gate explicitly requested via `--only` / `--quick` is skipped due to missing inputs.
 - **`--long-context <N,...>`**, **`--mmlu`**, **`--grounded`**, **`--tool-chains`**, and **`--kl-cmd`** unlock `long_context`, `mmlu`, `grounded`, `tools`, and `kl_eval` respectively.
 - **`cache_parity`**, **`canary`**, **`hashes`**, **`nondeterminism`**, and **`kl_eval`** work on synthetic or toy cores (`max_context_tokens >= 4096`), whereas **`readiness`** (`max_context_tokens >= 8192`), **`coding_acceptance`**, **`mmlu`**, **`grounded`**, and **`tools`** require real instruction-tuned weights.
 
-Minimal Schema 1 `gates/hashes.json` (copy 12- or 64-char lowercase hex digests from `recipe_kit.token_sha` / `recipe_kit.token_sha256` in completion responses):
+Minimal Schema 1 `gates/hashes.json` (copy 12- or 64-char lowercase hex digests from `subframe.token_sha` / `subframe.token_sha256` in completion responses; `recipe_testkit` also accepts legacy `recipe_kit.*` keys):
 
 ```json
 {
@@ -107,7 +107,7 @@ Minimal Schema 1 `gates/hashes.json` (copy 12- or 64-char lowercase hex digests 
 
 ## 4. Measured Rooflines, ABBA Benchmarks & Soak Tests
 
-- **Roofline Probe**: Never copy TFLOP/s or GB/s numbers from marketing spec sheets. Measure the actual machine and write a receipt-backed `[roofline]` section into `hardware/<name>.toml`:
+- **Roofline Probe**: Shipped `hardware/*.toml` profiles start without `[roofline]` sections (never copy TFLOP/s or GB/s numbers from marketing spec sheets). Measure the actual machine and write a receipt-backed `[roofline]` section into `hardware/<name>.toml`:
   ```sh
   PYTHONPATH=testkit/src python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml
   ```

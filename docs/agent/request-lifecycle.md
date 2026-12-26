@@ -11,12 +11,13 @@ create -> load -> validate -> admit -> prefix lookup -> chunked prefill
 ```
 
 1. **Create & Load (`CoreLaunchConfig`)**:
-   - `CoreLaunchConfig::validate()` verifies reserved `flags == 0`, non-empty `model_dir`, interior-NUL safety, and `TopologyConfig::validate()` (`tp * pp * ep == world_size`, rank bounds, transport/rendezvous rules, KV group rules) before crossing FFI.
+   - `CoreLaunchConfig::validate()` verifies reserved `flags == 0`, non-empty `model_dir`, interior-NUL safety, and experimental `TopologyConfig::validate()` (`tp * pp * ep == world_size`, rank bounds, transport/rendezvous rules, KV group rules; single-rank plumbing only in `0.x`, multi-rank orchestration planned for v1.1) before crossing FFI.
    - On the dedicated `!Send + !Sync` engine thread, `CoreHandle::create` -> `CoreHandle::load_weights` -> `CoreHandle::snapshot_metadata` runs once.
    - `validate_core_metadata()` verifies `SfIsaCaps`, `SfDeviceCaps`, and `SfModelDesc` headers (`struct_size`, major version, `vocab_size > 0`, `max_batch_slots > 0`, `max_seq_len > 0`) and computes `ValidatedCoreFeatures`.
    - `Scheduler::new` derives semantic `SpeculationLimits` (`target_max_draft_width`, `verify_max_draft_width`, `mtp_max_draft_width` — preserving `0` as disabled) independently from `StepScratchBuffers.draft_stride` (storage stride floored to `1`).
 2. **Admit & Prefix Cache Lookup (`rk-kv`)**:
-   - `PrefixCache` matches the longest reusable cached prefix for `(prompt_tokens, vision_hashes)`:
+   - `rk-server` tokenizes prompts with Hugging Face `tokenizers` and renders chat templates with `minijinja`, failing closed with HTTP `400` on unsupported multimodal parts (`image_url`, `input_audio`) or unsupported schema/sampling fields (HTTP vision ingress is planned for v1.1).
+   - `PrefixCache` tracks in-memory prefix cache metadata (and triggers core `slot_clone_cow`/`slot_spill` hooks; a persistent host/NVMe state store is planned for v1.1) and matches the longest reusable cached prefix for `(prompt_tokens, vision_hashes)`:
      - **Exact greedy hit** (`temperature <= 0.0`, `entry_len == prompt.len()`, identical `vision_spans`): clones full prompt state and immediately emits the cached first greedy token without calling `PREFILL`.
      - **Non-exact / sampled / prefix hit**: caps candidate length to `prompt.len() - 1` *before* page alignment (`kv_page_tokens`) and ranking, guaranteeing `prefill_cursor < prompt.len()` so `PREFILL` never dispatches a zero-row step.
      - **Hybrid recurrent/SSM cores** (`SF_STATE_RECURRENT_SSM` without replayable page slices): clones only whole-state exact entries; non-exact requests prefill from position `0`.

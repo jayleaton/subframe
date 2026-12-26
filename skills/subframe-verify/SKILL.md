@@ -42,7 +42,7 @@ subframe gate --mock --quick
 # Full 11-gate planted-fault selftest (every gate must pass clean AND fail red on its fault)
 PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
 
-# Gate a real running server and write a verified receipt (`--head` is required with `--receipt`)
+# Gate a real running server and write a verified receipt (`--head` is required with `--receipt`; fails closed if 0 gates run or an explicit `--only`/`--quick` gate is skipped)
 subframe gate --url http://127.0.0.1:8080 --model my-core \
   --hashes gates/hashes.json \
   --head '{"kit":"subframe-0.1","dev":"cpu","recipe":"my-core","machine":{"gpu_sku":"cpu","gpu_count":0,"card_topology":"none"}}' \
@@ -64,7 +64,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 | `mmlu`, `grounded`, `tools` | `--mmlu`, `--grounded`, `--tool-chains` | Built-ins: `testkit:mmlu200`, `testkit:office-grounded`, `testkit:office-tools` (instruction-tuned weights) |
 | `readiness`, `coding_acceptance` | *(none)* | Require instruction-tuned weights (`readiness` also requires `max_context_tokens >= 8192`) |
 
-Minimal Schema 1 `gates/hashes.json` (populate hex digests from `recipe_kit.token_sha` or `recipe_kit.token_sha256` in completion responses):
+Minimal Schema 1 `gates/hashes.json` (populate hex digests from `subframe.token_sha` or `subframe.token_sha256` in completion responses; `recipe_testkit` also accepts legacy `recipe_kit.*` keys):
 
 ```json
 {

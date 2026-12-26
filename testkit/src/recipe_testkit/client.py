@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 SHA = re.compile(r"[0-9a-f]{12}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
-RUNTIME_KEYS = ("recipe_kit", "rk", "runtime", "x_runtime", "metadata")
+RUNTIME_KEYS = ("subframe", "recipe_kit", "rk", "runtime", "x_runtime", "metadata")
 
 
 def extract_runtime(doc: dict) -> dict:

@@ -1,6 +1,8 @@
-# SubFrame C11 Model Core ABI v1.0 Contract
+# SubFrame C11 Model Core ABI `v1.0-candidate` (`0.x` Pre-Freeze) Contract
 
 Source of truth: [`include/subframe_core.h`](../../include/subframe_core.h) (mirrored in [`crates/rk-abi/`](../../crates/rk-abi/src/lib.rs)).
+
+> **Stability (`0.x` pre-freeze):** This ABI is **`v1.0-candidate` (0.x pre-freeze)** until a full-weight production model recipe is ported with parity against a reference engine. `SfTopologyConfig` and `vision_encode` / `vision_span_free` / `SfVisionInput` are **experimental (subject to change before 1.0 freeze)**.
 
 ## 1. Entrypoint & Versioning
 
@@ -12,11 +14,16 @@ const SfCoreVtableV1 *sf_core_export_v1(void);
 
 - `SF_ABI_VERSION_MAJOR = 1u`, `SF_ABI_VERSION_MINOR = 0u`, `SF_ABI_VERSION = (1u << 16u) | 0u` (`0x00010000`).
 - Returned pointer must be non-NULL and valid for the lifetime of the loaded library.
-- **Frozen v1.0 layout & minor evolution**: `SfCoreVtableV1` v1.0 is frozen at `SF_CORE_VTABLE_V1_0_MIN_SIZE = 216` bytes on 64-bit (`8 + 26 * sizeof(void*)`). The loader requires `vtable->struct_size >= SF_CORE_VTABLE_V1_0_MIN_SIZE` and `(vtable->abi_version >> 16u) == SF_ABI_VERSION_MAJOR`. Future v1.x extensions MUST NOT alter v1.0 struct offsets; instead, cores may export the optional symbol:
+- **Candidate v1.0 baseline layout & additive extensions**: `SfCoreVtableV1` baseline is `SF_CORE_VTABLE_V1_0_MIN_SIZE = 216` bytes on 64-bit (`8 + 26 * sizeof(void*)`). The loader requires `vtable->struct_size >= SF_CORE_VTABLE_V1_0_MIN_SIZE` and `(vtable->abi_version >> 16u) == SF_ABI_VERSION_MAJOR`. Additive extensions do not alter baseline struct offsets; cores may export the optional symbol declared directly in `include/subframe_core.h`:
   ```c
+  typedef struct SfExtensionHeader {
+      uint32_t struct_size;
+      uint32_t abi_version;
+  } SfExtensionHeader;
+
   const void *sf_core_query_extension_v1(const char *ext_id);
   ```
-  returning a pointer to an extension table prefixed with `{ uint32_t struct_size; uint32_t abi_version; }` (or `NULL` if unsupported), validated by the loader for `struct_size >= min_size` and major-version equality `(abi_version >> 16u) == SF_ABI_VERSION_MAJOR`.
+  returning a pointer to an extension table prefixed with `SfExtensionHeader` (or `NULL` if unsupported), validated by the loader for `struct_size >= min_size` and major-version equality `(abi_version >> 16u) == SF_ABI_VERSION_MAJOR`.
 - Every versioned struct (`SfIsaCaps`, `SfDeviceCaps`, `SfTopologyConfig`, `SfModelDesc`, `SfCoreCreateParams`, `SfWeightLoadParams`, `SfSlotStats`, `SfStepInput`, `SfStepOutput`, `SfStepTelemetry`, `SfDraftLoadParams`, `SfDrafterDesc`, `SfDraftProposeInput`, `SfDraftProposeOutput`, `SfVisionInput`, `SfCoreVtableV1`) begins with `{ uint32_t struct_size; uint32_t abi_version; }`. Cores must validate `struct_size >= sizeof(T)` and `(abi_version >> 16u) == SF_ABI_VERSION_MAJOR` on inputs and populate both on outputs.
 - **Startup metadata validation**: `CoreHandle::snapshot_metadata()` validates `SfIsaCaps`, `SfDeviceCaps`, and `SfModelDesc` headers, checks `vocab_size > 0`, `max_batch_slots > 0`, `max_seq_len > 0`, and verifies capability/hook consistency (`EXT_DRAFTER` requires `draft_*` hooks, `VISION_ENCODE` requires `vision_*` hooks, `IN_MODEL_MTP` requires `max_draft_width > 0`) into shell-authoritative `ValidatedCoreFeatures`.
 
@@ -69,8 +76,8 @@ const SfCoreVtableV1 *sf_core_export_v1(void);
 - **External Drafter (6 hooks)** — all non-NULL if `SF_CORE_CAP_EXT_DRAFTER` (or present-but-disabled), else all `NULL`:
   `draft_load`, `draft_destroy`, `draft_reset_slot`, `draft_clone_slot`, `draft_absorb`, `draft_propose`.
   `draft_absorb` is called both immediately post-`PREFILL` (`accepted_counts[i] == chunk_tokens`) and immediately post-`slot_commit_batch`.
-- **Multimodal Vision (2 hooks)** — both non-NULL if `SF_CORE_CAP_VISION_ENCODE` (or present-but-disabled), else both `NULL`:
-  `vision_encode`, `vision_span_free`.
+- **Multimodal Vision (2 hooks — experimental, subject to change before 1.0 freeze)** — both non-NULL if `SF_CORE_CAP_VISION_ENCODE` (or present-but-disabled), else both `NULL`:
+  `vision_encode`, `vision_span_free`. Note: these are ABI-level hooks only; HTTP multimodal ingress (`image_url`, `input_audio`) is planned for v1.1 and currently fails closed with HTTP `400`.
 
 ## 4. `step()` Modes, Flags & Output Layout
 
@@ -127,9 +134,10 @@ Verified by compile-time `SF_STATIC_ASSERT` in `include/subframe_core.h` and mir
 
 | Struct | `sizeof` | Checked Field Offsets |
 | --- | --- | --- |
+| `SfExtensionHeader` | `8` | `struct_size @ 0`, `abi_version @ 4` |
 | `SfIsaCaps` | `32` | `feature_flags @ 24` |
 | `SfDeviceCaps` | `128` | `vram_bytes @ 24`, `device_name @ 64` |
-| `SfTopologyConfig` | `80` | `kv_group_start @ 48`, `rendezvous_addr @ 64` |
+| `SfTopologyConfig` *(experimental)* | `80` | `kv_group_start @ 48`, `rendezvous_addr @ 64` |
 | `SfModelDesc` | `160` | `state_flags @ 48`, `model_id @ 96` |
 | `SfCoreCreateParams` | `40` | `topology @ 24` |
 | `SfWeightLoadParams` | `40` | `model_dir @ 16` |
@@ -142,7 +150,7 @@ Verified by compile-time `SF_STATIC_ASSERT` in `include/subframe_core.h` and mir
 | `SfDrafterDesc` | `24` | `drafter_flags @ 20` |
 | `SfDraftProposeInput` | `48` | `pos_offsets @ 24` |
 | `SfDraftProposeOutput` | `40` | `out_draft_tokens @ 16` |
-| `SfVisionInput` | `48` | `data_bytes @ 32`, `data @ 40` |
+| `SfVisionInput` *(experimental)* | `48` | `data_bytes @ 32`, `data @ 40` |
 | `SfCoreVtableV1` | `216` | `probe_caps @ 8`, `slot_commit_batch @ 104`, `step @ 144`, `draft_clone_slot @ 176`, `vision_encode @ 200` |
 
 ## 7. Key Enum & Bitmask Quick Reference
@@ -151,5 +159,5 @@ Verified by compile-time `SF_STATIC_ASSERT` in `include/subframe_core.h` and mir
 - **`SfExecutionKind`**: `CAUSAL_LM=0`, `MULTIMODAL_LM=1`, `DIFFUSION=2`, `AUDIO_ENCODER=3`, `TTS_CODEC=4`, `DECISION_HEAD=5` (v1.0 `step()` drives `0`, `1`, `5`).
 - **`SfWeightFormat`**: `UNKNOWN=0`, `BF16=1`, `FP16=2`, `FP8_BLOCK128=3`, `MXFP8=4`, `NVFP4=5`, `EXL3=6`, `AWQ=7`, `GGML=8`, `MIXED=9`, `CUSTOM=255`.
 - **`SfModelDesc.core_cap_flags`**: `SLOT_COW (1<<0)`, `SLOT_SPILL (1<<1)`, `IN_MODEL_MTP (1<<2)`, `EXT_DRAFTER (1<<3)`, `VISION_ENCODE (1<<4)`, `LOGITS_TOPK (1<<5)`, `BATCHED_PREFILL (1<<6)`, `DETERMINISTIC (1<<7)`.
-- **`SfModelDesc.state_flags`**: `PAGED_KV (1<<0)`, `RECURRENT_SSM (1<<1)`, `RECURRENT_REPLAY (1<<2)`, `MLA_LATENT (1<<3)`, `CONV_RING (1<<4)`, `PLE_CONV (1<<5)`, `LOOPED_STEPS (1<<6)`.
+- **`SfModelDesc.state_flags`**: `PAGED_KV (1<<0)`, `RECURRENT_SSM (1<<1)`, `RECURRENT_REPLAY (1<<2)`, `MLA_LATENT (1<<3)`, `CONV_RING (1<<4)`, `AUX_EMBED_CONV (1<<5)`, `LOOPED_STEPS (1<<6)`.
 - **`SfIsaCaps.feature_flags`**: `FP16_MMA (1<<0)` .. `WGMMA (1<<12)` — note `SF_ISA_FEAT_TCGEN05 (1<<6)` is strictly `sm_100`/`sm_103` (never `sm_120`/`sm_121`).

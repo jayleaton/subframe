@@ -1,11 +1,11 @@
 # SubFrame (`recipe-kit`, https://subframe.sh)
 
-> Zero-overhead inference engine framework: write a custom model core in any language behind a single C11 ABI (`include/subframe_core.h` v1.0), and pair it with a Rust HTTP/SSE serving shell (`subframe` CLI or embedded `subframe::Server::builder(core)`), opt-in kernel primitives, and an engine-agnostic verification harness.
+> Zero-overhead inference engine framework (`0.x` preview): write a custom model core behind a single `v1.0-candidate` (pre-freeze) C11 ABI (`include/subframe_core.h`) — with CI-verified starter templates in C, C++, Rust, and Zig — and pair it with a Rust HTTP/SSE serving shell (`subframe` CLI or embedded `subframe::Server::builder(core)`), opt-in kernel primitives, and an engine-agnostic verification harness.
 
 ## Start Here (Agents)
 - [AGENTS.md](AGENTS.md): Repository rules, layout, invariants, and required verification commands.
-- [docs/agent/abi-contract.md](docs/agent/abi-contract.md): Exact `include/subframe_core.h` v1.0 C11 ABI contract, vtable layout, struct sizes/offsets, status codes, flags, and zero-alloc hot-path rules.
-- [docs/agent/any-language-abi.md](docs/agent/any-language-abi.md): 1-page "Any Language" C11 ABI specification with FFI checklists for Go (cgo), Swift, Mojo, and Python/Cython.
+- [docs/agent/abi-contract.md](docs/agent/abi-contract.md): Exact `include/subframe_core.h` `v1.0-candidate` (`0.x` pre-freeze) C11 ABI contract, vtable layout, struct sizes/offsets, status codes, flags, extension query, and zero-alloc hot-path rules.
+- [docs/agent/any-language-abi.md](docs/agent/any-language-abi.md): 1-page C11 ABI specification for any language with C11 FFI, plus unverified FFI checklists for Go (cgo), Swift, Mojo, and Python/Cython (C, C++, Rust, and Zig are CI-verified).
 - [docs/agent/cli-and-manifest.md](docs/agent/cli-and-manifest.md): Exact `subframe` CLI subcommands, flags, `subframe.toml` schema, precedence rules, hardware profiles, and HTTP endpoints.
 - [docs/agent/request-lifecycle.md](docs/agent/request-lifecycle.md): End-to-end request lifecycle, ownership boundaries, exact prefix-hit rules, and precisely scoped zero-allocation claims.
 - [docs/agent/extensibility-recipes.md](docs/agent/extensibility-recipes.md): Concrete recipes for adding a new hardware backend, adding a new `testkit` gate with planted fault, or querying optional v1.x ABI extensions.
@@ -19,7 +19,7 @@
 - [skills/subframe-rust-embed/SKILL.md](skills/subframe-rust-embed/SKILL.md): Embed SubFrame in Rust via `subframe::Server::builder(core)` (static vtable, dynamic `.so`/`.dylib`, or Axum router).
 
 ## Source of Truth Files
-- [include/subframe_core.h](include/subframe_core.h): Canonical C11/C++17 v1.0 ABI header (`sf_core_export_v1`, `SfCoreVtableV1`).
+- [include/subframe_core.h](include/subframe_core.h): Canonical C11/C++17 `v1.0-candidate` (`0.x` pre-freeze) ABI header (`sf_core_export_v1`, `SfCoreVtableV1`, `SfExtensionHeader`, `sf_core_query_extension_v1`).
 - [crates/subframe/src/lib.rs](crates/subframe/src/lib.rs): Rust umbrella crate re-exports.
 - [crates/subframe/src/server.rs](crates/subframe/src/server.rs): `Server::builder`, `CoreSource`, `Server`, `RunningServer`.
 - [crates/rk-cli/src/main.rs](crates/rk-cli/src/main.rs): `subframe` CLI dispatch and subcommands.

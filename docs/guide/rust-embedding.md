@@ -16,7 +16,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal
 ```
 
 `subframe` also re-exports `subframe::axum` (matching the shell's exact `axum` version) and every subsystem crate under ergonomic module names:
-`subframe::abi`, `subframe::scheduler`, `subframe::http`, `subframe::kv`, `subframe::tokenizer`, `subframe::weights`, and `subframe::telemetry`.
+`subframe::abi`, `subframe::scheduler`, `subframe::http`, `subframe::kv`, `subframe::tokenizer`, `subframe::weights` (Rust safetensors header/index reader used by `subframe inspect`; cores own runtime weight loading), and `subframe::telemetry`.
 
 ## 2. Static Linking vs. Dynamic Loading (`CoreSource`)
 
@@ -40,7 +40,7 @@ let server = Server::builder(my_core::vtable())
 
 ### Option B: Dynamic Shared Library (`CoreSource::dynamic`)
 
-Load any `.so` or `.dylib` built in C, C++, Rust, Zig, Go, Swift, or Mojo:
+Load any `.so` or `.dylib` built in C, C++, Rust, Zig (CI-verified starter templates) or any other language with C11 FFI:
 
 ```rust
 use subframe::{CoreSource, Server};
@@ -83,7 +83,7 @@ let server = Server::builder(my_core::vtable())
     .build()?;
 ```
 
-- **Automatic tokenizer loading**: if `<model_dir>/tokenizer.json` exists, `build()` loads the Hugging Face tokenizer and chat template (`tokenizer_config.json` / `chat_template.jinja`) automatically. Otherwise it falls back to `MockTokenizer`. Pass `.tokenizer(arc_tok, tok_cfg)` to override.
+- **Automatic tokenizer loading**: if `<model_dir>/tokenizer.json` exists, `build()` loads it via Hugging Face `tokenizers` and renders chat templates (`tokenizer_config.json` / `chat_template.jinja`) with `minijinja` automatically (failing closed with HTTP `400` on unsupported multimodal/schema inputs). Otherwise it falls back to `MockTokenizer`. Pass `.tokenizer(arc_tok, tok_cfg)` to override.
 - **Metrics sharing**: pass `.metrics(Arc<MetricsRegistry>)` to combine SubFrame's Prometheus metrics with your own telemetry.
 
 ## 4. Running the Server (Three Patterns)

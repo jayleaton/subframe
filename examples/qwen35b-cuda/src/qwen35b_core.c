@@ -176,7 +176,7 @@ static SfStatus core_describe(const SfCore *core, SfModelDesc *out_desc) {
                           | SF_STATE_RECURRENT_SSM
                           | SF_STATE_RECURRENT_REPLAY
                           | SF_STATE_CONV_RING
-                          | SF_STATE_PLE_CONV;
+                          | SF_STATE_AUX_EMBED_CONV;
     out_desc->core_cap_flags = SF_CORE_CAP_SLOT_COW
                              | SF_CORE_CAP_LOGITS_TOPK
                              | SF_CORE_CAP_DETERMINISTIC;

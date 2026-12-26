@@ -7,8 +7,8 @@ import shlex
 import sys
 from pathlib import Path
 
-from recipe_testkit import cli, coding_acceptance, prefill_utilization_check, readiness, receipt
-from recipe_testkit.gates import hashes, kl_eval
+from recipe_testkit import cli, coding_acceptance, prefill_utilization_check, readiness, receipt, results
+from recipe_testkit.gates import hashes, kl_eval, skipped
 
 
 def test_selftest_all_eleven_gates_pass_clean_and_fail_planted():
@@ -105,3 +105,128 @@ def test_cold_prompt_busts_prefix_cache_without_hex_token_inflation():
     # Word count and character count must stay tightly bounded near ~0.85-1.1x depth.
     assert int(depth * 0.75) <= len(w1) <= int(depth * 1.05)
     assert len(p1) < depth * 8  # ~5-6 chars/word; old hex-prefixed bloat was >100 KB at 8192.
+
+
+def _sample_gate_head() -> dict:
+    return {
+        "kit": "recipe-kit-0.1.0",
+        "dev": True,
+        "recipe": "mock-model",
+        "target": "default",
+        "machine": {"gpu_sku": "mock-gpu", "gpu_count": 1, "card_topology": "mock", "tp": 1, "pp": 1},
+    }
+
+
+def test_skipped_gate_result_is_not_passed():
+    res = skipped("hashes", "needs --hashes")
+    assert res.skipped is True
+    assert res.passed is False
+    assert str(res).startswith("SKIP hashes: needs --hashes")
+
+
+def test_gate_fails_closed_when_zero_gates_run_or_only_gate_skipped(tmp_path: Path, capsys):
+    rec = tmp_path / "skipped-only.json"
+    code = cli.main(
+        [
+            "gate",
+            "--url",
+            "http://127.0.0.1:1",
+            "--only",
+            "hashes",
+            "--receipt",
+            str(rec),
+            "--head",
+            json.dumps(_sample_gate_head()),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "0 gates executed" in captured.err
+    assert "requested gate(s) skipped: hashes (needs --hashes)" in captured.err
+
+    doc = receipt.verify(rec)
+    assert doc["passed"] is False
+    rendered = results.render([("skipped-only.json", doc)])
+    assert "| FAIL (dev) | 0/0 ran (1 skipped) |" in rendered
+    assert "PASS" not in rendered
+
+
+def test_gate_fails_closed_on_empty_selection(capsys):
+    code = cli.main(["gate", "--mock", "--only", "hashes", "--skip", "hashes"])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "no gates selected" in captured.err
+
+
+def test_gate_fails_when_requested_only_gate_skipped_alongside_passing_gate(tmp_path: Path, capsys):
+    rec = tmp_path / "partial-only.json"
+    args = cli.parser().parse_args(["mock"])
+    with cli.stand_in(cli.inputs(args, samples=True)) as server:
+        code = cli.main(
+            [
+                "gate",
+                "--url",
+                server.url,
+                "--only",
+                "hashes,canary",
+                "--receipt",
+                str(rec),
+                "--head",
+                json.dumps(_sample_gate_head()),
+            ]
+        )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "requested gate(s) skipped: hashes (needs --hashes)" in captured.err
+    rendered = results.render([("partial-only.json", receipt.verify(rec))])
+    assert "| FAIL (dev) | 1/1 passed (skipped required: hashes) |" in rendered
+
+
+def test_gate_optional_skips_report_partial_coverage(tmp_path: Path, capsys):
+    rec = tmp_path / "optional-skip.json"
+    args = cli.parser().parse_args(["mock"])
+    with cli.stand_in(cli.inputs(args, samples=True)) as server:
+        code = cli.main(
+            [
+                "gate",
+                "--url",
+                server.url,
+                "--skip",
+                "cache_parity,readiness,coding_acceptance",
+                "--receipt",
+                str(rec),
+                "--head",
+                json.dumps(_sample_gate_head()),
+            ]
+        )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "(partial coverage)" in captured.out
+    rendered = results.render([("optional-skip.json", receipt.verify(rec))])
+    assert "| PASS (partial) (dev) | 1/1 passed (7 skipped) |" in rendered
+
+
+def test_results_renderer_never_passes_empty_or_legacy_skipped_gate_receipt():
+    base = {**_sample_gate_head(), "kind": "gate", "dev": False}
+    legacy_skipped = {
+        **base,
+        "results": [{"gate": "hashes", "passed": True, "skipped": True, "line": "needs --hashes"}],
+    }
+    empty_rows = {**base, "results": []}
+    rendered_legacy = results.render([("legacy.json", legacy_skipped)])
+    rendered_empty = results.render([("empty.json", empty_rows)])
+    assert "| FAIL | 0/0 ran (1 skipped) |" in rendered_legacy
+    assert "PASS" not in rendered_legacy
+    assert "| FAIL | 0/0 ran (no gates executed) |" in rendered_empty
+    assert "PASS" not in rendered_empty
+
+
+def test_gate_clean_hashes_table_passes_and_shifted_seed_fails(tmp_path: Path):
+    table_path = tmp_path / "hashes.json"
+    table = hashes.sample_table()
+    table_path.write_text(json.dumps(table))
+    args = cli.parser().parse_args(["mock"])
+    with cli.stand_in(cli.inputs(args, samples=True)) as server:
+        assert cli.main(["gate", "--url", server.url, "--hashes", str(table_path), "--only", "hashes"]) == 0
+    with cli.stand_in(cli.inputs(args, samples=True), fault="hashes") as bad_server:
+        assert cli.main(["gate", "--url", bad_server.url, "--hashes", str(table_path), "--only", "hashes"]) == 1

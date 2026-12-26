@@ -1,5 +1,11 @@
 /*
- * subframe_core.h — SubFrame v1 C11 Model Core ABI
+ * subframe_core.h — SubFrame C11 Model Core ABI v1.0-candidate (0.x pre-freeze)
+ *
+ * Stability notice:
+ *   - This header is a v1.0-candidate (0.x pre-freeze) ABI until a full-weight
+ *     production model recipe is ported with parity against a reference engine.
+ *   - SfTopologyConfig and vision_encode / vision_span_free are experimental
+ *     (subject to change before 1.0 freeze).
  *
  * Design invariants:
  *   - Zero external dependencies (standard C11 stddef.h / stdint.h only).
@@ -16,10 +22,11 @@
  *     core == NULL, it returns the calling thread's last error from
  *     probe_caps() or a failed core_create(). Returned pointers stay valid
  *     until the next ABI call on that core/thread or core_destroy(core).
- *   - Execution scope (v1.0): SfCoreVtableV1.step drives SF_EXEC_CAUSAL_LM,
- *     SF_EXEC_MULTIMODAL_LM, and SF_EXEC_DECISION_HEAD. Non-LLM kinds
- *     (DIFFUSION, AUDIO_ENCODER, TTS_CODEC) are discoverable via SfModelDesc
- *     in v1.0 and attach dedicated extension vtables in v1.x/v2.
+ *   - Execution scope (v1.0-candidate): SfCoreVtableV1.step drives
+ *     SF_EXEC_CAUSAL_LM, SF_EXEC_MULTIMODAL_LM (HTTP vision experimental),
+ *     and SF_EXEC_DECISION_HEAD. Non-LLM kinds (DIFFUSION, AUDIO_ENCODER,
+ *     TTS_CODEC) are discoverable via SfModelDesc and attach dedicated
+ *     extension tables via sf_core_query_extension_v1().
  */
 #ifndef SUBFRAME_CORE_H
 #define SUBFRAME_CORE_H
@@ -123,7 +130,7 @@ typedef struct SfDeviceCaps {
     uint32_t os_major;            /* Host OS major version (e.g. macOS 15/26, Linux major) */
     uint32_t os_minor;
     uint64_t vram_bytes;          /* Dedicated VRAM or recommended working set */
-    uint64_t uma_carveout_bytes;  /* Critical for UMA SKUs (e.g. 8 GiB handheld gfx1103) */
+    uint64_t uma_carveout_bytes;  /* Unified-memory carveout budget in bytes (0 if discrete VRAM) */
     uint64_t l2_bytes;            /* L2 / SLC cache size in bytes */
     uint64_t mem_bw_gbps_x10;     /* Measured or probed DRAM bandwidth * 10 (0 if unknown) */
     uint64_t runtime_flags;       /* SF_DEV_FLAG_* bitmask */
@@ -131,7 +138,7 @@ typedef struct SfDeviceCaps {
 } SfDeviceCaps;
 
 /* ------------------------------------------------------------------------- */
-/* Multi-Rank Topology (composable TP x PP x EP product, not a union)        */
+/* Multi-Rank Topology — EXPERIMENTAL (subject to change before 1.0 freeze)  */
 /* ------------------------------------------------------------------------- */
 enum SfCommTransport {
     SF_COMM_NONE       = 0u,
@@ -146,9 +153,11 @@ enum SfCommTransport {
 enum SfKvGroupMode {
     SF_KV_GROUP_EVEN_SHARD   = 0u, /* num_kv_heads divisible by tp_size */
     SF_KV_GROUP_REPLICATED   = 1u, /* full KV heads replicated per rank */
-    SF_KV_GROUP_UNEVEN_SPLIT = 2u  /* e.g. TP=3 mapping {0}/{0,1}/{1} via kv_group_start/count */
+    SF_KV_GROUP_UNEVEN_SPLIT = 2u  /* explicit contiguous head-group range via kv_group_start/count */
 };
 
+/* Experimental (subject to change before 1.0 freeze): single-rank shell
+ * plumbing only; multi-rank launch/follower orchestration is planned for v1.1. */
 typedef struct SfTopologyConfig {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -210,7 +219,7 @@ enum SfVisionPlacement {
 #define SF_STATE_RECURRENT_REPLAY (1ull << 2) /* supports ReplaySSM auto-snapshot + commit_batch */
 #define SF_STATE_MLA_LATENT       (1ull << 3)
 #define SF_STATE_CONV_RING        (1ull << 4)
-#define SF_STATE_PLE_CONV         (1ull << 5)
+#define SF_STATE_AUX_EMBED_CONV   (1ull << 5) /* auxiliary per-layer embedding / conv state */
 #define SF_STATE_LOOPED_STEPS     (1ull << 6) /* execution_steps != physical_layers */
 
 /* Core capability bits (SfModelDesc.core_cap_flags) */
@@ -269,7 +278,7 @@ typedef struct SfWeightLoadParams {
     uint32_t flags;               /* reserved, must be 0 in v1.0 */
     uint32_t _pad0;
     const char *model_dir;        /* NUL-terminated directory containing weights/config */
-    const char *aux_dir;          /* optional auxiliary path (e.g. PLE shards or drafter dir) */
+    const char *aux_dir;          /* optional auxiliary asset path (e.g. sidecar tables or drafter dir) */
     const char *spill_dir;        /* optional NVMe spill directory (NULL = disabled) */
 } SfWeightLoadParams;
 
@@ -292,7 +301,7 @@ typedef struct SfSlotStats {
 /* ------------------------------------------------------------------------- */
 enum SfStepMode {
     /* Ragged prompt/chunk prefill (1 or N distinct slots).
-     * Compose SF_STEP_FLAG_PREFILL_NO_LOGITS on intermediate chunks to skip HC/LM-head.
+     * Compose SF_STEP_FLAG_PREFILL_NO_LOGITS on intermediate chunks to skip final norm/LM-head.
      * Compose SF_STEP_FLAG_RETURN_TOPK (+ SF_STEP_FLAG_ALL_ROW_LOGITS) for prefill KL. */
     SF_STEP_PREFILL       = 0u,
     /* Standard decode (1 token/slot) or core-owned native MTP when SF_STEP_FLAG_USE_MTP
@@ -311,7 +320,7 @@ enum SfStepMode {
 #define SF_STEP_FLAG_RETURN_TOPK        (1u << 2) /* populate out_top_ids, out_top_logits, out_row_lse */
 #define SF_STEP_FLAG_CAPTURE_PHASE      (1u << 3) /* populate SfStepTelemetry.phases (CLI --profile) */
 #define SF_STEP_FLAG_ALL_ROW_LOGITS     (1u << 4) /* on PREFILL+RETURN_TOPK: emit all total_tokens rows */
-#define SF_STEP_FLAG_PREFILL_NO_LOGITS  (1u << 5) /* on intermediate PREFILL chunks: skip HC/LM-head */
+#define SF_STEP_FLAG_PREFILL_NO_LOGITS  (1u << 5) /* on intermediate PREFILL chunks: skip final norm/LM-head */
 
 typedef struct SfStepInput {
     uint32_t struct_size;
@@ -401,8 +410,8 @@ typedef struct SfDraftLoadParams {
 typedef struct SfDrafterDesc {
     uint32_t struct_size;
     uint32_t abi_version;
-    uint32_t max_draft_width;     /* max K proposed per slot (e.g. 14 with Step-2 chaining) */
-    uint32_t step1_width;         /* Step-1 draft block width (e.g. 7 before optional Step-2 chaining to max_draft_width) */
+    uint32_t max_draft_width;     /* max K proposed per slot */
+    uint32_t step1_width;         /* single-pass draft block width (<= max_draft_width; 0 if single-stage) */
     uint32_t est_draft_us;        /* estimated single draft_propose() latency in us */
     uint32_t drafter_flags;       /* SF_DRAFTER_FLAG_* bitmask */
 } SfDrafterDesc;
@@ -429,7 +438,8 @@ typedef struct SfDraftProposeOutput {
 } SfDraftProposeOutput;
 
 /* ------------------------------------------------------------------------- */
-/* Optional Multimodal / Vision Pre-Encode Hook                              */
+/* Optional Multimodal / Vision Pre-Encode Hook — EXPERIMENTAL               */
+/* (subject to change before 1.0 freeze; HTTP vision ingress planned in v1.1)*/
 /* ------------------------------------------------------------------------- */
 enum SfTensorDtype {
     SF_DTYPE_U8   = 0u,
@@ -505,7 +515,8 @@ typedef struct SfCoreVtableV1 {
     SfStatus (*draft_propose)(SfCore *core, SfDrafter *drafter,
                               const SfDraftProposeInput *in, SfDraftProposeOutput *out);
 
-    /* Optional Multimodal / Vision Hooks (all NULL if !(core_cap_flags & SF_CORE_CAP_VISION_ENCODE)) */
+    /* Optional Multimodal / Vision Hooks — EXPERIMENTAL (subject to change before 1.0 freeze).
+     * Both pointers must be NULL if !(core_cap_flags & SF_CORE_CAP_VISION_ENCODE). */
     SfStatus (*vision_encode)(SfCore *core, const SfVisionInput *in, SfVisionSpan **out_span);
     void     (*vision_span_free)(SfCore *core, SfVisionSpan *span);
 } SfCoreVtableV1;
@@ -514,8 +525,21 @@ typedef struct SfCoreVtableV1 {
 const SfCoreVtableV1 *sf_core_export_v1(void);
 
 /* ------------------------------------------------------------------------- */
+/* Optional Named Extension Query (additive v1.x extension tables)           */
+/* ------------------------------------------------------------------------- */
+typedef struct SfExtensionHeader {
+    uint32_t struct_size;
+    uint32_t abi_version;
+} SfExtensionHeader;
+
+/* Optional export symbol allowing cores to expose named extension tables
+ * without altering the SfCoreVtableV1 layout. Unknown ext_id returns NULL. */
+const void *sf_core_query_extension_v1(const char *ext_id);
+
+/* ------------------------------------------------------------------------- */
 /* Compile-Time ABI Layout Assertions (mirrored in crates/rk-abi)            */
 /* ------------------------------------------------------------------------- */
+SF_STATIC_ASSERT(sizeof(SfExtensionHeader) == 8u, "SfExtensionHeader size");
 SF_STATIC_ASSERT(sizeof(SfIsaCaps) == 32u, "SfIsaCaps size");
 SF_STATIC_ASSERT(offsetof(SfIsaCaps, feature_flags) == 24u, "SfIsaCaps.feature_flags offset");
 SF_STATIC_ASSERT(sizeof(SfDeviceCaps) == 128u, "SfDeviceCaps size");

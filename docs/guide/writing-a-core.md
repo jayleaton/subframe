@@ -10,7 +10,7 @@ SubFrame separates serving infrastructure from model execution at one C11 bounda
         ▼
   rk-server (Axum) ──▶ rk-scheduler (dedicated engine thread, zero-alloc steady state)
                              │
-                             ▼  coarse-grained C11 ABI (include/subframe_core.h v1.0)
+                             ▼  coarse-grained C11 ABI (include/subframe_core.h v1.0-candidate)
                     sf_core_export_v1() ──▶ Your Core (.so / .dylib / static Rust vtable)
 ```
 
@@ -71,11 +71,11 @@ When `opt_tel != NULL`, fill `graphs_replayed`, `total_launches`, `kv_pages_used
 
 Both optional groups are **all-or-nothing** in `SfCoreVtableV1`:
 - **External drafter**: populate all 6 (`draft_load`, `draft_destroy`, `draft_reset_slot`, `draft_clone_slot`, `draft_absorb`, `draft_propose`) and advertise `SF_CORE_CAP_EXT_DRAFTER`, or set all 6 to `NULL`.
-- **Multimodal vision**: populate both (`vision_encode`, `vision_span_free`) and advertise `SF_CORE_CAP_VISION_ENCODE`, or set both to `NULL`.
+- **Multimodal vision (experimental, subject to change before 1.0 freeze)**: populate both (`vision_encode`, `vision_span_free`) and advertise `SF_CORE_CAP_VISION_ENCODE`, or set both to `NULL`. Note that these are ABI-level hooks only; HTTP multimodal ingress (`image_url`, `input_audio`) is planned for v1.1 and currently fails closed with HTTP `400`.
 
 ## 6. Choosing Your Language
 
 - **C11 / C++17**: Include `include/subframe_core.h` directly; compile with `-Wall -Wextra -Werror -Wpedantic -Wpadded -fPIC`. In C++, wrap `sf_core_export_v1` in `extern "C"` (the header already does this) and never let exceptions escape across the ABI.
 - **Rust (`cdylib`)**: Mirror `include/subframe_core.h` with `#[repr(C)]` types (see `templates/rust/src/abi.rs`), export `#[unsafe(no_mangle)] pub extern "C" fn sf_core_export_v1()`, and wrap any fallible code so panics never unwind across FFI.
 - **Zig**: Use `b.addTranslateC(.{ .root_source_file = b.path("include/subframe_core.h"), ... })` as in `templates/zig/build.zig` and `export fn sf_core_export_v1() callconv(.c)`.
-- **Go / Swift / Mojo / Cython**: See the 1-page [Any-Language C11 ABI Spec](../agent/any-language-abi.md).
+- **Go / Swift / Mojo / Cython**: Any language with C11 FFI can target the same ABI; see the unverified FFI checklists in [Any-Language C11 ABI Spec](../agent/any-language-abi.md) (only C, C++, Rust, and Zig starter templates are verified in CI).

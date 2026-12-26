@@ -1,6 +1,6 @@
 ---
 name: subframe-new-core
-description: "Scaffold, implement, compile, ABI-validate, and serve a new SubFrame model core (C11, C++17, Rust, Zig, or any C11-ABI language) behind include/subframe_core.h v1.0."
+description: "Scaffold, implement, compile, ABI-validate, and serve a new SubFrame model core (CI-verified C11, C++17, Rust, Zig templates, or any C11-ABI language) behind include/subframe_core.h v1.0-candidate (0.x pre-freeze)."
 ---
 
 # SubFrame: Create a New Model Core
@@ -19,7 +19,7 @@ subframe new my-core --lang rust --backend cuda
 subframe new my-core --lang zig --backend metal
 ```
 
-For another language (Go, Swift, Mojo, Python/Cython), read [`docs/agent/any-language-abi.md`](../../docs/agent/any-language-abi.md) and export `const SfCoreVtableV1 *sf_core_export_v1(void)`.
+For another language with C11 FFI (unverified checklists for Go, Swift, Mojo, Python/Cython — not tested in CI), read [`docs/agent/any-language-abi.md`](../../docs/agent/any-language-abi.md) and export `const SfCoreVtableV1 *sf_core_export_v1(void)`.
 
 ## 2. Build & Run Baseline ABI Check
 
@@ -32,7 +32,7 @@ cargo build           # use `cargo build --release` (and --core target/release/l
 # Zig:
 zig build             # use `zig build -Doptimize=ReleaseFast` before benchmarking real kernels
 
-# Validate against include/subframe_core.h v1.0 via ./subframe.toml
+# Validate against include/subframe_core.h (v1.0-candidate, 0.x pre-freeze) via ./subframe.toml
 subframe check-abi --json
 ```
 
@@ -44,7 +44,7 @@ Consult [`docs/agent/abi-contract.md`](../../docs/agent/abi-contract.md) for exa
 
 1. **Single export**: `const SfCoreVtableV1 *sf_core_export_v1(void)` returning a static vtable (`struct_size == 216`, `abi_version == SF_ABI_VERSION`).
 2. **All 18 required vtable pointers non-NULL**: `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, `core_capabilities_json`, `core_destroy`, `core_last_error`, `slot_alloc`, `slot_free`, `slot_reset`, `slot_clone_cow`, `slot_snapshot`, `slot_commit_batch`, `slot_rollback`, `slot_spill`, `slot_restore`, `slot_stats`, `step`.
-3. **Optional groups are all-or-nothing**: set all 6 `draft_*` pointers (and both `vision_*` pointers) either all non-NULL or all `NULL`.
+3. **Optional groups are all-or-nothing**: set all 6 `draft_*` pointers (and both `vision_*` pointers) either all non-NULL or all `NULL`. Note that `vision_encode` / `vision_span_free` and `SfTopologyConfig` are **experimental (subject to change before 1.0 freeze)** and ABI-level only — HTTP multimodal ingress (`image_url`, `input_audio`) and multi-rank orchestration are planned for v1.1 (the HTTP server currently fails closed with HTTP `400` on image/audio parts).
 4. **Error contract**: `core_last_error(core)` never returns `NULL` (return `""` when clear; return thread-local buffer when `core == NULL`).
 5. **Capabilities JSON**: `core_capabilities_json()` must write a valid JSON **object**, always set `*out_len`, and return `SF_ERR_BUFFER_TOO_SMALL` if `buf == NULL || buf_cap < len + 1`.
 6. **Unsupported flags**: if you do not advertise `SF_CORE_CAP_LOGITS_TOPK`, `step()` MUST return `SF_ERR_UNSUPPORTED` when `SF_STEP_FLAG_RETURN_TOPK` is set. Same for `SF_CORE_CAP_IN_MODEL_MTP` + `SF_STEP_FLAG_USE_MTP`.

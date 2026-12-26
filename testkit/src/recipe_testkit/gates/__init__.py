@@ -22,7 +22,7 @@ class GateResult:
 
 
 def skipped(gate: str, why: str) -> GateResult:
-    return GateResult(gate, True, why, skipped=True)
+    return GateResult(gate, False, why, skipped=True)
 
 
 def timed(run, *args, **kwargs) -> GateResult:

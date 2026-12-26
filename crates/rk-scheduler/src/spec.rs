@@ -58,17 +58,53 @@ impl LiveWindow {
         let rate = ((accepted as f32) / (drafted as f32)).clamp(0.0, 1.0);
         let global_alpha = if self.observations < 8 { 0.35 } else { 0.15 };
         self.ema_accept_rate = (1.0 - global_alpha) * self.ema_accept_rate + global_alpha * rate;
-        if draft_us > 0.0 {
-            self.ema_draft_us = (1.0 - global_alpha) * self.ema_draft_us + global_alpha * draft_us;
+
+        let d_us = if draft_us.is_finite() {
+            draft_us.max(0.0)
+        } else {
+            0.0
+        };
+        let v_us = if verify_us.is_finite() {
+            verify_us.max(0.0)
+        } else {
+            0.0
+        };
+        let has_timing = d_us > 0.0 || v_us > 0.0;
+        let raw_step = (d_us + v_us).max(1.0);
+
+        // Snapshot pre-update baseline so a transient spike on this step cannot inflate its own
+        // clamp bound. Re-anchor on first observation or when exiting a cold capture/cache spike.
+        let mut prev_baseline = (self.ema_draft_us + self.ema_verify_us).max(1.0);
+        if has_timing {
+            if self.observations == 0 || (self.observations < 4 && raw_step < prev_baseline * 0.78)
+            {
+                self.ema_draft_us = d_us;
+                self.ema_verify_us = v_us;
+                prev_baseline = raw_step;
+            } else {
+                let cd = if self.ema_draft_us > 0.0 {
+                    d_us.clamp(self.ema_draft_us * 0.65, self.ema_draft_us * 1.45)
+                } else {
+                    d_us
+                };
+                let cv = if self.ema_verify_us > 0.0 {
+                    v_us.clamp(self.ema_verify_us * 0.65, self.ema_verify_us * 1.45)
+                } else {
+                    v_us
+                };
+                self.ema_draft_us = (1.0 - global_alpha) * self.ema_draft_us + global_alpha * cd;
+                self.ema_verify_us = (1.0 - global_alpha) * self.ema_verify_us + global_alpha * cv;
+            }
         }
-        if verify_us > 0.0 {
-            self.ema_verify_us =
-                (1.0 - global_alpha) * self.ema_verify_us + global_alpha * verify_us;
-        }
+
         let bucket = nearest_ladder_index(drafted);
         let pulls = self.ladder_pulls[bucket];
-        let step_us = (draft_us.max(0.0) + verify_us.max(0.0)).max(1.0);
         if pulls == 0 {
+            let step_us = if self.observations > 0 && has_timing {
+                raw_step.clamp(prev_baseline * 0.65, prev_baseline * 1.45)
+            } else {
+                raw_step
+            };
             self.ladder_accept_ema[bucket] = rate;
             self.ladder_step_us_ema[bucket] = step_us;
         } else {
@@ -76,18 +112,32 @@ impl LiveWindow {
                 .observations
                 .saturating_sub(self.ladder_last_obs[bucket])
                 >= 16;
-            let arm_alpha = if stale {
+            let acc_alpha = if stale {
                 0.50
             } else if pulls < 4 {
                 0.45
             } else {
                 0.20
             };
+            let lat_alpha = if stale {
+                0.35
+            } else if pulls < 4 {
+                0.25
+            } else {
+                0.20
+            };
             self.ladder_accept_ema[bucket] =
-                (1.0 - arm_alpha) * self.ladder_accept_ema[bucket] + arm_alpha * rate;
-            if draft_us > 0.0 || verify_us > 0.0 {
-                self.ladder_step_us_ema[bucket] =
-                    (1.0 - arm_alpha) * self.ladder_step_us_ema[bucket] + arm_alpha * step_us;
+                (1.0 - acc_alpha) * self.ladder_accept_ema[bucket] + acc_alpha * rate;
+            if has_timing {
+                let prev_arm = self.ladder_step_us_ema[bucket].max(1.0);
+                if pulls < 3 && raw_step < prev_arm * 0.75 {
+                    // Cold-capture / warmup exit on this arm.
+                    self.ladder_step_us_ema[bucket] = raw_step.max(prev_baseline * 0.65);
+                } else {
+                    let clamped = raw_step.clamp(prev_arm * 0.65, prev_arm * 1.45);
+                    self.ladder_step_us_ema[bucket] =
+                        (1.0 - lat_alpha) * prev_arm + lat_alpha * clamped;
+                }
             }
         }
         self.ladder_pulls[bucket] = pulls.saturating_add(1);
@@ -198,6 +248,7 @@ impl PairState {
 
         let total_obs = (self.window.observations.max(2)) as f32;
         let ln_total = total_obs.ln();
+        let baseline_us = (self.window.ema_draft_us + self.window.ema_verify_us).max(1.0);
 
         let mut best_k = VL3_LADDER[0];
         let mut best_score = -1.0f32;
@@ -205,15 +256,38 @@ impl PairState {
             let kf = k as f32;
             let pulls = self.window.ladder_pulls[idx];
             let score = if pulls > 0 {
-                let mean_comm = 1.0 + kf * self.window.ladder_accept_ema[idx].clamp(0.0, 1.0);
-                let step_cost = self.window.ladder_step_us_ema[idx].max(1.0)
-                    + 0.02 * kf * self.window.ema_verify_us.max(1.0);
+                let acc_ema = self.window.ladder_accept_ema[idx].clamp(0.0, 1.0);
+                let mean_comm = 1.0 + kf * acc_ema;
+                let arm_us = self.window.ladder_step_us_ema[idx].max(1.0);
+                // Empirical-Bayes shrinkage toward the global step-time baseline prevents 1-2
+                // noisy wall-clock samples on an arm from swamping true renewal throughput.
+                let pulls_f = pulls as f32;
+                let shrunk_us = (arm_us * pulls_f + baseline_us * 2.0) / (pulls_f + 2.0);
+                // Small monotone tie-breaker favors narrower widths when acceptance/latency tie.
+                let step_cost = shrunk_us * (1.0 + 0.005 * kf);
                 let mean_tps = mean_comm / step_cost;
-                let ucb = 0.08 * mean_tps * (ln_total / (pulls as f32)).sqrt();
+                // Only speculative draft tokens carry acceptance upside; anchor token is fixed.
+                let spec_tps = (kf * acc_ema) / step_cost;
+                let ucb = 0.08 * spec_tps * (ln_total / pulls_f).sqrt();
                 mean_tps + ucb
             } else {
-                let est_cost =
-                    self.window.ema_draft_us + self.window.ema_verify_us * (1.0 + 0.04 * kf);
+                // Anchor unvisited arm latency monotonically to the closest visited rung below
+                // (or to `ref_idx` above when no narrower rung has been observed yet).
+                let mut lo_idx: Option<usize> = None;
+                for j in (0..idx).rev() {
+                    if self.window.ladder_pulls[j] > 0 {
+                        lo_idx = Some(j);
+                        break;
+                    }
+                }
+                let anchor_idx = lo_idx.unwrap_or(ref_idx);
+                let anchor_k = VL3_LADDER[anchor_idx] as f32;
+                let anchor_step = if self.window.ladder_pulls[anchor_idx] > 0 {
+                    self.window.ladder_step_us_ema[anchor_idx].max(1.0)
+                } else {
+                    baseline_us
+                };
+                let est_cost = (anchor_step * (1.0 + 0.04 * kf) / (1.0 + 0.04 * anchor_k)).max(1.0);
                 let est_comm = if idx > ref_idx {
                     if ref_rate >= 0.60 && idx == ref_idx + 1 {
                         // Optimistic adjacent-rung probe when the highest visited arm is strong.
@@ -224,10 +298,14 @@ impl PairState {
                     } else {
                         (1.0 - q_est.powi((k as i32) + 1)) / (1.0 - q_est)
                     }
+                } else if let Some(lo) = lo_idx
+                    && self.window.ladder_accept_ema[lo] < 0.45
+                {
+                    1.0 + (VL3_LADDER[lo] as f32) * self.window.ladder_accept_ema[lo].max(0.0)
                 } else {
                     (1.0 - q_est.powi((k as i32) + 1)) / (1.0 - q_est)
                 };
-                est_comm / est_cost.max(1.0)
+                est_comm / est_cost
             };
             if score > best_score {
                 best_score = score;

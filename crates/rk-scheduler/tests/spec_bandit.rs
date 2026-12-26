@@ -143,6 +143,70 @@ fn pair_state_mid_acceptance_selects_intermediate_width_without_thrashing() {
     );
 }
 
+#[test]
+fn pair_state_resists_fast_core_prior_bias_and_transient_latency_spikes() {
+    // 1. Sub-3us fast-core timings with cold first step: unanchored 100us verify prior and
+    //    double-counted verify penalty must not pull a 100%-acceptance stream off k=14.
+    let mut fast = PairState::new(14, 3, 25);
+    let mut fast_widths = Vec::new();
+    for step in 0..12 {
+        let k = fast.select_width(256, step == 0);
+        fast_widths.push(k);
+        let d = 0.7 + 0.04 * (k as f32);
+        let v = if step == 0 {
+            3.8
+        } else {
+            0.6 + 0.04 * (k as f32)
+        };
+        fast.observe(k, k, d, v);
+    }
+    assert_eq!(
+        &fast_widths[4..],
+        &[14; 8],
+        "fast-core 100% stream must stay locked at k=14 after climbing: {fast_widths:?}"
+    );
+
+    // 2. Single transient OS jitter / cold CUDA-graph-capture spike on k=14 must not lock it out.
+    let mut spiked = PairState::new(14, 3, 25);
+    let mut spiked_widths = Vec::new();
+    for step in 0..12 {
+        let k = spiked.select_width(256, step == 0);
+        spiked_widths.push(k);
+        let d = 800.0 + 150.0 * (k as f32);
+        let v = if k == 14 && step == 4 {
+            60_000.0
+        } else {
+            14_000.0 * (1.0 + 0.012 * (k as f32))
+        };
+        spiked.observe(k, k, d, v);
+    }
+    assert_eq!(
+        *spiked_widths.last().unwrap(),
+        14,
+        "single cold-capture spike on k=14 must not permanently lock out k=14: {spiked_widths:?}"
+    );
+
+    // 3. Sustained real latency cliff (3x slower at k=14 on every step) must still step down.
+    let mut cliff = PairState::new(14, 3, 25);
+    let mut cliff_widths = Vec::new();
+    for step in 0..20 {
+        let k = cliff.select_width(256, step == 0);
+        cliff_widths.push(k);
+        let d = 800.0 + 150.0 * (k as f32);
+        let v = if k == 14 {
+            45_000.0
+        } else {
+            14_000.0 * (1.0 + 0.012 * (k as f32))
+        };
+        cliff.observe(k, k, d, v);
+    }
+    assert_eq!(
+        *cliff_widths.last().unwrap(),
+        10,
+        "sustained 3x cliff at k=14 must still settle down to k=10: {cliff_widths:?}"
+    );
+}
+
 // --- Full Scheduler + Vl3Calibrator + PairState end-to-end climb test ---
 
 static PERFECT_LOCK: Mutex<()> = Mutex::new(());

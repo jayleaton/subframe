@@ -2,15 +2,16 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { build } from 'esbuild';
-import { absoluteUrl, basePath, brand } from '../src/brand.ts';
+import { basePath, brand } from '../src/brand.ts';
 import { labelRepoLinks } from '../src/html.ts';
-import { favicon } from '../src/logo.ts';
+import { favicon, touchIcon } from '../src/logo.ts';
 import { docsPage, markdownPath, notFoundPage } from '../src/pages/docs.ts';
 import { landingPage } from '../src/pages/landing.ts';
 import { checkCoverage, checkSite } from './check.ts';
 import { loadDocs, metaDescription, searchIndex } from './docs.ts';
-import { ogSvg, renderPng } from './og.ts';
-import { loadSnippets } from './snippets.ts';
+import { hostingFiles } from './hosting.ts';
+import { ogSvg } from './og.ts';
+import { ico, renderPng } from './raster.ts';
 
 const site = join(import.meta.dirname, '..');
 const root = join(site, '..');
@@ -20,7 +21,7 @@ const require = createRequire(import.meta.url);
 const docs = loadDocs(root);
 const files = new Map<string, string | Uint8Array>();
 
-files.set('index.html', landingPage(loadSnippets(root)));
+files.set('index.html', landingPage());
 files.set('404.html', notFoundPage());
 for (const doc of docs) {
   files.set(`${doc.path.slice(1)}index.html`, docsPage(docs, doc, metaDescription(doc.description)));
@@ -45,19 +46,18 @@ for (const output of bundle.outputFiles) {
 
 const svg = ogSvg();
 files.set('og-card.svg', svg);
-files.set('og-card.png', await renderPng(svg));
+files.set('og-card.png', renderPng(svg, 1200));
 files.set('favicon.svg', favicon);
-files.set('robots.txt', `User-agent: *\nAllow: /\nSitemap: ${absoluteUrl('/sitemap.xml')}\n`);
-files.set(
-  'sitemap.xml',
-  `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${['/', ...docs.map((doc) => doc.path)].map((path) => `<url><loc>${absoluteUrl(path)}</loc></url>`).join('')}</urlset>\n`,
-);
-files.set('.nojekyll', '');
+files.set('favicon.ico', ico(renderPng(favicon, 32), 32));
+files.set('apple-touch-icon.png', renderPng(touchIcon, 180));
+for (const [path, body] of hostingFiles(['/', ...docs.map((doc) => doc.path)])) files.set(path, body);
 
 const fonts = {
-  'archivo.woff2': '@fontsource-variable/archivo/files/archivo-latin-standard-normal.woff2',
-  'commit-mono-400.woff2': '@fontsource/commit-mono/files/commit-mono-latin-400-normal.woff2',
-  'commit-mono-700.woff2': '@fontsource/commit-mono/files/commit-mono-latin-700-normal.woff2',
+  'space-grotesk.woff2': '@fontsource-variable/space-grotesk/files/space-grotesk-latin-wght-normal.woff2',
+  'space-grotesk-license.txt': '@fontsource-variable/space-grotesk/LICENSE',
+  'plex-mono-500.woff2': '@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff2',
+  'plex-mono-700.woff2': '@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-700-normal.woff2',
+  'plex-mono-license.txt': '@fontsource/ibm-plex-mono/LICENSE',
 };
 for (const [name, source] of Object.entries(fonts)) files.set(`fonts/${name}`, readFileSync(require.resolve(source)));
 

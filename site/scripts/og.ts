@@ -1,46 +1,52 @@
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { initWasm, Resvg } from '@resvg/resvg-wasm';
-import { brand, ctype, exportSymbol, siteHost } from '../src/brand.ts';
+import { join } from 'node:path';
+import { brand, siteHost } from '../src/brand.ts';
+import { languages, scaffoldCommand } from '../src/data/languages.ts';
 import { esc } from '../src/html.ts';
-import { logo } from '../src/logo.ts';
+import { logoOnDark } from '../src/logo.ts';
 
-const require = createRequire(import.meta.url);
+const PANEL = '#091a32';
+const INK = '#eef5ff';
+const SERVER = '#87baff';
+const YOURS = '#ff703b';
+const SOFT = '#b2c7e2';
+const RULE = '#355476';
 
-/** The 1200x630 share card. The card is split by the same line as the product. */
-export function ogSvg(): string {
-  const sans = 'font-family="Archivo, Archivo Variable, sans-serif"';
-  const mono = 'font-family="CommitMonoV143 ExtLt, Commit Mono, monospace"';
-  const request = (y: number, tokens: number, x: number) =>
-    Array.from(
-      { length: 9 },
-      (_, i) =>
-        `<rect x="${x + i * 30}" y="${y}" width="24" height="24" fill="#7db1ff" fill-opacity="${i < tokens ? 1 : 0.16}"/>`,
-    ).join('');
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-<rect width="1200" height="630" fill="#0b1524"/>
-<rect y="352" width="1200" height="278" fill="#ff5a26"/>
-${logo('x="64" y="54" width="48" height="48"')}
-<text x="130" y="91" ${sans} font-weight="700" font-size="36" fill="#fff">${esc(brand.name)}</text>
-<text x="60" y="222" ${sans} font-weight="800" font-size="92" letter-spacing="-3" fill="#fff">We wrote the server.</text>
-<text x="64" y="296" ${mono} font-size="23" fill="#a9c4e8">HTTP + SSE / batching / speculation / prefix cache</text>
-${request(48, 7, 866)}${request(80, 4, 866)}${request(112, 9, 866)}
-<rect y="348" width="1200" height="8" fill="#fff"/>
-<rect x="832" y="322" width="304" height="60" fill="#fff"/>
-<text x="984" y="361" ${mono} font-size="24" text-anchor="middle" fill="#0b1524">one C11 header</text>
-<text x="60" y="484" ${sans} font-weight="800" font-size="92" letter-spacing="-3" fill="#0b1524">You write step().</text>
-<text x="64" y="548" ${mono} font-size="23" fill="#0b1524">const ${esc(ctype('CoreVtableV1'))} *${esc(exportSymbol)}(void);</text>
-<text x="64" y="586" ${mono} font-size="23" fill="#0b1524">C / C++ / Rust / Zig / anything with a C ABI</text>
-<text x="1136" y="586" ${sans} font-weight="700" font-size="32" text-anchor="end" fill="#0b1524">${esc(siteHost)}</text>
-</svg>`;
+const sans = 'font-family="Space Grotesk"';
+const mono = 'font-family="IBM Plex Mono Medium"';
+
+/** The hero drawing as one still frame. The renderer has no custom properties, so the dark palette is written in. */
+function assembly(place: string): string {
+  const colors: Record<string, string> = { b: SERVER, o: YOURS, i: INK, p: PANEL };
+  return readFileSync(join(import.meta.dirname, '../src/assets/subframe-hero-explainer.svg'), 'utf8')
+    .replace(/<style>[\s\S]*?<\/style>/, `<style>.sf-guide,.sf-flash{opacity:0}.sf-demo text{font-family:"Space Grotesk";font-weight:700;font-size:20px;text-anchor:middle;fill:${INK}}</style>`)
+    .replace(/var\(--sf-(\w)\)/g, (_, name) => colors[name] ?? '')
+    .replace('<svg ', `<svg ${place} color="${SERVER}" `);
 }
 
-export async function renderPng(svg: string): Promise<Uint8Array> {
-  await initWasm(readFileSync(require.resolve('@resvg/resvg-wasm/index_bg.wasm')));
-  const font = (path: string) => readFileSync(require.resolve(path));
-  const fontBuffers = [
-    font('@fontsource-variable/archivo/files/archivo-latin-standard-normal.woff2'),
-    font('@fontsource/commit-mono/files/commit-mono-latin-400-normal.woff2'),
-  ];
-  return new Resvg(svg, { font: { fontBuffers, defaultFontFamily: 'Archivo' } }).render().asPng();
+/** The 1200x630 share card: the hero of the landing page. */
+export function ogSvg(): string {
+  const [language] = languages;
+  const lines = brand.headline
+    .map((text, index) => `<tspan x="54" y="${262 + index * 91}">${esc(text)}</tspan>`)
+    .join('');
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+<defs>
+<pattern id="grid" x="640" y="78" width="27" height="27" patternUnits="userSpaceOnUse"><path d="M27 0H0V27" fill="none" stroke="${SERVER}" stroke-opacity="0.13"/></pattern>
+<pattern id="stripe" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(30)"><path d="M2 0V8" stroke="${YOURS}" stroke-width="4"/></pattern>
+</defs>
+<rect width="1200" height="630" fill="${PANEL}"/>
+<rect x="640" y="78" width="513" height="405" fill="url(#grid)"/>
+<circle cx="896" cy="280" r="182" fill="none" stroke="${RULE}" stroke-width="1.5" stroke-dasharray="5 5"/>
+${assembly('x="640" y="78" width="513" height="403"')}
+${logoOnDark('x="60" y="52" width="42" height="42"')}
+<text x="116" y="86" ${sans} font-weight="700" font-size="36" letter-spacing="-1.8" fill="${INK}">${esc(brand.name)}</text>
+<rect x="60" y="142" width="52" height="15" fill="url(#stripe)"/>
+<text x="128" y="156" ${mono} font-weight="500" font-size="17" letter-spacing="1.8" fill="${SERVER}">RUST SERVING SHELL / C11 ABI</text>
+<text ${sans} font-weight="700" font-size="98" letter-spacing="-7" fill="${INK}">${lines}</text>
+<rect x="518" y="431" width="13" height="13" fill="${YOURS}"/>
+<path d="M60 522H1140" stroke="${SERVER}" stroke-width="1.5"/>
+<text x="60" y="572" ${mono} font-weight="500" font-size="22" fill="${SOFT}"><tspan fill="${SERVER}">$</tspan> ${esc(language ? scaffoldCommand(language) : '')}</text>
+<text x="1140" y="573" ${sans} font-weight="700" font-size="30" letter-spacing="-1" text-anchor="end" fill="${INK}">${esc(siteHost)}</text>
+</svg>`;
 }

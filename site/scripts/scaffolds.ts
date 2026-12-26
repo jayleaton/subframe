@@ -1,15 +1,15 @@
 /**
- * Run the landing page's quickstart on fresh scaffolds and fail if any recorded output differs.
+ * Run the landing page's command on fresh scaffolds, take each one to a running server, and fail if
+ * any recorded output differs.
  * Needs the CLI (`cargo build --bin subframe`) and the C, C++, Rust and Zig toolchains.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { manifest } from '../src/brand.ts';
-import { languages, pluginManifest, quickstart } from '../src/data/languages.ts';
+import { languages, quickstart } from '../src/data/languages.ts';
 import type { Language } from '../src/data/languages.ts';
 
 const root = join(import.meta.dirname, '../..');
@@ -63,21 +63,16 @@ async function check(language: Language): Promise<void> {
   const parent = join(work, language.id);
   const cwd = join(parent, 'my-core');
   mkdirSync(parent);
-  const [create, contract, bench, server] = quickstart(language, {});
-  if (!create || !contract || !bench || !server) throw new Error('the quickstart no longer has four steps');
+  const { create, contract, bench, serve: server } = quickstart(language);
   expectLine(run(create.command, parent), create.output);
   expectLine(run(contract.command, cwd), contract.output);
   run(bench.command, cwd);
   await serve(server.command, server.output, cwd);
-  if (language.id === 'zig') {
-    const actual = readFileSync(join(cwd, manifest), 'utf8').trim();
-    if (actual !== pluginManifest) throw new Error(`the scaffolded manifest differs:\n${actual}`);
-  }
 }
 
 let failed = false;
 try {
-  for (const language of languages.filter(({ id }) => id !== 'any')) {
+  for (const language of languages) {
     try {
       await check(language);
       console.log(`ok   ${language.id}: scaffold, build, check-abi, bench-decode and serve match the site`);

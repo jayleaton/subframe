@@ -12,8 +12,9 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "@fontsource-variable/archivo": "6.0.0",
-    "@fontsource/commit-mono": "6.0.0",
+    "@fontsource-variable/space-grotesk": "6.0.0",
+    "@fontsource/ibm-plex-mono": "6.0.0",
+    "@fontsource/space-grotesk": "6.0.0",
     "@resvg/resvg-wasm": "2.6.2",
     "@types/node": "22.20.8",
     "esbuild": "0.28.2",

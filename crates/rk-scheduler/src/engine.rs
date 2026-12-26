@@ -6,7 +6,8 @@ use crate::api::{
 };
 use crate::scheduler::Scheduler;
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, LmfSlotStats, WeightLoadConfig,
+    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, LmfSlotStats,
+    WeightLoadConfig,
 };
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use std::sync::atomic::Ordering;
@@ -73,6 +74,7 @@ impl EngineHandle {
             device: Default::default(),
             model: Default::default(),
             capabilities_json: "{}".to_string(),
+            features: Default::default(),
         })));
         let thread_meta = Arc::clone(&metadata);
 
@@ -219,10 +221,22 @@ fn build_scheduler(
     engine_cfg: EngineConfig,
     metrics: Arc<MetricsRegistry>,
 ) -> Result<Scheduler, EngineError> {
+    create_cfg.validate()?;
+    weight_cfg.validate()?;
     let mut core = CoreHandle::create(library, create_cfg)?;
     core.load_weights(weight_cfg)?;
     let drafter = match drafter_cfg {
-        Some(cfg) => Some(core.load_drafter(&cfg.drafter_dir, cfg.max_draft_width, cfg.flags)?),
+        Some(cfg) => {
+            let meta = core.snapshot_metadata()?;
+            if !meta.features.ext_drafter {
+                return Err(AbiError::CapabilityMismatch {
+                    capability: "LMF_CORE_CAP_EXT_DRAFTER",
+                    detail: "external drafter requested for core without LMF_CORE_CAP_EXT_DRAFTER",
+                }
+                .into());
+            }
+            Some(core.load_drafter(&cfg.drafter_dir, cfg.max_draft_width, cfg.flags)?)
+        }
         None => None,
     };
     Scheduler::new(core, drafter, engine_cfg, Some(metrics))
@@ -336,11 +350,16 @@ fn handle_reload(
     cfg: ReloadConfig,
 ) -> Result<Arc<CoreMetadata>, EngineError> {
     let next_lib = cfg.library.unwrap_or_else(|| Arc::clone(&state.library));
+    let next_create = cfg.create_cfg.unwrap_or_else(|| state.create_cfg.clone());
     let mut next_weight = cfg.weight_cfg.unwrap_or_else(|| state.weight_cfg.clone());
     if let Some(dir) = cfg.model_dir {
         next_weight.model_dir = dir;
     }
     let next_drafter = cfg.drafter_cfg.unwrap_or_else(|| state.drafter_cfg.clone());
+
+    // Validate replacement launch configuration BEFORE draining or tearing down the live core.
+    next_create.validate()?;
+    next_weight.validate()?;
 
     // Drain in-flight requests and drop the old CoreHandle before loading new weights
     // so device memory never peaks at 2x weights during hot-reload.
@@ -356,7 +375,7 @@ fn handle_reload(
 
     match build_scheduler(
         Arc::clone(&next_lib),
-        &state.create_cfg,
+        &next_create,
         &next_weight,
         next_drafter.as_ref(),
         state.engine_cfg.clone(),
@@ -367,6 +386,7 @@ fn handle_reload(
             next_sched.sync_load_gauges();
             *scheduler = Some(next_sched);
             state.library = next_lib;
+            state.create_cfg = next_create;
             state.weight_cfg = next_weight;
             state.drafter_cfg = next_drafter;
             state.unavailable_reason = None;

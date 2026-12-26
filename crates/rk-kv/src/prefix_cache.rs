@@ -138,12 +138,8 @@ impl PrefixCache {
 
         let mut canon_vision = vision_spans.to_vec();
         canon_vision.sort_unstable();
-        let max_match = if allow_exact_match {
-            tokens.len()
-        } else {
-            tokens.len().saturating_sub(1)
-        };
-        if max_match < self.config.min_prefix_tokens {
+        let max_non_exact = tokens.len().saturating_sub(1);
+        if !allow_exact_match && max_non_exact < self.config.min_prefix_tokens {
             if let Some(m) = metrics {
                 m.record_prefix_miss();
             }
@@ -151,27 +147,39 @@ impl PrefixCache {
         }
 
         let page = self.config.kv_page_tokens.max(1) as usize;
-        let mut best: Option<(usize, usize, u64)> = None; // (entry_idx, matchable_len, last_used_tick)
+        // (entry_idx, matchable_len, last_used_tick, is_exact_prompt_match)
+        let mut best: Option<(usize, usize, u64, bool)> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
             let entry_len = entry.key.tokens.len();
-            let raw_common = common_prefix_len_with_vision(
+            let full_common = common_prefix_len_with_vision(
                 &entry.key.tokens,
                 &entry.key.vision_spans,
                 tokens,
                 &canon_vision,
-            )
-            .min(max_match);
+            );
+            // Only an exact full-prompt match with matching vision spans supplies a cached
+            // `first_greedy_token`; every other candidate must leave >= 1 token unprefilled so
+            // the final prefill chunk computes logits / argmax.
+            let is_exact = allow_exact_match
+                && entry_len == tokens.len()
+                && full_common == entry_len
+                && entry.key.vision_spans == canon_vision;
 
-            let matchable = if self.config.hybrid_ssm {
-                if raw_common == entry_len && entry_len >= self.config.min_prefix_tokens {
-                    entry_len
-                } else {
-                    0
-                }
-            } else if raw_common == entry_len {
-                raw_common
+            let matchable = if is_exact {
+                entry_len
             } else {
-                (raw_common / page) * page
+                let raw_common = full_common.min(max_non_exact);
+                if self.config.hybrid_ssm {
+                    if raw_common == entry_len && entry_len >= self.config.min_prefix_tokens {
+                        entry_len
+                    } else {
+                        0
+                    }
+                } else if raw_common == entry_len {
+                    raw_common
+                } else {
+                    (raw_common / page) * page
+                }
             };
 
             if matchable < self.config.min_prefix_tokens {
@@ -179,22 +187,29 @@ impl PrefixCache {
             }
             let replace = match best {
                 None => true,
-                Some((_, best_len, best_tick)) => {
+                Some((_, best_len, best_tick, best_exact)) => {
                     matchable > best_len
-                        || (matchable == best_len && entry.last_used_tick > best_tick)
+                        || (matchable == best_len && is_exact && !best_exact)
+                        || (matchable == best_len
+                            && is_exact == best_exact
+                            && entry.last_used_tick > best_tick)
                 }
             };
             if replace {
-                best = Some((idx, matchable, entry.last_used_tick));
+                best = Some((idx, matchable, entry.last_used_tick, is_exact));
             }
         }
 
-        let Some((mut entry_idx, matched_tokens, _)) = best else {
+        let Some((mut entry_idx, matched_tokens, _, exact_prompt_match)) = best else {
             if let Some(m) = metrics {
                 m.record_prefix_miss();
             }
             return Ok(None);
         };
+        debug_assert!(
+            exact_prompt_match || matched_tokens < tokens.len(),
+            "non-exact prefix match must leave at least 1 unprefilled token"
+        );
 
         let src_slot = self.entries[entry_idx].cache_slot;
         if self.entries[entry_idx].tier != KvTier::Device {
@@ -253,8 +268,6 @@ impl PrefixCache {
         let entry = &mut self.entries[entry_idx];
         entry.last_used_tick = self.tick;
         entry.hit_count += 1;
-        let exact_prompt_match =
-            matched_tokens == tokens.len() && matched_tokens == entry.key.tokens.len();
         let first_greedy_token = if exact_prompt_match {
             Some(entry.first_greedy_token)
         } else {

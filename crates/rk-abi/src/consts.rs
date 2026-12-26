@@ -174,6 +174,60 @@ pub const fn backend_kind_str(kind: u32) -> &'static str {
     }
 }
 
+/// Canonical lowercase collective transport name matching `enum LmfCommTransport`.
+#[must_use]
+pub const fn comm_transport_str(kind: u32) -> &'static str {
+    match kind {
+        LMF_COMM_NONE => "none",
+        LMF_COMM_PCIE_P2P => "pcie_p2p",
+        LMF_COMM_NVLINK => "nvlink",
+        LMF_COMM_IPC => "ipc",
+        LMF_COMM_ROCE => "roce",
+        LMF_COMM_ROCE_MULTI => "roce_multi",
+        LMF_COMM_ROCE_RELAY => "roce_relay",
+        _ => "unknown",
+    }
+}
+
+/// Parse a collective transport string (`none`, `pcie_p2p`, `nvlink`, `ipc`, `roce`, `roce_multi`, `roce_relay`).
+pub fn parse_comm_transport(raw: &str) -> Result<u32, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(LMF_COMM_NONE),
+        "pcie_p2p" => Ok(LMF_COMM_PCIE_P2P),
+        "nvlink" => Ok(LMF_COMM_NVLINK),
+        "ipc" => Ok(LMF_COMM_IPC),
+        "roce" => Ok(LMF_COMM_ROCE),
+        "roce_multi" => Ok(LMF_COMM_ROCE_MULTI),
+        "roce_relay" => Ok(LMF_COMM_ROCE_RELAY),
+        other => Err(format!(
+            "invalid comm_transport `{other}` (expected none, pcie_p2p, nvlink, ipc, roce, roce_multi, or roce_relay)"
+        )),
+    }
+}
+
+/// Canonical lowercase KV group sharding name matching `enum LmfKvGroupMode`.
+#[must_use]
+pub const fn kv_group_mode_str(mode: u32) -> &'static str {
+    match mode {
+        LMF_KV_GROUP_EVEN_SHARD => "even_shard",
+        LMF_KV_GROUP_REPLICATED => "replicated",
+        LMF_KV_GROUP_UNEVEN_SPLIT => "uneven_split",
+        _ => "unknown",
+    }
+}
+
+/// Parse a KV group sharding mode string (`even_shard`, `replicated`, `uneven_split`).
+pub fn parse_kv_group_mode(raw: &str) -> Result<u32, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "even_shard" => Ok(LMF_KV_GROUP_EVEN_SHARD),
+        "replicated" => Ok(LMF_KV_GROUP_REPLICATED),
+        "uneven_split" => Ok(LMF_KV_GROUP_UNEVEN_SPLIT),
+        other => Err(format!(
+            "invalid kv_group_mode `{other}` (expected even_shard, replicated, or uneven_split)"
+        )),
+    }
+}
+
 fn decode_bitmask(bits: u64, table: &[(u64, &'static str)]) -> Vec<&'static str> {
     table
         .iter()

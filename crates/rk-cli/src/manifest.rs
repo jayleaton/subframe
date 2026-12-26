@@ -1,5 +1,9 @@
 //! Zero-dependency `lmframe.toml` project manifest loader and auto-discovery.
 
+use rk_abi::{
+    CoreCreateConfig, CoreLaunchConfig, TopologyConfig, WeightLoadConfig, parse_comm_transport,
+    parse_kv_group_mode,
+};
 use rk_scheduler::SpecMode;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,11 +18,15 @@ pub(crate) struct Manifest {
     pub backend: Option<String>,
     pub core_library: Option<String>,
     pub model: Option<String>,
+    pub aux_dir: Option<String>,
+    pub spill_dir: Option<String>,
+    pub core_options_json: Option<String>,
     pub model_name: Option<String>,
     pub profile: Option<String>,
     pub device: Option<u32>,
     pub drafter: Option<String>,
     pub spec_mode: Option<SpecMode>,
+    pub topology: Option<TopologyConfig>,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub max_batch_size: Option<usize>,
@@ -72,11 +80,14 @@ impl Manifest {
             }
             if line.starts_with('[') && line.ends_with(']') {
                 section = line[1..line.len() - 1].trim().to_ascii_lowercase();
-                if !matches!(section.as_str(), "project" | "core" | "serve") {
+                if !matches!(section.as_str(), "project" | "core" | "topology" | "serve") {
                     return Err(format!(
-                        "line {}: unknown section `[{section}]` (allowed: [project], [core], [serve])",
+                        "line {}: unknown section `[{section}]` (allowed: [project], [core], [topology], [serve])",
                         idx + 1
                     ));
+                }
+                if section == "topology" && m.topology.is_none() {
+                    m.topology = Some(TopologyConfig::default());
                 }
                 continue;
             }
@@ -109,6 +120,21 @@ impl Manifest {
                         &["mock", "mock/weights"],
                     ));
                 }
+                ("core", "aux_dir") => {
+                    let s = parse_string(val, line_no)?;
+                    if !s.is_empty() {
+                        m.aux_dir = Some(resolve_special_path(&s, base_dir, &[]));
+                    }
+                }
+                ("core", "spill_dir") => {
+                    let s = parse_string(val, line_no)?;
+                    if !s.is_empty() {
+                        m.spill_dir = Some(resolve_special_path(&s, base_dir, &[]));
+                    }
+                }
+                ("core", "core_options_json") => {
+                    m.core_options_json = Some(parse_string(val, line_no)?);
+                }
                 ("core", "model_name") => m.model_name = Some(parse_string(val, line_no)?),
                 ("core", "profile") => {
                     let s = parse_string(val, line_no)?;
@@ -126,6 +152,82 @@ impl Manifest {
                     m.spec_mode =
                         Some(SpecMode::parse(&s).map_err(|e| format!("line {line_no}: {e}"))?);
                 }
+                ("topology", "tp_size") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .tp_size = parse_u32(val, line_no)?;
+                }
+                ("topology", "pp_size") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .pp_size = parse_u32(val, line_no)?;
+                }
+                ("topology", "ep_size") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .ep_size = parse_u32(val, line_no)?;
+                }
+                ("topology", "tp_rank") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .tp_rank = parse_u32(val, line_no)?;
+                }
+                ("topology", "pp_rank") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .pp_rank = parse_u32(val, line_no)?;
+                }
+                ("topology", "ep_rank") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .ep_rank = parse_u32(val, line_no)?;
+                }
+                ("topology", "world_size") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .world_size = parse_u32(val, line_no)?;
+                }
+                ("topology", "global_rank") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .global_rank = parse_u32(val, line_no)?;
+                }
+                ("topology", "comm_transport") => {
+                    let s = parse_string(val, line_no)?;
+                    let parsed =
+                        parse_comm_transport(&s).map_err(|e| format!("line {line_no}: {e}"))?;
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .comm_transport = parsed;
+                }
+                ("topology", "kv_group_mode") => {
+                    let s = parse_string(val, line_no)?;
+                    let parsed =
+                        parse_kv_group_mode(&s).map_err(|e| format!("line {line_no}: {e}"))?;
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .kv_group_mode = parsed;
+                }
+                ("topology", "kv_group_start") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .kv_group_start = parse_u32(val, line_no)?;
+                }
+                ("topology", "kv_group_count") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .kv_group_count = parse_u32(val, line_no)?;
+                }
+                ("topology", "rendezvous_port") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .rendezvous_port = parse_u32(val, line_no)?;
+                }
+                ("topology", "rendezvous_addr") => {
+                    m.topology
+                        .get_or_insert_with(TopologyConfig::default)
+                        .rendezvous_addr = Some(parse_string(val, line_no)?);
+                }
                 ("serve", "host") => m.host = Some(parse_string(val, line_no)?),
                 ("serve", "port") => m.port = Some(parse_u16(val, line_no)?),
                 ("serve", "max_batch_size") => m.max_batch_size = Some(parse_usize(val, line_no)?),
@@ -135,7 +237,7 @@ impl Manifest {
                 ("serve", "allow_reload") => m.allow_reload = Some(parse_bool(val, line_no)?),
                 ("", _) => {
                     return Err(format!(
-                        "line {line_no}: key `{key}` must appear under a section ([project], [core], or [serve])"
+                        "line {line_no}: key `{key}` must appear under a section ([project], [core], [topology], or [serve])"
                     ));
                 }
                 (sec, _) => {
@@ -145,7 +247,38 @@ impl Manifest {
                 }
             }
         }
+        if let Some(topo) = &m.topology {
+            topo.validate().map_err(|e| e.to_string())?;
+        }
         Ok(m)
+    }
+
+    /// Build a validated `CoreLaunchConfig` combining CLI overrides with manifest defaults.
+    pub(crate) fn resolve_launch_config(
+        manifest: Option<&Self>,
+        model_dir: String,
+        device_index: u32,
+        max_batch_slots: u32,
+        max_seq_len: u32,
+    ) -> Result<CoreLaunchConfig, String> {
+        let launch = CoreLaunchConfig {
+            create: CoreCreateConfig {
+                device_index,
+                max_batch_slots,
+                max_seq_len,
+                flags: 0,
+                topology: manifest.and_then(|m| m.topology.clone()),
+                core_options_json: manifest.and_then(|m| m.core_options_json.clone()),
+            },
+            weights: WeightLoadConfig {
+                model_dir,
+                aux_dir: manifest.and_then(|m| m.aux_dir.clone()),
+                spill_dir: manifest.and_then(|m| m.spill_dir.clone()),
+                flags: 0,
+            },
+        };
+        launch.validate().map_err(|e| e.to_string())?;
+        Ok(launch)
     }
 
     /// Suggested build command for actionable missing-library errors.
@@ -348,5 +481,45 @@ mod tests {
         assert_eq!(m.project_name.as_deref(), Some("literal#name"));
         assert_eq!(m.core_library.as_deref(), Some("./libdemo.so"));
         assert_eq!(m.model_name.as_deref(), Some("my \"quoted\" \\ model"));
+    }
+
+    #[test]
+    fn parses_and_validates_topology_and_extended_core_fields() {
+        let ok_toml = r#"
+            [core]
+            library = "mock"
+            model = "mock/weights"
+            aux_dir = "aux"
+            spill_dir = "spill"
+            core_options_json = '{"quant":"fp8"}'
+
+            [topology]
+            tp_size = 2
+            pp_size = 1
+            ep_size = 1
+            tp_rank = 0
+            pp_rank = 0
+            ep_rank = 0
+            world_size = 2
+            global_rank = 0
+            comm_transport = "nvlink"
+            kv_group_mode = "even_shard"
+        "#;
+        let m = Manifest::parse_with_base(ok_toml, Path::new("work")).expect("valid topology");
+        assert_eq!(m.aux_dir.as_deref(), Some("work/aux"));
+        assert_eq!(m.spill_dir.as_deref(), Some("work/spill"));
+        assert_eq!(m.core_options_json.as_deref(), Some("{\"quant\":\"fp8\"}"));
+        let topo = m.topology.as_ref().expect("topology");
+        assert_eq!(topo.tp_size, 2);
+        assert_eq!(topo.world_size, 2);
+
+        let bad_toml = r#"
+            [topology]
+            tp_size = 2
+            world_size = 2
+            comm_transport = "none"
+        "#;
+        let err = Manifest::parse_with_base(bad_toml, Path::new(".")).unwrap_err();
+        assert!(err.contains("topology.comm_transport"));
     }
 }

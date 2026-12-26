@@ -10,7 +10,7 @@ Most serving stacks force custom kernels through Python wrappers, dynamic op reg
 
 - **Your model core owns the hot path**: forward pass, custom CUDA/HIP/Metal/CPU kernels, quantization, KV/recurrent state layout, and graph capture. One C11 entrypoint (`lmf_core_export_v1`) — zero per-op dynamic dispatch.
 - **LmFrame owns the outer shell**: OpenAI-compatible HTTP/SSE serving (`axum`), continuous batching & speculative decode orchestration (`Auto`/`Off`/`Mtp`/`Draft` + CopyIndex), HF tokenization & chat templates, safetensors inspection, KV prefix cache metadata, Prometheus metrics, and verification gates.
-- **Zero steady-state scheduler heap allocations**: verified by counting-allocator tests (`ZERO_ALLOC_SCHEDULER_RECEIPT`) across plain decode, speculative `VERIFY_REPLAY`, native MTP, and seeded stochastic sampling.
+- **Zero steady-state engine-thread heap allocations**: verified by counting-allocator tests (`ZERO_ALLOC_SCHEDULER_RECEIPT`) across steady-state plain decode, speculative `VERIFY_REPLAY`, native MTP, and seeded stochastic sampling ticks (HTTP parsing, tokenization, and request admission allocate normally; see [Request Lifecycle](docs/agent/request-lifecycle.md)).
 - **Strictly opt-in primitives**: headers under `primitives/{common,cuda,hip,metal}` compile cleanly on CPU-only hosts with zero GPU SDK lock-in. Adopt any subset — or none at all.
 
 ## Two Ways to Run
@@ -86,7 +86,7 @@ Writing a core in **Go, Swift, Mojo, or Python/Cython**? Follow the 1-page [Any-
 ## Verification & Local CI
 
 ```sh
-# Full local CI (Rust, ABI header, primitives, all 4 templates, testkit, selftest, hygiene)
+# Full local CI (Rust, ABI header, primitives, all 4 templates, example CPU smoke, testkit, selftest, hygiene)
 make check
 
 # Run every verification gate on clean + planted-fault stand-in
@@ -100,7 +100,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
 
 | Track | Files |
 | --- | --- |
-| **Agent-First Reference** | [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [ABI Contract](docs/agent/abi-contract.md) · [Any-Language ABI](docs/agent/any-language-abi.md) · [CLI & Manifest](docs/agent/cli-and-manifest.md) · [Failure Modes](docs/agent/failure-modes.md) · [Verification](docs/agent/verification.md) |
+| **Agent-First Reference** | [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [ABI Contract](docs/agent/abi-contract.md) · [Any-Language ABI](docs/agent/any-language-abi.md) · [CLI & Manifest](docs/agent/cli-and-manifest.md) · [Request Lifecycle](docs/agent/request-lifecycle.md) · [Extensibility Recipes](docs/agent/extensibility-recipes.md) · [Failure Modes](docs/agent/failure-modes.md) · [Verification](docs/agent/verification.md) |
 | **Drop-In Agent Skills** | [lmframe-new-core](skills/lmframe-new-core/SKILL.md) · [lmframe-verify](skills/lmframe-verify/SKILL.md) · [lmframe-primitives](skills/lmframe-primitives/SKILL.md) · [lmframe-rust-embed](skills/lmframe-rust-embed/SKILL.md) |
 | **Hand-Coder Guides** | [Getting Started](docs/guide/getting-started.md) · [Writing a Core](docs/guide/writing-a-core.md) · [Rust Embedding](docs/guide/rust-embedding.md) · [Opt-In Primitives](docs/guide/primitives.md) · [Verification & Benchmarking](docs/guide/verification-and-benchmarking.md) |
 | **Subsystem Docs** | [CONTRIBUTING.md](CONTRIBUTING.md) · [primitives/README.md](primitives/README.md) · [hardware/README.md](hardware/README.md) |

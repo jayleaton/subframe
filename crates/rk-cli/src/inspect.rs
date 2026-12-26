@@ -1,7 +1,7 @@
 //! `lmf capabilities` and `lmf inspect` subcommands.
 
 use crate::manifest::Manifest;
-use crate::{help, next_arg, open_loaded_core, parse_u32};
+use crate::{help, next_arg, open_loaded_core_with_launch, parse_u32};
 use rk_abi::{
     decode_core_cap_flags, decode_dev_runtime_flags, decode_isa_feature_flags, decode_state_flags,
 };
@@ -42,12 +42,18 @@ pub(crate) fn cmd_capabilities(args: &[String]) -> Result<String, String> {
         .or_else(|| manifest.and_then(|m| m.device))
         .unwrap_or(0);
 
-    let (_lib, core) = open_loaded_core(&core_spec, &model_dir, device, 0, 0)?;
+    let launch = Manifest::resolve_launch_config(manifest, model_dir, device, 0, 0)?;
+    let (_lib, core) = open_loaded_core_with_launch(&core_spec, &launch)?;
     let meta = core.snapshot_metadata().map_err(|e| e.to_string())?;
+    let doc = capabilities_json_value(&meta);
+    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+}
+
+pub(crate) fn capabilities_json_value(meta: &rk_abi::CoreMetadata) -> Value {
     let core_caps: Value =
         serde_json::from_str(&meta.capabilities_json).unwrap_or_else(|_| json!({}));
 
-    let doc = json!({
+    json!({
         "abi_version": format!("{}.{}", meta.model.abi_version >> 16, meta.model.abi_version & 0xffff),
         "backend": meta.backend_name(),
         "model_id": meta.model_id(),
@@ -93,8 +99,7 @@ pub(crate) fn cmd_capabilities(args: &[String]) -> Result<String, String> {
             "recurrent_pool_bytes": meta.model.recurrent_pool_bytes,
             "scratch_arena_bytes": meta.model.scratch_arena_bytes,
         }
-    });
-    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+    })
 }
 
 pub(crate) fn cmd_inspect(args: &[String]) -> Result<String, String> {
@@ -159,4 +164,68 @@ pub(crate) fn cmd_inspect(args: &[String]) -> Result<String, String> {
         }
     }
     Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_abi::{
+        CoreCreateConfig, CoreHandle, CoreLibrary, LMF_OK, LmfDeviceCaps, LmfIsaCaps, LmfStatus,
+        WeightLoadConfig,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn unknown_backend_kind_remains_inspectable_in_capabilities_and_check_abi() {
+        unsafe extern "C" fn probe_custom_backend(
+            dev_idx: u32,
+            out_isa: *mut LmfIsaCaps,
+            out_dev: *mut LmfDeviceCaps,
+        ) -> LmfStatus {
+            let st =
+                unsafe { rk_mock_core::vtable().probe_caps.unwrap()(dev_idx, out_isa, out_dev) };
+            if st == LMF_OK && !out_isa.is_null() {
+                unsafe {
+                    (*out_isa).backend_kind = 99;
+                }
+            }
+            st
+        }
+
+        let mut vt = *rk_mock_core::vtable();
+        vt.probe_caps = Some(probe_custom_backend);
+        let lib = CoreLibrary::from_static_vtable(Box::leak(Box::new(vt))).expect("valid vtable");
+
+        let mut handle = CoreHandle::create(
+            Arc::clone(&lib),
+            &CoreCreateConfig {
+                max_batch_slots: 4,
+                max_seq_len: 128,
+                ..Default::default()
+            },
+        )
+        .expect("create");
+        handle
+            .load_weights(&WeightLoadConfig {
+                model_dir: "mock/weights".to_string(),
+                ..Default::default()
+            })
+            .expect("load_weights");
+        let meta = handle.snapshot_metadata().expect("metadata");
+        let caps = capabilities_json_value(&meta);
+        assert_eq!(caps["backend"], "unknown");
+        assert_eq!(caps["isa"]["backend_kind"], 99);
+
+        let report_json = crate::check_abi::verify_core_library(
+            lib,
+            "custom_backend",
+            "mock/weights".to_string(),
+            0,
+            true,
+        )
+        .expect("check-abi accepts unknown backend_kind");
+        let report: Value = serde_json::from_str(&report_json).expect("json");
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["backend"], "unknown");
+    }
 }

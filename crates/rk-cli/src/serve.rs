@@ -18,6 +18,9 @@ struct ServeArgs {
     manifest: Option<String>,
     core: Option<String>,
     model: Option<String>,
+    aux_dir: Option<String>,
+    spill_dir: Option<String>,
+    core_options_json: Option<String>,
     model_name: Option<String>,
     profile: Option<String>,
     drafter: Option<String>,
@@ -38,6 +41,14 @@ fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
             "--manifest" => cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
             "--core" => cfg.core = Some(next_arg(args, &mut i, "--core")?.to_string()),
             "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
+            "--aux-dir" => cfg.aux_dir = Some(next_arg(args, &mut i, "--aux-dir")?.to_string()),
+            "--spill-dir" => {
+                cfg.spill_dir = Some(next_arg(args, &mut i, "--spill-dir")?.to_string());
+            }
+            "--core-options-json" => {
+                cfg.core_options_json =
+                    Some(next_arg(args, &mut i, "--core-options-json")?.to_string());
+            }
             "--model-name" => {
                 cfg.model_name = Some(next_arg(args, &mut i, "--model-name")?.to_string());
             }
@@ -81,6 +92,10 @@ fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
 struct ResolvedServeConfig {
     core: String,
     model: String,
+    aux_dir: Option<String>,
+    spill_dir: Option<String>,
+    core_options_json: Option<String>,
+    topology: Option<rk_abi::TopologyConfig>,
     model_name: Option<String>,
     host: String,
     port: u16,
@@ -109,6 +124,22 @@ fn resolve_serve_config(
         .clone()
         .or_else(|| manifest.and_then(|m| m.model.clone()))
         .unwrap_or_else(|| "mock/weights".to_string());
+    let aux_dir = args
+        .aux_dir
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.aux_dir.clone()));
+    let spill_dir = args
+        .spill_dir
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.spill_dir.clone()));
+    let core_options_json = args
+        .core_options_json
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.core_options_json.clone()));
+    let topology = manifest.and_then(|m| m.topology.clone());
+    if let Some(topo) = &topology {
+        topo.validate().map_err(|e| e.to_string())?;
+    }
     let model_name = args
         .model_name
         .clone()
@@ -175,6 +206,10 @@ fn resolve_serve_config(
     Ok(ResolvedServeConfig {
         core,
         model,
+        aux_dir,
+        spill_dir,
+        core_options_json,
+        topology,
         model_name,
         host,
         port,
@@ -268,6 +303,18 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
         .allow_reload(resolved.allow_reload);
     if let Some(name) = resolved.model_name.clone() {
         builder = builder.model_name(name);
+    }
+    if let Some(aux_dir) = resolved.aux_dir.clone() {
+        builder = builder.aux_dir(aux_dir);
+    }
+    if let Some(spill_dir) = resolved.spill_dir.clone() {
+        builder = builder.spill_dir(spill_dir);
+    }
+    if let Some(opts) = resolved.core_options_json.clone() {
+        builder = builder.core_options_json(opts);
+    }
+    if let Some(topo) = resolved.topology.clone() {
+        builder = builder.topology(topo);
     }
     if let Some(drafter) = drafter_cfg.clone() {
         builder = builder.drafter(drafter);

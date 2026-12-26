@@ -20,12 +20,13 @@ lmf new <name> [--lang <c|cpp|rust|zig>] [--backend <cpu|cuda|hip|metal>] [--dir
 ```sh
 lmf check-abi [--core <path|mock>] [--model <dir>] [--device <idx>] [--manifest <lmframe.toml>] [--json]
 ```
-- Runs: dynamic/static load -> `probe_caps` struct-size check -> `core_create` -> `core_load_weights` -> `core_describe` & `core_capabilities_json` (must be JSON object) -> `slot_alloc` -> `slot_stats` -> `PREFILL` -> positive `slot_clone_cow` check (when `LMF_CORE_CAP_SLOT_COW` is advertised; reported as `"slot_cow"` in `--json` `"checks"`) -> `DECODE` -> positive `USE_MTP` check (`1 <= out_accepted_counts[0] <= max_draft_width + 1`, token bounds, and deterministic plain-decode parity when `LMF_CORE_CAP_IN_MODEL_MTP` is advertised; reported as `"in_model_mtp"`) -> `slot_snapshot` -> `slot_rollback` -> `VERIFY_REPLAY` -> `slot_commit_batch` -> negative checks (`LMF_ERR_UNSUPPORTED` on unadvertised `RETURN_TOPK` / `USE_MTP`) -> positive `RETURN_TOPK` + `ALL_ROW_LOGITS` check (`top_ids[0] == argmax`, descending `top_logits`, finite `row_lse`, when `LMF_CORE_CAP_LOGITS_TOPK` is advertised; reported as `"logits_topk"`) -> `slot_reset` -> `slot_free` -> zero-leak `slot_stats`.
+- Runs: dynamic/static load -> `probe_caps` struct-size check -> `core_create` -> `core_load_weights` -> `core_describe` & `core_capabilities_json` (must be JSON object) -> `slot_alloc` -> `slot_stats` -> `PREFILL` -> positive `slot_clone_cow` check (when `LMF_CORE_CAP_SLOT_COW` is advertised; reported as `"slot_cow"` in `--json` `"checks"`) -> `DECODE` -> positive `USE_MTP` check (`1 <= out_accepted_counts[0] <= max_draft_width + 1`, token bounds, and deterministic plain-decode parity when `LMF_CORE_CAP_IN_MODEL_MTP` is advertised; reported as `"in_model_mtp"`) -> `slot_snapshot` -> `slot_rollback` -> `VERIFY_REPLAY` -> `slot_commit_batch` -> buffer-capacity, `PREFILL_NO_LOGITS`, and bad-geometry preflight probes (short-by-one `PREFILL`/`DECODE`/`VERIFY_REPLAY` must return `LMF_ERR_BUFFER_TOO_SMALL` without advancing slot state, and invalid `row_counts` must fail; reported as `"step_buffer_and_geometry"`) -> negative checks (`LMF_ERR_UNSUPPORTED` on unadvertised `RETURN_TOPK` / `USE_MTP`) -> positive `RETURN_TOPK` + `ALL_ROW_LOGITS` check (`top_ids[0] == argmax`, descending `top_logits`, finite `row_lse`, when `LMF_CORE_CAP_LOGITS_TOPK` is advertised; reported as `"logits_topk"`) -> `slot_reset` -> `slot_free` -> zero-leak `slot_stats`.
 - Creates a 4-slot probe instance (`max_batch_slots = 4`, `max_seq_len = 256`) regardless of `[serve].max_batch_size` in `lmframe.toml`.
 
 ### `lmf serve` — Boot OpenAI-compatible HTTP/SSE server
 ```sh
 lmf serve [--manifest <lmframe.toml>] [--core <path|mock>] [--model <dir>] \
+          [--aux-dir <dir>] [--spill-dir <dir>] [--core-options-json <json>] \
           [--model-name <name>] [--profile <hardware.toml>] \
           [--drafter <path|mock|none>] [--spec-mode <auto|off|mtp|draft>] \
           [--host <addr>] [--port <port>] [--allow-reload] \
@@ -44,7 +45,7 @@ lmf bench-decode [--manifest <lmframe.toml>] [--core <path|mock>] [--model <dir>
 ```
 - Defaults: `--batch-size 1`, `--prompt-tokens 64`, `--steps 64`, `--warmup 8`.
 - `--profile` sets `LMF_STEP_FLAG_CAPTURE_PHASE` (up to 64 phase samples per step) and aggregates `phase_mean_us` per phase.
-- `--json` reports `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us` (falling back to `wall_step_ns - gpu_step_ns` when a core leaves `core_host_ns == 0`), `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, and `phase_mean_us`.
+- `--json` reports `mode` (`"plain_decode"`), `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us` (falling back to `wall_step_ns - gpu_step_ns` when a core leaves `core_host_ns == 0`), `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, and `phase_mean_us`. Text output likewise includes `mode=plain_decode`.
 
 ### `lmf kl-eval` — Exact float64 Top-and-KLD teacher-forced KL evaluation
 ```sh
@@ -85,7 +86,7 @@ lmf info
 
 ## 2. `lmframe.toml` Manifest Schema
 
-Auto-discovered from `./lmframe.toml` unless `--manifest <path>` is passed. Only three sections are allowed: `[project]`, `[core]`, `[serve]`. Unknown sections or keys fail parsing with line numbers.
+Auto-discovered from `./lmframe.toml` unless `--manifest <path>` is passed. Four sections are allowed: `[project]`, `[core]`, `[topology]`, `[serve]`. Unknown sections, unknown keys, or invalid topology invariants fail parsing immediately with line numbers.
 
 ```toml
 [project]
@@ -96,11 +97,30 @@ backend = "cpu"                   # string: cpu | cuda | hip | metal
 [core]
 library = "./libmy_core.so"       # non-empty path or literal "mock"
 model = "mock/weights"            # non-empty dir or literal "mock" / "mock/weights"
+aux_dir = ""                      # optional auxiliary path (resolved relative to manifest)
+spill_dir = ""                    # optional KV spill dir (resolved relative to manifest)
+core_options_json = ""            # optional core-specific JSON string passed to core_create
 model_name = "my-served-model"    # optional served /v1/models ID override
 profile = "hardware/rtx6000.toml" # optional hardware profile path
 device = 0                        # u32 device index
 drafter = "none"                  # optional drafter dir, "mock", "none", or ""
 spec_mode = "auto"                # "auto" | "off" | "mtp" | "draft"
+
+[topology]                        # optional multi-rank config (validated via TopologyConfig::validate)
+tp_size = 1                       # u32 >= 1; tp_size * pp_size * ep_size == world_size
+pp_size = 1                       # u32 >= 1
+ep_size = 1                       # u32 >= 1
+tp_rank = 0                       # u32 < tp_size
+pp_rank = 0                       # u32 < pp_size
+ep_rank = 0                       # u32 < ep_size
+world_size = 1                    # u32 >= 1
+global_rank = 0                   # u32 < world_size
+comm_transport = "none"           # none | pcie_p2p | nvlink | ipc | roce | roce_multi | roce_relay
+kv_group_mode = "even_shard"      # even_shard | replicated | uneven_split
+kv_group_start = 0                # u32
+kv_group_count = 0                # u32 (>= 1 when kv_group_mode = "uneven_split")
+rendezvous_port = 0               # u32 (> 0 required for roce* transports)
+rendezvous_addr = ""              # string (non-empty required for roce* transports)
 
 [serve]
 host = "127.0.0.1"                # bind host
@@ -110,7 +130,8 @@ max_context_tokens = 4096         # usize (>= 1, underscores allowed e.g. 16_384
 allow_reload = false              # bool
 ```
 
-- **Path resolution**: Relative paths in `[core].library`, `[core].model`, `[core].profile`, and `[core].drafter` are resolved relative to the directory containing `lmframe.toml`. Literal sentinel strings (`"mock"`, `"mock/weights"`, `"none"`, `""`) are preserved verbatim.
+- **Path resolution**: Relative paths in `[core].library`, `[core].model`, `[core].aux_dir`, `[core].spill_dir`, `[core].profile`, and `[core].drafter` are resolved relative to the directory containing `lmframe.toml`. Literal sentinel strings (`"mock"`, `"mock/weights"`, `"none"`, `""`) are preserved verbatim.
+- **Unified launch validation**: `[core]` and `[topology]` resolve through `CoreLaunchConfig::validate()` across `serve`, `check-abi`, `capabilities`, `bench-decode`, `kl-eval`, `lmframe::Server::builder`, and `EngineHandle::reload`.
 - **Zero tuning env vars**: LmFrame never reads hidden performance/correctness environment variables. Configure everything through `lmframe.toml`, CLI flags, or `hardware/*.toml`.
 
 ## 3. Hardware Profiles (`--profile hardware/<name>.toml`)
@@ -124,7 +145,7 @@ Exposed identically by `lmf serve` and Rust `lmframe::Server`:
 | Method & Path | Purpose |
 | --- | --- |
 | `GET /health` | Readiness JSON (`status`, `ready`, `model`, `backend`) |
-| `GET /metrics` | Prometheus text exposition (`0.0.4`) |
+| `GET /metrics` | Prometheus text exposition (`0.0.4`, `rk:` prefix; verified draft counters `rk:speculative_draft_{tokens,accepted,delivered}_total` kept separate from native MTP counters `rk:speculative_mtp_{capacity_tokens,bonus_emitted,bonus_delivered,steps}_total`) |
 | `GET /v1/load` | Active running/waiting scheduler & HTTP counts |
 | `GET /v1/models` | OpenAI model list |
 | `GET /v1/capabilities` | Merged ISA, device, model, and core capabilities JSON |

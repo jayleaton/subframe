@@ -12,18 +12,25 @@ const LmfCoreVtableV1 *lmf_core_export_v1(void);
 
 - `LMF_ABI_VERSION_MAJOR = 1u`, `LMF_ABI_VERSION_MINOR = 0u`, `LMF_ABI_VERSION = (1u << 16u) | 0u` (`0x00010000`).
 - Returned pointer must be non-NULL and valid for the lifetime of the loaded library.
-- `vtable->struct_size >= sizeof(LmfCoreVtableV1)` (`216` bytes on 64-bit).
-- `(vtable->abi_version >> 16u) == LMF_ABI_VERSION_MAJOR`.
-- Every versioned struct (`LmfIsaCaps`, `LmfDeviceCaps`, `LmfTopologyConfig`, `LmfModelDesc`, `LmfCoreCreateParams`, `LmfWeightLoadParams`, `LmfSlotStats`, `LmfStepInput`, `LmfStepOutput`, `LmfStepTelemetry`, `LmfDraftLoadParams`, `LmfDrafterDesc`, `LmfDraftProposeInput`, `LmfDraftProposeOutput`, `LmfVisionInput`, `LmfCoreVtableV1`) begins with `{ uint32_t struct_size; uint32_t abi_version; }`. Cores must validate `struct_size` and major version on inputs and populate both on outputs.
+- **Frozen v1.0 layout & minor evolution**: `LmfCoreVtableV1` v1.0 is frozen at `LMF_CORE_VTABLE_V1_0_MIN_SIZE = 216` bytes on 64-bit (`8 + 26 * sizeof(void*)`). The loader requires `vtable->struct_size >= LMF_CORE_VTABLE_V1_0_MIN_SIZE` and `(vtable->abi_version >> 16u) == LMF_ABI_VERSION_MAJOR`. Future v1.x extensions MUST NOT alter v1.0 struct offsets; instead, cores may export the optional symbol:
+  ```c
+  const void *lmf_core_query_extension_v1(const char *ext_id);
+  ```
+  returning a pointer to an extension table prefixed with `{ uint32_t struct_size; uint32_t abi_version; }` (or `NULL` if unsupported), validated by the loader for `struct_size >= min_size` and major-version equality `(abi_version >> 16u) == LMF_ABI_VERSION_MAJOR`.
+- Every versioned struct (`LmfIsaCaps`, `LmfDeviceCaps`, `LmfTopologyConfig`, `LmfModelDesc`, `LmfCoreCreateParams`, `LmfWeightLoadParams`, `LmfSlotStats`, `LmfStepInput`, `LmfStepOutput`, `LmfStepTelemetry`, `LmfDraftLoadParams`, `LmfDrafterDesc`, `LmfDraftProposeInput`, `LmfDraftProposeOutput`, `LmfVisionInput`, `LmfCoreVtableV1`) begins with `{ uint32_t struct_size; uint32_t abi_version; }`. Cores must validate `struct_size >= sizeof(T)` and `(abi_version >> 16u) == LMF_ABI_VERSION_MAJOR` on inputs and populate both on outputs.
+- **Startup metadata validation**: `CoreHandle::snapshot_metadata()` validates `LmfIsaCaps`, `LmfDeviceCaps`, and `LmfModelDesc` headers, checks `vocab_size > 0`, `max_batch_slots > 0`, `max_seq_len > 0`, and verifies capability/hook consistency (`EXT_DRAFTER` requires `draft_*` hooks, `VISION_ENCODE` requires `vision_*` hooks, `IN_MODEL_MTP` requires `max_draft_width > 0`) into shell-authoritative `ValidatedCoreFeatures`.
 
 ## 2. Core Invariants
 
 1. **Zero external dependencies**: header requires only `<stddef.h>` and `<stdint.h>`.
 2. **Coarse-grained step boundary**: shell calls `step()` once per batch step; core owns all forward-pass kernels, KV/recurrent storage, and graph capture.
-3. **Zero hot-path heap allocations**: `step()`, `slot_commit_batch()`, `draft_absorb()`, and `draft_propose()` must not require heap allocations in steady state.
-4. **Threading (`!Send + !Sync`, non-reentrant)**: `core_create`, `core_load_weights`, `slot_*`, `step`, `draft_*`, `vision_*`, and `core_destroy` are called strictly on the shell's dedicated engine thread. The shell snapshots `probe_caps()`, `core_describe()`, and `core_capabilities_json()` once at startup before serving HTTP traffic.
-5. **Error string contract**: `core_last_error(core)` returns a NUL-terminated UTF-8 string and **never returns NULL** (return `""` when no error). When `core == NULL`, return the calling thread's last error from `probe_caps()` or a failed `core_create()`. Returned pointers remain valid until the next ABI call on that core/thread or `core_destroy(core)`.
-6. **Explicit rejection of unsupported flags**: if a core does not advertise `LMF_CORE_CAP_LOGITS_TOPK`, `step()` with `LMF_STEP_FLAG_RETURN_TOPK` **must** return `LMF_ERR_UNSUPPORTED`. Same for `LMF_CORE_CAP_IN_MODEL_MTP` + `LMF_STEP_FLAG_USE_MTP`. `lmf check-abi` enforces both.
+3. **Zero hot-path heap allocations**: `step()`, `slot_commit_batch()`, `draft_absorb()`, and `draft_propose()` must not require heap allocations in steady state (decode, verify-replay, MTP, and sampled decode when no slots are admitted/retired).
+4. **Borrowed pointer lifetimes**: all caller pointers passed to `core_create` (`topology`, `rendezvous_addr`, `core_options_json`), `core_load_weights` (`model_dir`, `aux_dir`, `spill_dir`), `draft_load`, `vision_encode`, and `step` (`slot_ids`, `pos_offsets`, `row_counts`, `token_ids`, `out_*`, `opt_tel->phases`) are valid **strictly for the duration of that call**. Cores must copy any strings or configuration they retain past return.
+5. **Preflight validation & zero-mutation on error**: `step()` MUST validate `struct_size`/`abi_version`, mode, flags, active slot IDs, per-mode `row_counts`, exact `sum(row_counts) == total_tokens`, `pos + row_count <= max_seq_len`, and mode-specific `out_tokens_cap` (returning `LMF_ERR_BUFFER_TOO_SMALL` when insufficient) **before mutating any slot state**.
+6. **Threading (`!Send + !Sync`, non-reentrant)**: `core_create`, `core_load_weights`, `slot_*`, `step`, `draft_*`, `vision_*`, and `core_destroy` are called strictly on the shell's dedicated engine thread. The shell snapshots `probe_caps()`, `core_describe()`, and `core_capabilities_json()` once at startup before serving HTTP traffic.
+7. **Error string contract**: `core_last_error(core)` returns a NUL-terminated UTF-8 string and **never returns NULL** (return `""` when no error). When `core == NULL`, return the calling thread's last error from `probe_caps()` or a failed `core_create()`. Returned pointers remain valid until the next ABI call on that core/thread or `core_destroy(core)`.
+8. **Exact JSON capacity contract**: `core_capabilities_json(core, buf, buf_cap, out_len)` must always set `*out_len = strlen(json)` (excluding NUL) and return `LMF_ERR_BUFFER_TOO_SMALL` whenever `buf == NULL || buf_cap < len + 1` (including exact boundary `buf_cap == len`, e.g., a 4096-byte JSON payload in a 4096-byte buffer). The shell retries with `out_len + 1`.
+9. **Explicit rejection of unsupported flags**: if a core does not advertise `LMF_CORE_CAP_LOGITS_TOPK`, `step()` with `LMF_STEP_FLAG_RETURN_TOPK` **must** return `LMF_ERR_UNSUPPORTED`. Same for `LMF_CORE_CAP_IN_MODEL_MTP` + `LMF_STEP_FLAG_USE_MTP`. `lmf check-abi` enforces both.
 
 ## 3. Vtable Function Groups (`LmfCoreVtableV1`)
 
@@ -55,14 +62,14 @@ const LmfCoreVtableV1 *lmf_core_export_v1(void);
 - **`slot_commit_batch(core, slot_ids, accepted_tokens, num_slots)`**: `accepted_tokens[i]` is counted relative to the pre-`VERIFY_REPLAY` snapshot (`0` = full rollback to the snapshot; `1 + accepted_drafts` when the anchor token plus `accepted_drafts` verified drafts are retained).
 - **`slot_snapshot` / `slot_rollback`**: `LMF_STEP_VERIFY_REPLAY` auto-snapshots each slot before verification; callers may also snapshot/rollback explicitly around speculative updates.
 
-### Optional Hook Groups (All-or-Nothing)
+### Optional Hook Groups (All-or-Nothing; Present-but-Disabled Legal)
 
-`CoreLibrary` loader rejects partially populated groups with `IncompleteOptionalGroup`:
+`CoreLibrary` loader rejects partially populated groups with `IncompleteOptionalGroup`. Populating an entire optional hook group while leaving its `LMF_CORE_CAP_*` bit clear (**present-but-disabled**) is legal; the shell enforces `ValidatedCoreFeatures` and never invokes disabled optional hook groups. By contrast, required vtable slot functions (`slot_clone_cow`, `slot_spill`, `slot_restore`) must always be non-NULL and return `LMF_ERR_UNSUPPORTED` when their capability bit is clear.
 
-- **External Drafter (6 hooks)** — all non-NULL if `LMF_CORE_CAP_EXT_DRAFTER`, else all `NULL`:
+- **External Drafter (6 hooks)** — all non-NULL if `LMF_CORE_CAP_EXT_DRAFTER` (or present-but-disabled), else all `NULL`:
   `draft_load`, `draft_destroy`, `draft_reset_slot`, `draft_clone_slot`, `draft_absorb`, `draft_propose`.
   `draft_absorb` is called both immediately post-`PREFILL` (`accepted_counts[i] == chunk_tokens`) and immediately post-`slot_commit_batch`.
-- **Multimodal Vision (2 hooks)** — both non-NULL if `LMF_CORE_CAP_VISION_ENCODE`, else both `NULL`:
+- **Multimodal Vision (2 hooks)** — both non-NULL if `LMF_CORE_CAP_VISION_ENCODE` (or present-but-disabled), else both `NULL`:
   `vision_encode`, `vision_span_free`.
 
 ## 4. `step()` Modes, Flags & Output Layout

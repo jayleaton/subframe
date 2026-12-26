@@ -127,6 +127,7 @@ mod tests {
             device: LmfDeviceCaps::default(),
             model,
             capabilities_json: "{}".to_string(),
+            features: Default::default(),
         };
         assert!(ServerShell::new(sample_config(), bad_meta).is_err());
     }

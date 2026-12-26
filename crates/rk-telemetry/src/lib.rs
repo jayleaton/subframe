@@ -119,11 +119,19 @@ fn dec_saturating(counter: &AtomicU64) {
 #[derive(Debug)]
 pub struct MetricsRegistry {
     // Original five canonical series (exact names preserved).
+    // `speculative_draft_*` measure strictly verified draft proposals (`VERIFY_REPLAY`).
     pub client_disconnections_total: AtomicU64,
     pub prefix_cache_hits_total: AtomicU64,
     pub prefix_cache_cached_tokens_total: AtomicU64,
     pub speculative_draft_accepted_total: AtomicU64,
     pub speculative_draft_tokens_total: AtomicU64,
+
+    // Additive verified-draft delivery & native in-model MTP capacity/bonus counters.
+    pub speculative_draft_delivered_total: AtomicU64,
+    pub speculative_mtp_capacity_tokens_total: AtomicU64,
+    pub speculative_mtp_bonus_emitted_total: AtomicU64,
+    pub speculative_mtp_bonus_delivered_total: AtomicU64,
+    pub speculative_mtp_steps_total: AtomicU64,
 
     // Additive request & token counters.
     pub requests_total: AtomicU64,
@@ -172,6 +180,11 @@ impl MetricsRegistry {
             prefix_cache_cached_tokens_total: AtomicU64::new(0),
             speculative_draft_accepted_total: AtomicU64::new(0),
             speculative_draft_tokens_total: AtomicU64::new(0),
+            speculative_draft_delivered_total: AtomicU64::new(0),
+            speculative_mtp_capacity_tokens_total: AtomicU64::new(0),
+            speculative_mtp_bonus_emitted_total: AtomicU64::new(0),
+            speculative_mtp_bonus_delivered_total: AtomicU64::new(0),
+            speculative_mtp_steps_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             requests_completed_total: AtomicU64::new(0),
             requests_failed_total: AtomicU64::new(0),
@@ -230,8 +243,10 @@ impl MetricsRegistry {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record measured draft proposals, verified accepted drafts, and caller-delivered drafts
+    /// for one `LMF_STEP_VERIFY_REPLAY` slot-step.
     #[inline]
-    pub fn record_speculative(&self, drafted: u64, accepted: u64) {
+    pub fn record_speculative_verify(&self, drafted: u64, accepted: u64, delivered: u64) {
         if drafted > 0 {
             self.speculative_draft_tokens_total
                 .fetch_add(drafted, Ordering::Relaxed);
@@ -240,6 +255,60 @@ impl MetricsRegistry {
             self.speculative_draft_accepted_total
                 .fetch_add(accepted, Ordering::Relaxed);
         }
+        if delivered > 0 {
+            self.speculative_draft_delivered_total
+                .fetch_add(delivered, Ordering::Relaxed);
+        }
+    }
+
+    /// Shorthand for `record_speculative_verify(drafted, accepted, accepted)`.
+    #[inline]
+    pub fn record_speculative(&self, drafted: u64, accepted: u64) {
+        self.record_speculative_verify(drafted, accepted, accepted);
+    }
+
+    /// Record one native in-model `USE_MTP` slot-step separately from measured draft proposals.
+    ///
+    /// `capacity_upper_bound` is the advertised `mtp_max_draft_width` upper bound (not a measured
+    /// internal draft proposal count), while `bonus_emitted` and `bonus_delivered` track bonus
+    /// tokens produced by the core and delivered to the caller respectively.
+    #[inline]
+    pub fn record_native_mtp(
+        &self,
+        capacity_upper_bound: u64,
+        bonus_emitted: u64,
+        bonus_delivered: u64,
+    ) {
+        self.speculative_mtp_steps_total
+            .fetch_add(1, Ordering::Relaxed);
+        if capacity_upper_bound > 0 {
+            self.speculative_mtp_capacity_tokens_total
+                .fetch_add(capacity_upper_bound, Ordering::Relaxed);
+        }
+        if bonus_emitted > 0 {
+            self.speculative_mtp_bonus_emitted_total
+                .fetch_add(bonus_emitted, Ordering::Relaxed);
+        }
+        if bonus_delivered > 0 {
+            self.speculative_mtp_bonus_delivered_total
+                .fetch_add(bonus_delivered, Ordering::Relaxed);
+        }
+    }
+
+    /// Measured draft acceptance rate (`accepted / drafted`) across `VERIFY_REPLAY` steps.
+    ///
+    /// Returns `None` when no measured draft proposals occurred (including pure native MTP runs,
+    /// where internal proposal count is unobserved by the v1.0 ABI).
+    #[must_use]
+    pub fn measured_draft_acceptance_rate(&self) -> Option<f64> {
+        let drafted = self.speculative_draft_tokens_total.load(Ordering::Relaxed);
+        if drafted == 0 {
+            return None;
+        }
+        let accepted = self
+            .speculative_draft_accepted_total
+            .load(Ordering::Relaxed);
+        Some((accepted as f64) / (drafted as f64))
     }
 
     #[inline]
@@ -305,6 +374,11 @@ impl MetricsRegistry {
              rk:prefix_cache_cached_tokens_total {}\n\
              rk:speculative_draft_accepted_total {}\n\
              rk:speculative_draft_tokens_total {}\n\
+             rk:speculative_draft_delivered_total {}\n\
+             rk:speculative_mtp_capacity_tokens_total {}\n\
+             rk:speculative_mtp_bonus_emitted_total {}\n\
+             rk:speculative_mtp_bonus_delivered_total {}\n\
+             rk:speculative_mtp_steps_total {}\n\
              rk:requests_total {}\n\
              rk:requests_completed_total {}\n\
              rk:requests_failed_total {}\n\
@@ -333,6 +407,15 @@ impl MetricsRegistry {
             self.speculative_draft_accepted_total
                 .load(Ordering::Relaxed),
             self.speculative_draft_tokens_total.load(Ordering::Relaxed),
+            self.speculative_draft_delivered_total
+                .load(Ordering::Relaxed),
+            self.speculative_mtp_capacity_tokens_total
+                .load(Ordering::Relaxed),
+            self.speculative_mtp_bonus_emitted_total
+                .load(Ordering::Relaxed),
+            self.speculative_mtp_bonus_delivered_total
+                .load(Ordering::Relaxed),
+            self.speculative_mtp_steps_total.load(Ordering::Relaxed),
             self.requests_total.load(Ordering::Relaxed),
             self.requests_completed_total.load(Ordering::Relaxed),
             self.requests_failed_total.load(Ordering::Relaxed),
@@ -374,11 +457,17 @@ mod tests {
         reg.prefix_cache_hits_total.fetch_add(3, Ordering::Relaxed);
         reg.prefix_cache_cached_tokens_total
             .fetch_add(4096, Ordering::Relaxed);
-        reg.record_speculative(10, 7);
+        reg.record_speculative_verify(10, 7, 5);
+        reg.record_native_mtp(14, 3, 2);
         reg.record_step(LMF_STEP_DECODE, 2, 120, 1, 1, 8);
         reg.load.set_running(2);
         reg.load.set_waiting(1);
         reg.load.inc_chat_active();
+
+        assert_eq!(reg.measured_draft_acceptance_rate(), Some(0.7));
+        let mtp_only = MetricsRegistry::new();
+        mtp_only.record_native_mtp(14, 3, 3);
+        assert_eq!(mtp_only.measured_draft_acceptance_rate(), None);
 
         let text = reg.render_prometheus();
         assert!(text.contains("rk:prefix_cache_hits_total 3\n"));
@@ -386,6 +475,11 @@ mod tests {
         assert!(text.contains("rk:client_disconnections_total 0\n"));
         assert!(text.contains("rk:speculative_draft_accepted_total 7\n"));
         assert!(text.contains("rk:speculative_draft_tokens_total 10\n"));
+        assert!(text.contains("rk:speculative_draft_delivered_total 5\n"));
+        assert!(text.contains("rk:speculative_mtp_capacity_tokens_total 14\n"));
+        assert!(text.contains("rk:speculative_mtp_bonus_emitted_total 3\n"));
+        assert!(text.contains("rk:speculative_mtp_bonus_delivered_total 2\n"));
+        assert!(text.contains("rk:speculative_mtp_steps_total 1\n"));
         assert!(text.contains("rk:step_decode_batches_total 1\n"));
         assert!(text.contains("rk:step_host_overhead_us_count 1\n"));
         assert!(text.contains("rk:load_running 2\n"));

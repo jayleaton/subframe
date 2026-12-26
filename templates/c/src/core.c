@@ -107,6 +107,12 @@ static LmfStatus core_load_weights(LmfCore *core, const LmfWeightLoadParams *par
     if (core == NULL || params == NULL || params->model_dir == NULL) {
         return LMF_ERR_INVALID_ARG;
     }
+    if (params->struct_size < (uint32_t)sizeof(LmfWeightLoadParams)) {
+        return fail_core(core, LMF_ERR_INVALID_ARG, "LmfWeightLoadParams.struct_size too small");
+    }
+    if ((params->abi_version >> 16u) != LMF_ABI_VERSION_MAJOR) {
+        return fail_core(core, LMF_ERR_ABI_MISMATCH, "LmfWeightLoadParams ABI major mismatch");
+    }
     core->last_error[0] = '\0';
     /* Replace with your weight loader (or opt into primitives/common/lmf_mmap_weights.h). */
     return LMF_OK;
@@ -285,6 +291,22 @@ static LmfStatus core_step(
     if (core == NULL || in == NULL || out == NULL) {
         return LMF_ERR_INVALID_ARG;
     }
+    if (in->struct_size < (uint32_t)sizeof(LmfStepInput)
+        || out->struct_size < (uint32_t)sizeof(LmfStepOutput)) {
+        return fail_core(core, LMF_ERR_INVALID_ARG, "step input/output struct_size too small");
+    }
+    if ((in->abi_version >> 16u) != LMF_ABI_VERSION_MAJOR
+        || (out->abi_version >> 16u) != LMF_ABI_VERSION_MAJOR) {
+        return fail_core(core, LMF_ERR_ABI_MISMATCH, "step input/output ABI major mismatch");
+    }
+    if (opt_tel != NULL) {
+        if (opt_tel->struct_size < (uint32_t)sizeof(LmfStepTelemetry)) {
+            return fail_core(core, LMF_ERR_INVALID_ARG, "LmfStepTelemetry.struct_size too small");
+        }
+        if ((opt_tel->abi_version >> 16u) != LMF_ABI_VERSION_MAJOR) {
+            return fail_core(core, LMF_ERR_ABI_MISMATCH, "LmfStepTelemetry ABI major mismatch");
+        }
+    }
     if ((in->flags & (LMF_STEP_FLAG_RETURN_TOPK | LMF_STEP_FLAG_USE_MTP)) != 0u) {
         return fail_core(
             core,
@@ -292,43 +314,79 @@ static LmfStatus core_step(
             "LMF_STEP_FLAG_RETURN_TOPK and LMF_STEP_FLAG_USE_MTP are not implemented in starter core"
         );
     }
-    if (in->num_slots > 0u
-        && (in->slot_ids == NULL || in->pos_offsets == NULL || in->row_counts == NULL)) {
+    if (in->mode != LMF_STEP_PREFILL
+        && in->mode != LMF_STEP_DECODE
+        && in->mode != LMF_STEP_VERIFY_REPLAY) {
+        return fail_core(core, LMF_ERR_INVALID_ARG, "unknown LmfStepMode");
+    }
+    if (in->num_slots == 0u) {
+        if (in->total_tokens != 0u) {
+            return fail_core(core, LMF_ERR_INVALID_ARG, "total_tokens must be 0 when num_slots == 0");
+        }
+        if (opt_tel != NULL) {
+            opt_tel->graphs_replayed = 0u;
+            opt_tel->total_launches = 0u;
+            opt_tel->phases_written = 0u;
+        }
+        return LMF_OK;
+    }
+    if (in->slot_ids == NULL || in->pos_offsets == NULL || in->row_counts == NULL) {
         return fail_core(core, LMF_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");
     }
+
+    /* Preflight all slots, token counts, bounds, and output capacities before mutating state. */
     uint64_t total_rows = 0u;
     for (uint32_t i = 0u; i < in->num_slots; ++i) {
-        total_rows += (uint64_t)in->row_counts[i];
+        uint32_t id = in->slot_ids[i];
+        uint32_t rc = in->row_counts[i];
+        uint32_t pos = in->pos_offsets[i];
+        if (id >= core->max_slots || (core->active_mask & (1u << id)) == 0u) {
+            return fail_core(core, LMF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
+        }
+        if (in->mode == LMF_STEP_DECODE) {
+            if (rc != 1u) {
+                return fail_core(core, LMF_ERR_INVALID_ARG, "LMF_STEP_DECODE requires row_counts[i] == 1");
+            }
+        } else if (rc == 0u) {
+            return fail_core(core, LMF_ERR_INVALID_ARG, "row_counts[i] must be >= 1");
+        }
+        if (pos > CORE_MAX_SEQ_LEN || rc > CORE_MAX_SEQ_LEN - pos) {
+            return fail_core(core, LMF_ERR_INVALID_ARG, "pos_offset + row_count exceeds max_seq_len");
+        }
+        total_rows += (uint64_t)rc;
     }
-    if (total_rows > (uint64_t)in->total_tokens) {
-        return fail_core(core, LMF_ERR_INVALID_ARG, "sum of row_counts exceeds total_tokens");
+    if (total_rows != (uint64_t)in->total_tokens) {
+        return fail_core(core, LMF_ERR_INVALID_ARG, "sum of row_counts must equal total_tokens");
     }
     if (total_rows > 0u && in->token_ids == NULL) {
         return fail_core(core, LMF_ERR_INVALID_ARG, "token_ids is NULL with nonzero row_counts");
+    }
+
+    uint64_t required_out = 0u;
+    if (in->mode == LMF_STEP_VERIFY_REPLAY) {
+        required_out = total_rows;
+    } else if (in->mode == LMF_STEP_DECODE
+               || (in->flags & LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0u) {
+        required_out = (uint64_t)in->num_slots;
+    }
+    if (required_out > 0u
+        && (out->out_tokens == NULL || (uint64_t)out->out_tokens_cap < required_out)) {
+        return fail_core(core, LMF_ERR_BUFFER_TOO_SMALL, "out_tokens buffer too small");
     }
 
     uint32_t cursor = 0u;
     for (uint32_t i = 0u; i < in->num_slots; ++i) {
         uint32_t id = in->slot_ids[i];
         uint32_t rc = in->row_counts[i];
-        if (id >= core->max_slots) {
-            return fail_core(core, LMF_ERR_INVALID_SLOT, "slot_id out of range");
-        }
         if (in->mode == LMF_STEP_VERIFY_REPLAY) {
             core->snap_lens[id] = core->seq_lens[id];
             for (uint32_t r = 0u; r < rc; ++r) {
                 uint32_t idx = cursor + r;
-                if (out->out_tokens != NULL && idx < out->out_tokens_cap) {
-                    out->out_tokens[idx] = (in->token_ids[idx] + 1u) % CORE_VOCAB_SIZE;
-                }
+                out->out_tokens[idx] = (in->token_ids[idx] + 1u) % CORE_VOCAB_SIZE;
             }
-        } else {
-            uint32_t last_tok = (rc > 0u) ? in->token_ids[cursor + rc - 1u] : 0u;
-            if ((in->flags & LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0u
-                && out->out_tokens != NULL
-                && i < out->out_tokens_cap) {
-                out->out_tokens[i] = (last_tok + 1u) % CORE_VOCAB_SIZE;
-            }
+        } else if (required_out > 0u) {
+            uint32_t last_tok = in->token_ids[cursor + rc - 1u];
+            out->out_tokens[i] = (last_tok + 1u) % CORE_VOCAB_SIZE;
         }
         core->seq_lens[id] = in->pos_offsets[i] + rc;
         cursor += rc;

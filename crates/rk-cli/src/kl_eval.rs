@@ -1,7 +1,7 @@
 //! `lmf kl-eval` subcommand: exact float64 Top-and-KLD teacher-forced KL evaluation.
 
 use crate::manifest::Manifest;
-use crate::{help, next_arg, open_loaded_core, parse_u32, parse_usize};
+use crate::{help, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize};
 use rk_abi::{
     LMF_STEP_DECODE, LMF_STEP_FLAG_ALL_ROW_LOGITS, LMF_STEP_FLAG_DETERMINISTIC,
     LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_PREFILL, StepInputView, StepOutputView,
@@ -111,19 +111,21 @@ fn canonical_prompt_tokens(count: usize) -> Vec<u32> {
 
 fn trace_in_process(
     core_spec: &str,
+    manifest: Option<&Manifest>,
     model_dir: &str,
     device: u32,
     mode: &str,
     token_ids: &[u32],
     top_k: u32,
 ) -> Result<TeacherForceTrace, String> {
-    let (_lib, mut core) = open_loaded_core(
-        core_spec,
-        model_dir,
+    let launch = Manifest::resolve_launch_config(
+        manifest,
+        model_dir.to_string(),
         device,
         4,
         (token_ids.len() + 16) as u32,
     )?;
+    let (_lib, mut core) = open_loaded_core_with_launch(core_spec, &launch)?;
     let meta = core.snapshot_metadata().map_err(|e| e.to_string())?;
     if !meta.supports_logits_topk() {
         return Err(format!(
@@ -433,7 +435,7 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
         trace_via_http(url, &cfg.mode, &token_ids, cfg.top_k)?
     } else {
         trace_in_process(
-            &core_spec, &model_dir, device, &cfg.mode, &token_ids, cfg.top_k,
+            &core_spec, manifest, &model_dir, device, &cfg.mode, &token_ids, cfg.top_k,
         )?
     };
     let reference = if let Some(ref_url) = &cfg.ref_url {
@@ -441,6 +443,7 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
     } else {
         trace_in_process(
             &cfg.ref_core,
+            None,
             &model_dir,
             device,
             &cfg.mode,

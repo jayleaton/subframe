@@ -1,7 +1,7 @@
 //! `lmf bench-decode` subcommand: direct in-process decode microbenchmark over `CoreHandle`.
 
 use crate::manifest::Manifest;
-use crate::{help, next_arg, open_loaded_core, parse_u32, parse_usize};
+use crate::{help, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize};
 use rk_abi::{
     LMF_STEP_DECODE, LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_PREFILL,
     LmfPhaseSample, StepInputView, StepOutputView, StepTelemetryView,
@@ -106,13 +106,14 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         .unwrap_or(0);
 
     let min_seq = (cfg.prompt_tokens + cfg.warmup + cfg.steps + 16) as u32;
-    let (_lib, mut core) = open_loaded_core(
-        &core_spec,
-        &model_dir,
+    let launch = Manifest::resolve_launch_config(
+        manifest,
+        model_dir,
         device,
         (cfg.batch_size + 2) as u32,
         min_seq.max(256),
     )?;
+    let (_lib, mut core) = open_loaded_core_with_launch(&core_spec, &launch)?;
     let meta = core.snapshot_metadata().map_err(|e| e.to_string())?;
 
     let mut slots = Vec::with_capacity(cfg.batch_size);
@@ -284,6 +285,7 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
 
     if cfg.json_out {
         let doc = json!({
+            "mode": "plain_decode",
             "backend": meta.backend_name(),
             "model_id": meta.model_id(),
             "batch_size": cfg.batch_size,
@@ -309,7 +311,7 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     }
 
     let mut out = format!(
-        "bench-decode backend={} model={} batch={} prompt={} steps={} total_toks={} tok/s={:.1} ms/tok={:.4} host_p50_us={:.2} host_p99_us={:.2} graphs/step={:.2} launches/step={:.2}",
+        "bench-decode mode=plain_decode backend={} model={} batch={} prompt={} steps={} total_toks={} tok/s={:.1} ms/tok={:.4} host_p50_us={:.2} host_p99_us={:.2} graphs/step={:.2} launches/step={:.2}",
         meta.backend_name(),
         meta.model_id(),
         cfg.batch_size,

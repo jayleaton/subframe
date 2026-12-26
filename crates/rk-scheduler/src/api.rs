@@ -1,7 +1,7 @@
 //! Public request, sampling, configuration, streaming, and teacher-force types.
 
 use core::fmt;
-use rk_abi::{AbiError, CoreLibrary, WeightLoadConfig};
+use rk_abi::{AbiError, CoreCreateConfig, CoreLibrary, WeightLoadConfig};
 use rk_kv::{KvBudget, PrefixCacheConfig};
 use rk_telemetry::TokenHashDigest;
 use std::sync::Arc;
@@ -214,6 +214,10 @@ pub enum TokenEvent {
         token_sha256: [u8; 32],
         spec_drafted: u64,
         spec_accepted: u64,
+        spec_delivered: u64,
+        mtp_capacity_tokens: u64,
+        mtp_bonus_emitted: u64,
+        mtp_bonus_delivered: u64,
     },
     Error(String),
 }
@@ -230,6 +234,10 @@ pub struct CompletedGeneration {
     pub digest: TokenHashDigest,
     pub spec_drafted: u64,
     pub spec_accepted: u64,
+    pub spec_delivered: u64,
+    pub mtp_capacity_tokens: u64,
+    pub mtp_bonus_emitted: u64,
+    pub mtp_bonus_delivered: u64,
 }
 
 /// Caller-owned handle to a submitted request's token stream and atomic cancellation flag.
@@ -292,6 +300,10 @@ impl RequestStream {
                     token_sha256,
                     spec_drafted,
                     spec_accepted,
+                    spec_delivered,
+                    mtp_capacity_tokens,
+                    mtp_bonus_emitted,
+                    mtp_bonus_delivered,
                 } => {
                     return Ok(CompletedGeneration {
                         request_id: self.request_id,
@@ -303,6 +315,10 @@ impl RequestStream {
                         digest: TokenHashDigest(token_sha256),
                         spec_drafted,
                         spec_accepted,
+                        spec_delivered,
+                        mtp_capacity_tokens,
+                        mtp_bonus_emitted,
+                        mtp_bonus_delivered,
                     });
                 }
                 TokenEvent::Error(msg) => return Err(EngineError::Execution(msg)),
@@ -355,6 +371,7 @@ pub struct DrafterLoadConfig {
 #[derive(Clone, Default)]
 pub struct ReloadConfig {
     pub library: Option<Arc<CoreLibrary>>,
+    pub create_cfg: Option<CoreCreateConfig>,
     pub weight_cfg: Option<WeightLoadConfig>,
     pub model_dir: Option<String>,
     pub drafter_cfg: Option<Option<DrafterLoadConfig>>,

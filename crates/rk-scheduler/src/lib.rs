@@ -10,6 +10,7 @@ mod scheduler_prefill;
 mod scheduler_steps;
 mod scheduler_verify;
 pub mod scratch;
+mod slot;
 pub mod spec;
 mod verify_budget;
 
@@ -23,7 +24,7 @@ pub use api::{
 pub use engine::EngineHandle;
 pub use sampler::{DEFAULT_SAMPLING_SEED, SplitMix64, sample_from_topk};
 pub use scheduler::Scheduler;
-pub use scratch::StepScratchBuffers;
+pub use scratch::{SamplingPolicy, SpeculationLimits, StepScratchBuffers};
 pub use spec::{
     CopyIndex, LiveWindow, PairState, VERIFY_ROW_BUCKETS, VL3_LADDER, VerifyLatencyCurve,
     Vl3Calibrator, allocate_batch_widths_marginal, allocate_batch_widths_with_draft,

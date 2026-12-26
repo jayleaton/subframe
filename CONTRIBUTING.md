@@ -28,6 +28,7 @@ make check
 | `abi-check` | Strict C11 and C++17 compile checks on `include/lmframe_core.h` |
 | `primitives-check` | Strict C11 and C++17 header checks and host unit tests under `primitives/` |
 | `templates-check` | Scaffolds `c`, `cpp`, `rust`, and `zig` cores via `lmf new`, compiles each with its native toolchain, and runs `lmf check-abi` |
+| `examples-check` | Builds example cores in CPU mock mode and runs `lmf check-abi` smoke checks (hardware GPU kernels are not executed on CPU CI hosts) |
 | `py-lint` | `ruff check` and `ruff format --check` (pinned via `uvx`) |
 | `py-test` | `pytest` on `testkit/tests` |
 | `selftest` | `python3 -m recipe_testkit selftest` (every gate passes clean and fails on its planted fault) |
@@ -37,7 +38,7 @@ make check
 | `lines` | `python3 scripts/max_lines.py 600` (no source file over 600 lines) |
 | `whitespace` | `git diff --check` on staged and working changes |
 
-Requirements: Rust (`rustc` / `cargo`), Python 3.11+, `uv` (`uvx`), `pytest`, `shellcheck`, and `git`. Runtime code inside `testkit/src/recipe_testkit` uses only the Python standard library.
+Requirements: Rust (`rustc` / `cargo`), C/C++ compiler (`cc` / `c++`), `zig`, Python 3.11+, `uv` (`uvx`), `pytest`, `shellcheck`, and `git`. Runtime code inside `testkit/src/recipe_testkit` uses only the Python standard library. See [docs/agent/verification.md](docs/agent/verification.md) for tier breakdowns and verification recipes.
 
 ## Code standards
 

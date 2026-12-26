@@ -115,6 +115,18 @@ pub enum AbiError {
     InteriorNul(&'static str),
     InvalidArgument(&'static str),
     Unsupported(&'static str),
+    InvalidDescriptor {
+        descriptor: &'static str,
+        reason: String,
+    },
+    CapabilityMismatch {
+        capability: &'static str,
+        detail: &'static str,
+    },
+    InvalidConfig {
+        field: &'static str,
+        reason: String,
+    },
 }
 
 impl fmt::Display for AbiError {
@@ -156,6 +168,15 @@ impl fmt::Display for AbiError {
             Self::InteriorNul(field) => write!(f, "argument `{field}` contains an interior NUL"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Self::Unsupported(feature) => write!(f, "core does not support `{feature}`"),
+            Self::InvalidDescriptor { descriptor, reason } => {
+                write!(f, "invalid core descriptor `{descriptor}`: {reason}")
+            }
+            Self::CapabilityMismatch { capability, detail } => {
+                write!(f, "core capability mismatch for `{capability}`: {detail}")
+            }
+            Self::InvalidConfig { field, reason } => {
+                write!(f, "invalid core configuration `{field}`: {reason}")
+            }
         }
     }
 }

@@ -232,11 +232,19 @@ fn run_parity_suite(label: &str, lib: Arc<CoreLibrary>) {
         assert_eq!(res.tokens.len(), max_tokens as usize);
         mtp_digests.push(res.digest);
     }
-    let mtp_accepted = mtp_engine
+    let mtp_bonus = mtp_engine
         .metrics()
-        .speculative_draft_accepted_total
+        .speculative_mtp_bonus_delivered_total
         .load(Ordering::Relaxed);
-    assert!(mtp_accepted > 0, "expected native MTP bonus tokens > 0");
+    assert!(mtp_bonus > 0, "expected native MTP bonus tokens > 0");
+    assert_eq!(
+        mtp_engine
+            .metrics()
+            .speculative_draft_tokens_total
+            .load(Ordering::Relaxed),
+        0,
+        "native MTP must not pollute measured VERIFY_REPLAY draft token counters"
+    );
     mtp_engine.shutdown().expect("shutdown mtp");
 
     verify_24_prompt_parity(&plain_digests, &mtp_digests)
@@ -252,7 +260,7 @@ fn run_parity_suite(label: &str, lib: Arc<CoreLibrary>) {
     assert!(neg_err.contains("prompt 13 SHA-256 mismatch"));
 
     eprintln!(
-        "PARITY_24_RECEIPT [{label}]: verify_replay=24/24 mtp=24/24 drafted={drafted} accepted={accepted} mtp_bonus={mtp_accepted} negative_control=RED_OK"
+        "PARITY_24_RECEIPT [{label}]: verify_replay=24/24 mtp=24/24 drafted={drafted} accepted={accepted} mtp_bonus={mtp_bonus} negative_control=RED_OK"
     );
 }
 

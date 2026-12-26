@@ -1,12 +1,146 @@
 //! High-level configuration, startup metadata snapshot, and zero-alloc step slice views.
 
 use crate::consts::{
-    LMF_ABI_VERSION_MAJOR, LMF_CORE_CAP_EXT_DRAFTER, LMF_CORE_CAP_IN_MODEL_MTP,
-    LMF_CORE_CAP_LOGITS_TOPK, LMF_CORE_CAP_SLOT_COW, LMF_CORE_CAP_SLOT_SPILL,
-    LMF_CORE_CAP_VISION_ENCODE, backend_kind_str, fixed_c_str,
+    LMF_ABI_VERSION_MAJOR, LMF_COMM_NONE, LMF_COMM_ROCE, LMF_COMM_ROCE_MULTI, LMF_COMM_ROCE_RELAY,
+    LMF_CORE_CAP_BATCHED_PREFILL, LMF_CORE_CAP_DETERMINISTIC, LMF_CORE_CAP_EXT_DRAFTER,
+    LMF_CORE_CAP_IN_MODEL_MTP, LMF_CORE_CAP_LOGITS_TOPK, LMF_CORE_CAP_SLOT_COW,
+    LMF_CORE_CAP_SLOT_SPILL, LMF_CORE_CAP_VISION_ENCODE, LMF_KV_GROUP_UNEVEN_SPLIT,
+    LMF_STATE_RECURRENT_REPLAY, LMF_STATE_RECURRENT_SSM, backend_kind_str, fixed_c_str,
 };
+use crate::error::AbiError;
 use crate::ext_handles::VisionSpanHandle;
+use crate::loader::CoreLibrary;
 use crate::types::{LmfDeviceCaps, LmfIsaCaps, LmfModelDesc, LmfPhaseSample};
+use core::mem::size_of;
+
+/// Validated, shell-authoritative feature flags computed once during `CoreHandle::snapshot_metadata()`.
+///
+/// Optional hook groups (`draft_*`, `vision_*`) may be populated in the vtable even when the
+/// corresponding `LMF_CORE_CAP_*` bit is clear (present-but-disabled); the shell honors these
+/// validated booleans and never invokes disabled optional hook groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ValidatedCoreFeatures {
+    pub slot_cow: bool,
+    pub slot_spill: bool,
+    pub in_model_mtp: bool,
+    pub ext_drafter: bool,
+    pub vision_encode: bool,
+    pub logits_topk: bool,
+    pub batched_prefill: bool,
+    pub deterministic: bool,
+    pub recurrent_ssm: bool,
+    pub recurrent_replay: bool,
+}
+
+/// Validate a C ABI descriptor's `(struct_size, abi_version)` header against v1.x rules.
+pub(crate) fn validate_descriptor_header(
+    descriptor: &'static str,
+    struct_size: u32,
+    min_size: usize,
+    abi_version: u32,
+) -> Result<(), AbiError> {
+    if (struct_size as usize) < min_size {
+        return Err(AbiError::InvalidDescriptor {
+            descriptor,
+            reason: format!("struct_size {struct_size} < minimum {min_size}"),
+        });
+    }
+    let found_major = abi_version >> 16;
+    let found_minor = abi_version & 0xffff;
+    if found_major != LMF_ABI_VERSION_MAJOR {
+        return Err(AbiError::AbiVersionMismatch {
+            found_major,
+            found_minor,
+            expected_major: LMF_ABI_VERSION_MAJOR,
+        });
+    }
+    Ok(())
+}
+
+/// Validate `LmfIsaCaps`, `LmfDeviceCaps`, and `LmfModelDesc` against the loaded vtable
+/// and compute shell-authoritative [`ValidatedCoreFeatures`].
+pub fn validate_core_metadata(
+    library: &CoreLibrary,
+    isa: &LmfIsaCaps,
+    device: &LmfDeviceCaps,
+    model: &LmfModelDesc,
+) -> Result<ValidatedCoreFeatures, AbiError> {
+    validate_descriptor_header(
+        "LmfIsaCaps",
+        isa.struct_size,
+        size_of::<LmfIsaCaps>(),
+        isa.abi_version,
+    )?;
+    validate_descriptor_header(
+        "LmfDeviceCaps",
+        device.struct_size,
+        size_of::<LmfDeviceCaps>(),
+        device.abi_version,
+    )?;
+    validate_descriptor_header(
+        "LmfModelDesc",
+        model.struct_size,
+        size_of::<LmfModelDesc>(),
+        model.abi_version,
+    )?;
+
+    if model.vocab_size == 0 {
+        return Err(AbiError::InvalidDescriptor {
+            descriptor: "LmfModelDesc",
+            reason: "vocab_size must be > 0".to_string(),
+        });
+    }
+    if model.max_batch_slots == 0 {
+        return Err(AbiError::InvalidDescriptor {
+            descriptor: "LmfModelDesc",
+            reason: "max_batch_slots must be > 0".to_string(),
+        });
+    }
+    if model.max_seq_len == 0 {
+        return Err(AbiError::InvalidDescriptor {
+            descriptor: "LmfModelDesc",
+            reason: "max_seq_len must be > 0".to_string(),
+        });
+    }
+
+    let caps = model.core_cap_flags;
+    let ext_drafter = (caps & LMF_CORE_CAP_EXT_DRAFTER) != 0;
+    if ext_drafter && !library.has_drafter_hooks() {
+        return Err(AbiError::CapabilityMismatch {
+            capability: "LMF_CORE_CAP_EXT_DRAFTER",
+            detail: "flag advertised without draft_* vtable hooks",
+        });
+    }
+
+    let vision_encode = (caps & LMF_CORE_CAP_VISION_ENCODE) != 0;
+    if vision_encode && !library.has_vision_hooks() {
+        return Err(AbiError::CapabilityMismatch {
+            capability: "LMF_CORE_CAP_VISION_ENCODE",
+            detail: "flag advertised without vision_* vtable hooks",
+        });
+    }
+
+    let in_model_mtp = (caps & LMF_CORE_CAP_IN_MODEL_MTP) != 0;
+    if in_model_mtp && model.max_draft_width == 0 {
+        return Err(AbiError::CapabilityMismatch {
+            capability: "LMF_CORE_CAP_IN_MODEL_MTP",
+            detail: "flag advertised with max_draft_width == 0",
+        });
+    }
+
+    Ok(ValidatedCoreFeatures {
+        slot_cow: (caps & LMF_CORE_CAP_SLOT_COW) != 0,
+        slot_spill: (caps & LMF_CORE_CAP_SLOT_SPILL) != 0,
+        in_model_mtp,
+        ext_drafter,
+        vision_encode,
+        logits_topk: (caps & LMF_CORE_CAP_LOGITS_TOPK) != 0,
+        batched_prefill: (caps & LMF_CORE_CAP_BATCHED_PREFILL) != 0,
+        deterministic: (caps & LMF_CORE_CAP_DETERMINISTIC) != 0,
+        recurrent_ssm: (model.state_flags & LMF_STATE_RECURRENT_SSM) != 0,
+        recurrent_replay: (model.state_flags & LMF_STATE_RECURRENT_REPLAY) != 0,
+    })
+}
 
 /// Immutable startup metadata snapshot safe to share across HTTP/telemetry threads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +149,7 @@ pub struct CoreMetadata {
     pub device: LmfDeviceCaps,
     pub model: LmfModelDesc,
     pub capabilities_json: String,
+    pub features: ValidatedCoreFeatures,
 }
 
 impl CoreMetadata {
@@ -40,37 +175,37 @@ impl CoreMetadata {
 
     #[must_use]
     pub const fn supports_slot_cow(&self) -> bool {
-        (self.model.core_cap_flags & LMF_CORE_CAP_SLOT_COW) != 0
+        self.features.slot_cow
     }
 
     #[must_use]
     pub const fn supports_slot_spill(&self) -> bool {
-        (self.model.core_cap_flags & LMF_CORE_CAP_SLOT_SPILL) != 0
+        self.features.slot_spill
     }
 
     #[must_use]
     pub const fn supports_in_model_mtp(&self) -> bool {
-        (self.model.core_cap_flags & LMF_CORE_CAP_IN_MODEL_MTP) != 0
+        self.features.in_model_mtp
     }
 
     #[must_use]
     pub const fn supports_ext_drafter(&self) -> bool {
-        (self.model.core_cap_flags & LMF_CORE_CAP_EXT_DRAFTER) != 0
+        self.features.ext_drafter
     }
 
     #[must_use]
     pub const fn supports_vision_encode(&self) -> bool {
-        (self.model.core_cap_flags & LMF_CORE_CAP_VISION_ENCODE) != 0
+        self.features.vision_encode
     }
 
     #[must_use]
     pub const fn supports_logits_topk(&self) -> bool {
-        (self.model.core_cap_flags & LMF_CORE_CAP_LOGITS_TOPK) != 0
+        self.features.logits_topk
     }
 }
 
 /// Safe owned configuration for `CoreHandle::create`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoreCreateConfig {
     pub device_index: u32,
     pub max_batch_slots: u32,
@@ -80,8 +215,29 @@ pub struct CoreCreateConfig {
     pub core_options_json: Option<String>,
 }
 
+impl CoreCreateConfig {
+    /// Validate creation flags, optional topology invariants, and string fields before FFI.
+    pub fn validate(&self) -> Result<(), AbiError> {
+        if self.flags != 0 {
+            return Err(AbiError::InvalidConfig {
+                field: "create.flags",
+                reason: format!("reserved v1.0 flags must be 0, got {:#x}", self.flags),
+            });
+        }
+        if let Some(topo) = &self.topology {
+            topo.validate()?;
+        }
+        if let Some(opts) = &self.core_options_json
+            && opts.contains('\0')
+        {
+            return Err(AbiError::InteriorNul("core_options_json"));
+        }
+        Ok(())
+    }
+}
+
 /// Safe owned multi-rank topology configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopologyConfig {
     pub tp_size: u32,
     pub pp_size: u32,
@@ -97,6 +253,101 @@ pub struct TopologyConfig {
     pub kv_group_count: u32,
     pub rendezvous_port: u32,
     pub rendezvous_addr: Option<String>,
+}
+
+impl TopologyConfig {
+    /// Validate rank bounds, `tp * pp * ep == world_size`, transport, and KV group invariants.
+    pub fn validate(&self) -> Result<(), AbiError> {
+        if self.tp_size == 0 || self.pp_size == 0 || self.ep_size == 0 || self.world_size == 0 {
+            return Err(AbiError::InvalidConfig {
+                field: "topology.sizes",
+                reason: format!(
+                    "tp_size ({}), pp_size ({}), ep_size ({}), and world_size ({}) must all be >= 1",
+                    self.tp_size, self.pp_size, self.ep_size, self.world_size
+                ),
+            });
+        }
+        let product = self
+            .tp_size
+            .checked_mul(self.pp_size)
+            .and_then(|v| v.checked_mul(self.ep_size));
+        if product != Some(self.world_size) {
+            return Err(AbiError::InvalidConfig {
+                field: "topology.world_size",
+                reason: format!(
+                    "tp_size ({}) * pp_size ({}) * ep_size ({}) must equal world_size ({})",
+                    self.tp_size, self.pp_size, self.ep_size, self.world_size
+                ),
+            });
+        }
+        if self.tp_rank >= self.tp_size
+            || self.pp_rank >= self.pp_size
+            || self.ep_rank >= self.ep_size
+            || self.global_rank >= self.world_size
+        {
+            return Err(AbiError::InvalidConfig {
+                field: "topology.ranks",
+                reason: format!(
+                    "ranks (tp={}/{}, pp={}/{}, ep={}/{}, global={}/{}) must be strictly less than sizes",
+                    self.tp_rank,
+                    self.tp_size,
+                    self.pp_rank,
+                    self.pp_size,
+                    self.ep_rank,
+                    self.ep_size,
+                    self.global_rank,
+                    self.world_size
+                ),
+            });
+        }
+        if self.comm_transport > LMF_COMM_ROCE_RELAY {
+            return Err(AbiError::InvalidConfig {
+                field: "topology.comm_transport",
+                reason: format!("unknown comm_transport {}", self.comm_transport),
+            });
+        }
+        if self.world_size > 1 && self.comm_transport == LMF_COMM_NONE {
+            return Err(AbiError::InvalidConfig {
+                field: "topology.comm_transport",
+                reason: "world_size > 1 requires a non-none comm_transport".to_string(),
+            });
+        }
+        if let Some(addr) = &self.rendezvous_addr
+            && addr.contains('\0')
+        {
+            return Err(AbiError::InteriorNul("rendezvous_addr"));
+        }
+        if matches!(
+            self.comm_transport,
+            LMF_COMM_ROCE | LMF_COMM_ROCE_MULTI | LMF_COMM_ROCE_RELAY
+        ) {
+            let has_addr = self
+                .rendezvous_addr
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_addr || self.rendezvous_port == 0 {
+                return Err(AbiError::InvalidConfig {
+                    field: "topology.rendezvous",
+                    reason:
+                        "RoCE transports require non-empty rendezvous_addr and rendezvous_port > 0"
+                            .to_string(),
+                });
+            }
+        }
+        if self.kv_group_mode > LMF_KV_GROUP_UNEVEN_SPLIT {
+            return Err(AbiError::InvalidConfig {
+                field: "topology.kv_group_mode",
+                reason: format!("unknown kv_group_mode {}", self.kv_group_mode),
+            });
+        }
+        if self.kv_group_mode == LMF_KV_GROUP_UNEVEN_SPLIT && self.kv_group_count == 0 {
+            return Err(AbiError::InvalidConfig {
+                field: "topology.kv_group_count",
+                reason: "LMF_KV_GROUP_UNEVEN_SPLIT requires kv_group_count >= 1".to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for TopologyConfig {
@@ -121,12 +372,60 @@ impl Default for TopologyConfig {
 }
 
 /// Safe owned configuration for `CoreHandle::load_weights`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WeightLoadConfig {
     pub model_dir: String,
     pub aux_dir: Option<String>,
     pub spill_dir: Option<String>,
     pub flags: u32,
+}
+
+impl WeightLoadConfig {
+    /// Validate weight-load paths and reserved flags before FFI.
+    pub fn validate(&self) -> Result<(), AbiError> {
+        if self.flags != 0 {
+            return Err(AbiError::InvalidConfig {
+                field: "weights.flags",
+                reason: format!("reserved v1.0 flags must be 0, got {:#x}", self.flags),
+            });
+        }
+        if self.model_dir.trim().is_empty() {
+            return Err(AbiError::InvalidConfig {
+                field: "weights.model_dir",
+                reason: "model_dir must not be empty".to_string(),
+            });
+        }
+        if self.model_dir.contains('\0') {
+            return Err(AbiError::InteriorNul("model_dir"));
+        }
+        if let Some(dir) = &self.aux_dir
+            && dir.contains('\0')
+        {
+            return Err(AbiError::InteriorNul("aux_dir"));
+        }
+        if let Some(dir) = &self.spill_dir
+            && dir.contains('\0')
+        {
+            return Err(AbiError::InteriorNul("spill_dir"));
+        }
+        Ok(())
+    }
+}
+
+/// Unified core launch configuration shared across `rk-abi`, `lmframe`, `rk-scheduler`, and `rk-cli`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreLaunchConfig {
+    pub create: CoreCreateConfig,
+    pub weights: WeightLoadConfig,
+}
+
+impl CoreLaunchConfig {
+    /// Validate both creation and weight-loading parameters through one canonical path.
+    pub fn validate(&self) -> Result<(), AbiError> {
+        self.create.validate()?;
+        self.weights.validate()?;
+        Ok(())
+    }
 }
 
 /// Zero-alloc slice view for `CoreHandle::step`.

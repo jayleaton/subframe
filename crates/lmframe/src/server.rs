@@ -1,7 +1,10 @@
 //! High-level ergonomic `Server::builder(core)` API for embedding LmFrame in Rust.
 
 use axum::Router;
-use rk_abi::{CoreCreateConfig, CoreLibrary, CoreMetadata, LmfCoreVtableV1, WeightLoadConfig};
+use rk_abi::{
+    CoreCreateConfig, CoreLaunchConfig, CoreLibrary, CoreMetadata, LmfCoreQueryExtensionV1Fn,
+    LmfCoreVtableV1, TopologyConfig, WeightLoadConfig,
+};
 use rk_kv::KvBudget;
 use rk_scheduler::{
     DEFAULT_PREFILL_CHUNK_COLD, DEFAULT_PREFILL_CHUNK_MIXED, DrafterLoadConfig, EngineConfig,
@@ -71,6 +74,17 @@ impl CoreSource {
         Ok(Self::Library(lib))
     }
 
+    /// Construct a static core source with an optional v1.x extension query callback
+    /// (`lmf_core_query_extension_v1` equivalent).
+    pub fn static_vtable_with_extensions(
+        vtable: &'static LmfCoreVtableV1,
+        query_extension: Option<LmfCoreQueryExtensionV1Fn>,
+    ) -> Result<Self, ServerError> {
+        let lib = CoreLibrary::from_static_vtable_with_extensions(vtable, query_extension)
+            .map_err(|err| ServerError::new(format!("invalid static core vtable: {err}")))?;
+        Ok(Self::Library(lib))
+    }
+
     fn resolve(self) -> Result<Arc<CoreLibrary>, ServerError> {
         match self {
             Self::Library(lib) => Ok(lib),
@@ -109,6 +123,7 @@ pub struct ServerBuilder {
     prefill_chunk_cold: usize,
     prefill_chunk_mixed: usize,
     core_options_json: Option<String>,
+    topology: Option<TopologyConfig>,
     allow_reload: bool,
     tokenizer: Option<(Arc<dyn Tokenizer>, TokenizerConfig)>,
     metrics: Option<Arc<MetricsRegistry>>,
@@ -133,6 +148,7 @@ impl ServerBuilder {
             prefill_chunk_cold: DEFAULT_PREFILL_CHUNK_COLD,
             prefill_chunk_mixed: DEFAULT_PREFILL_CHUNK_MIXED,
             core_options_json: None,
+            topology: None,
             allow_reload: false,
             tokenizer: None,
             metrics: None,
@@ -219,6 +235,12 @@ impl ServerBuilder {
     }
 
     #[must_use]
+    pub fn topology(mut self, topology: TopologyConfig) -> Self {
+        self.topology = Some(topology);
+        self
+    }
+
+    #[must_use]
     pub fn allow_reload(mut self, allow_reload: bool) -> Self {
         self.allow_reload = allow_reload;
         self
@@ -248,6 +270,26 @@ impl ServerBuilder {
             return Err(ServerError::new("prefill chunk sizes must be >= 1"));
         }
 
+        let launch = CoreLaunchConfig {
+            create: CoreCreateConfig {
+                device_index: self.device_index,
+                max_batch_slots: self.max_batch_size.min(u32::MAX as usize) as u32,
+                max_seq_len: self.max_context_tokens.min(u32::MAX as usize) as u32,
+                topology: self.topology,
+                core_options_json: self.core_options_json,
+                ..Default::default()
+            },
+            weights: WeightLoadConfig {
+                model_dir: self.model_dir,
+                aux_dir: self.aux_dir,
+                spill_dir: self.spill_dir,
+                flags: 0,
+            },
+        };
+        launch
+            .validate()
+            .map_err(|err| ServerError::new(format!("invalid core launch config: {err}")))?;
+
         let lib = self.core.resolve()?;
         let (_, dev_caps) = lib
             .probe_caps(self.device_index)
@@ -260,25 +302,16 @@ impl ServerBuilder {
 
         let (tokenizer, tokenizer_config) = match self.tokenizer {
             Some(pair) => pair,
-            None => load_default_tokenizer(&self.model_dir)?,
+            None => load_default_tokenizer(&launch.weights.model_dir)?,
         };
         let metrics = self
             .metrics
             .unwrap_or_else(|| Arc::new(MetricsRegistry::new()));
 
-        let create_cfg = CoreCreateConfig {
-            device_index: self.device_index,
-            max_batch_slots: self.max_batch_size.min(u32::MAX as usize) as u32,
-            max_seq_len: self.max_context_tokens.min(u32::MAX as usize) as u32,
-            core_options_json: self.core_options_json,
-            ..Default::default()
-        };
-        let weight_cfg = WeightLoadConfig {
-            model_dir: self.model_dir,
-            aux_dir: self.aux_dir,
-            spill_dir: self.spill_dir,
-            flags: 0,
-        };
+        let CoreLaunchConfig {
+            create: create_cfg,
+            weights: weight_cfg,
+        } = launch;
         let drafter_cfg = if matches!(self.spec_mode, SpecMode::Off | SpecMode::Mtp) {
             None
         } else {
@@ -475,6 +508,18 @@ mod tests {
             .err()
             .expect("zero context should fail");
         assert!(err.to_string().contains("max_context_tokens"));
+
+        let err = Server::builder(rk_mock_core::vtable())
+            .topology(TopologyConfig {
+                tp_size: 2,
+                world_size: 2,
+                comm_transport: rk_abi::LMF_COMM_NONE,
+                ..Default::default()
+            })
+            .build()
+            .err()
+            .expect("invalid multi-rank topology should fail");
+        assert!(err.to_string().contains("topology.comm_transport"));
     }
 
     #[test]

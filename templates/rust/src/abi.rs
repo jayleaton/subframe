@@ -316,9 +316,8 @@ pub struct LmfCoreVtableV1 {
     pub struct_size: u32,
     pub abi_version: u32,
     pub probe_caps: Option<unsafe extern "C" fn(u32, *mut LmfIsaCaps, *mut LmfDeviceCaps) -> i32>,
-    pub core_create: Option<
-        unsafe extern "C" fn(*const LmfCoreCreateParams, *mut *mut crate::LmfCore) -> i32,
-    >,
+    pub core_create:
+        Option<unsafe extern "C" fn(*const LmfCoreCreateParams, *mut *mut crate::LmfCore) -> i32>,
     pub core_load_weights:
         Option<unsafe extern "C" fn(*mut crate::LmfCore, *const LmfWeightLoadParams) -> i32>,
     pub core_describe:
@@ -370,7 +369,12 @@ pub struct LmfCoreVtableV1 {
         ) -> i32,
     >,
     pub draft_propose: Option<
-        unsafe extern "C" fn(*mut crate::LmfCore, *mut LmfDrafter, *const c_void, *mut c_void) -> i32,
+        unsafe extern "C" fn(
+            *mut crate::LmfCore,
+            *mut LmfDrafter,
+            *const c_void,
+            *mut c_void,
+        ) -> i32,
     >,
     pub vision_encode: Option<
         unsafe extern "C" fn(*mut crate::LmfCore, *const c_void, *mut *mut LmfVisionSpan) -> i32,

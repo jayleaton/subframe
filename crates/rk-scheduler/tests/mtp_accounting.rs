@@ -3,19 +3,29 @@
 
 use rk_abi::{
     CoreCreateConfig, CoreLibrary, LMF_OK, LMF_STEP_DECODE, LMF_STEP_FLAG_USE_MTP,
-    LMF_STEP_PREFILL, LmfCore, LmfCoreVtableV1, LmfStatus, LmfStepInput, LmfStepOutput,
-    LmfStepTelemetry, WeightLoadConfig,
+    LMF_STEP_PREFILL, LmfCore, LmfCoreVtableV1, LmfModelDesc, LmfStatus, LmfStepInput,
+    LmfStepOutput, LmfStepTelemetry, WeightLoadConfig,
 };
 use rk_kv::KvBudget;
 use rk_scheduler::{
-    EngineConfig, EngineHandle, FinishReason, SamplingParams, SchedulerConfig, SpecMode,
-    SubmitRequest,
+    DrafterLoadConfig, EngineConfig, EngineHandle, FinishReason, SamplingParams, SchedulerConfig,
+    SpecMode, SubmitRequest,
 };
 use rk_telemetry::MetricsRegistry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MOCK_DRAFT_WIDTH: u64 = 14;
+
+fn greedy_params(max_tokens: u32, ignore_eos: bool) -> SamplingParams {
+    SamplingParams {
+        max_tokens,
+        temperature: 0.0,
+        top_p: 1.0,
+        seed: None,
+        ignore_eos,
+    }
+}
 
 fn leak_vtable(vt: LmfCoreVtableV1) -> Arc<CoreLibrary> {
     let static_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
@@ -121,13 +131,7 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
         let mtp_res = mtp_engine
             .submit(SubmitRequest::new(
                 prompt.clone(),
-                SamplingParams {
-                    max_tokens,
-                    temperature: 0.0,
-                    top_p: 1.0,
-                    seed: None,
-                    ignore_eos: true,
-                },
+                greedy_params(max_tokens, true),
             ))
             .expect("submit mtp")
             .collect()
@@ -135,13 +139,7 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
         let plain_res = plain_engine
             .submit(SubmitRequest::new(
                 prompt.clone(),
-                SamplingParams {
-                    max_tokens,
-                    temperature: 0.0,
-                    top_p: 1.0,
-                    seed: None,
-                    ignore_eos: true,
-                },
+                greedy_params(max_tokens, true),
             ))
             .expect("submit plain")
             .collect()
@@ -175,13 +173,7 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
         let mtp_res = mtp_engine
             .submit(SubmitRequest::new(
                 prompt.clone(),
-                SamplingParams {
-                    max_tokens,
-                    temperature: 0.0,
-                    top_p: 1.0,
-                    seed: None,
-                    ignore_eos: true,
-                },
+                greedy_params(max_tokens, true),
             ))
             .expect("submit mtp")
             .collect()
@@ -189,13 +181,7 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
         let plain_res = plain_engine
             .submit(SubmitRequest::new(
                 prompt.clone(),
-                SamplingParams {
-                    max_tokens,
-                    temperature: 0.0,
-                    top_p: 1.0,
-                    seed: None,
-                    ignore_eos: true,
-                },
+                greedy_params(max_tokens, true),
             ))
             .expect("submit plain")
             .collect()
@@ -254,13 +240,7 @@ fn native_mtp_records_honest_proposed_upper_bound_not_fake_100_percent() {
     let res = engine
         .submit(SubmitRequest::new(
             vec![1, 2, 3, 4],
-            SamplingParams {
-                max_tokens: 40,
-                temperature: 0.0,
-                top_p: 1.0,
-                seed: None,
-                ignore_eos: true,
-            },
+            greedy_params(40, true),
         ))
         .expect("submit")
         .collect()
@@ -269,33 +249,54 @@ fn native_mtp_records_honest_proposed_upper_bound_not_fake_100_percent() {
 
     let mtp_steps = STANDARD_MTP_STEPS.load(Ordering::Relaxed);
     let expected_bonus = STANDARD_MTP_BONUS.load(Ordering::Relaxed);
-    let drafted = engine
-        .metrics()
-        .speculative_draft_tokens_total
-        .load(Ordering::Relaxed);
-    let accepted = engine
-        .metrics()
-        .speculative_draft_accepted_total
-        .load(Ordering::Relaxed);
+    let m = engine.metrics();
+    assert_eq!(
+        m.speculative_draft_tokens_total.load(Ordering::Relaxed),
+        0,
+        "native MTP must not increment measured speculative_draft_tokens_total"
+    );
+    assert_eq!(
+        m.speculative_draft_accepted_total.load(Ordering::Relaxed),
+        0,
+        "native MTP must not increment measured speculative_draft_accepted_total"
+    );
+    assert_eq!(
+        m.measured_draft_acceptance_rate(),
+        None,
+        "native MTP alone has no measured draft proposal denominator"
+    );
     assert!(mtp_steps > 0, "expected MTP steps > 0");
     assert!(expected_bonus > 0, "expected at least one MTP bonus token");
     assert_eq!(
-        drafted,
-        mtp_steps * MOCK_DRAFT_WIDTH,
-        "proposed draft tokens must count max_draft_width per MTP step"
+        m.speculative_mtp_steps_total.load(Ordering::Relaxed),
+        mtp_steps
     );
     assert_eq!(
-        accepted, expected_bonus,
-        "accepted bonus tokens must match exact bonus count emitted by core"
+        m.speculative_mtp_capacity_tokens_total
+            .load(Ordering::Relaxed),
+        mtp_steps * MOCK_DRAFT_WIDTH,
+        "MTP capacity upper bound must equal mtp_steps * max_draft_width"
     );
-    assert!(
-        accepted < drafted,
-        "partial MTP acceptance must not report fake 100% ({accepted}/{drafted})"
+    assert_eq!(
+        m.speculative_mtp_bonus_emitted_total
+            .load(Ordering::Relaxed),
+        expected_bonus,
+        "MTP emitted bonus tokens must match core output"
     );
+    assert_eq!(
+        m.speculative_mtp_bonus_delivered_total
+            .load(Ordering::Relaxed),
+        expected_bonus
+    );
+    assert_eq!(res.spec_drafted, 0);
+    assert_eq!(res.spec_accepted, 0);
+    assert_eq!(res.mtp_capacity_tokens, mtp_steps * MOCK_DRAFT_WIDTH);
+    assert_eq!(res.mtp_bonus_emitted, expected_bonus);
+    assert_eq!(res.mtp_bonus_delivered, expected_bonus);
     engine.shutdown().expect("shutdown");
 
-    // 2. Zero-bonus MTP core (accepted_count = 1, bonus = 0): drafted must still reflect
-    // max_draft_width per MTP step so 0% acceptance is recorded honestly instead of omitted.
+    // 2. Zero-bonus MTP core (accepted_count = 1, bonus = 0): capacity & steps still record
+    // while measured VERIFY_REPLAY draft counters remain 0.
     static ZERO_BONUS_MTP_STEPS: AtomicU64 = AtomicU64::new(0);
     unsafe extern "C" fn zero_bonus_mtp_step(
         core: *mut LmfCore,
@@ -331,13 +332,7 @@ fn native_mtp_records_honest_proposed_upper_bound_not_fake_100_percent() {
     let res_zero = zero_engine
         .submit(SubmitRequest::new(
             vec![5, 6, 7, 8],
-            SamplingParams {
-                max_tokens: 24,
-                temperature: 0.0,
-                top_p: 1.0,
-                seed: None,
-                ignore_eos: true,
-            },
+            greedy_params(24, true),
         ))
         .expect("submit zero-bonus")
         .collect()
@@ -345,16 +340,208 @@ fn native_mtp_records_honest_proposed_upper_bound_not_fake_100_percent() {
     assert_eq!(res_zero.tokens.len(), 24);
 
     let zero_steps = ZERO_BONUS_MTP_STEPS.load(Ordering::Relaxed);
-    let zero_drafted = zero_engine
-        .metrics()
+    let zm = zero_engine.metrics();
+    assert!(zero_steps > 0, "expected zero-bonus MTP steps > 0");
+    assert_eq!(zm.speculative_draft_tokens_total.load(Ordering::Relaxed), 0);
+    assert_eq!(zm.measured_draft_acceptance_rate(), None);
+    assert_eq!(
+        zm.speculative_mtp_capacity_tokens_total
+            .load(Ordering::Relaxed),
+        zero_steps * MOCK_DRAFT_WIDTH
+    );
+    assert_eq!(
+        zm.speculative_mtp_bonus_emitted_total
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        zm.speculative_mtp_bonus_delivered_total
+            .load(Ordering::Relaxed),
+        0
+    );
+    zero_engine.shutdown().expect("shutdown zero-bonus");
+}
+
+#[test]
+fn native_mtp_two_widths_with_identical_bonus_emit_distinct_capacity_and_no_fake_rate() {
+    unsafe extern "C" fn desc_width_4(core: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
+        let base = rk_mock_core::vtable().core_describe.unwrap();
+        let st = unsafe { base(core, out) };
+        if st == LMF_OK {
+            unsafe {
+                (*out).max_draft_width = 4;
+            }
+        }
+        st
+    }
+    unsafe extern "C" fn desc_width_12(core: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
+        let base = rk_mock_core::vtable().core_describe.unwrap();
+        let st = unsafe { base(core, out) };
+        if st == LMF_OK {
+            unsafe {
+                (*out).max_draft_width = 12;
+            }
+        }
+        st
+    }
+
+    let mut vt4 = *rk_mock_core::vtable();
+    vt4.core_describe = Some(desc_width_4);
+    let mut vt12 = *rk_mock_core::vtable();
+    vt12.core_describe = Some(desc_width_12);
+
+    let eng4 = spawn_mtp_engine(leak_vtable(vt4), SpecMode::Mtp);
+    let eng12 = spawn_mtp_engine(leak_vtable(vt12), SpecMode::Mtp);
+
+    let prompt = vec![11u32, 22, 33, 44];
+    let r4 = eng4
+        .submit(SubmitRequest::new(prompt.clone(), greedy_params(48, true)))
+        .expect("submit 4")
+        .collect()
+        .expect("collect 4");
+    let r12 = eng12
+        .submit(SubmitRequest::new(prompt, greedy_params(48, true)))
+        .expect("submit 12")
+        .collect()
+        .expect("collect 12");
+
+    assert_eq!(r4.tokens, r12.tokens);
+    let m4 = eng4.metrics();
+    let m12 = eng12.metrics();
+    assert_eq!(m4.measured_draft_acceptance_rate(), None);
+    assert_eq!(m12.measured_draft_acceptance_rate(), None);
+    assert_eq!(m4.speculative_draft_tokens_total.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        m12.speculative_draft_tokens_total.load(Ordering::Relaxed),
+        0
+    );
+    let cap4 = m4
+        .speculative_mtp_capacity_tokens_total
+        .load(Ordering::Relaxed);
+    let cap12 = m12
+        .speculative_mtp_capacity_tokens_total
+        .load(Ordering::Relaxed);
+    let steps4 = m4.speculative_mtp_steps_total.load(Ordering::Relaxed);
+    let steps12 = m12.speculative_mtp_steps_total.load(Ordering::Relaxed);
+    assert_eq!(cap4, steps4 * 4);
+    assert_eq!(cap12, steps12 * 12);
+    assert_ne!(cap4, cap12);
+    eng4.shutdown().expect("shutdown 4");
+    eng12.shutdown().expect("shutdown 12");
+}
+
+#[test]
+fn verify_replay_stop_token_truncation_separates_accepted_from_delivered_drafts() {
+    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let scheduler = SchedulerConfig {
+        max_batch_size: 2,
+        max_context_tokens: 1024,
+        kv_budget: KvBudget {
+            device_bytes: 8 << 20,
+            host_ram_bytes: 0,
+            nvme_bytes: 0,
+        },
+    };
+    let mut plain_cfg = EngineConfig::from_scheduler(scheduler);
+    plain_cfg.enable_speculation = false;
+    plain_cfg.spec_mode = SpecMode::Off;
+    plain_cfg.enable_prefix_cache = false;
+    let plain = EngineHandle::spawn(
+        Arc::clone(&lib),
+        CoreCreateConfig {
+            max_batch_slots: 4,
+            max_seq_len: 256,
+            ..Default::default()
+        },
+        WeightLoadConfig {
+            model_dir: "mock/weights".to_string(),
+            ..Default::default()
+        },
+        None,
+        plain_cfg,
+        Arc::new(MetricsRegistry::new()),
+    )
+    .expect("spawn plain");
+
+    let prompt = vec![10u32, 20, 30, 40];
+    let baseline = plain
+        .submit(SubmitRequest::new(prompt.clone(), greedy_params(16, true)))
+        .expect("submit baseline")
+        .collect()
+        .expect("collect baseline");
+    plain.shutdown().expect("shutdown plain");
+
+    // Pick the 2nd generated token (index 1, emitted on first VERIFY_REPLAY step where mock
+    // external drafter matches multiple consecutive drafts) as stop token so accepted > delivered.
+    let stop_tok = baseline.tokens[1];
+
+    let mut spec_cfg = EngineConfig::from_scheduler(scheduler);
+    spec_cfg.enable_speculation = true;
+    spec_cfg.spec_mode = SpecMode::Draft;
+    spec_cfg.enable_prefix_cache = false;
+    spec_cfg.enable_copy_draft = false;
+    let metrics = Arc::new(MetricsRegistry::new());
+    let spec = EngineHandle::spawn(
+        lib,
+        CoreCreateConfig {
+            max_batch_slots: 4,
+            max_seq_len: 256,
+            ..Default::default()
+        },
+        WeightLoadConfig {
+            model_dir: "mock/weights".to_string(),
+            ..Default::default()
+        },
+        Some(DrafterLoadConfig {
+            drafter_dir: "mock/drafter".to_string(),
+            max_draft_width: 6,
+            flags: 0,
+        }),
+        spec_cfg,
+        Arc::clone(&metrics),
+    )
+    .expect("spawn spec");
+
+    let mut req = SubmitRequest::new(
+        prompt,
+        SamplingParams {
+            max_tokens: 16,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: None,
+            ignore_eos: false,
+        },
+    );
+    req.stop_token_ids = vec![stop_tok];
+    let res = spec
+        .submit(req)
+        .expect("submit spec")
+        .collect()
+        .expect("collect spec");
+
+    assert_eq!(res.reason, FinishReason::Stop);
+    assert_eq!(res.tokens, baseline.tokens[..2]);
+    let drafted = metrics
         .speculative_draft_tokens_total
         .load(Ordering::Relaxed);
-    let zero_accepted = zero_engine
-        .metrics()
+    let accepted = metrics
         .speculative_draft_accepted_total
         .load(Ordering::Relaxed);
-    assert!(zero_steps > 0, "expected zero-bonus MTP steps > 0");
-    assert_eq!(zero_drafted, zero_steps * MOCK_DRAFT_WIDTH);
-    assert_eq!(zero_accepted, 0);
-    zero_engine.shutdown().expect("shutdown zero-bonus");
+    let delivered = metrics
+        .speculative_draft_delivered_total
+        .load(Ordering::Relaxed);
+    assert!(drafted > 0, "expected drafted > 0");
+    assert!(
+        accepted > delivered,
+        "stop-token truncation must keep accepted ({accepted}) > delivered ({delivered})"
+    );
+    assert_eq!(res.spec_drafted, drafted);
+    assert_eq!(res.spec_accepted, accepted);
+    assert_eq!(res.spec_delivered, delivered);
+    assert!(metrics.measured_draft_acceptance_rate().is_some());
+    assert_eq!(
+        metrics.speculative_mtp_steps_total.load(Ordering::Relaxed),
+        0
+    );
+    spec.shutdown().expect("shutdown spec");
 }

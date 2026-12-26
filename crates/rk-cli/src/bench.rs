@@ -194,8 +194,11 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     }
 
     let mut host_ns = Vec::with_capacity(cfg.steps);
+    let mut wall_step_ns = Vec::with_capacity(cfg.steps);
     let mut gpu_ns_sum = 0u64;
-    let mut phase_buf = [LmfPhaseSample::default(); 16];
+    let mut graphs_replayed_total = 0u64;
+    let mut total_launches_sum = 0u64;
+    let mut phase_buf = [LmfPhaseSample::default(); 64];
     let mut phase_totals_ns: BTreeMap<String, u64> = BTreeMap::new();
 
     let t0 = Instant::now();
@@ -220,10 +223,20 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
             out_topk_rows_cap: 0,
         };
         let mut tel = StepTelemetryView::new(cfg.profile.then_some(&mut phase_buf[..]));
+        let step_t0 = Instant::now();
         core.step(&step_in, &mut step_out, Some(&mut tel))
             .map_err(|e| format!("decode step failed: {e}"))?;
-        host_ns.push(tel.core_host_ns);
+        let wall_ns = step_t0.elapsed().as_nanos() as u64;
+        wall_step_ns.push(wall_ns);
+        let effective_host_ns = if tel.core_host_ns > 0 {
+            tel.core_host_ns
+        } else {
+            wall_ns.saturating_sub(tel.gpu_step_ns)
+        };
+        host_ns.push(effective_host_ns);
         gpu_ns_sum += tel.gpu_step_ns;
+        graphs_replayed_total += u64::from(tel.graphs_replayed);
+        total_launches_sum += u64::from(tel.total_launches);
         if cfg.profile {
             for sample in tel.written_phases() {
                 let raw_bytes: Vec<u8> = sample
@@ -256,9 +269,14 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     let tok_s = (total_tokens as f64) / elapsed_s;
     let ms_per_tok = (elapsed_s * 1000.0) / (total_tokens as f64);
     host_ns.sort_unstable();
+    wall_step_ns.sort_unstable();
     let p50_us = (percentile_sorted(&host_ns, 0.50) as f64) / 1000.0;
     let p99_us = (percentile_sorted(&host_ns, 0.99) as f64) / 1000.0;
+    let wall_p50_us = (percentile_sorted(&wall_step_ns, 0.50) as f64) / 1000.0;
+    let wall_p99_us = (percentile_sorted(&wall_step_ns, 0.99) as f64) / 1000.0;
     let steps_f = cfg.steps as f64;
+    let graphs_replayed_per_step = (graphs_replayed_total as f64) / steps_f;
+    let launches_per_step = (total_launches_sum as f64) / steps_f;
     let phase_mean_us: BTreeMap<String, f64> = phase_totals_ns
         .iter()
         .map(|(k, &v)| (k.clone(), (v as f64) / (steps_f * 1000.0)))
@@ -278,7 +296,12 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
             "ms_per_token": ms_per_tok,
             "host_overhead_p50_us": p50_us,
             "host_overhead_p99_us": p99_us,
+            "wall_step_p50_us": wall_p50_us,
+            "wall_step_p99_us": wall_p99_us,
             "gpu_step_mean_us": (gpu_ns_sum as f64) / (steps_f * 1000.0),
+            "graphs_replayed_total": graphs_replayed_total,
+            "graphs_replayed_per_step": graphs_replayed_per_step,
+            "launches_per_step": launches_per_step,
             "profile": cfg.profile,
             "phase_mean_us": phase_mean_us,
         });
@@ -286,7 +309,7 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     }
 
     let mut out = format!(
-        "bench-decode backend={} model={} batch={} prompt={} steps={} total_toks={} tok/s={:.1} ms/tok={:.4} host_p50_us={:.2} host_p99_us={:.2}",
+        "bench-decode backend={} model={} batch={} prompt={} steps={} total_toks={} tok/s={:.1} ms/tok={:.4} host_p50_us={:.2} host_p99_us={:.2} graphs/step={:.2} launches/step={:.2}",
         meta.backend_name(),
         meta.model_id(),
         cfg.batch_size,
@@ -297,6 +320,8 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         ms_per_tok,
         p50_us,
         p99_us,
+        graphs_replayed_per_step,
+        launches_per_step,
     );
     if cfg.profile && !phase_mean_us.is_empty() {
         let parts: Vec<String> = phase_mean_us

@@ -1,5 +1,6 @@
 CC ?= cc
 NVCC ?= nvcc
+LMF ?= lmf
 BACKEND ?= {{BACKEND}}
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -Wpadded -fPIC
 INCLUDES := -Iinclude
@@ -16,9 +17,11 @@ UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
 LIB_EXT := dylib
 SHARED_FLAGS := -dynamiclib
+LDLIBS ?=
 else
 LIB_EXT := so
 SHARED_FLAGS := -shared
+LDLIBS ?= -lm
 endif
 
 TARGET := lib{{LIB_NAME}}.$(LIB_EXT)
@@ -28,10 +31,10 @@ TARGET := lib{{LIB_NAME}}.$(LIB_EXT)
 all: $(TARGET)
 
 $(TARGET): src/core.c include/lmframe_core.h
-	$(CC) $(CFLAGS) $(BACKEND_DEFS) $(INCLUDES) $(SHARED_FLAGS) -o $@ src/core.c
+	$(CC) $(CFLAGS) $(BACKEND_DEFS) $(INCLUDES) $(SHARED_FLAGS) -o $@ src/core.c $(LDLIBS)
 
 check-abi: $(TARGET)
-	lmf check-abi --manifest lmframe.toml
+	$(LMF) check-abi --manifest lmframe.toml
 
 clean:
 	rm -f lib{{LIB_NAME}}.so lib{{LIB_NAME}}.dylib

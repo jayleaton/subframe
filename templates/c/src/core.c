@@ -10,7 +10,7 @@
 #include <string.h>
 
 #define CORE_MAX_SLOTS 16u
-#define CORE_VOCAB_SIZE 32000u
+#define CORE_VOCAB_SIZE 32768u
 #define CORE_MAX_SEQ_LEN 4096u
 
 #if defined(LMF_TEMPLATE_BACKEND_CUDA)

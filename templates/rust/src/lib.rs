@@ -17,7 +17,7 @@ use core::mem::size_of;
 use core::ptr;
 
 const MAX_SLOTS: usize = 16;
-const VOCAB_SIZE: u32 = 32_000;
+const VOCAB_SIZE: u32 = 32_768;
 const MAX_SEQ_LEN: u32 = 4096;
 const SELECTED_BACKEND: &str = "{{BACKEND}}";
 

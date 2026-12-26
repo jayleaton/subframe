@@ -54,7 +54,9 @@ impl Scheduler {
                 match self.config.spec_mode {
                     SpecMode::Off => self.scratch.decode_plain_idx.push(idx),
                     SpecMode::Mtp => {
-                        if self.core_supports_in_model_mtp {
+                        if self.core_supports_in_model_mtp
+                            && remaining > self.scratch.max_draft_width as u32
+                        {
                             self.scratch.decode_mtp_idx.push(idx);
                         } else {
                             self.scratch.decode_plain_idx.push(idx);
@@ -73,7 +75,11 @@ impl Scheduler {
                         if has_ext_drafter && self.core_supports_replay {
                             self.scratch.decode_verify_idx.push(idx);
                         } else if !has_ext_drafter && self.core_supports_in_model_mtp {
-                            self.scratch.decode_mtp_idx.push(idx);
+                            if remaining > self.scratch.max_draft_width as u32 {
+                                self.scratch.decode_mtp_idx.push(idx);
+                            } else {
+                                self.scratch.decode_plain_idx.push(idx);
+                            }
                         } else if !has_ext_drafter
                             && self.config.enable_copy_draft
                             && self.core_supports_replay
@@ -209,12 +215,13 @@ impl Scheduler {
             }
 
             let bonus = actual_emitted.saturating_sub(1) as u64;
-            if bonus > 0 {
+            let proposed = (self.scratch.max_draft_width as u64).max(bonus);
+            if proposed > 0 {
                 if let Some(m) = &self.metrics {
-                    m.record_speculative(bonus, bonus);
+                    m.record_speculative(proposed, bonus);
                 }
                 if let Some(slot) = self.active[idx].as_mut() {
-                    slot.spec_drafted += bonus;
+                    slot.spec_drafted += proposed;
                     slot.spec_accepted += bonus;
                 }
             }

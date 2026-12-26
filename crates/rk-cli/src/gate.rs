@@ -45,6 +45,30 @@ fn build_pythonpath(extra: &Path) -> String {
     }
 }
 
+fn missing_testkit_error(explicit: Option<&str>) -> String {
+    match explicit {
+        Some(dir) => format!(
+            "`recipe_testkit` is not importable from `--testkit-dir {dir}`\n  \
+             fix: pass `--testkit-dir <path/to/testkit/src>` pointing at the directory containing `recipe_testkit`"
+        ),
+        None => "`recipe_testkit` is not importable by `python3` (running out-of-tree)\n  \
+             fix: pass `--testkit-dir <path/to/testkit/src>` or set `PYTHONPATH=<path/to/testkit/src>`"
+            .to_string(),
+    }
+}
+
+fn recipe_testkit_importable(pythonpath: Option<&str>) -> bool {
+    let mut probe = Command::new("python3");
+    probe.args(["-c", "import recipe_testkit"]);
+    if let Some(pp) = pythonpath {
+        probe.env("PYTHONPATH", pp);
+    }
+    probe
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
 pub(crate) fn cmd_gate(args: &[String]) -> Result<String, String> {
     let mut testkit_dir: Option<String> = None;
     let mut forward: Vec<String> = Vec::with_capacity(args.len());
@@ -59,12 +83,15 @@ pub(crate) fn cmd_gate(args: &[String]) -> Result<String, String> {
         i += 1;
     }
 
+    let located = locate_testkit_src(testkit_dir.as_deref());
+    let pythonpath = located.as_deref().map(build_pythonpath);
+
     let mut cmd = Command::new("python3");
     cmd.arg("-m").arg("recipe_testkit").arg("gate");
     cmd.args(&forward);
 
-    if let Some(src_dir) = locate_testkit_src(testkit_dir.as_deref()) {
-        cmd.env("PYTHONPATH", build_pythonpath(&src_dir));
+    if let Some(pp) = &pythonpath {
+        cmd.env("PYTHONPATH", pp);
     }
 
     let wants_help = forward.iter().any(|a| a == "-h" || a == "--help");
@@ -83,6 +110,10 @@ pub(crate) fn cmd_gate(args: &[String]) -> Result<String, String> {
                 body.trim_end()
             ));
         }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("No module named") && stderr.contains("recipe_testkit") {
+            return Err(missing_testkit_error(testkit_dir.as_deref()));
+        }
         let code = output.status.code().unwrap_or(1);
         return Err(format!("`recipe_testkit gate` exited with status {code}"));
     }
@@ -97,6 +128,9 @@ pub(crate) fn cmd_gate(args: &[String]) -> Result<String, String> {
     if status.success() {
         Ok(String::new())
     } else {
+        if !recipe_testkit_importable(pythonpath.as_deref()) {
+            return Err(missing_testkit_error(testkit_dir.as_deref()));
+        }
         let code = status.code().unwrap_or(1);
         Err(format!("`recipe_testkit gate` exited with status {code}"))
     }
@@ -113,5 +147,21 @@ mod tests {
 
         let out = cmd_gate(&["--mock".to_string(), "--quick".to_string()]);
         assert!(out.is_ok(), "lmf gate --mock --quick failed: {out:?}");
+    }
+
+    #[test]
+    fn surfaces_testkit_dir_hint_when_recipe_testkit_not_importable() {
+        let err = cmd_gate(&[
+            "--testkit-dir".to_string(),
+            "/nonexistent/testkit/src".to_string(),
+            "--help".to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("--testkit-dir <path/to/testkit/src>"),
+            "expected --testkit-dir hint, got: {err}"
+        );
+        let msg = missing_testkit_error(None);
+        assert!(msg.contains("--testkit-dir <path/to/testkit/src>"));
     }
 }

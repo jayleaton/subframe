@@ -60,11 +60,11 @@ lmf bench-decode --core ./libmy_core.so --batch-size 1 --prompt-tokens 64 --step
 lmf bench-decode --core ./libmy_core.so --steps 64 --warmup 8 --profile --json
 ```
 
-JSON fields: `tokens_per_sec`, `ms_per_token`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, `phase_mean_us`.
+JSON fields: `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, `phase_mean_us`.
 
 ## 5. Exact Float64 Teacher-Forced KL Evaluation (`lmf kl-eval`)
 
-Requires `LMF_CORE_CAP_LOGITS_TOPK` (`out_top_ids`, raw FP32 `out_top_logits`, full-vocab FP32 `out_row_lse`):
+Requires `LMF_CORE_CAP_LOGITS_TOPK` (`out_top_ids`, raw FP32 `out_top_logits`, full-vocab FP32 `out_row_lse`) and `vocab_size >= 4096` for the built-in deterministic probe sequence:
 
 ```sh
 # In-process candidate core vs reference core (decode16 / decode / prefill)
@@ -122,7 +122,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 | `cache_parity` | *(none)* | Works on synthetic cores (`max_context_tokens >= 4096`) |
 | `long_context` | `--long-context <N,...>` | `max_context_tokens >= max(N)` |
 | `nondeterminism` | `--hashes <path>` | Uses first prompt & `seeds[0]` from `hashes.json`; works on synthetic cores |
-| `canary` | *(none)* | Works on synthetic cores |
+| `canary` | *(none)* | Real instruction-tuned weights (checks for `U+FFFD` replacement characters and repetition loops; random-weight synthetic cores with `MockTokenizer` can emit bytes `128..255` that decode to `U+FFFD`) |
 | `mmlu` | `--mmlu <path\|testkit:mmlu200>` | Real instruction-tuned weights |
 | `grounded` | `--grounded <path\|testkit:office-grounded>` | Real instruction-tuned weights |
 | `tools` | `--tool-chains <path\|testkit:office-tools>` | Real instruction-tuned weights |

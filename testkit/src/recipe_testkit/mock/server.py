@@ -28,7 +28,7 @@ import json
 import threading
 import time
 from collections import Counter, OrderedDict
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 FAULTS = (
     "hashes",
@@ -61,6 +61,13 @@ def full_hash(sha: str) -> str:
 
 class Listener(ThreadingHTTPServer):
     daemon_threads, request_queue_size = True, 128
+
+    def server_bind(self):
+        # Skip HTTPServer.server_bind()'s socket.getfqdn() reverse-DNS lookup (stalls ~35s on macOS).
+        super(HTTPServer, self).server_bind()
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
 
 
 class Mock:

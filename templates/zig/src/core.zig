@@ -2,7 +2,7 @@ const std = @import("std");
 const abi = @import("lmframe_abi");
 
 const MAX_SLOTS: usize = 16;
-const VOCAB_SIZE: u32 = 32_000;
+const VOCAB_SIZE: u32 = 32_768;
 const MAX_SEQ_LEN: u32 = 4096;
 const SELECTED_BACKEND: []const u8 = "{{BACKEND}}";
 

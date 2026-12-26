@@ -20,7 +20,7 @@ lmf new <name> [--lang <c|cpp|rust|zig>] [--backend <cpu|cuda|hip|metal>] [--dir
 ```sh
 lmf check-abi [--core <path|mock>] [--model <dir>] [--device <idx>] [--manifest <lmframe.toml>] [--json]
 ```
-- Runs: dynamic/static load -> `probe_caps` struct-size check -> `core_create` -> `core_load_weights` -> `core_describe` & `core_capabilities_json` (must be JSON object) -> `slot_alloc` -> `slot_stats` -> `PREFILL` -> positive `slot_clone_cow` check (when `LMF_CORE_CAP_SLOT_COW` is advertised; reported as `"slot_cow"` in `--json` `"checks"`) -> `DECODE` -> `slot_snapshot` -> `slot_rollback` -> `VERIFY_REPLAY` -> `slot_commit_batch` -> negative checks (`LMF_ERR_UNSUPPORTED` on unadvertised `RETURN_TOPK` / `USE_MTP`) -> positive `RETURN_TOPK` + `ALL_ROW_LOGITS` check (`top_ids[0] == argmax`, descending `top_logits`, finite `row_lse`, when `LMF_CORE_CAP_LOGITS_TOPK` is advertised; reported as `"logits_topk"`) -> `slot_reset` -> `slot_free` -> zero-leak `slot_stats`.
+- Runs: dynamic/static load -> `probe_caps` struct-size check -> `core_create` -> `core_load_weights` -> `core_describe` & `core_capabilities_json` (must be JSON object) -> `slot_alloc` -> `slot_stats` -> `PREFILL` -> positive `slot_clone_cow` check (when `LMF_CORE_CAP_SLOT_COW` is advertised; reported as `"slot_cow"` in `--json` `"checks"`) -> `DECODE` -> positive `USE_MTP` check (`1 <= out_accepted_counts[0] <= max_draft_width + 1`, token bounds, and deterministic plain-decode parity when `LMF_CORE_CAP_IN_MODEL_MTP` is advertised; reported as `"in_model_mtp"`) -> `slot_snapshot` -> `slot_rollback` -> `VERIFY_REPLAY` -> `slot_commit_batch` -> negative checks (`LMF_ERR_UNSUPPORTED` on unadvertised `RETURN_TOPK` / `USE_MTP`) -> positive `RETURN_TOPK` + `ALL_ROW_LOGITS` check (`top_ids[0] == argmax`, descending `top_logits`, finite `row_lse`, when `LMF_CORE_CAP_LOGITS_TOPK` is advertised; reported as `"logits_topk"`) -> `slot_reset` -> `slot_free` -> zero-leak `slot_stats`.
 - Creates a 4-slot probe instance (`max_batch_slots = 4`, `max_seq_len = 256`) regardless of `[serve].max_batch_size` in `lmframe.toml`.
 
 ### `lmf serve` — Boot OpenAI-compatible HTTP/SSE server
@@ -43,7 +43,8 @@ lmf bench-decode [--manifest <lmframe.toml>] [--core <path|mock>] [--model <dir>
                  [--warmup <n>] [--profile] [--device <idx>] [--json]
 ```
 - Defaults: `--batch-size 1`, `--prompt-tokens 64`, `--steps 64`, `--warmup 8`.
-- `--profile` sets `LMF_STEP_FLAG_CAPTURE_PHASE` and aggregates `phase_mean_us` per phase.
+- `--profile` sets `LMF_STEP_FLAG_CAPTURE_PHASE` (up to 64 phase samples per step) and aggregates `phase_mean_us` per phase.
+- `--json` reports `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us` (falling back to `wall_step_ns - gpu_step_ns` when a core leaves `core_host_ns == 0`), `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, and `phase_mean_us`.
 
 ### `lmf kl-eval` — Exact float64 Top-and-KLD teacher-forced KL evaluation
 ```sh
@@ -53,7 +54,7 @@ lmf kl-eval [--manifest <lmframe.toml>] [--core <path|mock>] [--ref-core <path|m
             [--device <idx>] [--model <dir>] [--out <path>]
 ```
 - Defaults: `--ref-core mock`, `--mode decode16`, `--tokens 256`, `--top-k 64`.
-- Requires `LMF_CORE_CAP_LOGITS_TOPK` (`LMF_STEP_FLAG_RETURN_TOPK` + `out_row_lse`).
+- Requires `LMF_CORE_CAP_LOGITS_TOPK` (`LMF_STEP_FLAG_RETURN_TOPK` + `out_row_lse`) and `vocab_size >= 4096` for the built-in deterministic probe sequence.
 - `--url` / `--ref-url` evaluate live servers via `POST /v1/internal/teacher_force` (`http://` only).
 - Emits JSON with `mean_kl`, `peak_kl`, `p95_kl`, `p99_kl`, `top1_match_rate`, `tokens_compared`.
 
@@ -61,6 +62,7 @@ lmf kl-eval [--manifest <lmframe.toml>] [--core <path|mock>] [--ref-core <path|m
 ```sh
 lmf capabilities [--manifest <lmframe.toml>] [--core <path|mock>] [--model <dir>] [--device <idx>]
 ```
+- Emits both raw bitmasks and decoded flag-name arrays (`isa.feature_flag_names`, `device.runtime_flag_names`, `model.state_flag_names`, `model.core_cap_flag_names`) plus model memory footprint fields (`weights_bytes`, `kv_pool_bytes`, `recurrent_pool_bytes`, `scratch_arena_bytes`). Matches `GET /v1/capabilities`.
 
 ### `lmf inspect` — Inspect a safetensors directory or shard file
 ```sh

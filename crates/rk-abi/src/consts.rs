@@ -174,6 +174,91 @@ pub const fn backend_kind_str(kind: u32) -> &'static str {
     }
 }
 
+fn decode_bitmask(bits: u64, table: &[(u64, &'static str)]) -> Vec<&'static str> {
+    table
+        .iter()
+        .filter_map(|&(mask, name)| ((bits & mask) != 0).then_some(name))
+        .collect()
+}
+
+/// Decode `LmfIsaCaps.feature_flags` into canonical `LMF_ISA_FEAT_*` short names.
+#[must_use]
+pub fn decode_isa_feature_flags(bits: u64) -> Vec<&'static str> {
+    decode_bitmask(
+        bits,
+        &[
+            (LMF_ISA_FEAT_FP16_MMA, "FP16_MMA"),
+            (LMF_ISA_FEAT_BF16_MMA, "BF16_MMA"),
+            (LMF_ISA_FEAT_FP8_MMA, "FP8_MMA"),
+            (LMF_ISA_FEAT_MXFP8, "MXFP8"),
+            (LMF_ISA_FEAT_FP4_MMA, "FP4_MMA"),
+            (LMF_ISA_FEAT_INT8_WMMA, "INT8_WMMA"),
+            (LMF_ISA_FEAT_TCGEN05, "TCGEN05"),
+            (LMF_ISA_FEAT_WMMA11, "WMMA11"),
+            (LMF_ISA_FEAT_WMMA12, "WMMA12"),
+            (LMF_ISA_FEAT_PDL, "PDL"),
+            (LMF_ISA_FEAT_METAL_TENSOR_UNIT, "METAL_TENSOR_UNIT"),
+            (LMF_ISA_FEAT_ASYNC_COPY, "ASYNC_COPY"),
+            (LMF_ISA_FEAT_WGMMA, "WGMMA"),
+        ],
+    )
+}
+
+/// Decode `LmfDeviceCaps.runtime_flags` into canonical `LMF_DEV_FLAG_*` short names.
+#[must_use]
+pub fn decode_dev_runtime_flags(bits: u64) -> Vec<&'static str> {
+    decode_bitmask(
+        bits,
+        &[
+            (LMF_DEV_FLAG_UNIFIED_MEMORY, "UNIFIED_MEMORY"),
+            (LMF_DEV_FLAG_P2P_SAME_HOST, "P2P_SAME_HOST"),
+            (LMF_DEV_FLAG_METAL4_QUEUES, "METAL4_QUEUES"),
+            (LMF_DEV_FLAG_ANE_AVAILABLE, "ANE_AVAILABLE"),
+            (
+                LMF_DEV_FLAG_TENSOR_LAYOUT_VERIFIED,
+                "TENSOR_LAYOUT_VERIFIED",
+            ),
+            (LMF_DEV_FLAG_GRAPHS_SUPPORTED, "GRAPHS_SUPPORTED"),
+            (LMF_DEV_FLAG_NVME_DIRECT, "NVME_DIRECT"),
+        ],
+    )
+}
+
+/// Decode `LmfModelDesc.state_flags` into canonical `LMF_STATE_*` short names.
+#[must_use]
+pub fn decode_state_flags(bits: u64) -> Vec<&'static str> {
+    decode_bitmask(
+        bits,
+        &[
+            (LMF_STATE_PAGED_KV, "PAGED_KV"),
+            (LMF_STATE_RECURRENT_SSM, "RECURRENT_SSM"),
+            (LMF_STATE_RECURRENT_REPLAY, "RECURRENT_REPLAY"),
+            (LMF_STATE_MLA_LATENT, "MLA_LATENT"),
+            (LMF_STATE_CONV_RING, "CONV_RING"),
+            (LMF_STATE_PLE_CONV, "PLE_CONV"),
+            (LMF_STATE_LOOPED_STEPS, "LOOPED_STEPS"),
+        ],
+    )
+}
+
+/// Decode `LmfModelDesc.core_cap_flags` into canonical `LMF_CORE_CAP_*` short names.
+#[must_use]
+pub fn decode_core_cap_flags(bits: u64) -> Vec<&'static str> {
+    decode_bitmask(
+        bits,
+        &[
+            (LMF_CORE_CAP_SLOT_COW, "SLOT_COW"),
+            (LMF_CORE_CAP_SLOT_SPILL, "SLOT_SPILL"),
+            (LMF_CORE_CAP_IN_MODEL_MTP, "IN_MODEL_MTP"),
+            (LMF_CORE_CAP_EXT_DRAFTER, "EXT_DRAFTER"),
+            (LMF_CORE_CAP_VISION_ENCODE, "VISION_ENCODE"),
+            (LMF_CORE_CAP_LOGITS_TOPK, "LOGITS_TOPK"),
+            (LMF_CORE_CAP_BATCHED_PREFILL, "BATCHED_PREFILL"),
+            (LMF_CORE_CAP_DETERMINISTIC, "DETERMINISTIC"),
+        ],
+    )
+}
+
 /// Read a NUL-terminated UTF-8 string from a fixed-size C `char` buffer.
 #[must_use]
 pub fn fixed_c_str(buf: &[c_char]) -> &str {

@@ -166,15 +166,31 @@ func settled(status string) bool {
 	return false
 }
 
-func (runner *setup) health(ctx context.Context, wait time.Duration) error {
+func (runner *setup) health(ctx context.Context, wait time.Duration, envs []string) error {
 	if runner.project == nil {
 		return errors.New("the project does not exist yet")
 	}
-	client := &http.Client{Timeout: healthTimeout}
+	client := runner.healthClient
+	if client == nil {
+		client = &http.Client{Timeout: healthTimeout}
+	}
+	lookupStatus := runner.deploymentStatus
+	if runner.statusFn != nil {
+		lookupStatus = runner.statusFn
+	}
+	lookupDomain := runner.domain
+	if runner.domainFn != nil {
+		lookupDomain = runner.domainFn
+	}
+	formatURL := func(host string) string { return "https://" + host }
+	if runner.baseURLFn != nil {
+		formatURL = runner.baseURLFn
+	}
+
 	deadline := time.Now().Add(wait)
 	var bad []string
 	runner.sum.Environments = nil
-	for _, env := range runner.cfg.Environments {
+	for _, env := range envs {
 		info := envInfo{Name: env}
 		for _, svc := range runner.cfg.PublicServices() {
 			service := serviceInfo{Name: svc, Health: "unknown"}
@@ -184,18 +200,18 @@ func (runner *setup) health(ctx context.Context, wait time.Duration) error {
 				info.Services = append(info.Services, service)
 				continue
 			}
-			status, err := runner.deploymentStatus(ctx, svc, env)
+			status, err := lookupStatus(ctx, svc, env)
 			for err == nil && !settled(status) && time.Now().Before(deadline) {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-time.After(pollInterval):
 				}
-				status, err = runner.deploymentStatus(ctx, svc, env)
+				status, err = lookupStatus(ctx, svc, env)
 			}
 			service.Deployment = status
-			if domain, _ := runner.domain(ctx, svc, env); domain != "" {
-				service.URL = "https://" + domain
+			if domain, _ := lookupDomain(ctx, svc, env); domain != "" {
+				service.URL = formatURL(domain)
 			}
 			switch {
 			case err != nil:
@@ -203,6 +219,9 @@ func (runner *setup) health(ctx context.Context, wait time.Duration) error {
 			case status == "":
 				service.Health = "not deployed"
 				bad = append(bad, env+"/"+svc+": no deployment")
+			case status != "SUCCESS":
+				service.Health = "unhealthy"
+				bad = append(bad, fmt.Sprintf("%s/%s: deployment status %s", env, svc, status))
 			case service.URL == "":
 				bad = append(bad, env+"/"+svc+": no public domain")
 			default:

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os/exec"
 	"strings"
 	"time"
@@ -23,20 +24,24 @@ const (
 )
 
 type setup struct {
-	cfg      platform.Config
-	cfgPath  string
-	iacFile  string
-	rw       *cli
-	out      io.Writer
-	apply    bool
-	destruct bool
-	yes      bool
-	jsonOut  bool
-	root     string
-	ws       string
-	project  *project
-	pending  int
-	sum      summary
+	cfg          platform.Config
+	cfgPath      string
+	iacFile      string
+	rw           *cli
+	out          io.Writer
+	apply        bool
+	destruct     bool
+	yes          bool
+	jsonOut      bool
+	root         string
+	ws           string
+	project      *project
+	pending      int
+	sum          summary
+	statusFn     func(context.Context, string, string) (string, error)
+	domainFn     func(context.Context, string, string) (string, error)
+	baseURLFn    func(string) string
+	healthClient *http.Client
 }
 
 type project struct {

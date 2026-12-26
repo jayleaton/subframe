@@ -40,7 +40,7 @@ func run() int {
 	configPath := flags.String("config", "platform.yaml", "path to platform.yaml")
 	iacPath := flags.String("iac", ".railway/railway.go", "path to the Railway Go IaC entry point")
 	destruct := flags.Bool("confirm-destructive", false, "allow apply to delete resources removed from platform.yaml")
-	onlyEnv := flags.String("env", "", "up: deploy only this environment (default: all)")
+	onlyEnv := flags.String("env", "", "up, verify: target only this environment (default: all)")
 	yes := flags.Bool("yes", envBool("PLATFORM_YES"), "create project without interactive prompt (PLATFORM_YES=1)")
 	jsonOut := flags.Bool("json", envBool("PLATFORM_JSON"), "emit JSON summary on stdout and logs on stderr (PLATFORM_JSON=1)")
 	wait := flags.Duration("wait", defaultWait, "apply: how long to wait for deployments to settle")
@@ -169,21 +169,27 @@ func (runner *setup) execute(command, configPath, iacPath, onlyEnv string, wait 
 		if err := runner.findProject(ctx); err != nil {
 			return err
 		}
-		for _, env := range runner.cfg.Environments {
-			if onlyEnv == "" || onlyEnv == env {
-				if err := runner.upload(ctx, env, false); err != nil {
-					return err
-				}
+		envs := runner.targetEnvs(onlyEnv)
+		for _, env := range envs {
+			if err := runner.upload(ctx, env, false); err != nil {
+				return err
 			}
 		}
-		return runner.health(ctx, wait)
+		return runner.health(ctx, wait, envs)
 	case "verify":
 		if err := runner.findProject(ctx); err != nil {
 			return err
 		}
-		return runner.health(ctx, 0)
+		return runner.health(ctx, 0, runner.targetEnvs(onlyEnv))
 	}
 	return nil
+}
+
+func (runner *setup) targetEnvs(onlyEnv string) []string {
+	if onlyEnv != "" {
+		return []string{onlyEnv}
+	}
+	return []string(runner.cfg.Environments)
 }
 
 func (runner *setup) reconcile(ctx context.Context, wait time.Duration) error {
@@ -220,7 +226,7 @@ func (runner *setup) reconcile(ctx context.Context, wait time.Duration) error {
 	runner.next(`repo: "" deploys by upload: ship updates with make railway-up`)
 	runner.recordCustomDomainSteps(ctx)
 	runner.say("\nWaiting for deployments (up to %s)...", wait)
-	return runner.health(ctx, wait)
+	return runner.health(ctx, wait, runner.cfg.Environments)
 }
 
 func (runner *setup) reconcileEnv(ctx context.Context, env string) error {

@@ -136,7 +136,7 @@ web-check: web-lint web-test web-build deploy-check
 deploy-check:
 	@test -z "$$(gofmt -l deploy)" || (gofmt -l deploy && echo 'gofmt: run gofmt -w deploy' && exit 1)
 	$(GO) build -o bin/namelint ./scripts/namelint
-	cd deploy && $(GO) vet ./... && (cd .railway && $(GO) vet railway.go) && $(GOLANGCI_LINT) run -c ../.golangci.yml ./... && ../bin/namelint ./...
+	cd deploy && $(GO) vet ./... && (cd .railway && $(GO) vet railway.go) && $(GO) test -race ./... && $(GOLANGCI_LINT) run -c ../.golangci.yml ./... && ../bin/namelint ./...
 
 railway-doctor:
 	@$(DEPLOY_SETUP) doctor -config $(PLATFORM_FILE) $(ARGS)
@@ -153,7 +153,7 @@ railway-up:
 	@$(DEPLOY_SETUP) up -config $(PLATFORM_FILE) $(if $(PLATFORM_ENV),-env $(PLATFORM_ENV)) $(ARGS)
 
 railway-verify:
-	@$(DEPLOY_SETUP) verify -config $(PLATFORM_FILE) $(ARGS)
+	@$(DEPLOY_SETUP) verify -config $(PLATFORM_FILE) $(if $(PLATFORM_ENV),-env $(PLATFORM_ENV)) $(ARGS)
 
 py-lint:
 	$(RUFF) check testkit scripts

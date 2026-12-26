@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 boundaries=(
   apps/web/internal/services
   apps/web/internal/api
+  deploy/cmd/railway-setup
 )
 
 offenders=()

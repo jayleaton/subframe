@@ -207,6 +207,121 @@ fn pair_state_resists_fast_core_prior_bias_and_transient_latency_spikes() {
     );
 }
 
+#[test]
+fn pair_state_detects_moderate_cliffs_and_handles_missing_timings() {
+    // 1. 2.0x sustained cliff at k=14 must step down promptly to k=10 (not stay locked on k=14).
+    let mut cliff_2x = PairState::new(14, 3, 25);
+    let mut w_2x = Vec::new();
+    for step in 0..30 {
+        let k = cliff_2x.select_width(256, step == 0);
+        w_2x.push(k);
+        let d = 800.0 + 150.0 * (k as f32);
+        let v = if k == 14 {
+            28_000.0
+        } else {
+            14_000.0 * (1.0 + 0.012 * (k as f32))
+        };
+        cliff_2x.observe(k, k, d, v);
+    }
+    let first_down_2x = w_2x[5..].iter().position(|&w| w == 10).map(|i| i + 5);
+    assert!(
+        first_down_2x.is_some_and(|s| s <= 12),
+        "2.0x cliff at k=14 must step down to k=10 within 12 steps (got {first_down_2x:?}): {w_2x:?}"
+    );
+    assert!(
+        w_2x[10..].iter().filter(|&&w| w == 10).count() >= 15,
+        "2.0x cliff at k=14 must remain mostly at k=10 after stepping down: {w_2x:?}"
+    );
+
+    // 2. 1.7x sustained cliff at k=14 (+9% tok/s for k=10) must also step down promptly.
+    let mut cliff_17x = PairState::new(14, 3, 25);
+    let mut w_17x = Vec::new();
+    for step in 0..40 {
+        let k = cliff_17x.select_width(256, step == 0);
+        w_17x.push(k);
+        let d = 800.0 + 150.0 * (k as f32);
+        let v = if k == 14 {
+            23_800.0
+        } else {
+            14_000.0 * (1.0 + 0.012 * (k as f32))
+        };
+        cliff_17x.observe(k, k, d, v);
+    }
+    let first_down_17x = w_17x[5..].iter().position(|&w| w == 10).map(|i| i + 5);
+    assert!(
+        first_down_17x.is_some_and(|s| s <= 15),
+        "1.7x cliff at k=14 must step down to k=10 promptly (got {first_down_17x:?}): {w_17x:?}"
+    );
+    assert!(
+        w_17x[15..].iter().filter(|&&w| w == 10).count() >= 18,
+        "1.7x cliff at k=14 must settle predominantly on k=10: {w_17x:?}"
+    );
+
+    // 3. GPU tile cliff (draft=1.5ms*k, verify=34ms at k=14 vs 14ms+0.2ms*k at k<=10, 60 steps).
+    let mut tile = PairState::new(14, 3, 25);
+    let mut tile_k10 = 0usize;
+    let mut tok_sum = 0u64;
+    let mut us_sum = 0.0f64;
+    for step in 0..60 {
+        let k = tile.select_width(256, step == 0);
+        if k == 10 {
+            tile_k10 += 1;
+        }
+        let d = 1_500.0 * (k as f32);
+        let v = if k == 14 {
+            34_000.0
+        } else {
+            14_000.0 + 200.0 * (k as f32)
+        };
+        tile.observe(k, k, d, v);
+        tok_sum += u64::from(k + 1);
+        us_sum += f64::from(d + v);
+    }
+    let tile_tps = (tok_sum as f64) / (us_sum / 1_000_000.0);
+    assert!(
+        tile_k10 >= 40 && tile_tps >= 320.0,
+        "tile cliff must favor k=10 ({tile_k10}/60 steps, {tile_tps:.1} tok/s)"
+    );
+
+    // 4. Missing/NaN timing on newly-visited k=14 during a 15ms GPU run must seed from baseline
+    //    (not 1.0 us), and all-zero / all-NaN timings must not drop a 100% stream from k=14 to k=1.
+    let mut nan_once = PairState::new(14, 3, 25);
+    for step in 0..8 {
+        let k = nan_once.select_width(256, step == 0);
+        if k == 14 && step == 4 {
+            nan_once.observe(k, k, f32::NAN, 0.0);
+            assert!(
+                nan_once.window.ladder_step_us_ema[5] > 10_000.0,
+                "missing/NaN first-pull timing must seed from prev_baseline, got {}",
+                nan_once.window.ladder_step_us_ema[5]
+            );
+        } else {
+            nan_once.observe(
+                k,
+                k,
+                800.0 + 150.0 * (k as f32),
+                14_000.0 * (1.0 + 0.012 * (k as f32)),
+            );
+        }
+    }
+    assert_eq!(nan_once.last_selected_width, 14);
+
+    for (d, v) in [(0.0f32, 0.0f32), (f32::NAN, f32::NAN), (-5.0f32, -1.0f32)] {
+        let mut missing = PairState::new(14, 3, 25);
+        let mut ws = Vec::new();
+        for step in 0..12 {
+            let k = missing.select_width(256, step == 0);
+            ws.push(k);
+            missing.observe(k, k, d, v);
+        }
+        assert_eq!(
+            &ws[4..],
+            &[14; 8],
+            "100% stream with missing timing ({d}, {v}) must stay at k=14: {ws:?}"
+        );
+    }
+}
+
 // --- Full Scheduler + Vl3Calibrator + PairState end-to-end climb test ---
 
 static PERFECT_LOCK: Mutex<()> = Mutex::new(());

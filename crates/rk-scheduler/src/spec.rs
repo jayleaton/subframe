@@ -100,7 +100,9 @@ impl LiveWindow {
         let bucket = nearest_ladder_index(drafted);
         let pulls = self.ladder_pulls[bucket];
         if pulls == 0 {
-            let step_us = if self.observations > 0 && has_timing {
+            let step_us = if !has_timing {
+                prev_baseline
+            } else if self.observations > 0 {
                 raw_step.clamp(prev_baseline * 0.65, prev_baseline * 1.45)
             } else {
                 raw_step
@@ -249,6 +251,21 @@ impl PairState {
         let total_obs = (self.window.observations.max(2)) as f32;
         let ln_total = total_obs.ln();
         let baseline_us = (self.window.ema_draft_us + self.window.ema_verify_us).max(1.0);
+        // Unweighted cross-arm mean of visited arms' step latency keeps shrinkage arm-invariant
+        // so repeated pulls of one slow arm cannot drag low-pull arms' latency estimates upward.
+        let mut visited_us_sum = 0.0f32;
+        let mut visited_count = 0u32;
+        for idx in 0..VL3_LADDER.len() {
+            if self.window.ladder_pulls[idx] > 0 {
+                visited_us_sum += self.window.ladder_step_us_ema[idx].max(1.0);
+                visited_count += 1;
+            }
+        }
+        let shrink_prior_us = if visited_count > 0 {
+            visited_us_sum / (visited_count as f32)
+        } else {
+            baseline_us
+        };
 
         let mut best_k = VL3_LADDER[0];
         let mut best_score = -1.0f32;
@@ -259,10 +276,10 @@ impl PairState {
                 let acc_ema = self.window.ladder_accept_ema[idx].clamp(0.0, 1.0);
                 let mean_comm = 1.0 + kf * acc_ema;
                 let arm_us = self.window.ladder_step_us_ema[idx].max(1.0);
-                // Empirical-Bayes shrinkage toward the global step-time baseline prevents 1-2
-                // noisy wall-clock samples on an arm from swamping true renewal throughput.
+                // Empirical-Bayes shrinkage toward the cross-arm mean prevents 1-2 noisy
+                // wall-clock samples on an arm from swamping true renewal throughput.
                 let pulls_f = pulls as f32;
-                let shrunk_us = (arm_us * pulls_f + baseline_us * 2.0) / (pulls_f + 2.0);
+                let shrunk_us = (arm_us * pulls_f + shrink_prior_us * 2.0) / (pulls_f + 2.0);
                 // Small monotone tie-breaker favors narrower widths when acceptance/latency tie.
                 let step_cost = shrunk_us * (1.0 + 0.005 * kf);
                 let mean_tps = mean_comm / step_cost;

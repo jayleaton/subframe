@@ -1,0 +1,77 @@
+package uikit
+
+// SiteHeader renders the top navigation bar for both landing and docs layouts.
+templ SiteHeader(props HeaderProps) {
+	<header class="site-header" id="top">
+		<div class="wrap">
+			<a class="wordmark" href={ templ.SafeURL(props.HomeHref) }>
+				@SubFrameMark("mark")
+				{ props.BrandName }
+			</a>
+			<nav aria-label="Site">
+				<a href={ templ.SafeURL(props.ArchHref) }><i>01</i>Architecture</a>
+				<a href={ templ.SafeURL(props.ReceiptsHref) }><i>02</i>Receipts</a>
+			</nav>
+			<div class="controls">
+				if props.IsDocs {
+					<a class="wide" href={ templ.SafeURL(props.RepoURL) }>
+						GitHub
+						if props.RepoPrivate {
+							@LockIcon()
+						}
+					</a>
+					<button class="search-open" type="button" data-search-open aria-label="Search the docs">
+						<svg viewBox="0 0 16 16" aria-hidden="true">
+							<circle cx="7" cy="7" r="4.5"></circle>
+							<path d="m10.5 10.5 4 4"></path>
+						</svg>
+						<span>Search</span>
+						<kbd>/</kbd>
+					</button>
+				} else {
+					<a href={ templ.SafeURL(props.DocsHref) }>Docs ↗</a>
+				}
+				<button class="dial" type="button" data-on:click={ ThemeToggleExpr } aria-label="Switch between light and dark"></button>
+			</div>
+		</div>
+	</header>
+}
+
+// SiteFooter renders the page footer, hiding GitHub on the landing page while private.
+templ SiteFooter(props FooterProps) {
+	<footer class="site-footer">
+		<div class="wrap">
+			<a class="wordmark" href="#top">{ props.BrandName } ↑</a>
+			if props.IsDocs && props.RepoPrivate {
+				<p>The GitHub repository is private for now. Links with a lock need access.</p>
+			}
+			<nav aria-label="Footer">
+				if props.IsDocs {
+					<a href={ templ.SafeURL(props.LLMsHref) }>llms.txt</a>
+				} else {
+					<a href={ templ.SafeURL(props.DocsHref) }>Documentation ↗</a>
+				}
+				if props.IsDocs || !props.RepoPrivate {
+					<a href={ templ.SafeURL(props.RepoURL) }>
+						GitHub
+						if props.RepoPrivate {
+							@LockIcon()
+						}
+					</a>
+				}
+			</nav>
+		</div>
+	</footer>
+}
+
+// SectionLine draws the numbered blueprint rule across the top of a section.
+templ SectionLine(number, name, subject string, isPath bool) {
+	<div class="line">
+		<span>{ number } &nbsp; / &nbsp; { name }</span>
+		if isPath {
+			<span class="path">{ subject }</span>
+		} else {
+			<span>{ subject }</span>
+		}
+	</div>
+}

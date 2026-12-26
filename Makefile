@@ -5,6 +5,9 @@ PYTEST ?= $(shell command -v pytest >/dev/null 2>&1 && echo pytest || echo "uvx 
 CC ?= cc
 CXX ?= c++
 ZIG ?= zig
+GO ?= go
+GOLANGCI_LINT ?= $(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+WEB_BIN := bin/server
 ABI_WARN_FLAGS := -Wall -Wextra -Werror -Wpedantic -Wpadded
 PRIMITIVES_INC := -Iinclude -Iprimitives/common -Iprimitives/cuda -Iprimitives/hip -Iprimitives/metal
 PRIMITIVES_HEADERS := $(sort $(wildcard primitives/common/*.h primitives/cuda/*.h primitives/hip/*.h primitives/metal/*.h))
@@ -21,9 +24,9 @@ else
 LIB_EXT := so
 endif
 
-.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check examples-check py-lint py-test selftest scrub shell names lines whitespace
+.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check examples-check web-generate web-build web-test web-lint web-dev web-check py-lint py-test selftest scrub shell names lines whitespace
 
-check: rust-check abi-check primitives-check templates-check examples-check py-lint py-test selftest scrub shell names lines whitespace
+check: rust-check abi-check primitives-check templates-check examples-check web-check py-lint py-test selftest scrub shell names lines whitespace
 
 rust-check: rust-fmt rust-clippy rust-test
 
@@ -104,6 +107,29 @@ examples-check:
 		(cd "$$dir" && $(SUBFRAME_ABS) check-abi --core "$$lib" && $(SUBFRAME_ABS) kl-eval --core "$$lib" --mode decode --tokens 8 --ref-core "$$lib" >/dev/null); \
 		$(MAKE) -C "$$dir" clean; \
 	done
+
+web-generate:
+	$(GO) generate ./apps/web/...
+	$(GO) tool templ generate -path packages/uikit
+	$(GO) tool templ generate -path apps/web/ui
+
+web-build:
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o $(WEB_BIN) ./apps/web/cmd/server
+
+web-test:
+	$(GO) test -race ./...
+
+web-lint:
+	@test -z "$$(gofmt -l apps packages scripts/namelint)" || (gofmt -l apps packages scripts/namelint && echo 'gofmt: run gofmt -w apps packages scripts/namelint' && exit 1)
+	$(GOLANGCI_LINT) run ./...
+	$(GO) run ./scripts/namelint ./...
+	./scripts/check-test-boundaries.sh
+	./scripts/check-ui-api-paths.sh
+
+web-dev:
+	$(GO) run ./apps/web/cmd/server serve
+
+web-check: web-lint web-test web-build
 
 py-lint:
 	$(RUFF) check testkit scripts

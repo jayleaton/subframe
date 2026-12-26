@@ -1,0 +1,18 @@
+package uikit
+
+// SubFrameMark renders the 10B Rounded Nested SubFrame mark on a 16x16 grid.
+templ SubFrameMark(className string) {
+	<svg xmlns="http://www.w3.org/2000/svg" class={ className } aria-hidden="true" viewBox="0 0 16 16">
+		<path class="logo-frame" d="M2 0H15A1 1 0 0 1 16 1V2A1 1 0 0 1 15 3H4A1 1 0 0 0 3 4V15A1 1 0 0 1 2 16H1A1 1 0 0 1 0 15V2A2 2 0 0 1 2 0Z"></path>
+		<path class="logo-core" d="M7 5H14A2 2 0 0 1 16 7V14A2 2 0 0 1 14 16H7A2 2 0 0 1 5 14V7A2 2 0 0 1 7 5Z M8 8.8V12.2A0.8 0.8 0 0 0 8.8 13H12.2A0.8 0.8 0 0 0 13 12.2V8.8A0.8 0.8 0 0 0 12.2 8H8.8A0.8 0.8 0 0 0 8 8.8Z"></path>
+	</svg>
+}
+
+// LockIcon marks links to a private repository so visitors are not surprised by a 404.
+templ LockIcon() {
+	<svg class="lock" viewBox="0 0 12 14" aria-hidden="true">
+		<path d="M3 6V4a3 3 0 0 1 6 0v2" fill="none" stroke="currentColor" stroke-width="1.6"></path>
+		<path d="M1 6h10v7H1z" fill="currentColor"></path>
+	</svg>
+	<span class="sr"> (private repository)</span>
+}

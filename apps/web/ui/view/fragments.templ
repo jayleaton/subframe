@@ -1,0 +1,60 @@
+package view
+
+import (
+	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
+	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
+)
+
+// SearchStatus renders the search dialog status line patched by Datastar SSE.
+templ SearchStatus(status string) {
+	<p class="search-status" id="search-status" role="status">{ status }</p>
+}
+
+// SearchResults renders the ranked search result list patched by Datastar SSE.
+templ SearchResults(results []apiclient.SearchResult) {
+	<ul class="search-results" id="search-results">
+		for _, result := range results {
+			<li>
+				<a href={ templ.SafeURL(result.URL) }>
+					<small>{ result.Group } / { result.Page }</small>
+					<b>
+						@markedText(result.TitleParts)
+					</b>
+					<span>
+						@markedText(result.ExcerptPart)
+					</span>
+				</a>
+			</li>
+		}
+	</ul>
+}
+
+templ markedText(parts []apiclient.TextPart) {
+	for _, part := range parts {
+		if part.Highlight {
+			<mark>{ part.Text }</mark>
+		} else {
+			{ part.Text }
+		}
+	}
+}
+
+// NotFoundPage renders the noindex 404 page using the docs chrome.
+templ NotFoundPage() {
+	{{ state := StateFrom(ctx) }}
+	@ShellLayout(PageMeta{
+		Title:       "Page not found | " + state.AppName,
+		Description: "This page does not exist.",
+		Path:        "/404.html",
+		BodyClass:   "is-docs",
+		IsDocs:      true,
+		Index:       false,
+	}) {
+		<main id="main" class="not-found wrap">
+			<p class="label">404</p>
+			<h1>There is no page here</h1>
+			<p>The address may be old or mistyped. Search the docs, or start from the overview.</p>
+			<p><a class="key" href={ templ.SafeURL(config.AppRoutes.Docs) }>Go to the docs</a></p>
+		</main>
+	}
+}

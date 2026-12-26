@@ -1,0 +1,28 @@
+package uikit
+
+// SearchDialog renders the modal docs search powered by a Datastar SSE server action.
+templ SearchDialog(props SearchProps) {
+	<dialog class="search" id="search" aria-label="Search the docs">
+		<form
+			method="post"
+			action={ templ.SafeURL(props.Action) }
+			class="search-bar"
+			data-on:submit__prevent={ PostForm(props.Action) }
+		>
+			<input
+				type="search"
+				name="query"
+				id="search-input"
+				placeholder="Search the docs"
+				aria-label="Search the docs"
+				autocomplete="off"
+				spellcheck="false"
+				aria-controls="search-results"
+				data-on:input__debounce.120ms={ PostForm(props.Action) }
+			/>
+			<button type="button" data-search-close>Close</button>
+		</form>
+		<p class="search-status" id="search-status" role="status">{ props.Prompt }</p>
+		<ul class="search-results" id="search-results"></ul>
+	</dialog>
+}

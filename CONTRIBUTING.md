@@ -12,6 +12,9 @@
 | `templates/` | CI-verified starter templates for `subframe new` (`c`, `cpp`, `rust`, `zig`) |
 | `testkit/` | Engine-agnostic Python verification harness (`recipe_testkit`, stdlib-only runtime) |
 | `hardware/` | Shared hardware profiles (`*.toml`) holding hardware-only facts |
+| `apps/web/` | Go + Datastar + `templ` web application serving `subframe.sh` and `docs/` |
+| `packages/uikit/` | Shared `templ` components and design tokens (`theme.css`, `base.css`) |
+| `docs/` | Authoritative guides (`docs/guide/`), agent specs (`docs/agent/`), and monorepo architecture notes (`docs/README.md`) |
 | `scripts/` | Local CI and repository hygiene checks |
 
 ## Checks

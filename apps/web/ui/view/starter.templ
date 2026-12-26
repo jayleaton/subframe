@@ -1,0 +1,41 @@
+package view
+
+import (
+	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
+	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
+	"github.com/jayleaton/recipe-kit/apps/web/ui/routes"
+	"github.com/jayleaton/recipe-kit/packages/uikit"
+)
+
+// StarterBox renders the language selector and scaffold command box patched by Datastar.
+templ StarterBox(scaffold apiclient.ScaffoldSelection) {
+	<div class="starter" id="starter-box">
+		<div class="langs">
+			<div role="group" aria-label="Starter language">
+				for _, language := range scaffold.Languages {
+					<form
+						method="post"
+						action={ templ.SafeURL(routes.ActionScaffold) }
+						data-on:submit__prevent={ uikit.PostForm(routes.ActionScaffold) }
+					>
+						<input type="hidden" name="lang" value={ language.ID }/>
+						<button
+							type="submit"
+							data-lang={ language.ID }
+							if language.ID == scaffold.ActiveID {
+								aria-pressed="true"
+							} else {
+								aria-pressed="false"
+							}
+						>{ language.Label }</button>
+					</form>
+				}
+			</div>
+			<a class="link" href={ templ.SafeURL(config.AppRoutes.DocsGettingStarted) }>Get started ↗</a>
+		</div>
+		<div class="command">
+			<code data-command aria-live="polite">{ scaffold.Command }</code>
+			<button class="key" type="button" data-copy aria-live="polite">Copy</button>
+		</div>
+	</div>
+}

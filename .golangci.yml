@@ -1,0 +1,169 @@
+# golangci-lint v2 configuration enforcing Go Fast Stack layering and taste.
+version: "2"
+
+run:
+  allow-serial-runners: true
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - depguard
+    - forbidigo
+    - errorlint
+    - intrange
+    - misspell
+    - mnd
+    - nilerr
+    - noctx
+    - paralleltest
+    - tparallel
+    - unconvert
+    - usestdlibvars
+    - wastedassign
+  settings:
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^access\.Gate\.Admit$
+          pkg: ^github\.com/jayleaton/recipe-kit/apps/web/internal/access$
+          msg: "only the central route handler admits a request: register the route with api.Route or the UI route wrapper"
+        - pattern: ^config\.APIRoutes$
+          pkg: ^github\.com/jayleaton/recipe-kit/apps/web/internal/config$
+          msg: "the browser never talks to the JSON API: post to a UI action route that calls apiclient.Client"
+        - pattern: ^http\.(Client|DefaultClient|Get|Head|Post|PostForm)$
+          pkg: ^net/http$
+          msg: "the UI calls the API in-process through apiclient.Client; it never makes outbound HTTP requests"
+        - pattern: ^time\.Sleep$
+          msg: "tests never sleep; wait on a channel or condition instead"
+    mnd:
+      ignored-numbers: ["0", "1"]
+    paralleltest:
+      ignore-missing-subtests: true
+    depguard:
+      rules:
+        services:
+          files:
+            - "**/apps/web/internal/services/**"
+          deny:
+            - pkg: net/http
+              desc: services are transport-agnostic; return *services.Error and let the transport map it
+            - pkg: github.com/a-h/templ
+              desc: rendering belongs to apps/web/ui
+            - pkg: github.com/starfederation/datastar-go
+              desc: SSE belongs to apps/web/ui
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api$
+              desc: services never import a transport
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api/
+              desc: services never import a transport
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/ui
+              desc: services never import a transport
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/access
+              desc: route access is the transports' coarse gate; services receive a services.Actor
+        uikit:
+          files:
+            - "**/packages/uikit/**"
+          deny:
+            - pkg: github.com/jayleaton/recipe-kit/apps
+              desc: packages/uikit is shared rendering only and never imports an app
+            - pkg: github.com/starfederation/datastar-go
+              desc: packages/uikit renders HTML; SSE belongs to the app UI
+        access:
+          files:
+            - "**/apps/web/internal/access/**"
+          deny:
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api$
+              desc: transports import access, never the reverse
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api/
+              desc: transports import access, never the reverse
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/ui
+              desc: transports import access, never the reverse
+        ui-not-api:
+          files:
+            - "**/apps/web/ui/**"
+          deny:
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api$
+              desc: the UI calls the API through apps/web/internal/apiclient (in-process), never its handlers
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api/
+              desc: the UI calls the API through apps/web/internal/apiclient (in-process), never its handlers
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/services
+              desc: the UI reaches data only through apiclient.Client (UI -> API -> services)
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/validate
+              desc: inputs are apiclient types validated by the API; the UI never validates inline
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/access
+              desc: the UI declares access with apiclient.Public; the API gate enforces it
+        apiclient:
+          files:
+            - "**/apps/web/internal/apiclient/**"
+          deny:
+            - pkg: net/http
+              desc: apiclient is an in-process contract only; there is no HTTP client or API base URL
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api$
+              desc: api implements apiclient, never the reverse
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api/
+              desc: api implements apiclient, never the reverse
+        server-not-ui:
+          files:
+            - "**/apps/web/internal/server/**"
+          deny:
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/ui
+              desc: server adapts packages to API ports; the UI takes only apiclient.Client wired in cmd
+        service-tests:
+          files:
+            - "**/apps/web/internal/services/*_test.go"
+          deny:
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api$
+              desc: service tests use generated port mocks in services/mocks only
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api/
+              desc: service tests use generated port mocks in services/mocks only
+        handler-tests:
+          files:
+            - "**/apps/web/internal/api/*_test.go"
+            - "**/apps/web/internal/api/**/*_test.go"
+          deny:
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/services/mocks
+              desc: handler tests mock the service port, never the store underneath it
+        no-test-helpers:
+          files:
+            - $all
+            - "!$test"
+            - "!**/mocks/**"
+            - "!**/apitest/**"
+          deny:
+            - pkg: go.uber.org/mock
+              desc: mocks are for tests; production code never imports them
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api/apitest
+              desc: test helpers are for tests; production code never imports them
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/services/mocks
+              desc: mocks are for tests; production code never imports them
+            - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api/mocks
+              desc: mocks are for tests; production code never imports them
+  exclusions:
+    generated: lax
+    presets:
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters: [noctx]
+      - path-except: _test\.go
+        linters: [forbidigo]
+        text: tests never sleep
+      - path-except: apps/web/ui/
+        linters: [forbidigo]
+        text: the browser never talks to the JSON API
+      - path-except: apps/web/ui/
+        linters: [forbidigo]
+        text: never makes outbound HTTP requests
+      - path: apps/web/(internal/api|ui)/route\.go
+        linters: [forbidigo]
+        text: only the central route handler admits a request
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/jayleaton/recipe-kit

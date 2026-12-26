@@ -1,0 +1,23 @@
+{
+  "name": "site",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc --noEmit && node scripts/build.ts",
+    "preview": "node scripts/preview.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@fontsource-variable/archivo": "6.0.0",
+    "@fontsource/commit-mono": "6.0.0",
+    "@resvg/resvg-wasm": "2.6.2",
+    "@types/node": "22.20.8",
+    "esbuild": "0.28.2",
+    "highlight.js": "11.13.0",
+    "marked": "18.4.4",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,76 @@
+.code {
+  position: relative;
+  min-width: 0;
+  background: var(--navy);
+  color: #dbe6f6;
+}
+.code pre {
+  margin: 0 76px 0 0;
+  padding: 16px 12px 16px 18px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #4d6a96 transparent;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  tab-size: 4;
+}
+.code pre:focus-visible {
+  outline-offset: -3px;
+  outline-color: var(--sky);
+}
+.code[data-labelled] pre {
+  margin: 0;
+}
+.code-label {
+  padding: 11px 90px 10px 18px;
+  border-bottom: 1px solid #263a58;
+  color: #a9bad3;
+  font: 400 0.8125rem/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+.copy {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid #3a5175;
+  background: var(--navy-2);
+  color: #dbe6f6;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.copy:hover {
+  background: #21385b;
+}
+.copy:focus-visible {
+  outline-color: var(--sky);
+}
+.hljs-comment,
+.hljs-quote {
+  color: #93a6c2;
+}
+.hljs-keyword,
+.hljs-literal,
+.hljs-meta .hljs-keyword {
+  color: #ff9d78;
+}
+.hljs-type,
+.hljs-section,
+.hljs-attr {
+  color: #8fbcff;
+}
+.hljs-string,
+.hljs-regexp {
+  color: #a5dfb9;
+}
+.hljs-number,
+.hljs-built_in,
+.hljs-variable,
+.hljs-meta {
+  color: #f0cf8a;
+}
+.hljs-title,
+.hljs-title.function_ {
+  color: #ffffff;
+}

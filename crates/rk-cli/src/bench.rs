@@ -1,7 +1,7 @@
 //! `lmf bench-decode` subcommand: direct in-process decode microbenchmark over `CoreHandle`.
 
 use crate::manifest::Manifest;
-use crate::{next_arg, open_loaded_core, parse_u32, parse_usize};
+use crate::{help, next_arg, open_loaded_core, parse_u32, parse_usize};
 use rk_abi::{
     LMF_STEP_DECODE, LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_PREFILL,
     LmfPhaseSample, StepInputView, StepOutputView, StepTelemetryView,
@@ -40,7 +40,7 @@ impl Default for BenchArgs {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
+fn parse_args(args: &[String]) -> Result<Option<BenchArgs>, String> {
     let mut cfg = BenchArgs::default();
     let mut i = 0;
     while i < args.len() {
@@ -67,14 +67,7 @@ fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
                 cfg.device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
             }
             "--json" => cfg.json_out = true,
-            "--help" | "-h" => {
-                return Err(
-                    "usage: lmf bench-decode [--manifest <lmframe.toml>] [--core <path|mock>] \
-                     [--model <dir>] [--batch-size <n>] [--prompt-tokens <n>] [--steps <n>] \
-                     [--warmup <n>] [--profile] [--device <idx>] [--json]"
-                        .to_string(),
-                );
-            }
+            "--help" | "-h" => return Ok(None),
             other => return Err(format!("unknown `lmf bench-decode` option `{other}`")),
         }
         i += 1;
@@ -82,7 +75,7 @@ fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
     if cfg.batch_size == 0 || cfg.prompt_tokens == 0 || cfg.steps == 0 {
         return Err("batch-size, prompt-tokens, and steps must all be >= 1".to_string());
     }
-    Ok(cfg)
+    Ok(Some(cfg))
 }
 
 fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
@@ -94,7 +87,9 @@ fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
 }
 
 pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
-    let cfg = parse_args(args)?;
+    let Some(cfg) = parse_args(args)? else {
+        return Ok(help::bench_decode_help());
+    };
     let manifest_opt = Manifest::discover(cfg.manifest.as_deref())?;
     let manifest = manifest_opt.as_ref().map(|(_, m)| m);
     let core_spec = cfg

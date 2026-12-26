@@ -7,6 +7,7 @@
 
 pub mod server;
 
+pub use axum;
 pub use rk_abi as abi;
 pub use rk_kv as kv;
 pub use rk_scheduler as scheduler;

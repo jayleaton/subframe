@@ -1,0 +1,164 @@
+//! Tests for positive-path `SLOT_COW` and `LOGITS_TOPK` validation in `lmf check-abi`.
+
+use super::*;
+use rk_abi::{
+    LMF_STEP_FLAG_RETURN_TOPK, LmfCore, LmfCoreVtableV1, LmfStatus, LmfStepInput, LmfStepOutput,
+    LmfStepTelemetry,
+};
+
+fn leak_vtable(vt: LmfCoreVtableV1) -> Arc<CoreLibrary> {
+    let static_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
+    CoreLibrary::from_static_vtable(static_ref).expect("valid vtable")
+}
+
+#[test]
+fn mock_core_reports_positive_slot_cow_and_logits_topk_checks() {
+    let out = cmd_check_abi(&[
+        "--core".to_string(),
+        "mock".to_string(),
+        "--json".to_string(),
+    ])
+    .expect("check-abi mock --json succeeds");
+    let doc: Value = serde_json::from_str(&out).expect("valid json");
+    let checks: Vec<&str> = doc["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(checks.contains(&"slot_cow"), "missing slot_cow: {checks:?}");
+    assert!(
+        checks.contains(&"logits_topk"),
+        "missing logits_topk: {checks:?}"
+    );
+}
+
+#[test]
+fn planted_slot_cow_duplicate_dst_fails_check_abi() {
+    unsafe extern "C" fn bad_clone_cow(
+        _core: *mut LmfCore,
+        src_slot_id: u32,
+        _prefix_tokens: u32,
+        out_dst_slot_id: *mut u32,
+    ) -> LmfStatus {
+        unsafe {
+            *out_dst_slot_id = src_slot_id;
+        }
+        rk_abi::LMF_OK
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.slot_clone_cow = Some(bad_clone_cow);
+    let lib = leak_vtable(vt);
+    let err = verify_core_library(lib, "bad-cow", "mock/weights".to_string(), 0, false)
+        .expect_err("planted duplicate slot_clone_cow must fail");
+    assert!(
+        err.contains("slot_clone_cow returned invalid/duplicate dst slot"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn planted_topk_unsorted_logits_fails_check_abi() {
+    unsafe extern "C" fn bad_step_unsorted(
+        core: *mut LmfCore,
+        input: *const LmfStepInput,
+        output: *mut LmfStepOutput,
+        opt_tel: *mut LmfStepTelemetry,
+    ) -> LmfStatus {
+        let base_step = rk_mock_core::vtable().step.unwrap();
+        let st = unsafe { base_step(core, input, output, opt_tel) };
+        if st == rk_abi::LMF_OK {
+            let inp = unsafe { &*input };
+            let out = unsafe { &mut *output };
+            if (inp.flags & LMF_STEP_FLAG_RETURN_TOPK) != 0
+                && inp.top_k >= 2
+                && !out.out_top_logits.is_null()
+            {
+                unsafe {
+                    let l0 = *out.out_top_logits;
+                    let l1 = *out.out_top_logits.add(1);
+                    *out.out_top_logits = l1 - 1.0;
+                    *out.out_top_logits.add(1) = l0 + 1.0;
+                }
+            }
+        }
+        st
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.step = Some(bad_step_unsorted);
+    let lib = leak_vtable(vt);
+    let err = verify_core_library(lib, "bad-topk-order", "mock/weights".to_string(), 0, false)
+        .expect_err("planted non-descending top_logits must fail");
+    assert!(err.contains("not descending"), "unexpected error: {err}");
+}
+
+#[test]
+fn planted_topk_nan_lse_fails_check_abi() {
+    unsafe extern "C" fn bad_step_nan_lse(
+        core: *mut LmfCore,
+        input: *const LmfStepInput,
+        output: *mut LmfStepOutput,
+        opt_tel: *mut LmfStepTelemetry,
+    ) -> LmfStatus {
+        let base_step = rk_mock_core::vtable().step.unwrap();
+        let st = unsafe { base_step(core, input, output, opt_tel) };
+        if st == rk_abi::LMF_OK {
+            let inp = unsafe { &*input };
+            let out = unsafe { &mut *output };
+            if (inp.flags & LMF_STEP_FLAG_RETURN_TOPK) != 0 && !out.out_row_lse.is_null() {
+                unsafe {
+                    *out.out_row_lse = f32::NAN;
+                }
+            }
+        }
+        st
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.step = Some(bad_step_nan_lse);
+    let lib = leak_vtable(vt);
+    let err = verify_core_library(lib, "bad-topk-lse", "mock/weights".to_string(), 0, false)
+        .expect_err("planted NaN row_lse must fail");
+    assert!(
+        err.contains("non-finite row_lse"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn planted_topk_argmax_mismatch_fails_check_abi() {
+    unsafe extern "C" fn bad_step_argmax(
+        core: *mut LmfCore,
+        input: *const LmfStepInput,
+        output: *mut LmfStepOutput,
+        opt_tel: *mut LmfStepTelemetry,
+    ) -> LmfStatus {
+        let base_step = rk_mock_core::vtable().step.unwrap();
+        let st = unsafe { base_step(core, input, output, opt_tel) };
+        if st == rk_abi::LMF_OK {
+            let inp = unsafe { &*input };
+            let out = unsafe { &mut *output };
+            if inp.mode == LMF_STEP_DECODE
+                && (inp.flags & LMF_STEP_FLAG_RETURN_TOPK) != 0
+                && !out.out_top_ids.is_null()
+            {
+                unsafe {
+                    *out.out_top_ids = (*out.out_top_ids + 1) % 32_768;
+                }
+            }
+        }
+        st
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.step = Some(bad_step_argmax);
+    let lib = leak_vtable(vt);
+    let err = verify_core_library(lib, "bad-topk-argmax", "mock/weights".to_string(), 0, false)
+        .expect_err("planted top_ids[0] != argmax must fail");
+    assert!(
+        err.contains("top_ids[0]") && err.contains("argmax"),
+        "unexpected error: {err}"
+    );
+}

@@ -28,9 +28,9 @@ cd my-core
 # C / C++:
 make                  # or: make BACKEND=cuda | hip | metal
 # Rust:
-cargo build
+cargo build           # use `cargo build --release` (and --core target/release/lib<name>.so) before benchmarking
 # Zig:
-zig build
+zig build             # use `zig build -Doptimize=ReleaseFast` before benchmarking real kernels
 
 # Validate against include/lmframe_core.h v1.0 via ./lmframe.toml
 lmf check-abi --json

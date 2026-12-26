@@ -4,7 +4,7 @@ Source of truth: [`crates/rk-cli/src/`](../../crates/rk-cli/src/main.rs) and [`c
 
 ## 1. CLI Subcommands (`lmf`)
 
-Exit code is `0` on success, `2` on usage/runtime error. Run `lmf --version` (`-V`) or `lmf --help` (`-h`).
+Exit code is `0` on success (including `-h` / `--help` on `lmf` and all 9 subcommands), `2` on usage/runtime error. Run `lmf --version` (`-V`) or `lmf <subcommand> --help` (`-h`).
 
 ### `lmf new` — Scaffold a starter core + `lmframe.toml` + `include/lmframe_core.h`
 ```sh
@@ -20,7 +20,8 @@ lmf new <name> [--lang <c|cpp|rust|zig>] [--backend <cpu|cuda|hip|metal>] [--dir
 ```sh
 lmf check-abi [--core <path|mock>] [--model <dir>] [--device <idx>] [--manifest <lmframe.toml>] [--json]
 ```
-- Runs: dynamic/static load -> `probe_caps` struct-size check -> `core_create` -> `core_load_weights` -> `core_describe` & `core_capabilities_json` (must be JSON object) -> `slot_alloc` -> `slot_stats` -> `PREFILL` -> `DECODE` -> `slot_snapshot` -> `slot_rollback` -> `VERIFY_REPLAY` -> `slot_commit_batch` -> negative checks (`LMF_ERR_UNSUPPORTED` on unadvertised `RETURN_TOPK` / `USE_MTP`) -> `slot_reset` -> `slot_free` -> zero-leak `slot_stats`.
+- Runs: dynamic/static load -> `probe_caps` struct-size check -> `core_create` -> `core_load_weights` -> `core_describe` & `core_capabilities_json` (must be JSON object) -> `slot_alloc` -> `slot_stats` -> `PREFILL` -> positive `slot_clone_cow` check (when `LMF_CORE_CAP_SLOT_COW` is advertised; reported as `"slot_cow"` in `--json` `"checks"`) -> `DECODE` -> `slot_snapshot` -> `slot_rollback` -> `VERIFY_REPLAY` -> `slot_commit_batch` -> negative checks (`LMF_ERR_UNSUPPORTED` on unadvertised `RETURN_TOPK` / `USE_MTP`) -> positive `RETURN_TOPK` + `ALL_ROW_LOGITS` check (`top_ids[0] == argmax`, descending `top_logits`, finite `row_lse`, when `LMF_CORE_CAP_LOGITS_TOPK` is advertised; reported as `"logits_topk"`) -> `slot_reset` -> `slot_free` -> zero-leak `slot_stats`.
+- Creates a 4-slot probe instance (`max_batch_slots = 4`, `max_seq_len = 256`) regardless of `[serve].max_batch_size` in `lmframe.toml`.
 
 ### `lmf serve` — Boot OpenAI-compatible HTTP/SSE server
 ```sh
@@ -68,9 +69,12 @@ lmf inspect <model-dir|file.safetensors> [--tensors] [--json]
 
 ### `lmf gate` — Wrapper invoking `python3 -m recipe_testkit gate`
 ```sh
-lmf gate [--testkit-dir <path/to/testkit/src>] [recipe_testkit gate args...]
+lmf gate [--testkit-dir <path/to/testkit/src>] [--url <http://host:port>] [--model <name>] \
+         [--only <g1,g2>] [--skip <g1,g2>] [--hashes <gates/hashes.json>] [--profile <name>] \
+         [--repeats <n>] [--kl-cmd "<cmd>"] [--head '<json>'] [--receipt <path>] [--mock] [--quick]
 ```
 - Auto-discovers `testkit/src` from current directory ancestors or `lmf` binary ancestors.
+- Common forwarded flags: `--only` / `--skip` select gates; `--hashes` unlocks `hashes` and `nondeterminism`; `--repeats` sets concurrency for `nondeterminism`; `--kl-cmd` runs `kl_eval`; `--head` supplies the receipt header JSON required with `--receipt`; `--mock --quick` runs a fast stand-in smoke check. Run `lmf gate --help` for the complete list.
 
 ### `lmf info` — Print CLI version, ABI version, default mock backend, and endpoints
 ```sh
@@ -127,3 +131,12 @@ Exposed identically by `lmf serve` and Rust `lmframe::Server`:
 | `POST /v1/chat/completions` | OpenAI chat completions (JSON + SSE streaming + tool calls) |
 | `POST /v1/internal/teacher_force` | Teacher-forced top-K logits + `row_lse` for `lmf kl-eval --url` |
 | `POST /v1/internal/reload` | Hot-reload core/weights/tokenizer (requires `--allow-reload`) |
+
+### Internal Control Endpoint Payloads
+
+- **`POST /v1/internal/reload`** (requires `lmf serve --allow-reload`, else HTTP `403`):
+  - Request: `{}` (or `{"model_dir":"path/to/weights","core_path":"./libmy_core.so"}`, both optional).
+  - Response (`200 OK`): `{"status":"reloaded","model_id":"my-core","backend":"cpu_mock"}`.
+- **`POST /v1/internal/teacher_force`** (requires `LMF_CORE_CAP_LOGITS_TOPK`):
+  - Request: `{"token_ids":[1,2,3],"mode":"decode","top_k":64}` (`mode`: `"decode"`, `"decode16"`, or `"prefill"`; defaults: `"decode"`, `top_k: 64`).
+  - Response (`200 OK`): `{"mode":"decode","top_k":64,"backend":"cpu_mock","model_id":"my-core","rows":[{"top_ids":[...],"top_logits":[...],"row_lse":12.34}]}`.

@@ -4,6 +4,7 @@
 mod bench;
 mod check_abi;
 mod gate;
+mod help;
 mod inspect;
 mod kl_eval;
 mod manifest;
@@ -79,47 +80,40 @@ pub(crate) fn parse_u16(val: &str, flag: &str) -> Result<u16, String> {
         .map_err(|_| format!("invalid port `{val}` for {flag}"))
 }
 
-fn usage() -> String {
-    [
-        "LmFrame CLI (`lmf`)",
-        "",
-        "Usage: lmf <subcommand> [options]",
-        "",
-        "Subcommands:",
-        "  new            Scaffold a new C, C++, Rust, or Zig model core with lmframe.toml",
-        "  check-abi      Validate a model core against include/lmframe_core.h v1",
-        "  serve          Boot OpenAI-compatible HTTP/SSE server (reads ./lmframe.toml if present)",
-        "  bench-decode   Run in-process decode microbenchmark directly over CoreHandle",
-        "  kl-eval        Run Top-and-KLD teacher-forced KL evaluation",
-        "  capabilities   Print merged ISA, device, model, and core capabilities JSON",
-        "  inspect        Inspect safetensors model directory or shard file",
-        "  gate           Run verification gates via `recipe_testkit gate`",
-        "  info           Print CLI version, ABI version, mock backend, and endpoints",
-    ]
-    .join("\n")
-}
-
 fn load_mock_metadata() -> Result<rk_abi::CoreMetadata, String> {
     let (_, core) = open_loaded_core("mock", "mock/weights", 0, 0, 0)?;
     core.snapshot_metadata().map_err(|err| err.to_string())
 }
 
+fn cmd_info(args: &[String]) -> Result<String, String> {
+    if let Some(arg) = args.first() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(help::info_help()),
+            other => {
+                return Err(format!(
+                    "unknown `lmf info` option `{other}` (run `lmf info --help`)"
+                ));
+            }
+        }
+    }
+    let meta = load_mock_metadata()?;
+    Ok(format!(
+        "lmframe {} (abi v{}.{}, default mock backend={}, model={}, endpoints={})",
+        env!("CARGO_PKG_VERSION"),
+        LMF_ABI_VERSION_MAJOR,
+        LMF_ABI_VERSION_MINOR,
+        meta.backend_name(),
+        meta.model_id(),
+        ENDPOINTS.join(",")
+    ))
+}
+
 fn run(args: &[String]) -> Result<String, String> {
     match args.first().map(String::as_str) {
-        None | Some("info") => {
-            let meta = load_mock_metadata()?;
-            Ok(format!(
-                "lmframe {} (abi v{}.{}, default mock backend={}, model={}, endpoints={})",
-                env!("CARGO_PKG_VERSION"),
-                LMF_ABI_VERSION_MAJOR,
-                LMF_ABI_VERSION_MINOR,
-                meta.backend_name(),
-                meta.model_id(),
-                ENDPOINTS.join(",")
-            ))
-        }
+        None => cmd_info(&[]),
+        Some("info") => cmd_info(&args[1..]),
         Some("--version" | "-V") => Ok(format!("lmf {}", env!("CARGO_PKG_VERSION"))),
-        Some("--help" | "-h" | "help") => Ok(usage()),
+        Some("--help" | "-h" | "help") => Ok(help::usage()),
         Some("new") => new_cmd::cmd_new(&args[1..]),
         Some("check-abi") => check_abi::cmd_check_abi(&args[1..]),
         Some("serve") => serve::cmd_serve(&args[1..]),
@@ -259,5 +253,34 @@ mod tests {
         assert_eq!(doc["total_bytes"], 16);
         assert_eq!(doc["tensors"][0]["name"], "model.embed.weight");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_nine_subcommands_accept_help_with_ok_and_usage() {
+        let subcommands = [
+            "new",
+            "check-abi",
+            "serve",
+            "bench-decode",
+            "kl-eval",
+            "capabilities",
+            "inspect",
+            "gate",
+            "info",
+        ];
+        for sub in subcommands {
+            for flag in ["-h", "--help"] {
+                let out = run(&[sub.to_string(), flag.to_string()])
+                    .unwrap_or_else(|e| panic!("`lmf {sub} {flag}` failed: {e}"));
+                assert!(
+                    out.contains(&format!("Usage: lmf {sub}")),
+                    "`lmf {sub} {flag}` missing usage header:\n{out}"
+                );
+            }
+        }
+        let top = run(&["--help".to_string()]).expect("top --help");
+        assert!(top.contains("Usage: lmf <subcommand>"));
+        let err = run(&["info".to_string(), "--bogus".to_string()]).unwrap_err();
+        assert!(err.contains("unknown `lmf info` option"));
     }
 }

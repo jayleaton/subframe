@@ -1,7 +1,7 @@
 //! `lmf kl-eval` subcommand: exact float64 Top-and-KLD teacher-forced KL evaluation.
 
 use crate::manifest::Manifest;
-use crate::{next_arg, open_loaded_core, parse_u32, parse_usize};
+use crate::{help, next_arg, open_loaded_core, parse_u32, parse_usize};
 use rk_abi::{
     LMF_STEP_DECODE, LMF_STEP_FLAG_ALL_ROW_LOGITS, LMF_STEP_FLAG_DETERMINISTIC,
     LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_PREFILL, StepInputView, StepOutputView,
@@ -57,7 +57,7 @@ impl Default for KlArgs {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<KlArgs, String> {
+fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
     let mut cfg = KlArgs::default();
     let mut i = 0;
     while i < args.len() {
@@ -77,15 +77,7 @@ fn parse_args(args: &[String]) -> Result<KlArgs, String> {
             }
             "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
             "--out" => cfg.out = Some(next_arg(args, &mut i, "--out")?.to_string()),
-            "--help" | "-h" => {
-                return Err(
-                    "usage: lmf kl-eval [--manifest <lmframe.toml>] [--core <path|mock>] \
-                     [--ref-core <path|mock>] [--url <http://host:port>] \
-                     [--ref-url <http://host:port>] [--mode <decode|decode16|prefill>] \
-                     [--tokens <n>] [--top-k <k>] [--device <idx>] [--model <dir>] [--out <path>]"
-                        .to_string(),
-                );
-            }
+            "--help" | "-h" => return Ok(None),
             other => return Err(format!("unknown `lmf kl-eval` option `{other}`")),
         }
         i += 1;
@@ -99,7 +91,7 @@ fn parse_args(args: &[String]) -> Result<KlArgs, String> {
     if cfg.tokens == 0 || cfg.top_k == 0 {
         return Err("--tokens and --top-k must both be >= 1".to_string());
     }
-    Ok(cfg)
+    Ok(Some(cfg))
 }
 
 fn canonical_prompt_tokens(count: usize) -> Vec<u32> {
@@ -417,7 +409,9 @@ fn percentile_f64(sorted: &[f64], pct: f64) -> f64 {
 }
 
 pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
-    let cfg = parse_args(args)?;
+    let Some(cfg) = parse_args(args)? else {
+        return Ok(help::kl_eval_help());
+    };
     let manifest_opt = Manifest::discover(cfg.manifest.as_deref())?;
     let manifest = manifest_opt.as_ref().map(|(_, m)| m);
     let core_spec = cfg
@@ -563,7 +557,9 @@ mod tests {
             "--tokens".to_string(),
             "8".to_string(),
         ];
-        let cfg = parse_args(&args).expect("parse kl-eval args");
+        let cfg = parse_args(&args)
+            .expect("parse kl-eval args")
+            .expect("kl-eval config");
         assert_eq!(cfg.device, Some(2));
         assert_eq!(cfg.tokens, 8);
     }

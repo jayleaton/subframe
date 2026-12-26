@@ -1,4 +1,3 @@
-import { startBatch } from './batch.ts';
 import { startSearch } from './search.ts';
 import { startTabs } from './tabs.ts';
 
@@ -103,5 +102,4 @@ startDrawer();
 startToc();
 startDiagram();
 startFaults();
-startBatch();
 startSearch();

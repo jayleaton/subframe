@@ -1,6 +1,6 @@
 import { codeBlock } from '../../../scripts/highlight.ts';
 import type { Snippets } from '../../../scripts/snippets.ts';
-import { brand, repoName, url } from '../../brand.ts';
+import { brand, header, repoName, url } from '../../brand.ts';
 import { languages } from '../../data/languages.ts';
 import { each, esc } from '../../html.ts';
 import { abiLabel, cutLine, landingTag } from '../sheet.ts';
@@ -21,8 +21,21 @@ const chassis = [
   { section: 'gates', name: 'Verification harness', what: 'Gates with planted faults' },
 ];
 
-const SLOTS = 4;
-const CELLS = 14;
+const layers = {
+  chassis: ['HTTP / SSE', 'Continuous batching', 'Speculative decode', 'KV prefix cache', 'Metrics'],
+  core: ['Forward pass', 'Custom kernels', 'Quantization', 'CUDA · HIP · Metal · CPU'],
+};
+
+const layer = (zone: 'shell' | 'core', name: string, languages: string, parts: string[]) =>
+  `<div class="zone ${zone}"><p class="layer"><b>${esc(name)}</b><span>${esc(languages)}</span></p><ul>${each(parts, (part) => `<li>${esc(part)}</li>`)}</ul></div>`;
+
+/** The whole product in one drawing: our layer, the line, your layer. */
+const schematic = () => `<figure class="schematic drawn" aria-label="How ${esc(brand.name)} and your model core fit together">
+${layer('shell', `${brand.name} chassis`, 'Rust', layers.chassis)}
+<div class="seam"><div class="cut"><code>${esc(header)}</code><span>C11 ABI v${brand.abiVersion}</span></div>
+<p><b>One batched <code>step()</code> call</b><span>0 heap allocs per scheduler tick</span></p></div>
+${layer('core', 'Your model core', 'C / C++ / Rust / Zig', layers.core)}
+</figure>`;
 
 export function hero(snippets: Snippets): string {
   const command = `git clone ${brand.repoUrl}\ncd ${repoName} && cargo build --bin ${brand.cli}`;
@@ -36,15 +49,7 @@ ${landingTag('ELEVATION', `SCALE 1:1 · ${abiLabel}`)}
 <p class="lead">${esc(brand.name)} is the chassis for building and shipping your own inference engine. OpenAI-compatible HTTP, continuous batching, speculative decoding and prefix caching are done, in Rust.</p>
 <p class="actions"><a class="button" href="#quickstart">Serve a core in 60 seconds</a><a class="button quiet" href="${url('/docs/')}">Read the docs</a></p>
 </div>
-<figure class="batch drawn" data-batch>
-<p class="dim" aria-hidden="true">${CELLS} steps</p>
-<div class="batch-rows" aria-hidden="true">${each(
-    Array.from({ length: SLOTS }),
-    (_, slot) =>
-      `<div class="batch-row"><b>slot ${slot}</b>${each(Array.from({ length: CELLS }), (_cell, cell) => `<i${cell < 11 - slot * 3 ? ' class="on"' : ''}></i>`)}</div>`,
-  )}</div>
-<figcaption><span>Four requests, one <code>step()</code> call per tick. Finished slots refill without stopping the rest. <em>Simulation.</em></span><button type="button" data-batch-toggle>Pause</button></figcaption>
-</figure>
+${schematic()}
 </div>
 <ul class="chassis" aria-label="Parts of the framework">${each(chassis, (part) => `<li><a href="#${part.section}"><b>${esc(part.name)}</b><span>${esc(part.what)}</span></a></li>`)}</ul>
 </div></div>

@@ -107,63 +107,61 @@
   background: var(--tint);
 }
 
-.batch {
-  padding: 18px clamp(14px, 2vw, 22px) 20px;
-  border: 1px solid var(--rule);
+.schematic .zone {
+  padding: 16px 18px 18px 34px;
+}
+.layer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 16px;
+  margin-bottom: 12px;
+}
+.layer b {
+  color: var(--server);
+  font-size: 1.375rem;
+  letter-spacing: -0.02em;
+}
+.core .layer b {
+  color: var(--yours-text);
+}
+.layer span {
+  color: var(--soft);
+  font: 400 0.8125rem/1.5 var(--mono);
+}
+.schematic ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.schematic li {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  font-size: 0.9375rem;
+  font-weight: 550;
+}
+.seam {
+  padding-block: 14px 12px;
+  border-inline: 1px solid var(--rule);
   background: var(--ground);
 }
-.batch .dim {
-  margin: 0 0 14px calc(3.6rem + 5px);
+.schematic .cut::before {
+  flex-basis: 22px;
 }
-.batch-rows {
-  display: grid;
-  gap: 7px;
+.schematic .cut span {
+  display: block;
 }
-.batch-row {
-  display: grid;
-  grid-template-columns: 3.6rem repeat(14, minmax(0, 1fr));
-  gap: 5px;
-  align-items: center;
-}
-.batch-row b {
-  color: var(--soft);
-  font: 400 0.8125rem var(--mono);
-}
-.batch-row i {
-  aspect-ratio: 1;
-  border: 1px solid var(--line);
-}
-.batch-row .on {
-  border-color: var(--server);
-  background: var(--server);
-}
-.batch-row .new {
-  border-color: var(--yours);
-  background: var(--yours);
-}
-.batch-row .off {
-  border-color: transparent;
-}
-.batch figcaption {
+.seam p {
   display: flex;
-  gap: 16px;
-  align-items: start;
+  flex-wrap: wrap;
   justify-content: space-between;
-  margin-top: 16px;
+  gap: 0 16px;
+  padding: 10px 18px 0 34px;
+}
+.seam p span {
   color: var(--soft);
-  font-size: 0.9375rem;
-  line-height: 1.45;
 }
-.batch button {
-  flex: none;
-  min-width: 68px;
-  min-height: 36px;
-  border: 1px solid var(--rule);
-  background: none;
-  color: var(--ink);
-  font-size: 0.875rem;
-}
-
 .tabs {
   display: flex;
   overflow-x: auto;
@@ -229,9 +227,6 @@
   }
   .hero-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .batch-row {
-    gap: 3px;
   }
   .hero-code pre {
     height: auto;

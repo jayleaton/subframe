@@ -60,7 +60,7 @@ body {
 }
 .drawn::after,
 .sheet > .wrap::after {
-  --mark: linear-gradient(var(--ink), var(--ink));
+  --mark: linear-gradient(var(--tick), var(--tick));
   content: '';
   position: absolute;
   inset: -8px;
@@ -104,24 +104,6 @@ body {
   :is(.hero-shell, .hero-core, .closing-core) > .wrap::after {
     display: none;
   }
-}
-
-/* Overall dimension: end ticks, a line, and the measurement in the middle. */
-.dim {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 13px;
-  border-inline: 1px solid var(--rule);
-  color: var(--soft);
-  font: 400 0.75rem/1 var(--mono);
-}
-.dim::before,
-.dim::after {
-  content: '';
-  flex: 1;
-  height: 1px;
-  background: var(--rule);
 }
 
 /* The section line A-A, drawn dash-dot where the server ends and your code starts. */

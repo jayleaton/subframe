@@ -28,8 +28,9 @@
   --plate: light-dark(#fcfdff, #09172e);
   --line: light-dark(#b9cae2, #2c4a75);
   --rule: light-dark(#7894bd, #5b82b8);
-  --grid-minor: light-dark(rgb(23 78 153 / 5%), rgb(128 180 255 / 4%));
-  --grid-major: light-dark(rgb(23 78 153 / 11%), rgb(128 180 255 / 9%));
+  --tick: light-dark(#0e2954, #80b4ff);
+  --grid-minor: light-dark(rgb(23 78 153 / 5%), rgb(128 180 255 / 1.8%));
+  --grid-major: light-dark(rgb(23 78 153 / 11%), rgb(128 180 255 / 4%));
   --ink: light-dark(#0e2954, #eaf2ff);
   --soft: light-dark(#455c80, #a9c0e2);
   --server: light-dark(#174e99, #80b4ff);

@@ -11,18 +11,17 @@ const RULE = '#5b82b8';
 export function ogSvg(): string {
   const sans = 'font-family="Archivo, Archivo Variable, sans-serif"';
   const mono = 'font-family="CommitMonoV143 ExtLt, Commit Mono, monospace"';
-  const cross = (x: number, y: number) => `<path d="M${x - 12} ${y}h24M${x} ${y - 12}v24" stroke="#eaf2ff" stroke-width="2"/>`;
-  const slot = (y: number, tokens: number) =>
-    Array.from({ length: 9 }, (_, i) => {
-      const color = i === tokens - 1 ? ORANGE : BLUE;
-      return `<rect x="${857 + i * 30}" y="${y}" width="22" height="22" stroke="${i < tokens ? color : '#2c4a75'}" fill="${i < tokens ? color : 'none'}"/>`;
-    }).join('');
+  const cross = (x: number, y: number) => `<path d="M${x - 12} ${y}h24M${x} ${y - 12}v24" stroke="${BLUE}" stroke-width="2"/>`;
+  const layer = (y: number, color: string, text: string, name: string, detail: string, hatch: string) =>
+    `<rect x="820" y="${y}" width="316" height="96" fill="${GROUND}" stroke="${color}" stroke-width="2"/><rect x="820" y="${y}" width="20" height="96" fill="url(#${hatch})" stroke="${color}" stroke-width="2"/><text x="860" y="${y + 43}" ${sans} font-weight="700" font-size="28" fill="${text}">${esc(name)}</text><text x="860" y="${y + 74}" ${mono} font-size="19" fill="#a9c0e2">${esc(detail)}</text>`;
   const cell = (x: number, label: string, value: string) =>
     `<path d="M${x} 540v58" stroke="${RULE}"/><text x="${x + 18}" y="562" ${mono} font-size="15" fill="#a9c0e2">${label}</text><text x="${x + 18}" y="586" ${mono} font-size="20" fill="#eaf2ff">${esc(value)}</text>`;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
 <defs>
-<pattern id="minor" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="${BLUE}" stroke-opacity="0.09"/></pattern>
-<pattern id="major" width="100" height="100" patternUnits="userSpaceOnUse"><path d="M100 0H0V100" fill="none" stroke="${BLUE}" stroke-opacity="0.2"/></pattern>
+<pattern id="minor" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="${BLUE}" stroke-opacity="0.035"/></pattern>
+<pattern id="major" width="100" height="100" patternUnits="userSpaceOnUse"><path d="M100 0H0V100" fill="none" stroke="${BLUE}" stroke-opacity="0.08"/></pattern>
+<pattern id="ours" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)"><path d="M0 0H8" stroke="${BLUE}" stroke-width="2"/></pattern>
+<pattern id="yours" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0H8" stroke="${ORANGE}" stroke-width="2"/></pattern>
 </defs>
 <rect width="1200" height="630" fill="${GROUND}"/>
 <rect width="1200" height="630" fill="url(#minor)"/>
@@ -32,9 +31,8 @@ ${cross(32, 32)}${cross(1168, 32)}${cross(32, 598)}${cross(1168, 598)}
 ${logoOnDark('x="64" y="56" width="52" height="52"')}
 <text x="134" y="95" ${sans} font-weight="700" font-size="38" fill="#fff">${esc(brand.name)}</text>
 <text x="64" y="148" ${mono} font-size="28" fill="${BLUE}">The ${esc(brand.kind)}</text>
-<path d="M857 58v14M1119 58v14M857 65h84M1035 65h84" stroke="${RULE}" stroke-width="1.5"/>
-<text x="988" y="70" ${mono} font-size="15" text-anchor="middle" fill="#a9c0e2">one batch</text>
-${slot(86, 7)}${slot(116, 4)}${slot(146, 9)}
+${layer(62, BLUE, BLUE, `${brand.name} chassis`, 'Rust serving shell', 'ours')}
+${layer(400, ORANGE, '#ff8052', 'Your model core', 'Kernels + weights', 'yours')}
 <text x="60" y="246" ${sans} font-weight="800" font-size="92" letter-spacing="-3" fill="#eaf2ff">We wrote the server.</text>
 <text x="64" y="293" ${mono} font-size="22" fill="#a9c0e2">HTTP + SSE / batching / speculation / prefix cache</text>
 <path d="M32 334H1168" stroke="${ORANGE}" stroke-width="3" stroke-dasharray="34 8 6 8"/>

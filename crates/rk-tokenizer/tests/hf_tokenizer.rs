@@ -272,6 +272,127 @@ fn loads_and_encodes_wordpiece_json() {
 }
 
 #[test]
+fn streaming_detokenizer_matches_decode_on_metaspace_sentencepiece_and_wordpiece() {
+    // 1. SentencePiece-style Metaspace + ByteFallback + Fuse + Strip(start=1).
+    let sp_json = json!({
+        "version": "1.0",
+        "pre_tokenizer": {
+            "type": "Metaspace",
+            "replacement": "▁",
+            "prepend_scheme": "always"
+        },
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"},
+                {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+            ]
+        },
+        "model": {
+            "type": "BPE",
+            "byte_fallback": true,
+            "vocab": {
+                "▁Hello": 0,
+                "▁world": 1,
+                "▁": 2,
+                "<0xF0>": 3,
+                "<0x9F>": 4,
+                "<0x9A>": 5,
+                "<0x80>": 6,
+                "▁rust": 7,
+                "!": 8
+            },
+            "merges": []
+        }
+    })
+    .to_string();
+    let sp_tok =
+        HfTokenizer::from_json_str(&sp_json, &TokenizerConfig::default()).expect("parse SP");
+    let sp_ids = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+    let sp_expected = sp_tok.decode(&sp_ids);
+    assert_eq!(sp_expected, "Hello world 🚀 rust!");
+    let mut sp_detok = StreamingDetokenizer::new();
+    let mut sp_streamed = String::new();
+    for &id in &sp_ids {
+        sp_streamed.push_str(&sp_detok.push_token(&sp_tok, id));
+    }
+    sp_streamed.push_str(&sp_detok.finish());
+    assert_eq!(sp_streamed, sp_expected);
+
+    // Also verify EOF flush of an incomplete trailing ByteFallback UTF-8 sequence.
+    let mut eof_detok = StreamingDetokenizer::new();
+    let mut eof_out = String::new();
+    for &id in &[0u32, 3] {
+        eof_out.push_str(&eof_detok.push_token(&sp_tok, id));
+    }
+    eof_out.push_str(&eof_detok.finish());
+    assert_eq!(eof_out, sp_tok.decode(&[0, 3]));
+
+    // 2. Direct Metaspace decoder (`["▁Hello", "▁world"]` -> `"Hello world"`).
+    let ms_json = json!({
+        "version": "1.0",
+        "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"},
+        "decoder": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"},
+        "model": {
+            "type": "BPE",
+            "vocab": {"▁Hello": 0, "▁world": 1, "▁again": 2},
+            "merges": []
+        }
+    })
+    .to_string();
+    let ms_tok =
+        HfTokenizer::from_json_str(&ms_json, &TokenizerConfig::default()).expect("parse metaspace");
+    let ms_ids = vec![0, 1, 2];
+    let ms_expected = ms_tok.decode(&ms_ids);
+    assert_eq!(ms_expected, "Hello world again");
+    let mut ms_detok = StreamingDetokenizer::new();
+    let mut ms_streamed = String::new();
+    for &id in &ms_ids {
+        ms_streamed.push_str(&ms_detok.push_token(&ms_tok, id));
+    }
+    ms_streamed.push_str(&ms_detok.finish());
+    assert_eq!(ms_streamed, ms_expected);
+
+    // 3. WordPiece decoder (`prefix: "##"`, `cleanup: true`) with multi-subword + punctuation.
+    let wp_json = json!({
+        "version": "1.0",
+        "pre_tokenizer": {"type": "Whitespace"},
+        "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": true},
+        "model": {
+            "type": "WordPiece",
+            "unk_token": "[UNK]",
+            "continuing_subword_prefix": "##",
+            "max_input_chars_per_word": 100,
+            "vocab": {
+                "[UNK]": 0,
+                "play": 1,
+                "##ing": 2,
+                "##s": 3,
+                "rust": 4,
+                ",": 5,
+                "world": 6,
+                "!": 7
+            }
+        }
+    })
+    .to_string();
+    let wp_tok =
+        HfTokenizer::from_json_str(&wp_json, &TokenizerConfig::default()).expect("parse WP");
+    let wp_ids = vec![1, 2, 3, 4, 5, 6, 7];
+    let wp_expected = wp_tok.decode(&wp_ids);
+    assert_eq!(wp_expected, "playings rust, world!");
+    let mut wp_detok = StreamingDetokenizer::new();
+    let mut wp_streamed = String::new();
+    for &id in &wp_ids {
+        wp_streamed.push_str(&wp_detok.push_token(&wp_tok, id));
+    }
+    wp_streamed.push_str(&wp_detok.finish());
+    assert_eq!(wp_streamed, wp_expected);
+}
+
+#[test]
 fn rejects_huge_vocab_and_added_token_ids() {
     let huge_vocab = r#"{
         "version": "1.0",

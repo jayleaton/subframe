@@ -16,7 +16,10 @@ pub struct HfTokenizer {
     eos_id: u32,
     eos_ids: Vec<u32>,
     bos_id: Option<u32>,
+    pure_byte_level_decoder: bool,
     byte_level_decoder: bool,
+    metaspace_replacement: Option<char>,
+    wordpiece_prefix: Option<String>,
     added_token_ids: HashSet<u32>,
     char_to_byte: HashMap<char, u8>,
 }
@@ -76,9 +79,17 @@ impl HfTokenizer {
             .and_then(|s| inner.token_to_id(s))
             .or_else(|| inner.token_to_id("<s>"));
 
-        let byte_level_decoder = has_type_recursive(root.get("decoder"), "ByteLevel")
+        let pure_byte_level_decoder = root
+            .get("decoder")
+            .and_then(|d| d.get("type"))
+            .and_then(Value::as_str)
+            == Some("ByteLevel");
+        let byte_level_decoder = pure_byte_level_decoder
+            || has_type_recursive(root.get("decoder"), "ByteLevel")
             || (root.get("decoder").is_none()
                 && has_type_recursive(root.get("pre_tokenizer"), "ByteLevel"));
+        let metaspace_replacement = find_metaspace_replacement(root.get("decoder"));
+        let wordpiece_prefix = find_wordpiece_prefix(root.get("decoder"));
         let char_to_byte = if byte_level_decoder {
             build_byte_level_char_to_byte()
         } else {
@@ -90,7 +101,10 @@ impl HfTokenizer {
             eos_id,
             eos_ids,
             bos_id,
+            pure_byte_level_decoder,
             byte_level_decoder,
+            metaspace_replacement,
+            wordpiece_prefix,
             added_token_ids,
             char_to_byte,
         })
@@ -154,10 +168,23 @@ impl Tokenizer for HfTokenizer {
         if let Some(byte) = parse_byte_fallback_token(&piece) {
             return vec![byte];
         }
+        if let Some(rep) = self.metaspace_replacement {
+            return piece.replace(rep, " ").into_bytes();
+        }
+        if let Some(prefix) = self.wordpiece_prefix.as_deref() {
+            if let Some(stripped) = piece.strip_prefix(prefix) {
+                return stripped.as_bytes().to_vec();
+            }
+            return piece.into_bytes();
+        }
         self.inner
             .decode(&[token], false)
             .unwrap_or_default()
             .into_bytes()
+    }
+
+    fn prefers_stateful_streaming(&self) -> bool {
+        !self.pure_byte_level_decoder
     }
 }
 
@@ -208,6 +235,56 @@ fn has_type_recursive(node: Option<&Value>, target: &str) -> bool {
             .any(|child| has_type_recursive(Some(child), target));
     }
     false
+}
+
+fn find_metaspace_replacement(node: Option<&Value>) -> Option<char> {
+    let val = node?;
+    if val.get("type").and_then(Value::as_str) == Some("Metaspace") {
+        let rep = val
+            .get("replacement")
+            .and_then(Value::as_str)
+            .and_then(|s| s.chars().next())
+            .unwrap_or('\u{2581}');
+        return Some(rep);
+    }
+    if val.get("type").and_then(Value::as_str) == Some("Replace")
+        && let Some(pat) = val
+            .get("pattern")
+            .and_then(|p| p.get("String"))
+            .and_then(Value::as_str)
+        && val.get("content").and_then(Value::as_str) == Some(" ")
+        && pat.chars().count() == 1
+    {
+        return pat.chars().next();
+    }
+    if let Some(arr) = val.get("decoders").and_then(Value::as_array) {
+        for child in arr {
+            if let Some(rep) = find_metaspace_replacement(Some(child)) {
+                return Some(rep);
+            }
+        }
+    }
+    None
+}
+
+fn find_wordpiece_prefix(node: Option<&Value>) -> Option<String> {
+    let val = node?;
+    if val.get("type").and_then(Value::as_str) == Some("WordPiece") {
+        let prefix = val
+            .get("prefix")
+            .and_then(Value::as_str)
+            .unwrap_or("##")
+            .to_string();
+        return Some(prefix);
+    }
+    if let Some(arr) = val.get("decoders").and_then(Value::as_array) {
+        for child in arr {
+            if let Some(prefix) = find_wordpiece_prefix(Some(child)) {
+                return Some(prefix);
+            }
+        }
+    }
+    None
 }
 
 fn parse_byte_fallback_token(piece: &str) -> Option<u8> {

@@ -52,6 +52,13 @@ pub trait Tokenizer: Send + Sync {
     fn decode_token_bytes(&self, token: u32) -> Vec<u8> {
         self.decode(&[token]).into_bytes()
     }
+
+    /// Returns true when incremental streaming should decode via a stateful sliding token
+    /// window (`decode`) rather than independent per-token bytes (e.g., Metaspace/Strip,
+    /// WordPiece, ByteFallback/Fuse, or composite `Sequence` decoders).
+    fn prefers_stateful_streaming(&self) -> bool {
+        false
+    }
 }
 
 /// Errors produced when loading offline tokenizer definitions or rendering chat templates.

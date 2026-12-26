@@ -2,10 +2,16 @@
 
 use crate::Tokenizer;
 
-/// Incremental UTF-8 decoder that buffers split multi-byte UTF-8 sequences across tokens.
+/// Incremental UTF-8 decoder that preserves context-dependent decoder semantics
+/// (SentencePiece/Metaspace, WordPiece, ByteFallback/Fuse, etc.) and reassembles
+/// split multi-byte UTF-8 sequences across tokens.
 #[derive(Debug, Default, Clone)]
 pub struct StreamingDetokenizer {
     pending: Vec<u8>,
+    ids: Vec<u32>,
+    prefix: String,
+    prefix_index: usize,
+    unflushed_tail: String,
 }
 
 impl StreamingDetokenizer {
@@ -16,8 +22,36 @@ impl StreamingDetokenizer {
 
     /// Push one token ID decoded via `tokenizer` and return any newly complete UTF-8 text.
     pub fn push_token(&mut self, tokenizer: &dyn Tokenizer, token: u32) -> String {
+        if tokenizer.prefers_stateful_streaming() {
+            return self.push_token_stateful(tokenizer, token);
+        }
         let bytes = tokenizer.decode_token_bytes(token);
         self.push_bytes(&bytes)
+    }
+
+    fn push_token_stateful(&mut self, tokenizer: &dyn Tokenizer, token: u32) -> String {
+        self.ids.push(token);
+        let decoded = tokenizer.decode(&self.ids);
+        if decoded.len() > self.prefix.len() && !decoded.ends_with('\u{FFFD}') {
+            let new_text = if let Some(rest) = decoded.strip_prefix(&self.prefix) {
+                rest.to_string()
+            } else {
+                let common = common_char_prefix_len(&self.prefix, &decoded);
+                decoded[common..].to_string()
+            };
+            let new_prefix_index = self.ids.len().saturating_sub(self.prefix_index);
+            self.ids.drain(..self.prefix_index);
+            self.prefix = tokenizer.decode(&self.ids);
+            self.prefix_index = new_prefix_index;
+            self.unflushed_tail.clear();
+            new_text
+        } else {
+            if let Some(rest) = decoded.strip_prefix(&self.prefix) {
+                self.unflushed_tail.clear();
+                self.unflushed_tail.push_str(rest);
+            }
+            String::new()
+        }
     }
 
     /// Push raw bytes and emit all complete leading UTF-8 code points while buffering
@@ -56,15 +90,32 @@ impl StreamingDetokenizer {
         out
     }
 
-    /// Flush any trailing incomplete bytes at end-of-stream with U+FFFD replacement.
+    /// Flush any trailing incomplete bytes/tokens at end-of-stream with U+FFFD replacement.
     pub fn finish(&mut self) -> String {
-        if self.pending.is_empty() {
-            return String::new();
+        let mut out = String::new();
+        if !self.pending.is_empty() {
+            out.push_str(&String::from_utf8_lossy(&self.pending));
+            self.pending.clear();
         }
-        let s = String::from_utf8_lossy(&self.pending).into_owned();
-        self.pending.clear();
-        s
+        if !self.unflushed_tail.is_empty() {
+            out.push_str(&std::mem::take(&mut self.unflushed_tail));
+        }
+        self.ids.clear();
+        self.prefix.clear();
+        self.prefix_index = 0;
+        out
     }
+}
+
+fn common_char_prefix_len(a: &str, b: &str) -> usize {
+    let mut len = 0;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        len += ca.len_utf8();
+    }
+    len
 }
 
 /// Configured opening/closing tags for opt-in reasoning-block splitting.
@@ -238,7 +289,7 @@ pub fn split_think(text: &str) -> (Option<String>, String) {
 fn trailing_tag_prefix_len(buf: &str, tag: &str) -> usize {
     let max_check = buf.len().min(tag.len().saturating_sub(1));
     for len in (1..=max_check).rev() {
-        if buf.is_char_boundary(buf.len() - len) && buf.ends_with(&tag[..len]) {
+        if buf.is_char_boundary(buf.len() - len) && tag.starts_with(&buf[buf.len() - len..]) {
             return len;
         }
     }
@@ -304,6 +355,44 @@ mod tests {
         let (r, c) = split_think_with_tags("[THINK]draft[/THINK]done", Some(&custom));
         assert_eq!(r.as_deref(), Some("draft"));
         assert_eq!(c, "done");
+    }
+
+    #[test]
+    fn think_splitter_handles_multibyte_utf8_custom_tags_across_chunks() {
+        // Multi-byte CJK tags with ASCII surrounding text: `buf.len() - 1` is a char
+        // boundary in `buf` even when byte index 1 is mid-character in `tag`.
+        let cjk_tags = ThinkTags::new("《思考》", "《/思考》");
+        let mut splitter = ThinkSplitter::with_tags(cjk_tags);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for piece in [
+            "abc ", "《思", "考》", "inner ", "step", "《/思", "考》", "xyz",
+        ] {
+            let d = splitter.push(piece);
+            reasoning.push_str(&d.reasoning);
+            content.push_str(&d.content);
+        }
+        let tail = splitter.finish();
+        reasoning.push_str(&tail.reasoning);
+        content.push_str(&tail.content);
+        assert_eq!(reasoning, "inner step");
+        assert_eq!(content, "abc xyz");
+
+        // Single 4-byte emoji markers split around ASCII content must never panic.
+        let emoji_tags = ThinkTags::new("🧠", "🔚");
+        let mut sp2 = ThinkSplitter::with_tags(emoji_tags);
+        let mut r2 = String::new();
+        let mut c2 = String::new();
+        for piece in ["hello ", "🧠", "thought", "🔚", " world"] {
+            let d = sp2.push(piece);
+            r2.push_str(&d.reasoning);
+            c2.push_str(&d.content);
+        }
+        let tail2 = sp2.finish();
+        r2.push_str(&tail2.reasoning);
+        c2.push_str(&tail2.content);
+        assert_eq!(r2, "thought");
+        assert_eq!(c2, "hello  world");
     }
 
     #[test]

@@ -103,7 +103,7 @@ pub const SF_STATE_RECURRENT_SSM: u64 = 1u64 << 1;
 pub const SF_STATE_RECURRENT_REPLAY: u64 = 1u64 << 2;
 pub const SF_STATE_MLA_LATENT: u64 = 1u64 << 3;
 pub const SF_STATE_CONV_RING: u64 = 1u64 << 4;
-pub const SF_STATE_PLE_CONV: u64 = 1u64 << 5;
+pub const SF_STATE_AUX_EMBED_CONV: u64 = 1u64 << 5;
 pub const SF_STATE_LOOPED_STEPS: u64 = 1u64 << 6;
 
 // Core capability bits (`SfModelDesc.core_cap_flags`)

@@ -1,4 +1,4 @@
-//! `#[repr(C)]` data structs mirroring `include/subframe_core.h` v1.0.
+//! `#[repr(C)]` data structs mirroring `include/subframe_core.h` `v1.0-candidate` (`0.x` pre-freeze).
 
 use crate::consts::{
     SF_ABI_VERSION, SF_BACKEND_CPU_MOCK, SF_COMM_NONE, SF_DTYPE_U8, SF_EXEC_CAUSAL_LM,

@@ -315,7 +315,10 @@ def chosen(args) -> list[str]:
     skip = [n for n in args.skip.split(",") if n]
     if unknown := [n for n in names + skip if n not in ORDER]:
         raise ValueError(f"unknown gates {unknown}: choose from {', '.join(ORDER)}")
-    return [n for n in names if n not in skip]
+    selected = [n for n in names if n not in skip]
+    if not selected:
+        raise ValueError("no gates selected")
+    return selected
 
 
 def recorded(table: dict | None, profile: str | None, tp: int = 1, pp: int = 1) -> list[dict]:
@@ -357,6 +360,7 @@ def stand_in(given: Inputs, fault=None, replies=None):
 
 def run_gate(args) -> int:
     names, given, start = chosen(args), inputs(args, samples=args.mock), time.perf_counter()
+    explicit = bool(args.only or args.quick)
     if args.mock:
         with stand_in(given, args.fault) as server:
             gate_results = gates(given, server.url, names)
@@ -364,18 +368,37 @@ def run_gate(args) -> int:
         raise ValueError("pass --url, or --mock")
     else:
         gate_results = gates(given, args.url, names)
-    failed = [r.gate for r in gate_results if not r.passed]
-    ran = sum(not r.skipped for r in gate_results)
+    failed = [r for r in gate_results if not r.skipped and not r.passed]
+    skipped_rows = [r for r in gate_results if r.skipped]
+    ran = len(gate_results) - len(skipped_rows)
+    passed = ran - len(failed)
+    skipped_required = skipped_rows if explicit else []
+    problems: list[str] = []
+    if ran == 0:
+        problems.append("0 gates executed")
+    if skipped_required:
+        details = ", ".join(f"{r.gate} ({r.line})" for r in skipped_required)
+        problems.append(f"requested gate(s) skipped: {details}")
+    ok = not failed and not problems
+    coverage = " (partial coverage)" if ok and skipped_rows else ""
     print(
-        f"gate: {ran - len(failed)} passed, {len(failed)} failed, {len(gate_results) - ran} skipped "
+        f"gate: {passed} passed, {len(failed)} failed, {len(skipped_rows)} skipped{coverage} "
         f"in {time.perf_counter() - start:.2f} s"
     )
+    for problem in problems:
+        print(f"FAIL gate: {problem}", file=sys.stderr)
     if args.output:
         args.output.write_text(json.dumps([r.__dict__ for r in gate_results], indent=1) + "\n")
     if args.receipt:
         rows = [{k: v for k, v in r.__dict__.items() if k != "rows"} for r in gate_results]
-        receipt.write(args.receipt, "gate", json.loads(args.head), {"mock": args.mock, "results": rows})
-    return 1 if failed else 0
+        body = {
+            "mock": args.mock,
+            "results": rows,
+            "passed": ok,
+            "requested": names if explicit else [],
+        }
+        receipt.write(args.receipt, "gate", json.loads(args.head), body)
+    return 0 if ok else 1
 
 
 def selftest(given: Inputs, replies=None):

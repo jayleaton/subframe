@@ -11,7 +11,7 @@ export const brand = {
   /** The landing headline, one entry per line. */
   headline: ['The Inference', 'Engine', 'Framework'],
   description:
-    'The inference engine framework: a Rust serving shell, a zero-overhead C11 step() ABI, opt-in GPU primitives and verification gates. You write the model core.',
+    'The inference engine framework (0.x pre-freeze): a Rust serving shell, a zero-overhead C11 v1.0-candidate step() ABI, opt-in GPU primitives and verification gates. You write the model core.',
   repoUrl: 'https://github.com/jayleaton/recipe-kit',
   /** While true, every repo link is marked as needing access. Set to false when the repo opens. */
   repoPrivate: true,

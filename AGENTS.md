@@ -8,16 +8,16 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 
 | Path | Ownership & Role |
 | --- | --- |
-| `include/subframe_core.h` | Zero-dependency C11/C++17 Model Core ABI v1.0 (`sf_core_export_v1`, `SfCoreVtableV1`) |
+| `include/subframe_core.h` | Zero-dependency C11/C++17 Model Core ABI `v1.0-candidate` (`0.x` pre-freeze; `sf_core_export_v1`, `SfCoreVtableV1`, `sf_core_query_extension_v1`) |
 | `crates/subframe/` | Rust umbrella crate exposing library-mode `subframe::Server::builder(core)` and shell re-exports |
 | `crates/rk-abi/` | Safe Rust wrapper, dynamic/static `CoreLibrary` loader, `!Send + !Sync` `CoreHandle`, zero-alloc `step()` |
 | `crates/rk-cli/` | `subframe` CLI (`new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`) + `subframe.toml` loader |
 | `crates/rk-scheduler/` | Dedicated engine-thread continuous batching, speculative decode (`Auto`/`Off`/`Mtp`/`Draft`), CopyIndex, zero-alloc steady-state tick |
 | `crates/rk-server/` | Axum OpenAI-compatible HTTP/SSE shell (`/health`, `/metrics`, `/v1/load`, `/v1/models`, `/v1/capabilities`, `/tokenize`, `/v1/completions`, `/v1/chat/completions`, `/v1/internal/teacher_force`, `/v1/internal/reload`) |
-| `crates/rk-kv/`, `rk-tokenizer/`, `rk-weights/`, `rk-telemetry/`, `rk-mock-core/` | KV prefix cache, HF/chat-template tokenizer, safetensors reader, Prometheus/phase telemetry, reference mock core |
+| `crates/rk-kv/`, `rk-tokenizer/`, `rk-weights/`, `rk-telemetry/`, `rk-mock-core/` | KV prefix cache metadata & spill hooks, Hugging Face `tokenizers` + `minijinja` Jinja chat templates, Rust safetensors header/index reader (`subframe inspect`), Prometheus/phase telemetry, reference mock core |
 | `templates/{c,cpp,rust,zig}/` | CI-verified starter cores scaffolded by `subframe new <name> --lang <c\|cpp\|rust\|zig>` |
 | `primitives/{common,cuda,hip,metal}/` | Strictly opt-in header-only/C11 runtime & kernel building blocks (zero compile-time GPU SDK lock-in) |
-| `hardware/*.toml` | Hardware-only profiles (chip, memory floors, NVMe cache, measured `[roofline]` receipts, `[comm]` transport facts) |
+| `hardware/*.toml` | Hardware-only profiles (chip, memory floors, NVMe cache, `[comm]` transport metadata; use `roofline-probe` to capture measured `[roofline]` receipts) |
 | `testkit/` | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (gates with planted faults, ABBA, soak, roofline-probe, `publish-check`) |
 | `docs/agent/` | Agent-first specs: [ABI contract](docs/agent/abi-contract.md), [any-language ABI](docs/agent/any-language-abi.md), [CLI & manifest](docs/agent/cli-and-manifest.md), [request lifecycle](docs/agent/request-lifecycle.md), [extensibility recipes](docs/agent/extensibility-recipes.md), [failure modes](docs/agent/failure-modes.md), [verification](docs/agent/verification.md) |
 | `skills/*/SKILL.md` | Drop-in agent skills (`subframe-new-core`, `subframe-verify`, `subframe-primitives`, `subframe-rust-embed`) |
@@ -25,7 +25,7 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 
 ## Core Engineering Rules
 
-- **Zero hot-path abstraction tax.** The Rust shell (`crates/`) owns HTTP/SSE, batch scheduling, tokenization, weight loading, KV tiering, telemetry, and CLI orchestration. Model cores own the forward pass and hot kernels behind the coarse-grained C11 `step()` boundary with zero per-op dynamic dispatch and zero steady-state heap allocations.
+- **Zero hot-path abstraction tax.** The Rust shell (`crates/`) owns HTTP/SSE, batch scheduling, Hugging Face tokenization & `minijinja` chat templates, safetensors header/index inspection (`rk-weights` / `subframe inspect`), KV prefix cache metadata & core spill hooks, telemetry, and CLI orchestration. Model cores own weight loading, forward pass, and hot kernels behind the coarse-grained C11 `step()` boundary with zero per-op dynamic dispatch and zero steady-state heap allocations.
 - **Strictly opt-in primitives.** Everything under `primitives/` is opt-in per core; never force a model core through a shared primitive when a specialized kernel is faster.
 - **No model, recipe, or machine names in shared code.** Shared shell crates, `primitives/`, `templates/`, `testkit/`, `docs/`, and `skills/` stay strictly engine-, model-, and machine-agnostic (`make names` enforces this via `scripts/real_names.py`).
 - **Every gate has a planted fault.** Every verification gate in `testkit/` must pass clean and fail red on its planted fault (`PYTHONPATH=testkit/src python3 -m recipe_testkit selftest`).

@@ -14,9 +14,9 @@ const line = (number: string, name: string, subject: string) =>
 
 const hero = () => `<section class="wrap hero">
 <div>
-<p class="label">Rust serving shell &nbsp;/&nbsp; C11 ABI</p>
+<p class="label">0.x pre-freeze &nbsp;/&nbsp; Rust serving shell &nbsp;/&nbsp; C11 ABI v1.0-candidate</p>
 <h1>${brand.headline.map(esc).join('<br> ')}</h1>
-<p class="intro">Write your model’s <code>step()</code> function. ${esc(brand.name)} handles batching, caching and streaming responses over an OpenAI-compatible API.</p>
+<p class="intro">Write your model’s <code>step()</code> function behind a <code>v1.0-candidate</code> C11 ABI. ${esc(brand.name)} handles batching, Hugging Face tokenization, Jinja chat templates and SSE streaming over an OpenAI-compatible text API.</p>
 <div class="starter">
 <div class="langs"><div role="group" aria-label="Starter language">${each(
   languages,
@@ -31,18 +31,21 @@ const hero = () => `<section class="wrap hero">
 </section>`;
 
 const parts = [
-  { name: 'Transport', text: 'The Rust shell accepts HTTP requests and streams tokens back over SSE.' },
+  {
+    name: 'Transport',
+    text: 'The Rust shell serves text HTTP/SSE with Hugging Face tokenizers and minijinja chat templates, failing closed (HTTP 400) on unsupported multimodal or schema inputs.',
+  },
   {
     name: 'Scheduler',
-    text: 'Continuous batching keeps slots busy. Speculative decoding and prefix caching share the same serving loop.',
+    text: 'Continuous batching keeps slots busy. Speculative decoding and prefix caching share the same serving loop. Multi-rank launch and HTTP vision are planned for v1.1.',
   },
   { name: 'GPU', text: 'Opt into CUDA, HIP or Metal primitives, or bring your own kernels.' },
 ];
 
 const architecture = () => `<section class="wrap" id="architecture">
-${line('01', 'Architecture', header)}
+${line('01', 'Architecture', `${header} (v1.0-candidate)`)}
 <div class="spread">
-<div><h2>You write<br> <code>step()</code></h2><p>One call takes a whole batch. Your core owns the forward pass, quantization and KV state. Export the same C11 ABI from C, C++, Rust or Zig.</p><a class="link ruled" href="${url('/docs/agent/abi-contract/')}">Read the ABI contract ↗</a></div>
+<div><h2>You write<br> <code>step()</code></h2><p>One call takes a whole batch. Your core owns weights, forward pass, quantization and KV state. Starter templates in C, C++, Rust and Zig are CI-verified; any language with C11 FFI can target the same pre-freeze ABI.</p><a class="link ruled" href="${url('/docs/agent/abi-contract/')}">Read the ABI contract ↗</a></div>
 <div>${each(parts, (part, index) => `<div class="spec"><h3>01.${'abc'[index]} &nbsp; ${part.name}</h3><p>${part.text}</p></div>`)}</div>
 </div></section>`;
 

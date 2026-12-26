@@ -1,6 +1,8 @@
 # SubFrame (`recipe-kit`)
 
-[**SubFrame**](https://subframe.sh) is an inference engine framework for building custom model cores in **any language** behind a zero-overhead C11 ABI (`include/subframe_core.h`), paired with a Rust HTTP/SSE serving shell, continuous-batching scheduler, engine-agnostic verification harness (`recipe_testkit`), and strictly opt-in kernel primitives.
+[**SubFrame**](https://subframe.sh) is an inference engine framework (`0.x` preview) for building custom model cores in **any language with C11 FFI** behind a zero-overhead `v1.0-candidate` (pre-freeze) C11 ABI (`include/subframe_core.h`), paired with a Rust HTTP/SSE serving shell, continuous-batching scheduler, engine-agnostic verification harness (`recipe_testkit`), and strictly opt-in kernel primitives.
+
+> **Status (`0.x` pre-freeze):** The C11 ABI in [`include/subframe_core.h`](include/subframe_core.h) is **`v1.0-candidate` (0.x pre-freeze)** until a full-weight production model recipe is ported with reference parity. `SfTopologyConfig` (multi-rank topology) and `vision_encode` (multimodal hooks) are **experimental** (subject to change before 1.0 freeze; HTTP vision ingress and multi-rank launch orchestration are planned for v1.1).
 
 > **Using an AI coding agent?** Point it to [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), [docs/agent/](docs/agent/abi-contract.md), and [skills/](skills/subframe-new-core/SKILL.md).
 
@@ -8,16 +10,16 @@
 
 Most serving stacks force custom kernels through Python wrappers, dynamic op registries, or framework-owned graph abstractions. SubFrame splits responsibility cleanly at a single coarse-grained batch step boundary:
 
-- **Your model core owns the hot path**: forward pass, custom CUDA/HIP/Metal/CPU kernels, quantization, KV/recurrent state layout, and graph capture. One C11 entrypoint (`sf_core_export_v1`) — zero per-op dynamic dispatch.
-- **SubFrame owns the outer shell**: OpenAI-compatible HTTP/SSE serving (`axum`), continuous batching & speculative decode orchestration (`Auto`/`Off`/`Mtp`/`Draft` + CopyIndex), HF tokenization & chat templates, safetensors inspection, KV prefix cache metadata, Prometheus metrics, and verification gates.
+- **Your model core owns the hot path**: weight loading, forward pass, custom CUDA/HIP/Metal/CPU kernels, quantization, KV/recurrent state layout, and graph capture. One C11 entrypoint (`sf_core_export_v1`) — zero per-op dynamic dispatch.
+- **SubFrame owns the outer shell**: OpenAI-compatible text HTTP/SSE serving (`axum`), continuous batching & speculative decode orchestration (`Auto`/`Off`/`Mtp`/`Draft` + CopyIndex), Hugging Face `tokenizers` + `minijinja` Jinja chat templates (failing closed with HTTP `400` on unsupported multimodal/schema inputs), Rust safetensors header/index inspection (`rk-weights` / `subframe inspect`), KV prefix cache metadata & core spill hooks, Prometheus metrics, and verification gates.
 - **Zero steady-state engine-thread heap allocations**: verified by counting-allocator tests (`ZERO_ALLOC_SCHEDULER_RECEIPT`) across steady-state plain decode, speculative `VERIFY_REPLAY`, native MTP, and seeded stochastic sampling ticks (HTTP parsing, tokenization, and request admission allocate normally; see [Request Lifecycle](docs/agent/request-lifecycle.md)).
 - **Strictly opt-in primitives**: headers under `primitives/{common,cuda,hip,metal}` compile cleanly on CPU-only hosts with zero GPU SDK lock-in. Adopt any subset — or none at all.
 
 ## Two Ways to Run
 
-### 1. Plugin Mode (`subframe` CLI + `subframe.toml`, any language)
+### 1. Plugin Mode (`subframe` CLI + `subframe.toml`)
 
-Build a shared library (`.so` / `.dylib`) exporting `const SfCoreVtableV1 *sf_core_export_v1(void)` in C, C++, Rust, Zig — or Go, Swift, Mojo, or Cython — and let `subframe` validate, benchmark, evaluate KL, and serve it.
+Build a shared library (`.so` / `.dylib`) exporting `const SfCoreVtableV1 *sf_core_export_v1(void)` using one of the four CI-verified starter templates (**C, C++, Rust, or Zig**) — or any other language with C11 FFI — and let `subframe` validate, benchmark, evaluate KL, and serve it.
 
 ```sh
 # Build the SubFrame CLI
@@ -65,9 +67,9 @@ running.shutdown().await?;
 
 See [docs/guide/rust-embedding.md](docs/guide/rust-embedding.md) and [crates/subframe/tests/library_mode.rs](crates/subframe/tests/library_mode.rs) for a complete runnable example.
 
-## First-Class Starter Templates (`subframe new`)
+## CI-Verified Starter Templates (`subframe new`)
 
-All four starter templates are scaffolded, compiled with their native toolchains, and validated with `subframe check-abi` on every `make check`:
+These four starter templates (`c`, `cpp`, `rust`, `zig`) are scaffolded, compiled with their native toolchains, and validated with `subframe check-abi` on every `make check`:
 
 | Language | Command | Supported `--backend` | Build Command | Output Library |
 | --- | --- | --- | --- | --- |
@@ -76,7 +78,7 @@ All four starter templates are scaffolded, compiled with their native toolchains
 | **Rust** | `subframe new my-core --lang rust` | `cpu`, `cuda`, `hip`, `metal` | `cargo build` | `target/debug/libmy_core.{so,dylib}` |
 | **Zig** | `subframe new my-core --lang zig` | `cpu`, `cuda`, `hip`, `metal` | `zig build` | `zig-out/lib/libmy_core.{so,dylib}` |
 
-Writing a core in **Go, Swift, Mojo, or Python/Cython**? Follow the 1-page [Any-Language C11 ABI Spec](docs/agent/any-language-abi.md).
+Any language with C11 FFI can implement the same ABI; [Any-Language C11 ABI Spec](docs/agent/any-language-abi.md) includes unverified FFI checklists for Go, Swift, Mojo, and Python/Cython (not tested in CI).
 
 ## `subframe` CLI & HTTP Surface
 

@@ -212,6 +212,7 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
             },
         }
         rk_only_structs {
+            SfExtensionHeader { struct_size, abi_version },
             SfDraftLoadParams { max_draft_width, flags, drafter_dir },
             SfDrafterDesc { max_draft_width, step1_width, est_draft_us, drafter_flags },
             SfDraftProposeInput {
@@ -251,7 +252,7 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
             SF_VISION_NONE, SF_VISION_REPLICATED, SF_VISION_STAGE0, SF_VISION_LAST_RANK,
             SF_VISION_HOST_STAGED,
             SF_STATE_PAGED_KV, SF_STATE_RECURRENT_SSM, SF_STATE_RECURRENT_REPLAY,
-            SF_STATE_MLA_LATENT, SF_STATE_CONV_RING, SF_STATE_PLE_CONV,
+            SF_STATE_MLA_LATENT, SF_STATE_CONV_RING, SF_STATE_AUX_EMBED_CONV,
             SF_STATE_LOOPED_STEPS,
             SF_CORE_CAP_SLOT_COW, SF_CORE_CAP_SLOT_SPILL, SF_CORE_CAP_IN_MODEL_MTP,
             SF_CORE_CAP_EXT_DRAFTER, SF_CORE_CAP_VISION_ENCODE, SF_CORE_CAP_LOGITS_TOPK,

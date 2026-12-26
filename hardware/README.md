@@ -1,8 +1,12 @@
 # Hardware profiles
 
 A hardware profile holds the hardware-only facts shared by every recipe targeting that class of device:
-chip architecture, rank count, interconnect transport, memory floors, NVMe cache budget, thermal and power
-limits, and measured roofline ceilings.
+chip architecture, rank count, interconnect transport metadata, memory floors, NVMe cache budget, thermal and power
+limits, and an optional `[roofline]` section populated on-host by `roofline-probe`.
+
+> **Measured `[roofline]` receipts:** Shipped profiles in `hardware/*.toml` do **not** include pre-populated `[roofline]` sections (0 of 12 ship with `[roofline]`), because measured ceilings must come from real hardware runs rather than vendor spec sheets. Run `python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml` on your target machine to capture measured `[roofline]` receipts into a profile.
+
+> **`[comm]` metadata:** `subframe serve` (`rk-cli`) parses scalar keys from `[chip]`, `[memory]`, `[nvme]`, and optional `[scheduler]`/`[serve]`. Inline tables under `[comm]` (such as `env` / `multi_card_env` and `@name` placeholders) are hardware-transport metadata for external multi-rank launchers; multi-rank launch and placeholder resolution are experimental / planned for v1.1.
 
 Profiles in this directory:
 [`gb10`](gb10.toml), [`gb10x1`](gb10x1.toml), [`gb10x2`](gb10x2.toml),
@@ -70,4 +74,4 @@ note = "numbers from one host do not predict another host: publish same-host ABB
 - One file per hardware class (chip, count, and interconnect).
 - Hardware facts only: model and runtime tuning switches never belong here.
 - Zero private hostnames, IP addresses, usernames, paths, serials, or credentials (`publish-check` scans these files).
-- `[roofline]` must always carry `source = "measured"` and a receipt path written by `roofline-probe`.
+- `[roofline]` is omitted until measured on-host; when present, it must always carry `source = "measured"` and a receipt path written by `roofline-probe`.

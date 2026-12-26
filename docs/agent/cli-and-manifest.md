@@ -16,7 +16,7 @@ subframe new <name> [--lang <c|cpp|rust|zig>] [--backend <cpu|cuda|hip|metal>] [
 - `--lang c` allows `--backend cpu|cuda`; `cpp`, `rust`, `zig` allow `cpu|cuda|hip|metal`.
 - Refuses to overwrite an existing directory without `--force`.
 
-### `subframe check-abi` — Validate core against `include/subframe_core.h` v1.0
+### `subframe check-abi` — Validate core against `include/subframe_core.h` (`v1.0-candidate`, `0.x` pre-freeze)
 ```sh
 subframe check-abi [--core <path|mock>] [--model <dir>] [--device <idx>] [--manifest <subframe.toml>] [--json]
 ```
@@ -69,6 +69,7 @@ subframe capabilities [--manifest <subframe.toml>] [--core <path|mock>] [--model
 ```sh
 subframe inspect <model-dir|file.safetensors> [--tensors] [--json]
 ```
+- Powered by `rk-weights`, a Rust safetensors header/index reader for CLI inspection; model cores own runtime weight loading inside `core_load_weights`.
 
 ### `subframe gate` — Wrapper invoking `python3 -m recipe_testkit gate`
 ```sh
@@ -77,6 +78,7 @@ subframe gate [--testkit-dir <path/to/testkit/src>] [--url <http://host:port>] [
          [--repeats <n>] [--kl-cmd "<cmd>"] [--head '<json>'] [--receipt <path>] [--mock] [--quick]
 ```
 - Auto-discovers `testkit/src` from current directory ancestors or `subframe` binary ancestors.
+- **Fail-closed execution**: exits non-zero if `0` gates execute (e.g., all skipped or empty selection) or if any gate explicitly requested via `--only` or `--quick` is skipped due to missing inputs.
 - Common forwarded flags: `--only` / `--skip` select gates; `--hashes` unlocks `hashes` and `nondeterminism`; `--repeats` sets concurrency for `nondeterminism`; `--kl-cmd` runs `kl_eval`; `--head` supplies the receipt header JSON required with `--receipt`; `--mock --quick` runs a fast stand-in smoke check. Run `subframe gate --help` for the complete list.
 
 ### `subframe info` — Print CLI version, ABI version, default mock backend, and endpoints
@@ -106,7 +108,7 @@ device = 0                        # u32 device index
 drafter = "none"                  # optional drafter dir, "mock", "none", or ""
 spec_mode = "auto"                # "auto" | "off" | "mtp" | "draft"
 
-[topology]                        # optional multi-rank config (validated via TopologyConfig::validate)
+[topology]                        # EXPERIMENTAL (subject to change before 1.0 freeze; single-rank plumbing only, multi-rank launch planned in v1.1)
 tp_size = 1                       # u32 >= 1; tp_size * pp_size * ep_size == world_size
 pp_size = 1                       # u32 >= 1
 ep_size = 1                       # u32 >= 1
@@ -136,7 +138,7 @@ allow_reload = false              # bool
 
 ## 3. Hardware Profiles (`--profile hardware/<name>.toml`)
 
-`subframe serve` reads `[chip]` (`sku`, `memory_gib`, `unified`), `[memory]` (`floor_gib`), `[nvme]` (`capacity_gib`, `ram_cache_gib`), and optional `[scheduler]` / `[serve]` (`max_batch_size`, `max_context_tokens`, `prefill_chunk_cold`, `prefill_chunk_mixed`, `spec_mode`, `drafter`) to compute `KvBudget` and scheduler defaults. `[comm]` holds hardware-transport facts only.
+`subframe serve` reads scalar keys from `[chip]` (`sku`, `memory_gib`, `unified`), `[memory]` (`floor_gib`), `[nvme]` (`capacity_gib`, `ram_cache_gib`), and optional `[scheduler]` / `[serve]` (`max_batch_size`, `max_context_tokens`, `prefill_chunk_cold`, `prefill_chunk_mixed`, `spec_mode`, `drafter`) to compute `KvBudget` and scheduler defaults. Inline tables in `[comm]` are ignored by the single-rank shell (hardware-transport metadata for future multi-rank launchers). Shipped profiles do not include `[roofline]` sections; run `roofline-probe --write hardware/<name>.toml` on the target machine to record measured ceilings.
 
 ## 4. Canonical HTTP/SSE Endpoints
 
@@ -149,9 +151,9 @@ Exposed identically by `subframe serve` and Rust `subframe::Server`:
 | `GET /v1/load` | Active running/waiting scheduler & HTTP counts |
 | `GET /v1/models` | OpenAI model list |
 | `GET /v1/capabilities` | Merged ISA, device, model, and core capabilities JSON |
-| `POST /tokenize` | Tokenize `prompt`, `text`, or `messages` (rendered via chat template) |
-| `POST /v1/completions` | OpenAI text completions (JSON + SSE streaming) |
-| `POST /v1/chat/completions` | OpenAI chat completions (JSON + SSE streaming + tool calls) |
+| `POST /tokenize` | Tokenize `prompt`, `text`, or `messages` (Hugging Face `tokenizers` + `minijinja` Jinja chat template) |
+| `POST /v1/completions` | OpenAI text completions (JSON + SSE streaming, emitting token hashes under `"subframe"`) |
+| `POST /v1/chat/completions` | OpenAI text chat completions (JSON + SSE streaming, Hugging Face `tokenizers` + `minijinja` templates, tool calls, `"subframe"` token hashes; fails closed with HTTP `400` on unsupported multimodal parts such as `image_url`/`input_audio` or unsupported schema/sampling fields) |
 | `POST /v1/internal/teacher_force` | Teacher-forced top-K logits + `row_lse` for `subframe kl-eval --url` |
 | `POST /v1/internal/reload` | Hot-reload core/weights/tokenizer (requires `--allow-reload`) |
 

@@ -113,6 +113,8 @@ subframe gate --url http://127.0.0.1:8080 --model my-core \
 PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 ```
 
+**Fail-closed execution:** `subframe gate` / `recipe_testkit gate` exits non-zero when `0` gates execute (all skipped or empty selection) or when any gate explicitly requested via `--only` or `--quick` is skipped due to missing inputs. Unrequested optional skips report partial coverage.
+
 **Receipt `--head` schema (required with `--receipt`):** JSON object containing `kit`, `dev`, and `recipe`; when `machine` is included, it MUST be an object with keys `gpu_sku`, `gpu_count`, and `card_topology`. Receipts reject private filesystem paths, IP addresses, URLs, and emails.
 
 ### Gate Prerequisites & Context Requirements
@@ -133,7 +135,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 
 ### Minimal `gates/hashes.json` (Schema 1)
 
-Record `recipe_kit.token_sha` (12 lowercase hex) or `recipe_kit.token_sha256` (64 lowercase hex) from `/v1/completions` and `/v1/chat/completions` responses:
+Record `subframe.token_sha` (12 lowercase hex) or `subframe.token_sha256` (64 lowercase hex) from `/v1/completions` and `/v1/chat/completions` responses (`recipe_testkit` also accepts legacy `recipe_kit.*` keys):
 
 ```json
 {
@@ -159,7 +161,7 @@ Record `recipe_kit.token_sha` (12 lowercase hex) or `recipe_kit.token_sha256` (6
 
 ## 8. Roofline & ABBA Benchmarking (`recipe_testkit`)
 
-- **Measured roofline ceiling** (never substitute vendor specs):
+- **Measured roofline ceiling** (shipped `hardware/*.toml` profiles start without `[roofline]` sections; measure on your target host and never substitute vendor specs):
   `PYTHONPATH=testkit/src python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml`
 - **Same-host ABBA comparison**:
   `PYTHONPATH=testkit/src python3 -m recipe_testkit abba --help` (and `decide` for recorded cell directories).

@@ -27,7 +27,7 @@ PATTERNS = (
         "home directories",
         r"/hom[e]/(?!(user|you|ubuntu|<[a-z]+>)/)[a-z0-9_.-]+/|/User[s]/[A-Za-z0-9_.-]+/|(^|[^\w.-])~/[a-z]",
     ),
-    ("machine host names", r"\bdg[x]-?\d{1,2}\b|\bnod[e]-?\d{2}\b|\bspar[k]-?\d{2}\b|\bubtgp[u]\d{1,2}\b"),
+    ("machine host names", r"\bdg[x]-?\d{1,2}\b|\bnod[e]-?\d{2}\b|\bgpu-?host-?\d{1,2}\b"),
     ("MAC address", r"\b([0-9a-f]{2}:){5}[0-9a-f]{2}\b"),
     ("GPU or MIG UUID", r"\b(GP[U]|MI[G])-[0-9a-f]{8}-[0-9a-f]{4}"),
     ("SSH or private key", r"ssh-(ed25519|rsa|dss) AAA[A]|BEGI[N] [A-Z ]*PRIVATE KEY"),

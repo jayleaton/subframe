@@ -9,10 +9,10 @@ use crate::types::{
 use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
 
-/// Frozen minimum byte size of the baseline v1.0 `SfCoreVtableV1`
+/// Baseline minimum byte size of the `v1.0-candidate` (`0.x` pre-freeze) `SfCoreVtableV1`
 /// (`struct_size` + `abi_version` + 26 function pointers = 216 bytes on 64-bit).
 ///
-/// Future v1.x minor extensions must be queried via `sf_core_query_extension_v1` or gated
+/// Additive v1.x extensions must be queried via `sf_core_query_extension_v1` or gated
 /// behind `vtable.struct_size` checks rather than raising this baseline minimum.
 pub const SF_CORE_VTABLE_V1_0_MIN_SIZE: u32 = (8 + 26 * size_of::<usize>()) as u32;
 

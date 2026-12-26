@@ -32,7 +32,7 @@ cd my-core
 ```
 
 `subframe new` generates a self-contained project:
-- `include/subframe_core.h` — vendored copy of the zero-dependency C11 ABI v1.0 header.
+- `include/subframe_core.h` — vendored copy of the zero-dependency C11 ABI `v1.0-candidate` (`0.x` pre-freeze) header.
 - `subframe.toml` — project manifest discovered automatically by `subframe check-abi`, `subframe serve`, `subframe bench-decode`, `subframe kl-eval`, and `subframe capabilities`.
 - `src/core.c` + `Makefile` (or `src/core.cpp`, `Cargo.toml` + `src/lib.rs` + `src/abi.rs`, or `build.zig` + `src/core.zig`).
 

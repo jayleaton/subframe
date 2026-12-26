@@ -358,10 +358,31 @@ def _check_table(checks: list[tuple[str, dict]]) -> str:
         else:
             target = doc.get("target", "-")
             rows = doc.get("results", [])
-            failed = [r["gate"] for r in rows if not r.get("passed")]
+            failed = [r["gate"] for r in rows if not r.get("skipped") and not r.get("passed")]
+            skipped_rows = [r["gate"] for r in rows if r.get("skipped")]
+            requested = set(doc.get("requested") or [])
+            skipped_req = [g for g in skipped_rows if g in requested]
             ran = sum(not r.get("skipped") for r in rows)
-            verdict = "FAIL" if failed else "PASS"
-            summary = f"{ran - len(failed)}/{ran} passed" + (f" (failed: {', '.join(failed)})" if failed else "")
+            passed = sum(bool(r.get("passed")) and not r.get("skipped") for r in rows)
+            if ran == 0:
+                verdict = "FAIL"
+                detail = f" ({len(skipped_rows)} skipped)" if skipped_rows else " (no gates executed)"
+                summary = f"0/0 ran{detail}"
+            elif failed or skipped_req or doc.get("passed") is False:
+                verdict = "FAIL"
+                notes = []
+                if failed:
+                    notes.append(f"failed: {', '.join(failed)}")
+                if skipped_req:
+                    notes.append(f"skipped required: {', '.join(skipped_req)}")
+                suffix = f" ({'; '.join(notes)})" if notes else ""
+                summary = f"{passed}/{ran} passed{suffix}"
+            elif skipped_rows:
+                verdict = "PASS (partial)"
+                summary = f"{passed}/{ran} passed ({len(skipped_rows)} skipped)"
+            else:
+                verdict = "PASS"
+                summary = f"{passed}/{ran} passed"
         if doc.get("dev"):
             verdict += " (dev)"
         row = [

@@ -1,6 +1,8 @@
 # Any-Language C11 ABI Specification (1-Page Reference)
 
-Any language that can compile a native shared library (`.so` on Linux, `.dylib` on macOS) with C calling convention can implement a first-class SubFrame model core — no Rust required.
+Any language that can compile a native shared library (`.so` on Linux, `.dylib` on macOS) with C calling convention can implement a SubFrame model core behind [`include/subframe_core.h`](../../include/subframe_core.h) (`v1.0-candidate`, `0.x` pre-freeze) — no Rust required.
+
+> **CI coverage:** **C, C++, Rust, and Zig** are the four CI-verified starter templates (`make templates-check`). The Go, Swift, Mojo, and Python/Cython checklists below describe how to target the same C11 ABI from those ecosystems and are **not tested in CI**.
 
 ## 1. Minimum Contract (What Your Binary Must Export)
 
@@ -19,7 +21,7 @@ Any language that can compile a native shared library (`.so` on Linux, `.dylib` 
    - Return `SF_ERR_UNSUPPORTED` (`-6`) when `step()` receives `SF_STEP_FLAG_RETURN_TOPK` or `SF_STEP_FLAG_USE_MTP` without advertising the corresponding `SF_CORE_CAP_*` bit.
    - Never hold references to caller-owned `SfStepInput`/`SfStepOutput` buffers after `step()` returns; never panic/throw across the C ABI boundary.
 
-## 2. Language FFI Checklists
+## 2. Language FFI Checklists (Not Tested in CI)
 
 ### Go (`cgo` + `-buildmode=c-shared`)
 - Include `#include "subframe_core.h"` in the cgo preamble; keep the static `SfCoreVtableV1` table in a tiny C shim file (`vtable.c`) whose slots call `//export`-annotated Go functions (avoids Go pointer-to-Go-pointer cgo rules).

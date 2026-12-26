@@ -1,0 +1,19 @@
+[project]
+name = "qwen35-2b-zig"
+language = "zig"
+backend = "cpu"
+
+[core]
+library = "libqwen35_2b_zig.so"
+model = "mock/weights"
+model_name = "qwen35-2b-zig"
+device = 0
+spec_mode = "off"
+drafter = "none"
+
+[serve]
+host = "127.0.0.1"
+port = 8080
+max_batch_size = 8
+max_context_tokens = 4096
+allow_reload = false

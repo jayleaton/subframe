@@ -1,9 +1,9 @@
 //! Regression tests for `rk-kv` review findings B6 (drafter clone capability) and S5 (spill/evict).
 
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
-    LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LMF_ERR_INTERNAL, LMF_OK, LMF_STEP_PREFILL, LmfCore,
-    LmfCoreVtableV1, LmfDraftLoadParams, LmfDrafter, LmfDrafterDesc, LmfStatus, StepInputView,
+    CoreCreateConfig, CoreHandle, CoreLibrary, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
+    SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SF_ERR_INTERNAL, SF_OK, SF_STEP_PREFILL, SfCore,
+    SfCoreVtableV1, SfDraftLoadParams, SfDrafter, SfDrafterDesc, SfStatus, StepInputView,
     StepOutputView, WeightLoadConfig,
 };
 use rk_kv::{KvBudget, KvTier, PrefixCache, PrefixCacheConfig};
@@ -15,14 +15,14 @@ static DRAFTER_RESET_CALLS: AtomicUsize = AtomicUsize::new(0);
 static FAIL_SLOT_FREE: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" fn spy_draft_load(
-    core: *mut LmfCore,
-    params: *const LmfDraftLoadParams,
-    out_drafter: *mut *mut LmfDrafter,
-    out_desc: *mut LmfDrafterDesc,
-) -> LmfStatus {
+    core: *mut SfCore,
+    params: *const SfDraftLoadParams,
+    out_drafter: *mut *mut SfDrafter,
+    out_desc: *mut SfDrafterDesc,
+) -> SfStatus {
     let base = rk_mock_core::vtable().draft_load.expect("base draft_load");
     let st = unsafe { base(core, params, out_drafter, out_desc) };
-    if st == LMF_OK && !out_desc.is_null() {
+    if st == SF_OK && !out_desc.is_null() {
         unsafe {
             (*out_desc).drafter_flags = DRAFTER_FLAGS_OVERRIDE.load(Ordering::Acquire);
         }
@@ -31,10 +31,10 @@ unsafe extern "C" fn spy_draft_load(
 }
 
 unsafe extern "C" fn spy_draft_reset_slot(
-    core: *mut LmfCore,
-    drafter: *mut LmfDrafter,
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
     slot_id: u32,
-) -> LmfStatus {
+) -> SfStatus {
     DRAFTER_RESET_CALLS.fetch_add(1, Ordering::AcqRel);
     let base = rk_mock_core::vtable()
         .draft_reset_slot
@@ -42,16 +42,16 @@ unsafe extern "C" fn spy_draft_reset_slot(
     unsafe { base(core, drafter, slot_id) }
 }
 
-unsafe extern "C" fn spy_slot_free(core: *mut LmfCore, slot_id: u32) -> LmfStatus {
+unsafe extern "C" fn spy_slot_free(core: *mut SfCore, slot_id: u32) -> SfStatus {
     if FAIL_SLOT_FREE.load(Ordering::Acquire) {
-        return LMF_ERR_INTERNAL;
+        return SF_ERR_INTERNAL;
     }
     let base = rk_mock_core::vtable().slot_free.expect("base slot_free");
     unsafe { base(core, slot_id) }
 }
 
-fn spy_vtable() -> &'static LmfCoreVtableV1 {
-    static VTABLE: std::sync::OnceLock<LmfCoreVtableV1> = std::sync::OnceLock::new();
+fn spy_vtable() -> &'static SfCoreVtableV1 {
+    static VTABLE: std::sync::OnceLock<SfCoreVtableV1> = std::sync::OnceLock::new();
     VTABLE.get_or_init(|| {
         let mut vt = *rk_mock_core::vtable();
         vt.draft_load = Some(spy_draft_load);
@@ -84,7 +84,7 @@ fn prefill(core: &mut CoreHandle, slot: u32, tokens: &[u32]) -> u32 {
     let mut out = [0u32; 1];
     core.step(
         &StepInputView {
-            mode: LMF_STEP_PREFILL,
+            mode: SF_STEP_PREFILL,
             flags: 0,
             top_k: 0,
             slot_ids: &[slot],
@@ -114,12 +114,12 @@ fn b6_drafter_without_clone_slot_refuses_hit_when_absorb_required_or_resets_slot
     let lib = CoreLibrary::from_static_vtable(spy_vtable()).expect("spy lib");
 
     // Case 1: lacks SUPPORTS_CLONE_SLOT and REQUIRES_PREFILL_ABSORB -> refuse prefix hit.
-    DRAFTER_FLAGS_OVERRIDE.store(LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, Ordering::Release);
+    DRAFTER_FLAGS_OVERRIDE.store(SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, Ordering::Release);
     DRAFTER_RESET_CALLS.store(0, Ordering::Release);
     let mut core = make_core(Arc::clone(&lib), 8);
     let mut drafter = core.load_drafter("mock/drafter", 4, 0).expect("drafter");
     assert_eq!(
-        drafter.desc().drafter_flags & LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
+        drafter.desc().drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
         0
     );
     let desc = core.describe().expect("desc");

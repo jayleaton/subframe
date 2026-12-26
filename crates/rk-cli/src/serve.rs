@@ -1,12 +1,12 @@
-//! `lmf serve` subcommand: boot OpenAI-compatible HTTP/SSE server via `lmframe::Server::builder`.
+//! `subframe serve` subcommand: boot OpenAI-compatible HTTP/SSE server via `subframe::Server::builder`.
 
 use crate::manifest::Manifest;
 use crate::profile::HardwareProfile;
 use crate::{help, load_core_library, next_arg, parse_u16, parse_u32, parse_usize};
-use lmframe::Server;
 use rk_kv::KvBudget;
 use rk_scheduler::{DrafterLoadConfig, SpecMode};
 use std::path::Path;
+use subframe::Server;
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8080;
@@ -79,7 +79,7 @@ fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
             "--help" | "-h" => return Ok(None),
             other => {
                 return Err(format!(
-                    "unknown `lmf serve` option `{other}`\n  fix: run `lmf serve --help`"
+                    "unknown `subframe serve` option `{other}`\n  fix: run `subframe serve --help`"
                 ));
             }
         }
@@ -273,7 +273,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     let lib = load_core_library(&resolved.core).map_err(|e| {
         format!(
             "failed to load core `{}`: {e}\n  \
-             fix: verify the library with `lmf check-abi --core {}`",
+             fix: verify the library with `subframe check-abi --core {}`",
             resolved.core, resolved.core
         )
     })?;
@@ -345,7 +345,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
             .local_addr()
             .map_err(|e| format!("failed to query local addr: {e}"))?;
         eprintln!(
-            "lmf serve listening on http://{local_addr} (backend={}, model={model_name}, \
+            "subframe serve listening on http://{local_addr} (backend={}, model={model_name}, \
              spec_mode={}, drafter={drafter_label}, allow_reload={})",
             meta.backend_name(),
             resolved.spec_mode.as_str(),

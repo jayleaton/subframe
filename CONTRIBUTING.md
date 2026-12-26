@@ -6,10 +6,10 @@
 
 | Path | Role |
 | --- | --- |
-| `crates/` | Rust workspace for the inference shell (`lmframe` umbrella crate, `rk-abi`, `rk-server`, `rk-scheduler`, `rk-tokenizer`, `rk-weights`, `rk-kv`, `rk-telemetry`, `rk-cli` (`lmf`), `rk-mock-core`) |
-| `include/lmframe_core.h` | Zero-dependency C11/C++17 Model Core ABI (`lmf_core_export_v1`) |
+| `crates/` | Rust workspace for the inference shell (`subframe` umbrella crate, `rk-abi`, `rk-server`, `rk-scheduler`, `rk-tokenizer`, `rk-weights`, `rk-kv`, `rk-telemetry`, `rk-cli` (`subframe`), `rk-mock-core`) |
+| `include/subframe_core.h` | Zero-dependency C11/C++17 Model Core ABI (`sf_core_export_v1`) |
 | `primitives/` | Strictly opt-in backend/runtime kernel primitives (CUDA, HIP, Metal, CPU) |
-| `templates/` | CI-verified starter templates for `lmf new` (`c`, `cpp`, `rust`, `zig`) |
+| `templates/` | CI-verified starter templates for `subframe new` (`c`, `cpp`, `rust`, `zig`) |
 | `testkit/` | Engine-agnostic Python verification harness (`recipe_testkit`, stdlib-only runtime) |
 | `hardware/` | Shared hardware profiles (`*.toml`) holding hardware-only facts |
 | `scripts/` | Local CI and repository hygiene checks |
@@ -25,10 +25,10 @@ make check
 | Target | Checks |
 | --- | --- |
 | `rust-check` | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
-| `abi-check` | Strict C11 and C++17 compile checks on `include/lmframe_core.h` |
+| `abi-check` | Strict C11 and C++17 compile checks on `include/subframe_core.h` |
 | `primitives-check` | Strict C11 and C++17 header checks and host unit tests under `primitives/` |
-| `templates-check` | Scaffolds `c`, `cpp`, `rust`, and `zig` cores via `lmf new`, compiles each with its native toolchain, and runs `lmf check-abi` |
-| `examples-check` | Builds example cores in CPU mock mode and runs `lmf check-abi` smoke checks (hardware GPU kernels are not executed on CPU CI hosts) |
+| `templates-check` | Scaffolds `c`, `cpp`, `rust`, and `zig` cores via `subframe new`, compiles each with its native toolchain, and runs `subframe check-abi` |
+| `examples-check` | Builds example cores in CPU mock mode and runs `subframe check-abi` smoke checks (hardware GPU kernels are not executed on CPU CI hosts) |
 | `py-lint` | `ruff check` and `ruff format --check` (pinned via `uvx`) |
 | `py-test` | `pytest` on `testkit/tests` |
 | `selftest` | `python3 -m recipe_testkit selftest` (every gate passes clean and fails on its planted fault) |

@@ -4,8 +4,8 @@ use crate::api::{EngineError, FinishReason, SpecMode, TokenEvent};
 use crate::sampler::sample_from_topk;
 use crate::scheduler::{Scheduler, SlotPhase};
 use rk_abi::{
-    LMF_STEP_DECODE, LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_DETERMINISTIC,
-    LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP, StepInputView, StepOutputView,
+    SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_DETERMINISTIC,
+    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, StepInputView, StepOutputView,
     StepTelemetryView,
 };
 use rk_telemetry::{MetricsRegistry, PhaseRing};
@@ -124,10 +124,10 @@ impl Scheduler {
             self.scratch.token_ids.push(slot.anchor_token);
         }
 
-        let flags = LMF_STEP_FLAG_DETERMINISTIC
-            | LMF_STEP_FLAG_USE_MTP
+        let flags = SF_STEP_FLAG_DETERMINISTIC
+            | SF_STEP_FLAG_USE_MTP
             | if self.config.capture_phase {
-                LMF_STEP_FLAG_CAPTURE_PHASE
+                SF_STEP_FLAG_CAPTURE_PHASE
             } else {
                 0
             };
@@ -139,7 +139,7 @@ impl Scheduler {
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
+                mode: SF_STEP_DECODE,
                 flags,
                 top_k: 0,
                 slot_ids: &self.scratch.slot_ids,
@@ -164,7 +164,7 @@ impl Scheduler {
             &mut self.phase_ring,
             self.metrics.as_deref(),
             self.config.capture_phase,
-            LMF_STEP_DECODE,
+            SF_STEP_DECODE,
             n as u32,
             n as u32,
             caller_ns,
@@ -247,9 +247,9 @@ impl Scheduler {
             self.scratch.token_ids.push(slot.anchor_token);
         }
 
-        let flags = LMF_STEP_FLAG_DETERMINISTIC
+        let flags = SF_STEP_FLAG_DETERMINISTIC
             | if self.config.capture_phase {
-                LMF_STEP_FLAG_CAPTURE_PHASE
+                SF_STEP_FLAG_CAPTURE_PHASE
             } else {
                 0
             };
@@ -261,7 +261,7 @@ impl Scheduler {
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
+                mode: SF_STEP_DECODE,
                 flags,
                 top_k: 0,
                 slot_ids: &self.scratch.slot_ids,
@@ -286,7 +286,7 @@ impl Scheduler {
             &mut self.phase_ring,
             self.metrics.as_deref(),
             self.config.capture_phase,
-            LMF_STEP_DECODE,
+            SF_STEP_DECODE,
             n as u32,
             n as u32,
             caller_ns,
@@ -324,10 +324,10 @@ impl Scheduler {
         }
 
         let top_k = self.sampling_policy.top_k;
-        let flags = LMF_STEP_FLAG_DETERMINISTIC
-            | LMF_STEP_FLAG_RETURN_TOPK
+        let flags = SF_STEP_FLAG_DETERMINISTIC
+            | SF_STEP_FLAG_RETURN_TOPK
             | if self.config.capture_phase {
-                LMF_STEP_FLAG_CAPTURE_PHASE
+                SF_STEP_FLAG_CAPTURE_PHASE
             } else {
                 0
             };
@@ -339,7 +339,7 @@ impl Scheduler {
         let t0 = Instant::now();
         self.core.step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
+                mode: SF_STEP_DECODE,
                 flags,
                 top_k,
                 slot_ids: &self.scratch.slot_ids,
@@ -364,7 +364,7 @@ impl Scheduler {
             &mut self.phase_ring,
             self.metrics.as_deref(),
             self.config.capture_phase,
-            LMF_STEP_DECODE,
+            SF_STEP_DECODE,
             n as u32,
             n as u32,
             caller_ns,

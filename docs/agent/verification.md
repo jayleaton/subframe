@@ -1,6 +1,6 @@
-# LmFrame Verification Recipes
+# SubFrame Verification Recipes
 
-Every command below is verified against the real `lmf` binary and `make check` targets.
+Every command below is verified against the real `subframe` binary and `make check` targets.
 
 ## 1. Full Repository CI (`make check` — 13 Targets)
 
@@ -12,11 +12,11 @@ make check
 
 | Tier | Target | What It Proves |
 | --- | --- | --- |
-| **Static / Lint / Parity** | `rust-check` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including automated C11-vs-Rust ABI parity `c_abi_parity` against `include/lmframe_core.h` and `templates/rust/src/abi.rs`) |
-| **Static / Lint / Parity** | `abi-check` | `include/lmframe_core.h` compiles cleanly under strict C11 & C++17 (`-Wall -Wextra -Werror -Wpedantic -Wpadded`) |
+| **Static / Lint / Parity** | `rust-check` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including automated C11-vs-Rust ABI parity `c_abi_parity` against `include/subframe_core.h` and `templates/rust/src/abi.rs`) |
+| **Static / Lint / Parity** | `abi-check` | `include/subframe_core.h` compiles cleanly under strict C11 & C++17 (`-Wall -Wextra -Werror -Wpedantic -Wpadded`) |
 | **Static / Lint / Parity** | `primitives-check` | All headers in `primitives/{common,cuda,hip,metal}` pass C11/C++17 syntax checks + host unit tests (`test_common`, `test_phase_timer_disabled`, `test_backends`, `test_cxx17`) |
-| **Starter & CPU Smoke** | `templates-check` | Scaffolds `c` (`cpu`+`cuda`), `cpp` (`cuda`+`hip`+`metal`), `rust`, and `zig` via `lmf new`, compiles each with its native toolchain (requires `zig`), runs `lmf check-abi`, and verifies `kl-eval` rejects cores without `LMF_CORE_CAP_LOGITS_TOPK` |
-| **Starter & CPU Smoke** | `examples-check` | Compiles each `examples/*/Makefile` with `BACKEND=cpu`, runs `lmf check-abi`, and runs a self-reference `lmf kl-eval` (`--core lib --ref-core lib`, proving CPU plumbing & determinism — not cross-engine accuracy; real GPU accuracy requires an independent reference core) |
+| **Starter & CPU Smoke** | `templates-check` | Scaffolds `c` (`cpu`+`cuda`), `cpp` (`cuda`+`hip`+`metal`), `rust`, and `zig` via `subframe new`, compiles each with its native toolchain (requires `zig`), runs `subframe check-abi`, and verifies `kl-eval` rejects cores without `SF_CORE_CAP_LOGITS_TOPK` |
+| **Starter & CPU Smoke** | `examples-check` | Compiles each `examples/*/Makefile` with `BACKEND=cpu`, runs `subframe check-abi`, and runs a self-reference `subframe kl-eval` (`--core lib --ref-core lib`, proving CPU plumbing & determinism — not cross-engine accuracy; real GPU accuracy requires an independent reference core) |
 | **Static / Lint / Parity** | `py-lint` | `uvx ruff@0.17.6 check` and `format --check` on `testkit` and `scripts` |
 | **Synthetic Selftest** | `py-test` | `PYTHONPATH=testkit/src pytest -q testkit/tests` |
 | **Synthetic Selftest** | `selftest` | `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest` (all 11 gates green clean, red on planted fault) |
@@ -36,44 +36,44 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
 
 Expected: `publish-check: PASS (<N> files and <M> commit(s) clean)`.
 
-## 3. Core ABI Validation (`lmf check-abi`)
+## 3. Core ABI Validation (`subframe check-abi`)
 
 ```sh
 # Against built-in mock core
-lmf check-abi --core mock --json
+subframe check-abi --core mock --json
 
-# Against a project with ./lmframe.toml
-cd my-core && lmf check-abi
+# Against a project with ./subframe.toml
+cd my-core && subframe check-abi
 
 # Against an explicit compiled shared library
-lmf check-abi --core ./libmy_core.so --model /path/to/weights --device 0 --json
+subframe check-abi --core ./libmy_core.so --model /path/to/weights --device 0 --json
 ```
 
 Expected (text): `abi v1.0: ok (core=..., backend=..., model=..., vocab=..., slots=...)`.
 
-## 4. In-Process Decode Microbenchmark & Phase Waterfall (`lmf bench-decode`)
+## 4. In-Process Decode Microbenchmark & Phase Waterfall (`subframe bench-decode`)
 
 ```sh
 # Plain decode throughput + host overhead percentiles
-lmf bench-decode --core ./libmy_core.so --batch-size 1 --prompt-tokens 64 --steps 64 --warmup 8
+subframe bench-decode --core ./libmy_core.so --batch-size 1 --prompt-tokens 64 --steps 64 --warmup 8
 
-# With per-phase waterfall profiling (LMF_STEP_FLAG_CAPTURE_PHASE) + JSON receipt
-lmf bench-decode --core ./libmy_core.so --steps 64 --warmup 8 --profile --json
+# With per-phase waterfall profiling (SF_STEP_FLAG_CAPTURE_PHASE) + JSON receipt
+subframe bench-decode --core ./libmy_core.so --steps 64 --warmup 8 --profile --json
 ```
 
-JSON fields: `mode` (`"plain_decode"` — direct `LMF_STEP_DECODE` without speculation), `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, `phase_mean_us`.
+JSON fields: `mode` (`"plain_decode"` — direct `SF_STEP_DECODE` without speculation), `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, `phase_mean_us`.
 
-## 5. Exact Float64 Teacher-Forced KL Evaluation (`lmf kl-eval`)
+## 5. Exact Float64 Teacher-Forced KL Evaluation (`subframe kl-eval`)
 
-Requires `LMF_CORE_CAP_LOGITS_TOPK` (`out_top_ids`, raw FP32 `out_top_logits`, full-vocab FP32 `out_row_lse`) and `vocab_size >= 4096` for the built-in deterministic probe sequence:
+Requires `SF_CORE_CAP_LOGITS_TOPK` (`out_top_ids`, raw FP32 `out_top_logits`, full-vocab FP32 `out_row_lse`) and `vocab_size >= 4096` for the built-in deterministic probe sequence:
 
 ```sh
 # In-process candidate core vs reference core (decode16 / decode / prefill)
-lmf kl-eval --core ./libmy_core.so --ref-core ./libref_core.so \
+subframe kl-eval --core ./libmy_core.so --ref-core ./libref_core.so \
   --mode decode16 --tokens 256 --top-k 64 --out kl_decode16.json
 
 # Live HTTP servers via POST /v1/internal/teacher_force
-lmf kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
+subframe kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
   --mode prefill --tokens 256 --top-k 64 --out kl_prefill.json
 ```
 
@@ -95,18 +95,18 @@ ZERO_ALLOC_SCHEDULER_RECEIPT: plain=0 verify_replay=0 mtp=0 sampled=0
 ## 7. Served Correctness Gates & Testkit Verification
 
 ```sh
-# Quick smoke gate on stand-in mock server via lmf wrapper
-lmf gate --mock --quick
+# Quick smoke gate on stand-in mock server via subframe wrapper
+subframe gate --mock --quick
 
 # Full 11-gate selftest (clean PASS + planted-fault FAIL for every gate)
 PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
 
 # Gate a running OpenAI-compatible server and emit a verified receipt
-lmf gate --url http://127.0.0.1:8080 --model my-core \
+subframe gate --url http://127.0.0.1:8080 --model my-core \
   --hashes gates/hashes.json --mmlu testkit:mmlu200 \
   --grounded testkit:office-grounded --tool-chains testkit:office-tools \
-  --kl-cmd "lmf kl-eval --url {url} --ref-url http://127.0.0.1:8081 --out {out}" \
-  --head '{"kit":"lmframe-0.1","dev":"cpu","recipe":"my-core","machine":{"gpu_sku":"cpu","gpu_count":0,"card_topology":"none"}}' \
+  --kl-cmd "subframe kl-eval --url {url} --ref-url http://127.0.0.1:8081 --out {out}" \
+  --head '{"kit":"subframe-0.1","dev":"cpu","recipe":"my-core","machine":{"gpu_sku":"cpu","gpu_count":0,"card_topology":"none"}}' \
   --receipt receipts/gate.json
 
 # Verify any generated receipt
@@ -129,7 +129,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 | `tools` | `--tool-chains <path\|testkit:office-tools>` | Real instruction-tuned weights |
 | `readiness` | *(none)* | `max_context_tokens >= 8192` + real instruction-tuned weights (tool calls, prefix cache, cold prefill) |
 | `coding_acceptance` | *(none)* | Real instruction-tuned weights |
-| `kl_eval` | `--kl-cmd "<cmd>"` | Core advertising `LMF_CORE_CAP_LOGITS_TOPK` (`{url}`, `{model}`, `{out}` placeholders) |
+| `kl_eval` | `--kl-cmd "<cmd>"` | Core advertising `SF_CORE_CAP_LOGITS_TOPK` (`{url}`, `{model}`, `{out}` placeholders) |
 
 ### Minimal `gates/hashes.json` (Schema 1)
 

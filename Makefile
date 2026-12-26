@@ -1,5 +1,5 @@
 # make check: full local CI for Rust workspace, C11/C++17 ABI header, primitives,
-# all 4 `lmf new` templates (C, C++, Rust, Zig), Python testkit, selftest, and hygiene gates.
+# all 4 `subframe new` templates (C, C++, Rust, Zig), Python testkit, selftest, and hygiene gates.
 RUFF ?= uvx ruff@0.17.6
 PYTEST ?= $(shell command -v pytest >/dev/null 2>&1 && echo pytest || echo "uvx pytest")
 CC ?= cc
@@ -11,8 +11,8 @@ PRIMITIVES_HEADERS := $(sort $(wildcard primitives/common/*.h primitives/cuda/*.
 MAX_LINES := 600
 SHELL_SCRIPTS := $(wildcard scripts/*.sh)
 TESTKIT_PYTHONPATH := testkit/src
-LMF_BIN := ./target/debug/lmf
-LMF_ABS := $(CURDIR)/target/debug/lmf
+SUBFRAME_BIN := ./target/debug/subframe
+SUBFRAME_ABS := $(CURDIR)/target/debug/subframe
 EXAMPLE_DIRS := $(sort $(patsubst %/Makefile,%,$(wildcard examples/*/Makefile)))
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
@@ -38,9 +38,9 @@ rust-test:
 
 abi-check:
 	@mkdir -p target/abi-check
-	printf '#include "lmframe_core.h"\nint main(void) { return (int)LMF_ABI_VERSION; }\n' \
+	printf '#include "subframe_core.h"\nint main(void) { return (int)SF_ABI_VERSION; }\n' \
 		| $(CC) -std=c11 $(ABI_WARN_FLAGS) -Iinclude -x c - -fsyntax-only
-	printf '#include "lmframe_core.h"\nint main() { return static_cast<int>(LMF_ABI_VERSION); }\n' \
+	printf '#include "subframe_core.h"\nint main() { return static_cast<int>(SF_ABI_VERSION); }\n' \
 		| $(CXX) -std=c++17 $(ABI_WARN_FLAGS) -Iinclude -x c++ - -fsyntax-only
 
 primitives-check:
@@ -52,16 +52,16 @@ primitives-check:
 			| $(CXX) -std=c++17 $(ABI_WARN_FLAGS) -I. $(PRIMITIVES_INC) -x c++ - -fsyntax-only; \
 	done
 	$(CC) -std=c11 $(ABI_WARN_FLAGS) -fPIC $(PRIMITIVES_INC) -c \
-		primitives/cuda/lmf_cuda_loader.c -o target/primitives-check/lmf_cuda_loader.o
+		primitives/cuda/sf_cuda_loader.c -o target/primitives-check/sf_cuda_loader.o
 	$(CC) -std=c11 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
 		primitives/tests/test_common.c -o target/primitives-check/test_common
 	$(CC) -std=c11 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
 		primitives/tests/test_phase_timer_disabled.c -o target/primitives-check/test_phase_timer_disabled
 	$(CC) -std=c11 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
-		primitives/tests/test_backends.c target/primitives-check/lmf_cuda_loader.o -ldl \
+		primitives/tests/test_backends.c target/primitives-check/sf_cuda_loader.o -ldl \
 		-o target/primitives-check/test_backends
 	$(CXX) -std=c++17 $(ABI_WARN_FLAGS) $(PRIMITIVES_INC) \
-		primitives/tests/test_cxx17.cpp target/primitives-check/lmf_cuda_loader.o -ldl \
+		primitives/tests/test_cxx17.cpp target/primitives-check/sf_cuda_loader.o -ldl \
 		-o target/primitives-check/test_cxx17
 	./target/primitives-check/test_common
 	./target/primitives-check/test_phase_timer_disabled
@@ -69,39 +69,39 @@ primitives-check:
 	./target/primitives-check/test_cxx17
 
 templates-check:
-	cargo build --bin lmf
+	cargo build --bin subframe
 	rm -rf target/templates-check
 	@mkdir -p target/templates-check
-	$(LMF_BIN) new c-core --lang c --backend cpu --dir target/templates-check/c-core
+	$(SUBFRAME_BIN) new c-core --lang c --backend cpu --dir target/templates-check/c-core
 	$(MAKE) -C target/templates-check/c-core CC="$(CC)"
-	cd target/templates-check/c-core && $(LMF_ABS) check-abi
-	if (cd target/templates-check/c-core && $(LMF_ABS) kl-eval --tokens 4 >/dev/null 2>&1); then echo "expected kl-eval to reject core without LMF_CORE_CAP_LOGITS_TOPK"; exit 1; fi
+	cd target/templates-check/c-core && $(SUBFRAME_ABS) check-abi
+	if (cd target/templates-check/c-core && $(SUBFRAME_ABS) kl-eval --tokens 4 >/dev/null 2>&1); then echo "expected kl-eval to reject core without SF_CORE_CAP_LOGITS_TOPK"; exit 1; fi
 	$(MAKE) -C target/templates-check/c-core clean
 	$(MAKE) -C target/templates-check/c-core CC="$(CC)" BACKEND=cuda
-	cd target/templates-check/c-core && $(LMF_ABS) check-abi
-	$(LMF_BIN) new cpp-core --lang cpp --backend cuda --dir target/templates-check/cpp-core
+	cd target/templates-check/c-core && $(SUBFRAME_ABS) check-abi
+	$(SUBFRAME_BIN) new cpp-core --lang cpp --backend cuda --dir target/templates-check/cpp-core
 	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)"
-	cd target/templates-check/cpp-core && $(LMF_ABS) check-abi
+	cd target/templates-check/cpp-core && $(SUBFRAME_ABS) check-abi
 	$(MAKE) -C target/templates-check/cpp-core clean
 	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)" BACKEND=hip
-	cd target/templates-check/cpp-core && $(LMF_ABS) check-abi
+	cd target/templates-check/cpp-core && $(SUBFRAME_ABS) check-abi
 	$(MAKE) -C target/templates-check/cpp-core clean
 	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)" BACKEND=metal
-	cd target/templates-check/cpp-core && $(LMF_ABS) check-abi
-	$(LMF_BIN) new rust-core --lang rust --backend cuda --dir target/templates-check/rust-core
+	cd target/templates-check/cpp-core && $(SUBFRAME_ABS) check-abi
+	$(SUBFRAME_BIN) new rust-core --lang rust --backend cuda --dir target/templates-check/rust-core
 	cargo build --manifest-path target/templates-check/rust-core/Cargo.toml
-	cd target/templates-check/rust-core && $(LMF_ABS) check-abi
-	$(LMF_BIN) new zig-core --lang zig --backend metal --dir target/templates-check/zig-core
+	cd target/templates-check/rust-core && $(SUBFRAME_ABS) check-abi
+	$(SUBFRAME_BIN) new zig-core --lang zig --backend metal --dir target/templates-check/zig-core
 	cd target/templates-check/zig-core && $(ZIG) build
-	cd target/templates-check/zig-core && $(LMF_ABS) check-abi
+	cd target/templates-check/zig-core && $(SUBFRAME_ABS) check-abi
 
 examples-check:
-	cargo build --bin lmf
+	cargo build --bin subframe
 	@set -e; for dir in $(EXAMPLE_DIRS); do \
 		$(MAKE) -C "$$dir" clean; \
 		$(MAKE) -C "$$dir" CC="$(CC)" BACKEND=cpu; \
-		lib="$$(awk -F'"' '/library/ {print $$2; exit}' "$$dir/lmframe.toml" | sed -E 's/\.(so|dylib)$$/.$(LIB_EXT)/')"; \
-		(cd "$$dir" && $(LMF_ABS) check-abi --core "$$lib" && $(LMF_ABS) kl-eval --core "$$lib" --mode decode --tokens 8 --ref-core "$$lib" >/dev/null); \
+		lib="$$(awk -F'"' '/library/ {print $$2; exit}' "$$dir/subframe.toml" | sed -E 's/\.(so|dylib)$$/.$(LIB_EXT)/')"; \
+		(cd "$$dir" && $(SUBFRAME_ABS) check-abi --core "$$lib" && $(SUBFRAME_ABS) kl-eval --core "$$lib" --mode decode --tokens 8 --ref-core "$$lib" >/dev/null); \
 		$(MAKE) -C "$$dir" clean; \
 	done
 

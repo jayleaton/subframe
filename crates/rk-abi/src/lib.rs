@@ -1,4 +1,4 @@
-//! Backend-agnostic C11 ABI bindings (`include/lmframe_core.h` v1), dynamic loader,
+//! Backend-agnostic C11 ABI bindings (`include/subframe_core.h` v1), dynamic loader,
 //! and zero-allocation safe handles connecting the recipe-kit Rust shell to model cores.
 
 pub mod config;
@@ -23,14 +23,14 @@ pub use handle::CoreHandle;
 pub use loader::CoreLibrary;
 pub use types::*;
 pub use vtable::{
-    LMF_CORE_QUERY_EXTENSION_V1_SYMBOL, LMF_CORE_VTABLE_V1_0_MIN_SIZE, LmfCoreExportV1Fn,
-    LmfCoreQueryExtensionV1Fn, LmfCoreVtableV1, LmfExtensionHeader,
+    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SfCoreExportV1Fn,
+    SfCoreQueryExtensionV1Fn, SfCoreVtableV1, SfExtensionHeader,
 };
 
 /// Element storage data type across weight manifests and tensor descriptors.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LmfDType {
+pub enum SfDType {
     F32 = 0,
     F16 = 1,
     Bf16 = 2,
@@ -52,9 +52,9 @@ mod tests {
 
     #[test]
     fn vtable_validation_rejects_short_size_and_bad_major() {
-        let mut vt = LmfCoreVtableV1 {
-            struct_size: (size_of::<LmfCoreVtableV1>() - 8) as u32,
-            abi_version: LMF_ABI_VERSION,
+        let mut vt = SfCoreVtableV1 {
+            struct_size: (size_of::<SfCoreVtableV1>() - 8) as u32,
+            abi_version: SF_ABI_VERSION,
             probe_caps: None,
             core_create: None,
             core_load_weights: None,
@@ -82,15 +82,15 @@ mod tests {
             vision_encode: None,
             vision_span_free: None,
         };
-        let static_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
+        let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
         assert!(matches!(
             CoreLibrary::from_static_vtable(static_ref),
             Err(AbiError::VtableTooSmall { .. })
         ));
 
-        vt.struct_size = size_of::<LmfCoreVtableV1>() as u32;
+        vt.struct_size = size_of::<SfCoreVtableV1>() as u32;
         vt.abi_version = 2u32 << 16;
-        let bad_ver_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
+        let bad_ver_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
         assert!(matches!(
             CoreLibrary::from_static_vtable(bad_ver_ref),
             Err(AbiError::AbiVersionMismatch {

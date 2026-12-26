@@ -1,6 +1,6 @@
-# LmFrame Request Lifecycle, Ownership & Zero-Alloc Scope
+# SubFrame Request Lifecycle, Ownership & Zero-Alloc Scope
 
-End-to-end execution flow connecting the HTTP/CLI shell (`rk-server`, `lmframe`, `rk-cli`), the dedicated engine-thread scheduler (`rk-scheduler`), the KV prefix cache (`rk-kv`), and the C11 model core (`rk-abi` / `include/lmframe_core.h`).
+End-to-end execution flow connecting the HTTP/CLI shell (`rk-server`, `subframe`, `rk-cli`), the dedicated engine-thread scheduler (`rk-scheduler`), the KV prefix cache (`rk-kv`), and the C11 model core (`rk-abi` / `include/subframe_core.h`).
 
 ## 1. End-to-End Request Trace
 
@@ -13,23 +13,23 @@ create -> load -> validate -> admit -> prefix lookup -> chunked prefill
 1. **Create & Load (`CoreLaunchConfig`)**:
    - `CoreLaunchConfig::validate()` verifies reserved `flags == 0`, non-empty `model_dir`, interior-NUL safety, and `TopologyConfig::validate()` (`tp * pp * ep == world_size`, rank bounds, transport/rendezvous rules, KV group rules) before crossing FFI.
    - On the dedicated `!Send + !Sync` engine thread, `CoreHandle::create` -> `CoreHandle::load_weights` -> `CoreHandle::snapshot_metadata` runs once.
-   - `validate_core_metadata()` verifies `LmfIsaCaps`, `LmfDeviceCaps`, and `LmfModelDesc` headers (`struct_size`, major version, `vocab_size > 0`, `max_batch_slots > 0`, `max_seq_len > 0`) and computes `ValidatedCoreFeatures`.
+   - `validate_core_metadata()` verifies `SfIsaCaps`, `SfDeviceCaps`, and `SfModelDesc` headers (`struct_size`, major version, `vocab_size > 0`, `max_batch_slots > 0`, `max_seq_len > 0`) and computes `ValidatedCoreFeatures`.
    - `Scheduler::new` derives semantic `SpeculationLimits` (`target_max_draft_width`, `verify_max_draft_width`, `mtp_max_draft_width` — preserving `0` as disabled) independently from `StepScratchBuffers.draft_stride` (storage stride floored to `1`).
 2. **Admit & Prefix Cache Lookup (`rk-kv`)**:
    - `PrefixCache` matches the longest reusable cached prefix for `(prompt_tokens, vision_hashes)`:
      - **Exact greedy hit** (`temperature <= 0.0`, `entry_len == prompt.len()`, identical `vision_spans`): clones full prompt state and immediately emits the cached first greedy token without calling `PREFILL`.
      - **Non-exact / sampled / prefix hit**: caps candidate length to `prompt.len() - 1` *before* page alignment (`kv_page_tokens`) and ranking, guaranteeing `prefill_cursor < prompt.len()` so `PREFILL` never dispatches a zero-row step.
-     - **Hybrid recurrent/SSM cores** (`LMF_STATE_RECURRENT_SSM` without replayable page slices): clones only whole-state exact entries; non-exact requests prefill from position `0`.
+     - **Hybrid recurrent/SSM cores** (`SF_STATE_RECURRENT_SSM` without replayable page slices): clones only whole-state exact entries; non-exact requests prefill from position `0`.
 3. **Chunked Prefill (`scheduler_prefill.rs`)**:
-   - Intermediate chunks pass `LMF_STEP_FLAG_PREFILL_NO_LOGITS` (skipping LM-head); final chunks emit greedy `out_tokens` (or `RETURN_TOPK` when `temperature > 0.0`).
-   - If an external drafter advertises `LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB`, `draft_absorb` runs immediately after each prefill step with `accepted_counts[i] == row_counts[i]` before any other slot can overwrite shared tap scratch.
-   - Completed greedy prompts with `LMF_CORE_CAP_SLOT_COW` are cloned into `PrefixCache` before decoding.
+   - Intermediate chunks pass `SF_STEP_FLAG_PREFILL_NO_LOGITS` (skipping LM-head); final chunks emit greedy `out_tokens` (or `RETURN_TOPK` when `temperature > 0.0`).
+   - If an external drafter advertises `SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB`, `draft_absorb` runs immediately after each prefill step with `accepted_counts[i] == row_counts[i]` before any other slot can overwrite shared tap scratch.
+   - Completed greedy prompts with `SF_CORE_CAP_SLOT_COW` are cloned into `PrefixCache` before decoding.
 4. **Steady-State Decode / Speculative Execution (`scheduler_steps.rs`, `scheduler_verify.rs`)**:
    - Each decode slot routes into one of four pre-allocated scratch buckets:
-     - `decode_sampled_idx` (`temperature > 0.0`): `LMF_STEP_DECODE | LMF_STEP_FLAG_RETURN_TOPK` + deterministic host SplitMix64 sampling.
-     - `decode_verify_idx` (`SpecMode::Draft` or `SpecMode::Auto` with external drafter or `CopyIndex`, `verify_max_draft_width > 0`): optional `draft_propose` + VL3/CopyIndex grafting -> `LMF_STEP_VERIFY_REPLAY` -> host argmax comparison -> single batched `slot_commit_batch` -> immediate `draft_absorb`. Metrics record `speculative_draft_tokens_total`, `speculative_draft_accepted_total`, and `speculative_draft_delivered_total` (strictly separating stop-truncated deliveries from accepted drafts).
-     - `decode_mtp_idx` (`SpecMode::Mtp` or `SpecMode::Auto` without external drafter, `mtp_max_draft_width > 0`, `remaining > mtp_max_draft_width`): `LMF_STEP_DECODE | LMF_STEP_FLAG_USE_MTP`. Metrics record `speculative_mtp_{capacity_tokens,bonus_emitted,bonus_delivered,steps}_total` separately from measured `VERIFY_REPLAY` draft counters.
-     - `decode_plain_idx` (all remaining greedy slots, including `max_draft_width == 0` and MTP tail `remaining <= mtp_max_draft_width`): plain `LMF_STEP_DECODE`.
+     - `decode_sampled_idx` (`temperature > 0.0`): `SF_STEP_DECODE | SF_STEP_FLAG_RETURN_TOPK` + deterministic host SplitMix64 sampling.
+     - `decode_verify_idx` (`SpecMode::Draft` or `SpecMode::Auto` with external drafter or `CopyIndex`, `verify_max_draft_width > 0`): optional `draft_propose` + VL3/CopyIndex grafting -> `SF_STEP_VERIFY_REPLAY` -> host argmax comparison -> single batched `slot_commit_batch` -> immediate `draft_absorb`. Metrics record `speculative_draft_tokens_total`, `speculative_draft_accepted_total`, and `speculative_draft_delivered_total` (strictly separating stop-truncated deliveries from accepted drafts).
+     - `decode_mtp_idx` (`SpecMode::Mtp` or `SpecMode::Auto` without external drafter, `mtp_max_draft_width > 0`, `remaining > mtp_max_draft_width`): `SF_STEP_DECODE | SF_STEP_FLAG_USE_MTP`. Metrics record `speculative_mtp_{capacity_tokens,bonus_emitted,bonus_delivered,steps}_total` separately from measured `VERIFY_REPLAY` draft counters.
+     - `decode_plain_idx` (all remaining greedy slots, including `max_draft_width == 0` and MTP tail `remaining <= mtp_max_draft_width`): plain `SF_STEP_DECODE`.
 5. **Cancellation & Slot Retirement**:
    - Dropping `RequestStream` flips an `AtomicBool` cancel flag observed at the next chunk/step boundary; `finish_slot` rolls back any active verify state, calls `slot_free`, resets the drafter slot, emits `TokenEvent::Finished`, and updates `/v1/load` gauges.
 6. **Hot Reload (`EngineHandle::reload`)**:
@@ -39,7 +39,7 @@ create -> load -> validate -> admit -> prefix lookup -> chunked prefill
 ## 2. Buffer Ownership & Error-Recovery Contract
 
 - **Caller-owned hot-path buffers**: `StepScratchBuffers` owns all `slot_ids`, `pos_offsets`, `row_counts`, `token_ids`, `out_tokens`, `out_accepted_counts`, `out_top_*`, `commit_*`, `draft_*`, and `phases` slices. Pointers passed into `step()` are borrowed strictly for the duration of the call.
-- **Core preflight & zero-mutation on error**: Cores MUST validate `struct_size`, `abi_version`, mode, flags, active slot IDs, geometry (`row_counts`, `sum(row_counts) == total_tokens`, `pos + rc <= max_seq_len`), and mode-specific `out_tokens_cap` (`LMF_ERR_BUFFER_TOO_SMALL`) before mutating slot state.
+- **Core preflight & zero-mutation on error**: Cores MUST validate `struct_size`, `abi_version`, mode, flags, active slot IDs, geometry (`row_counts`, `sum(row_counts) == total_tokens`, `pos + rc <= max_seq_len`), and mode-specific `out_tokens_cap` (`SF_ERR_BUFFER_TOO_SMALL`) before mutating slot state.
 
 ## 3. Precise Scope of Steady-State Zero-Allocation Guarantee
 

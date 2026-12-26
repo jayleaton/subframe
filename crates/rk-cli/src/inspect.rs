@@ -1,4 +1,4 @@
-//! `lmf capabilities` and `lmf inspect` subcommands.
+//! `subframe capabilities` and `subframe inspect` subcommands.
 
 use crate::manifest::Manifest;
 use crate::{help, next_arg, open_loaded_core_with_launch, parse_u32};
@@ -25,7 +25,7 @@ pub(crate) fn cmd_capabilities(args: &[String]) -> Result<String, String> {
                 device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
             }
             "--help" | "-h" => return Ok(help::capabilities_help()),
-            other => return Err(format!("unknown `lmf capabilities` option `{other}`")),
+            other => return Err(format!("unknown `subframe capabilities` option `{other}`")),
         }
         i += 1;
     }
@@ -114,7 +114,7 @@ pub(crate) fn cmd_inspect(args: &[String]) -> Result<String, String> {
             "--json" => json_out = true,
             "--help" | "-h" => return Ok(help::inspect_help()),
             arg if arg.starts_with('-') => {
-                return Err(format!("unknown `lmf inspect` option `{arg}`"));
+                return Err(format!("unknown `subframe inspect` option `{arg}`"));
             }
             pos => {
                 if path.is_some() {
@@ -125,7 +125,7 @@ pub(crate) fn cmd_inspect(args: &[String]) -> Result<String, String> {
         }
         i += 1;
     }
-    let path = path.ok_or_else(|| "missing path for `lmf inspect <path>`".to_string())?;
+    let path = path.ok_or_else(|| "missing path for `subframe inspect <path>`".to_string())?;
     let store = WeightStore::open(Path::new(&path)).map_err(|e| e.to_string())?;
     let summary = store.summary();
 
@@ -170,7 +170,7 @@ pub(crate) fn cmd_inspect(args: &[String]) -> Result<String, String> {
 mod tests {
     use super::*;
     use rk_abi::{
-        CoreCreateConfig, CoreHandle, CoreLibrary, LMF_OK, LmfDeviceCaps, LmfIsaCaps, LmfStatus,
+        CoreCreateConfig, CoreHandle, CoreLibrary, SF_OK, SfDeviceCaps, SfIsaCaps, SfStatus,
         WeightLoadConfig,
     };
     use std::sync::Arc;
@@ -179,12 +179,12 @@ mod tests {
     fn unknown_backend_kind_remains_inspectable_in_capabilities_and_check_abi() {
         unsafe extern "C" fn probe_custom_backend(
             dev_idx: u32,
-            out_isa: *mut LmfIsaCaps,
-            out_dev: *mut LmfDeviceCaps,
-        ) -> LmfStatus {
+            out_isa: *mut SfIsaCaps,
+            out_dev: *mut SfDeviceCaps,
+        ) -> SfStatus {
             let st =
                 unsafe { rk_mock_core::vtable().probe_caps.unwrap()(dev_idx, out_isa, out_dev) };
-            if st == LMF_OK && !out_isa.is_null() {
+            if st == SF_OK && !out_isa.is_null() {
                 unsafe {
                     (*out_isa).backend_kind = 99;
                 }

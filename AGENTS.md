@@ -1,6 +1,6 @@
-# Working on LmFrame (`recipe-kit`)
+# Working on SubFrame (`recipe-kit`)
 
-LmFrame (working title, hosted in `recipe-kit`) is an inference engine framework pairing a zero-overhead C11 Model Core ABI (`include/lmframe_core.h`) with a Rust HTTP/SSE serving shell (`crates/`), a unified CLI (`lmf`), strictly opt-in kernel primitives (`primitives/`), CI-verified starter templates (`templates/`), and an engine-agnostic verification harness (`testkit/`).
+SubFrame ([subframe.sh](https://subframe.sh), hosted in `recipe-kit`) is an inference engine framework pairing a zero-overhead C11 Model Core ABI (`include/subframe_core.h`) with a Rust HTTP/SSE serving shell (`crates/`), a unified CLI (`subframe`), strictly opt-in kernel primitives (`primitives/`), CI-verified starter templates (`templates/`), and an engine-agnostic verification harness (`testkit/`).
 
 Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](llms.txt) for the full map of agent contracts and skills.
 
@@ -8,19 +8,19 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 
 | Path | Ownership & Role |
 | --- | --- |
-| `include/lmframe_core.h` | Zero-dependency C11/C++17 Model Core ABI v1.0 (`lmf_core_export_v1`, `LmfCoreVtableV1`) |
-| `crates/lmframe/` | Rust umbrella crate exposing library-mode `lmframe::Server::builder(core)` and shell re-exports |
+| `include/subframe_core.h` | Zero-dependency C11/C++17 Model Core ABI v1.0 (`sf_core_export_v1`, `SfCoreVtableV1`) |
+| `crates/subframe/` | Rust umbrella crate exposing library-mode `subframe::Server::builder(core)` and shell re-exports |
 | `crates/rk-abi/` | Safe Rust wrapper, dynamic/static `CoreLibrary` loader, `!Send + !Sync` `CoreHandle`, zero-alloc `step()` |
-| `crates/rk-cli/` | `lmf` CLI (`new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`) + `lmframe.toml` loader |
+| `crates/rk-cli/` | `subframe` CLI (`new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`) + `subframe.toml` loader |
 | `crates/rk-scheduler/` | Dedicated engine-thread continuous batching, speculative decode (`Auto`/`Off`/`Mtp`/`Draft`), CopyIndex, zero-alloc steady-state tick |
 | `crates/rk-server/` | Axum OpenAI-compatible HTTP/SSE shell (`/health`, `/metrics`, `/v1/load`, `/v1/models`, `/v1/capabilities`, `/tokenize`, `/v1/completions`, `/v1/chat/completions`, `/v1/internal/teacher_force`, `/v1/internal/reload`) |
 | `crates/rk-kv/`, `rk-tokenizer/`, `rk-weights/`, `rk-telemetry/`, `rk-mock-core/` | KV prefix cache, HF/chat-template tokenizer, safetensors reader, Prometheus/phase telemetry, reference mock core |
-| `templates/{c,cpp,rust,zig}/` | CI-verified starter cores scaffolded by `lmf new <name> --lang <c\|cpp\|rust\|zig>` |
+| `templates/{c,cpp,rust,zig}/` | CI-verified starter cores scaffolded by `subframe new <name> --lang <c\|cpp\|rust\|zig>` |
 | `primitives/{common,cuda,hip,metal}/` | Strictly opt-in header-only/C11 runtime & kernel building blocks (zero compile-time GPU SDK lock-in) |
 | `hardware/*.toml` | Hardware-only profiles (chip, memory floors, NVMe cache, measured `[roofline]` receipts, `[comm]` transport facts) |
 | `testkit/` | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (gates with planted faults, ABBA, soak, roofline-probe, `publish-check`) |
 | `docs/agent/` | Agent-first specs: [ABI contract](docs/agent/abi-contract.md), [any-language ABI](docs/agent/any-language-abi.md), [CLI & manifest](docs/agent/cli-and-manifest.md), [request lifecycle](docs/agent/request-lifecycle.md), [extensibility recipes](docs/agent/extensibility-recipes.md), [failure modes](docs/agent/failure-modes.md), [verification](docs/agent/verification.md) |
-| `skills/*/SKILL.md` | Drop-in agent skills (`lmframe-new-core`, `lmframe-verify`, `lmframe-primitives`, `lmframe-rust-embed`) |
+| `skills/*/SKILL.md` | Drop-in agent skills (`subframe-new-core`, `subframe-verify`, `subframe-primitives`, `subframe-rust-embed`) |
 | `docs/guide/` | Human walkthroughs for building cores, embedding in Rust, adopting primitives, and running gates/benchmarks |
 
 ## Core Engineering Rules
@@ -29,7 +29,7 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 - **Strictly opt-in primitives.** Everything under `primitives/` is opt-in per core; never force a model core through a shared primitive when a specialized kernel is faster.
 - **No model, recipe, or machine names in shared code.** Shared shell crates, `primitives/`, `templates/`, `testkit/`, `docs/`, and `skills/` stay strictly engine-, model-, and machine-agnostic (`make names` enforces this via `scripts/real_names.py`).
 - **Every gate has a planted fault.** Every verification gate in `testkit/` must pass clean and fail red on its planted fault (`PYTHONPATH=testkit/src python3 -m recipe_testkit selftest`).
-- **Zero tuning environment variables in shipped profiles.** Never hide performance or correctness switches in undocumented environment variables. Use explicit CLI flags, `lmframe.toml`, or ABI flags (`LMF_STEP_FLAG_*`). `[comm]` in `hardware/*.toml` holds strictly hardware-transport facts.
+- **Zero tuning environment variables in shipped profiles.** Never hide performance or correctness switches in undocumented environment variables. Use explicit CLI flags, `subframe.toml`, or ABI flags (`SF_STEP_FLAG_*`). `[comm]` in `hardware/*.toml` holds strictly hardware-transport facts.
 - **File size discipline.** Every tracked text file must stay `<= 600` lines (`scripts/max_lines.py 600`).
 - **Strict public-identifier hygiene.** `publish-check` runs in `make check`. Keep private IPs, hostnames, usernames, local paths, credentials, private emails, and AI attribution trailers out of every file and commit.
 
@@ -39,8 +39,8 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
   `rust-check`, `abi-check`, `primitives-check`, `templates-check`, `examples-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`.
 - Before opening or updating a PR, also verify full git history hygiene:
   `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .`
-- Verify any new or modified model core against the compiled `lmf` binary:
-  `lmf check-abi`, `lmf bench-decode --steps 64 --profile --json`, `lmf kl-eval` (when `LMF_CORE_CAP_LOGITS_TOPK` is supported), and `lmf gate`.
+- Verify any new or modified model core against the compiled `subframe` binary:
+  `subframe check-abi`, `subframe bench-decode --steps 64 --profile --json`, `subframe kl-eval` (when `SF_CORE_CAP_LOGITS_TOPK` is supported), and `subframe gate`.
 - One job per pull request into `main` from a topic branch. Never push directly to `main`.
 - Author commits strictly as `Jay Leaton <58495321+jayleaton@users.noreply.github.com>` with zero AI attribution trailers.
 - Never present an estimate as a measurement; measured roofline ceilings come only from `roofline-probe` receipts.

@@ -3,10 +3,10 @@
 
 use core::mem::size_of;
 use rk_abi::{
-    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, LMF_ABI_VERSION, LMF_ERR_ABI_MISMATCH,
-    LMF_ERR_INVALID_ARG, LMF_OK, LMF_STEP_DECODE, LMF_STEP_FLAG_DETERMINISTIC,
-    LMF_STEP_FLAG_USE_MTP, LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY, LmfCore, LmfStepInput,
-    LmfStepOutput, LmfStepTelemetry, StatusCode, StepInputView, StepOutputView, WeightLoadConfig,
+    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, SF_ABI_VERSION, SF_ERR_ABI_MISMATCH,
+    SF_ERR_INVALID_ARG, SF_OK, SF_STEP_DECODE, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_USE_MTP,
+    SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, SfCore, SfStepInput, SfStepOutput, SfStepTelemetry,
+    StatusCode, StepInputView, StepOutputView, WeightLoadConfig,
 };
 
 fn open_mock() -> CoreHandle {
@@ -50,8 +50,8 @@ fn multi_slot_mtp_short_buffer_leaves_all_slots_unmutated() {
         handle
             .step(
                 &StepInputView {
-                    mode: LMF_STEP_PREFILL,
-                    flags: LMF_STEP_FLAG_DETERMINISTIC,
+                    mode: SF_STEP_PREFILL,
+                    flags: SF_STEP_FLAG_DETERMINISTIC,
                     top_k: 0,
                     slot_ids: &[probe_s0],
                     pos_offsets: &[0],
@@ -76,8 +76,8 @@ fn multi_slot_mtp_short_buffer_leaves_all_slots_unmutated() {
         handle
             .step(
                 &StepInputView {
-                    mode: LMF_STEP_DECODE,
-                    flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_USE_MTP,
+                    mode: SF_STEP_DECODE,
+                    flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_USE_MTP,
                     top_k: 0,
                     slot_ids: &[probe_s0],
                     pos_offsets: &[s0_prompt.len() as u32],
@@ -124,8 +124,8 @@ fn multi_slot_mtp_short_buffer_leaves_all_slots_unmutated() {
     ] {
         core.step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &slots,
                 pos_offsets: &[0, 0],
@@ -155,8 +155,8 @@ fn multi_slot_mtp_short_buffer_leaves_all_slots_unmutated() {
     let err = handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_USE_MTP,
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_USE_MTP,
                 top_k: 0,
                 slot_ids: &[s0, s1],
                 pos_offsets: &[s0_prompt.len() as u32, s1_prompt.len() as u32],
@@ -196,8 +196,8 @@ fn multi_slot_mtp_short_buffer_leaves_all_slots_unmutated() {
     ] {
         core.step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &slots,
                 pos_offsets: &[s0_prompt.len() as u32, s1_prompt.len() as u32],
@@ -230,10 +230,10 @@ fn invalid_opt_tel_header_fails_in_preflight_without_mutating_slots() {
     let step_fn = vt.step.unwrap();
     let destroy_fn = vt.core_destroy.unwrap();
 
-    let mut raw_core: *mut LmfCore = core::ptr::null_mut();
-    let create_params = rk_abi::LmfCoreCreateParams {
-        struct_size: size_of::<rk_abi::LmfCoreCreateParams>() as u32,
-        abi_version: LMF_ABI_VERSION,
+    let mut raw_core: *mut SfCore = core::ptr::null_mut();
+    let create_params = rk_abi::SfCoreCreateParams {
+        struct_size: size_of::<rk_abi::SfCoreCreateParams>() as u32,
+        abi_version: SF_ABI_VERSION,
         device_index: 0,
         max_batch_slots: 4,
         max_seq_len: 64,
@@ -241,22 +241,22 @@ fn invalid_opt_tel_header_fails_in_preflight_without_mutating_slots() {
         topology: core::ptr::null(),
         core_options_json: core::ptr::null(),
     };
-    assert_eq!(unsafe { create_fn(&create_params, &mut raw_core) }, LMF_OK);
+    assert_eq!(unsafe { create_fn(&create_params, &mut raw_core) }, SF_OK);
 
     let model_dir = std::ffi::CString::new("mock/weights").unwrap();
-    let load_params = rk_abi::LmfWeightLoadParams {
-        struct_size: size_of::<rk_abi::LmfWeightLoadParams>() as u32,
-        abi_version: LMF_ABI_VERSION,
+    let load_params = rk_abi::SfWeightLoadParams {
+        struct_size: size_of::<rk_abi::SfWeightLoadParams>() as u32,
+        abi_version: SF_ABI_VERSION,
         flags: 0,
         _pad0: 0,
         model_dir: model_dir.as_ptr(),
         aux_dir: core::ptr::null(),
         spill_dir: core::ptr::null(),
     };
-    assert_eq!(unsafe { load_fn(raw_core, &load_params) }, LMF_OK);
+    assert_eq!(unsafe { load_fn(raw_core, &load_params) }, SF_OK);
 
     let mut slot_id = 0u32;
-    assert_eq!(unsafe { alloc_fn(raw_core, &mut slot_id) }, LMF_OK);
+    assert_eq!(unsafe { alloc_fn(raw_core, &mut slot_id) }, SF_OK);
 
     let prompt = [7u32, 11, 13];
     let pos0 = [0u32];
@@ -264,11 +264,11 @@ fn invalid_opt_tel_header_fails_in_preflight_without_mutating_slots() {
     let slots = [slot_id];
     let mut out_tok = [0u32; 4];
 
-    let pre_in = LmfStepInput {
-        struct_size: size_of::<LmfStepInput>() as u32,
-        abi_version: LMF_ABI_VERSION,
-        mode: LMF_STEP_PREFILL,
-        flags: LMF_STEP_FLAG_DETERMINISTIC,
+    let pre_in = SfStepInput {
+        struct_size: size_of::<SfStepInput>() as u32,
+        abi_version: SF_ABI_VERSION,
+        mode: SF_STEP_PREFILL,
+        flags: SF_STEP_FLAG_DETERMINISTIC,
         num_slots: 1,
         total_tokens: prompt.len() as u32,
         top_k: 0,
@@ -280,9 +280,9 @@ fn invalid_opt_tel_header_fails_in_preflight_without_mutating_slots() {
         vision_span_counts: core::ptr::null(),
         vision_spans: core::ptr::null(),
     };
-    let mut step_out = LmfStepOutput {
-        struct_size: size_of::<LmfStepOutput>() as u32,
-        abi_version: LMF_ABI_VERSION,
+    let mut step_out = SfStepOutput {
+        struct_size: size_of::<SfStepOutput>() as u32,
+        abi_version: SF_ABI_VERSION,
         out_tokens_cap: out_tok.len() as u32,
         out_topk_rows_cap: 0,
         out_tokens: out_tok.as_mut_ptr(),
@@ -292,32 +292,32 @@ fn invalid_opt_tel_header_fails_in_preflight_without_mutating_slots() {
         out_row_lse: core::ptr::null_mut(),
     };
 
-    // 1. Bad opt_tel struct_size on PREFILL -> LMF_ERR_INVALID_ARG, slot remains at pos 0.
-    let mut bad_size_tel = LmfStepTelemetry {
+    // 1. Bad opt_tel struct_size on PREFILL -> SF_ERR_INVALID_ARG, slot remains at pos 0.
+    let mut bad_size_tel = SfStepTelemetry {
         struct_size: 4,
-        abi_version: LMF_ABI_VERSION,
+        abi_version: SF_ABI_VERSION,
         ..Default::default()
     };
     assert_eq!(
         unsafe { step_fn(raw_core, &pre_in, &mut step_out, &mut bad_size_tel) },
-        LMF_ERR_INVALID_ARG
+        SF_ERR_INVALID_ARG
     );
 
-    // 2. Bad opt_tel major ABI version on PREFILL -> LMF_ERR_ABI_MISMATCH, slot still at pos 0.
-    let mut bad_abi_tel = LmfStepTelemetry {
-        struct_size: size_of::<LmfStepTelemetry>() as u32,
+    // 2. Bad opt_tel major ABI version on PREFILL -> SF_ERR_ABI_MISMATCH, slot still at pos 0.
+    let mut bad_abi_tel = SfStepTelemetry {
+        struct_size: size_of::<SfStepTelemetry>() as u32,
         abi_version: 2u32 << 16,
         ..Default::default()
     };
     assert_eq!(
         unsafe { step_fn(raw_core, &pre_in, &mut step_out, &mut bad_abi_tel) },
-        LMF_ERR_ABI_MISMATCH
+        SF_ERR_ABI_MISMATCH
     );
 
     // 3. Valid PREFILL at pos 0 succeeds cleanly (proving neither bad opt_tel mutated slot).
     assert_eq!(
         unsafe { step_fn(raw_core, &pre_in, &mut step_out, core::ptr::null_mut()) },
-        LMF_OK
+        SF_OK
     );
     let tok_after_pre = out_tok[0];
 
@@ -325,8 +325,8 @@ fn invalid_opt_tel_header_fails_in_preflight_without_mutating_slots() {
     let pos_dec = [prompt.len() as u32];
     let rc_dec = [1u32];
     let dec_toks = [tok_after_pre];
-    let dec_in = LmfStepInput {
-        mode: LMF_STEP_DECODE,
+    let dec_in = SfStepInput {
+        mode: SF_STEP_DECODE,
         total_tokens: 1,
         pos_offsets: pos_dec.as_ptr(),
         row_counts: rc_dec.as_ptr(),
@@ -335,13 +335,13 @@ fn invalid_opt_tel_header_fails_in_preflight_without_mutating_slots() {
     };
     assert_eq!(
         unsafe { step_fn(raw_core, &dec_in, &mut step_out, &mut bad_size_tel) },
-        LMF_ERR_INVALID_ARG
+        SF_ERR_INVALID_ARG
     );
 
     let ver_toks = [tok_after_pre, tok_after_pre + 1];
     let rc_ver = [2u32];
-    let ver_in = LmfStepInput {
-        mode: LMF_STEP_VERIFY_REPLAY,
+    let ver_in = SfStepInput {
+        mode: SF_STEP_VERIFY_REPLAY,
         total_tokens: 2,
         pos_offsets: pos_dec.as_ptr(),
         row_counts: rc_ver.as_ptr(),
@@ -350,13 +350,13 @@ fn invalid_opt_tel_header_fails_in_preflight_without_mutating_slots() {
     };
     assert_eq!(
         unsafe { step_fn(raw_core, &ver_in, &mut step_out, &mut bad_abi_tel) },
-        LMF_ERR_ABI_MISMATCH
+        SF_ERR_ABI_MISMATCH
     );
 
     // Valid DECODE at original pos_dec succeeds (slot was not advanced by bad opt_tel calls).
     assert_eq!(
         unsafe { step_fn(raw_core, &dec_in, &mut step_out, core::ptr::null_mut()) },
-        LMF_OK
+        SF_OK
     );
 
     unsafe { destroy_fn(raw_core) };

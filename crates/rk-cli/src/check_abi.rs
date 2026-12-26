@@ -1,4 +1,4 @@
-//! `lmf check-abi` subcommand: validate any static or dynamic core against `lmframe_core.h` v1.
+//! `subframe check-abi` subcommand: validate any static or dynamic core against `subframe_core.h` v1.
 
 #[path = "check_abi_probes.rs"]
 mod probes;
@@ -8,9 +8,9 @@ mod step_probes;
 use crate::manifest::Manifest;
 use crate::{help, load_core_library, next_arg, parse_u32};
 use rk_abi::{
-    CoreHandle, CoreLaunchConfig, CoreLibrary, LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR,
-    LMF_STEP_DECODE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY,
-    LmfDeviceCaps, LmfIsaCaps, LmfModelDesc, StepInputView, StepOutputView, StepTelemetryView,
+    CoreHandle, CoreLaunchConfig, CoreLibrary, SF_ABI_VERSION_MAJOR, SF_ABI_VERSION_MINOR,
+    SF_STEP_DECODE, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY,
+    SfDeviceCaps, SfIsaCaps, SfModelDesc, StepInputView, StepOutputView, StepTelemetryView,
 };
 use serde_json::{Value, json};
 use std::mem::size_of;
@@ -48,7 +48,7 @@ fn parse_args(args: &[String]) -> Result<Option<CheckAbiArgs>, String> {
             "--help" | "-h" => return Ok(None),
             other => {
                 return Err(format!(
-                    "unknown `lmf check-abi` option `{other}` (run `lmf check-abi --help`)"
+                    "unknown `subframe check-abi` option `{other}` (run `subframe check-abi --help`)"
                 ));
             }
         }
@@ -94,18 +94,18 @@ pub(crate) fn verify_core_library_with_launch(
     let (isa, dev) = lib
         .probe_caps(device)
         .map_err(|e| format!("probe_caps({device}) failed: {e}"))?;
-    if isa.struct_size < size_of::<LmfIsaCaps>() as u32 {
+    if isa.struct_size < size_of::<SfIsaCaps>() as u32 {
         return Err(format!(
-            "probe_caps returned LmfIsaCaps.struct_size={} < {}",
+            "probe_caps returned SfIsaCaps.struct_size={} < {}",
             isa.struct_size,
-            size_of::<LmfIsaCaps>()
+            size_of::<SfIsaCaps>()
         ));
     }
-    if dev.struct_size < size_of::<LmfDeviceCaps>() as u32 {
+    if dev.struct_size < size_of::<SfDeviceCaps>() as u32 {
         return Err(format!(
-            "probe_caps returned LmfDeviceCaps.struct_size={} < {}",
+            "probe_caps returned SfDeviceCaps.struct_size={} < {}",
             dev.struct_size,
-            size_of::<LmfDeviceCaps>()
+            size_of::<SfDeviceCaps>()
         ));
     }
 
@@ -122,16 +122,16 @@ pub(crate) fn verify_core_library_with_launch(
         .map_err(|e| format!("metadata snapshot failed: {e}"))?;
     if !meta.is_compatible() {
         return Err(format!(
-            "core ABI major mismatch: got {}.{}, expected {LMF_ABI_VERSION_MAJOR}.x",
+            "core ABI major mismatch: got {}.{}, expected {SF_ABI_VERSION_MAJOR}.x",
             meta.model.abi_version >> 16,
             meta.model.abi_version & 0xffff
         ));
     }
-    if meta.model.struct_size < size_of::<LmfModelDesc>() as u32 {
+    if meta.model.struct_size < size_of::<SfModelDesc>() as u32 {
         return Err(format!(
             "core_describe returned struct_size={} < {}",
             meta.model.struct_size,
-            size_of::<LmfModelDesc>()
+            size_of::<SfModelDesc>()
         ));
     }
     if meta.model.vocab_size == 0 || meta.model.max_batch_slots == 0 {
@@ -175,8 +175,8 @@ pub(crate) fn verify_core_library_with_launch(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[0],
@@ -195,10 +195,10 @@ pub(crate) fn verify_core_library_with_launch(
             },
             Some(&mut tel),
         )
-        .map_err(|e| format!("LMF_STEP_PREFILL failed: {e}"))?;
+        .map_err(|e| format!("SF_STEP_PREFILL failed: {e}"))?;
     if prefill_out[0] >= meta.model.vocab_size {
         return Err(format!(
-            "LMF_STEP_PREFILL emitted out-of-range token {} >= vocab_size {}",
+            "SF_STEP_PREFILL emitted out-of-range token {} >= vocab_size {}",
             prefill_out[0], meta.model.vocab_size
         ));
     }
@@ -210,8 +210,8 @@ pub(crate) fn verify_core_library_with_launch(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[prompt.len() as u32],
@@ -230,10 +230,10 @@ pub(crate) fn verify_core_library_with_launch(
             },
             None,
         )
-        .map_err(|e| format!("LMF_STEP_DECODE failed: {e}"))?;
+        .map_err(|e| format!("SF_STEP_DECODE failed: {e}"))?;
     if decode_out[0] >= meta.model.vocab_size {
         return Err(format!(
-            "LMF_STEP_DECODE emitted out-of-range token {} >= vocab_size {}",
+            "SF_STEP_DECODE emitted out-of-range token {} >= vocab_size {}",
             decode_out[0], meta.model.vocab_size
         ));
     }
@@ -264,8 +264,8 @@ pub(crate) fn verify_core_library_with_launch(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_VERIFY_REPLAY,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_VERIFY_REPLAY,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[(prompt.len() + 1) as u32],
@@ -284,7 +284,7 @@ pub(crate) fn verify_core_library_with_launch(
             },
             None,
         )
-        .map_err(|e| format!("LMF_STEP_VERIFY_REPLAY failed: {e}"))?;
+        .map_err(|e| format!("SF_STEP_VERIFY_REPLAY failed: {e}"))?;
     handle
         .slot_commit_batch(&[slot_id], &[1])
         .map_err(|e| format!("slot_commit_batch failed: {e}"))?;
@@ -347,7 +347,7 @@ pub(crate) fn verify_core_library_with_launch(
     if json_out {
         let doc = json!({
             "status": "ok",
-            "abi_version": format!("{LMF_ABI_VERSION_MAJOR}.{LMF_ABI_VERSION_MINOR}"),
+            "abi_version": format!("{SF_ABI_VERSION_MAJOR}.{SF_ABI_VERSION_MINOR}"),
             "core": core_spec,
             "backend": meta.backend_name(),
             "model_id": meta.model_id(),
@@ -360,7 +360,7 @@ pub(crate) fn verify_core_library_with_launch(
     }
 
     Ok(format!(
-        "abi v{LMF_ABI_VERSION_MAJOR}.{LMF_ABI_VERSION_MINOR}: ok \
+        "abi v{SF_ABI_VERSION_MAJOR}.{SF_ABI_VERSION_MINOR}: ok \
          (core={core_spec}, backend={}, model={}, vocab={}, slots={})",
         meta.backend_name(),
         meta.model_id(),
@@ -400,8 +400,8 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
     let lib = load_core_library(&core_spec).map_err(|e| {
         format!(
             "failed to load `{core_spec}`: {e}\n  \
-             fix: ensure the library exports `const LmfCoreVtableV1 *lmf_core_export_v1(void)` \
-             matching `include/lmframe_core.h` v{LMF_ABI_VERSION_MAJOR}.{LMF_ABI_VERSION_MINOR}"
+             fix: ensure the library exports `const SfCoreVtableV1 *sf_core_export_v1(void)` \
+             matching `include/subframe_core.h` v{SF_ABI_VERSION_MAJOR}.{SF_ABI_VERSION_MINOR}"
         )
     })?;
 

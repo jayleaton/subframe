@@ -2,9 +2,9 @@
 //! and safe `EngineHandle::reload` failure recovery (P2-1).
 
 use rk_abi::{
-    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, LMF_COMM_NONE, LMF_COMM_NVLINK,
-    LMF_COMM_ROCE, LMF_ERR_WEIGHTS, LMF_KV_GROUP_UNEVEN_SPLIT, LmfCore, LmfCoreVtableV1, LmfStatus,
-    LmfWeightLoadParams, TopologyConfig, WeightLoadConfig,
+    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, SF_COMM_NONE, SF_COMM_NVLINK,
+    SF_COMM_ROCE, SF_ERR_WEIGHTS, SF_KV_GROUP_UNEVEN_SPLIT, SfCore, SfCoreVtableV1, SfStatus,
+    SfWeightLoadParams, TopologyConfig, WeightLoadConfig,
 };
 use rk_kv::KvBudget;
 use rk_scheduler::{
@@ -15,7 +15,7 @@ use rk_telemetry::MetricsRegistry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn leak_vtable(vt: LmfCoreVtableV1) -> Arc<CoreLibrary> {
+fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
     CoreLibrary::from_static_vtable(Box::leak(Box::new(vt))).expect("valid vtable")
 }
 
@@ -39,9 +39,9 @@ fn base_engine_cfg() -> EngineConfig {
 fn topology_and_launch_validation_rejects_invalid_configs_before_ffi() {
     static CREATE_CALLS: AtomicU64 = AtomicU64::new(0);
     unsafe extern "C" fn counting_create(
-        params: *const rk_abi::LmfCoreCreateParams,
-        out_core: *mut *mut LmfCore,
-    ) -> LmfStatus {
+        params: *const rk_abi::SfCoreCreateParams,
+        out_core: *mut *mut SfCore,
+    ) -> SfStatus {
         CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
         unsafe { rk_mock_core::vtable().core_create.unwrap()(params, out_core) }
     }
@@ -57,7 +57,7 @@ fn topology_and_launch_validation_rejects_invalid_configs_before_ffi() {
             pp_size: 2,
             ep_size: 1,
             world_size: 2,
-            comm_transport: LMF_COMM_NVLINK,
+            comm_transport: SF_COMM_NVLINK,
             ..Default::default()
         }),
         ..Default::default()
@@ -70,12 +70,12 @@ fn topology_and_launch_validation_rejects_invalid_configs_before_ffi() {
         })
     ));
 
-    // 2. Multi-rank with LMF_COMM_NONE.
+    // 2. Multi-rank with SF_COMM_NONE.
     let bad_comm = CoreCreateConfig {
         topology: Some(TopologyConfig {
             tp_size: 2,
             world_size: 2,
-            comm_transport: LMF_COMM_NONE,
+            comm_transport: SF_COMM_NONE,
             ..Default::default()
         }),
         ..Default::default()
@@ -93,7 +93,7 @@ fn topology_and_launch_validation_rejects_invalid_configs_before_ffi() {
         topology: Some(TopologyConfig {
             tp_size: 2,
             world_size: 2,
-            comm_transport: LMF_COMM_ROCE,
+            comm_transport: SF_COMM_ROCE,
             rendezvous_port: 0,
             rendezvous_addr: None,
             ..Default::default()
@@ -111,7 +111,7 @@ fn topology_and_launch_validation_rejects_invalid_configs_before_ffi() {
     // 4. Uneven KV split with kv_group_count == 0.
     let bad_kv = CoreCreateConfig {
         topology: Some(TopologyConfig {
-            kv_group_mode: LMF_KV_GROUP_UNEVEN_SPLIT,
+            kv_group_mode: SF_KV_GROUP_UNEVEN_SPLIT,
             kv_group_count: 0,
             ..Default::default()
         }),
@@ -155,7 +155,7 @@ fn topology_and_launch_validation_rejects_invalid_configs_before_ffi() {
                 world_size: 2,
                 tp_rank: 1,
                 global_rank: 1,
-                comm_transport: LMF_COMM_ROCE,
+                comm_transport: SF_COMM_ROCE,
                 rendezvous_port: 29500,
                 rendezvous_addr: Some("127.0.0.1".to_string()),
                 ..Default::default()
@@ -184,19 +184,19 @@ fn topology_and_launch_validation_rejects_invalid_configs_before_ffi() {
 #[test]
 fn reload_preflight_validation_preserves_live_core_and_failed_load_restores_prior_core() {
     static DESTROY_COUNT: AtomicU64 = AtomicU64::new(0);
-    unsafe extern "C" fn spy_destroy(core: *mut LmfCore) {
+    unsafe extern "C" fn spy_destroy(core: *mut SfCore) {
         DESTROY_COUNT.fetch_add(1, Ordering::Relaxed);
         unsafe { rk_mock_core::vtable().core_destroy.unwrap()(core) };
     }
     unsafe extern "C" fn conditional_load_weights(
-        core: *mut LmfCore,
-        params: *const LmfWeightLoadParams,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        params: *const SfWeightLoadParams,
+    ) -> SfStatus {
         let p = unsafe { &*params };
         if !p.model_dir.is_null() {
             let s = unsafe { std::ffi::CStr::from_ptr(p.model_dir) }.to_string_lossy();
             if s.contains("corrupt") {
-                return LMF_ERR_WEIGHTS;
+                return SF_ERR_WEIGHTS;
             }
         }
         unsafe { rk_mock_core::vtable().core_load_weights.unwrap()(core, params) }
@@ -246,7 +246,7 @@ fn reload_preflight_validation_preserves_live_core_and_failed_load_restores_prio
             topology: Some(TopologyConfig {
                 tp_size: 2,
                 world_size: 2,
-                comm_transport: LMF_COMM_NONE,
+                comm_transport: SF_COMM_NONE,
                 ..Default::default()
             }),
             ..Default::default()

@@ -1,6 +1,6 @@
 //! Fixed-capacity, zero-allocation ring buffer for per-step ABI phase telemetry.
 
-use rk_abi::{LmfPhaseSample, StepTelemetryView, fixed_c_str};
+use rk_abi::{SfPhaseSample, StepTelemetryView, fixed_c_str};
 
 /// Maximum per-step phase samples captured inline per `PhaseRecord`.
 pub const MAX_PHASES_PER_STEP: usize = 16;
@@ -19,7 +19,7 @@ pub struct PhaseRecord {
     pub gpu_step_ns: u64,
     pub caller_total_ns: u64,
     pub phases_len: usize,
-    pub phases: [LmfPhaseSample; MAX_PHASES_PER_STEP],
+    pub phases: [SfPhaseSample; MAX_PHASES_PER_STEP],
 }
 
 impl Default for PhaseRecord {
@@ -36,7 +36,7 @@ impl Default for PhaseRecord {
             gpu_step_ns: 0,
             caller_total_ns: 0,
             phases_len: 0,
-            phases: [LmfPhaseSample::default(); MAX_PHASES_PER_STEP],
+            phases: [SfPhaseSample::default(); MAX_PHASES_PER_STEP],
         }
     }
 }
@@ -44,7 +44,7 @@ impl Default for PhaseRecord {
 impl PhaseRecord {
     /// Active captured phases in this step.
     #[must_use]
-    pub fn active_phases(&self) -> &[LmfPhaseSample] {
+    pub fn active_phases(&self) -> &[SfPhaseSample] {
         &self.phases[..self.phases_len]
     }
 
@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn phase_ring_wraps_oldest_first_without_losing_latest() {
         let mut ring = PhaseRing::with_capacity(2);
-        let mut sample = LmfPhaseSample {
+        let mut sample = SfPhaseSample {
             phase_id: 1,
             launches: 3,
             duration_ns: 420,

@@ -5,8 +5,8 @@
 #ifndef QWEN35B_CUDA_STATE_CUH
 #define QWEN35B_CUDA_STATE_CUH
 
-#include "lmf_arena.h"
-#include "lmf_cuda_graph_cache.h"
+#include "sf_arena.h"
+#include "sf_cuda_graph_cache.h"
 #include "qwen35b_kernels_attn.cuh"
 #include "qwen35b_kernels_math.cuh"
 #include "qwen35b_kernels_moe.cuh"
@@ -111,7 +111,7 @@ struct QwenBackend {
     cudaEvent_t       ple_h2d_ev;
     uint32_t          ple_h2d_pending;
     cublasHandle_t    cublas;
-    LmfCudaGraphCache graph_cache;
+    SfCudaGraphCache graph_cache;
 
     /* Weights */
     __nv_bfloat16    *w_embed;
@@ -142,7 +142,7 @@ struct QwenBackend {
 
     /* Pre-allocated device scratch arena & fixed decode I/O staging */
     void             *arena_dev;
-    LmfArena          arena;
+    SfArena          arena;
     QwenStepMeta     *d_meta;
     QwenStepMeta     *h_meta;
     uint32_t         *d_prefill_tokens;
@@ -188,7 +188,7 @@ static inline void *qwen_gpu_alloc(QwenBackend *be, size_t bytes, uint64_t *coun
 }
 
 static inline void qwen_free_weights_and_pools(QwenBackend *be) {
-    lmf_cuda_graph_cache_clear(&be->graph_cache);
+    sf_cuda_graph_cache_clear(&be->graph_cache);
     for (uint32_t i = 0u; i < be->num_gpu_allocs; ++i) {
         (void)cudaFree(be->gpu_allocs[i]);
     }
@@ -418,7 +418,7 @@ static inline int upload_experts_for_layer(
     return 1;
 }
 
-static inline LmfStatus qwen_alloc_slot_pools(QwenBackend *be, char *err, size_t err_cap) {
+static inline SfStatus qwen_alloc_slot_pools(QwenBackend *be, char *err, size_t err_cap) {
     uint32_t fa = be->num_fa_layers;
     uint32_t gdn = be->num_gdn_layers;
     size_t S = be->max_slots;
@@ -456,9 +456,9 @@ static inline LmfStatus qwen_alloc_slot_pools(QwenBackend *be, char *err, size_t
             (double)free_b / 1073741824.0,
             cudaGetErrorString(cudaGetLastError())
         );
-        return LMF_ERR_OUT_OF_MEMORY;
+        return SF_ERR_OUT_OF_MEMORY;
     }
-    return LMF_OK;
+    return SF_OK;
 }
 
 static inline void qwen_zero_slot_state(QwenBackend *be, uint32_t slot_id) {
@@ -473,7 +473,7 @@ static inline void qwen_zero_slot_state(QwenBackend *be, uint32_t slot_id) {
     (void)cudaMemsetAsync((uint8_t *)be->ple_conv_pool + (size_t)slot_id * ple_each, 0, ple_each, be->stream);
 }
 
-static inline LmfStatus load_real_weights_cuda(
+static inline SfStatus load_real_weights_cuda(
     QwenBackend *be,
     const QwenConfig *cfg,
     const QwenStIndex *st,
@@ -483,7 +483,7 @@ static inline LmfStatus load_real_weights_cuda(
     if ((be->w_embed = upload_bf16(be, st, "model.language_model.embed_tokens.weight", err, err_cap)) == NULL
         || (be->w_lm_head = upload_bf16(be, st, "lm_head.weight", err, err_cap)) == NULL
         || !upload_hc(be, st, "model.language_model.hyper_connection_mixer", 0, &be->w_final_hc, err, err_cap)) {
-        return LMF_ERR_WEIGHTS;
+        return SF_ERR_WEIGHTS;
     }
     char pfx[160], key[384];
     if (cfg->ple_layer_idx != UINT32_MAX) {
@@ -501,75 +501,75 @@ static inline LmfStatus load_real_weights_cuda(
         snprintf(key, sizeof(key), "%s.conv1d.weight", pfx);
         be->w_ple.conv_w = upload_bf16(be, st, key, err, err_cap);
         if (!be->w_ple.key_proj || !be->w_ple.value_proj || !be->w_ple.norm_key
-            || !be->w_ple.norm_query || !be->w_ple.norm_conv || !be->w_ple.conv_w) return LMF_ERR_WEIGHTS;
+            || !be->w_ple.norm_query || !be->w_ple.norm_conv || !be->w_ple.conv_w) return SF_ERR_WEIGHTS;
     }
     for (uint32_t L = 0u; L < cfg->num_layers; ++L) {
         QwenLayerWeights *lw = &be->layers[L];
         snprintf(pfx, sizeof(pfx), "model.language_model.layers.%u.attn_hyper_connection", L);
-        if (!upload_hc(be, st, pfx, 1, &lw->attn_hc, err, err_cap)) return LMF_ERR_WEIGHTS;
+        if (!upload_hc(be, st, pfx, 1, &lw->attn_hc, err, err_cap)) return SF_ERR_WEIGHTS;
         snprintf(pfx, sizeof(pfx), "model.language_model.layers.%u.mlp_hyper_connection", L);
-        if (!upload_hc(be, st, pfx, 1, &lw->mlp_hc, err, err_cap)) return LMF_ERR_WEIGHTS;
+        if (!upload_hc(be, st, pfx, 1, &lw->mlp_hc, err, err_cap)) return SF_ERR_WEIGHTS;
         if (lw->is_full == 0u) {
             snprintf(pfx, sizeof(pfx), "model.language_model.layers.%u.linear_attn", L);
             snprintf(key, sizeof(key), "%s.in_proj_qkv.weight", pfx);
-            if (!(lw->gdn_in_qkv = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->gdn_in_qkv = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.in_proj_z.weight", pfx);
-            if (!(lw->gdn_in_z = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->gdn_in_z = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.in_proj_b.weight", pfx);
-            if (!(lw->gdn_in_b = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->gdn_in_b = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.in_proj_a.weight", pfx);
-            if (!(lw->gdn_in_a = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->gdn_in_a = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.conv1d.weight", pfx);
-            if (!(lw->gdn_conv_w = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->gdn_conv_w = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.A_log", pfx);
-            if (!(lw->gdn_a_log = upload_f32(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->gdn_a_log = upload_f32(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.dt_bias", pfx);
-            if (!(lw->gdn_dt_bias = upload_f32(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->gdn_dt_bias = upload_f32(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.norm.weight", pfx);
-            if (!(lw->gdn_norm_w = upload_f32(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->gdn_norm_w = upload_f32(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.out_proj.weight", pfx);
-            if (!(lw->gdn_out_proj = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->gdn_out_proj = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
         } else {
             snprintf(pfx, sizeof(pfx), "model.language_model.layers.%u.self_attn", L);
             snprintf(key, sizeof(key), "%s.q_proj.weight", pfx);
-            if (!(lw->fa_q_proj = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->fa_q_proj = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.k_proj.weight", pfx);
-            if (!(lw->fa_k_proj = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->fa_k_proj = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.v_proj.weight", pfx);
-            if (!(lw->fa_v_proj = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->fa_v_proj = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.o_proj.weight", pfx);
-            if (!(lw->fa_o_proj = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->fa_o_proj = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.q_norm.weight", pfx);
-            if (!(lw->fa_q_norm = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->fa_q_norm = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.k_norm.weight", pfx);
-            if (!(lw->fa_k_norm = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->fa_k_norm = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.indexer.index_qk_proj.weight", pfx);
-            if (!(lw->fa_idx_qk_proj = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->fa_idx_qk_proj = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.indexer.q_layernorm.weight", pfx);
-            if (!(lw->fa_idx_q_norm = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->fa_idx_q_norm = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
             snprintf(key, sizeof(key), "%s.indexer.k_layernorm.weight", pfx);
-            if (!(lw->fa_idx_k_norm = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+            if (!(lw->fa_idx_k_norm = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
         }
         snprintf(pfx, sizeof(pfx), "model.language_model.layers.%u.mlp", L);
         snprintf(key, sizeof(key), "%s.gate.weight", pfx);
-        if (!(lw->moe_gate = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+        if (!(lw->moe_gate = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
         snprintf(key, sizeof(key), "%s.shared_expert.gate_proj.weight", pfx);
-        if (!(lw->sh_gate_proj = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+        if (!(lw->sh_gate_proj = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
         snprintf(key, sizeof(key), "%s.shared_expert.up_proj.weight", pfx);
-        if (!(lw->sh_up_proj = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+        if (!(lw->sh_up_proj = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
         snprintf(key, sizeof(key), "%s.shared_expert.down_proj.weight", pfx);
-        if (!(lw->sh_down_proj = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
+        if (!(lw->sh_down_proj = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
         snprintf(key, sizeof(key), "%s.shared_expert_gate.weight", pfx);
-        if (!(lw->sh_expert_gate = upload_bf16(be, st, key, err, err_cap))) return LMF_ERR_WEIGHTS;
-        if (!upload_experts_for_layer(be, st, L, lw, err, err_cap)) return LMF_ERR_WEIGHTS;
+        if (!(lw->sh_expert_gate = upload_bf16(be, st, key, err, err_cap))) return SF_ERR_WEIGHTS;
+        if (!upload_experts_for_layer(be, st, L, lw, err, err_cap)) return SF_ERR_WEIGHTS;
     }
-    LmfStatus pst = qwen_alloc_slot_pools(be, err, err_cap);
-    if (pst != LMF_OK) return pst;
+    SfStatus pst = qwen_alloc_slot_pools(be, err, err_cap);
+    if (pst != SF_OK) return pst;
     if (cudaStreamSynchronize(be->stream) != cudaSuccess) {
         qwen_set_err(err, err_cap, "cudaStreamSynchronize failed after weight upload");
-        return LMF_ERR_BACKEND;
+        return SF_ERR_BACKEND;
     }
-    return LMF_OK;
+    return SF_OK;
 }
 
 #endif /* QWEN35B_CUDA_STATE_CUH */

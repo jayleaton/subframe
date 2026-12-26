@@ -1,10 +1,10 @@
-//! `lmf new` subcommand: scaffold first-class C, C++, Rust, and Zig model core projects.
+//! `subframe new` subcommand: scaffold first-class C, C++, Rust, and Zig model core projects.
 
 use crate::{help, next_arg};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const LMFRAME_CORE_H: &str = include_str!("../../../include/lmframe_core.h");
+const SUBFRAME_CORE_H: &str = include_str!("../../../include/subframe_core.h");
 
 const TPL_C_MAKEFILE: &str = include_str!("../../../templates/c/Makefile");
 const TPL_C_SRC: &str = include_str!("../../../templates/c/src/core.c");
@@ -31,7 +31,7 @@ pub(crate) enum Lang {
     Zig,
 }
 
-/// Single source of truth for `lmf new` language/backend support and help text.
+/// Single source of truth for `subframe new` language/backend support and help text.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LangSpec {
     pub(crate) lang: Lang,
@@ -116,7 +116,7 @@ impl Lang {
         }
         Err(format!(
             "unsupported --lang `{raw}` (expected {})\n  \
-             fix: e.g. `lmf new my-core --lang c`",
+             fix: e.g. `subframe new my-core --lang c`",
             LANG_SPECS
                 .iter()
                 .map(|s| s.canonical)
@@ -212,7 +212,7 @@ fn parse_args(args: &[String]) -> Result<Option<NewArgs>, String> {
             "--help" | "-h" => return Ok(None),
             arg if arg.starts_with('-') => {
                 return Err(format!(
-                    "unknown `lmf new` option `{arg}` (run `lmf new --help`)"
+                    "unknown `subframe new` option `{arg}` (run `subframe new --help`)"
                 ));
             }
             pos => {
@@ -227,7 +227,7 @@ fn parse_args(args: &[String]) -> Result<Option<NewArgs>, String> {
 
     let name = name.ok_or_else(|| {
         format!(
-            "missing project name\n  fix: run `lmf new <name> --lang <{}>`",
+            "missing project name\n  fix: run `subframe new <name> --lang <{}>`",
             lang_choices_pipe()
         )
     })?;
@@ -295,9 +295,9 @@ pub(crate) fn cmd_new(args: &[String]) -> Result<String, String> {
     let lib_name = cfg.name.replace('-', "_");
     let lib_rel = cfg.lang.library_rel_path(&lib_name);
 
-    write_project_file(&target_dir.join("include/lmframe_core.h"), LMFRAME_CORE_H)?;
+    write_project_file(&target_dir.join("include/subframe_core.h"), SUBFRAME_CORE_H)?;
     write_project_file(
-        &target_dir.join("lmframe.toml"),
+        &target_dir.join("subframe.toml"),
         &render_manifest(&cfg.name, cfg.lang, &cfg.backend, &lib_rel),
     )?;
 
@@ -365,12 +365,12 @@ pub(crate) fn cmd_new(args: &[String]) -> Result<String, String> {
     }
 
     Ok(format!(
-        "created LmFrame {} core `{}` at {}\n  \
+        "created SubFrame {} core `{}` at {}\n  \
          next:\n    \
          cd {}\n    \
          {}\n    \
-         lmf check-abi\n    \
-         lmf serve",
+         subframe check-abi\n    \
+         subframe serve",
         cfg.lang.as_str(),
         cfg.name,
         target_dir.display(),
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn scaffolds_all_four_languages_and_refuses_overwrite_without_force() {
-        let root = tmp_root("lmf_new_test");
+        let root = tmp_root("sf_new_test");
         for (lang, backend, expected_file) in [
             ("c", "cuda", "src/core.c"),
             ("cpp", "hip", "src/core.cpp"),
@@ -412,12 +412,12 @@ mod tests {
                 dir.display().to_string(),
             ];
             let out = cmd_new(&args).expect("scaffold succeeds");
-            assert!(out.contains("lmf check-abi"));
-            assert!(dir.join("lmframe.toml").is_file());
-            assert!(dir.join("include/lmframe_core.h").is_file());
+            assert!(out.contains("subframe check-abi"));
+            assert!(dir.join("subframe.toml").is_file());
+            assert!(dir.join("include/subframe_core.h").is_file());
             assert!(dir.join(expected_file).is_file());
             if matches!(lang, "c" | "cpp") {
-                let manifest = fs::read_to_string(dir.join("lmframe.toml")).unwrap();
+                let manifest = fs::read_to_string(dir.join("subframe.toml")).unwrap();
                 assert!(
                     manifest.contains("library = \"./lib"),
                     "expected ./lib prefix in C/C++ manifest, got:\n{manifest}"

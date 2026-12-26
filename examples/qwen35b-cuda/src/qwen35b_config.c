@@ -155,7 +155,7 @@ void qwen_config_init_defaults(QwenConfig *cfg) {
     }
 }
 
-LmfStatus qwen_config_load(
+SfStatus qwen_config_load(
     const char *model_dir,
     QwenConfig *cfg,
     int *out_found,
@@ -164,16 +164,16 @@ LmfStatus qwen_config_load(
 ) {
     qwen_config_init_defaults(cfg);
     if (out_found != NULL) *out_found = 0;
-    if (model_dir == NULL || model_dir[0] == '\0') return LMF_OK;
+    if (model_dir == NULL || model_dir[0] == '\0') return SF_OK;
 
     char path[1024];
     int pn = snprintf(path, sizeof(path), "%s/config.json", model_dir);
     if (pn <= 0 || (size_t)pn >= sizeof(path)) {
         set_cfg_err(err, err_cap, "model_dir path too long");
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     char *text = qwen_read_text_file(path, NULL);
-    if (text == NULL) return LMF_OK;
+    if (text == NULL) return SF_OK;
     if (out_found != NULL) *out_found = 1;
 
     const char *scope = qwen_find_json_key(text, "text_config");
@@ -244,5 +244,5 @@ LmfStatus qwen_config_load(
         }
     }
     free(text);
-    return LMF_OK;
+    return SF_OK;
 }

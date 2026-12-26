@@ -1,4 +1,4 @@
-//! Zero-dependency `lmframe.toml` project manifest loader and auto-discovery.
+//! Zero-dependency `subframe.toml` project manifest loader and auto-discovery.
 
 use rk_abi::{
     CoreCreateConfig, CoreLaunchConfig, TopologyConfig, WeightLoadConfig, parse_comm_transport,
@@ -8,9 +8,9 @@ use rk_scheduler::SpecMode;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) const MANIFEST_FILENAME: &str = "lmframe.toml";
+pub(crate) const MANIFEST_FILENAME: &str = "subframe.toml";
 
-/// Parsed `lmframe.toml` manifest with paths resolved relative to the manifest directory.
+/// Parsed `subframe.toml` manifest with paths resolved relative to the manifest directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Manifest {
     pub project_name: Option<String>,
@@ -35,7 +35,7 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
-    /// Discover `lmframe.toml`: load `explicit` if given, else `./lmframe.toml` if it exists.
+    /// Discover `subframe.toml`: load `explicit` if given, else `./subframe.toml` if it exists.
     pub(crate) fn discover(explicit: Option<&str>) -> Result<Option<(PathBuf, Self)>, String> {
         match explicit {
             Some(path_str) => {
@@ -55,11 +55,11 @@ impl Manifest {
         }
     }
 
-    /// Read and parse an `lmframe.toml` file from disk, resolving relative paths against its parent dir.
+    /// Read and parse a `subframe.toml` file from disk, resolving relative paths against its parent dir.
     pub(crate) fn load(path: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| {
             format!(
-                "failed to read manifest `{}`: {e}\n  fix: create one with `lmf new <name>` or pass explicit `--core <path|mock>`",
+                "failed to read manifest `{}`: {e}\n  fix: create one with `subframe new <name>` or pass explicit `--core <path|mock>`",
                 path.display()
             )
         })?;
@@ -68,7 +68,7 @@ impl Manifest {
             .map_err(|e| format!("invalid manifest `{}`: {e}", path.display()))
     }
 
-    /// Parse `lmframe.toml` text and resolve relative paths against `base_dir`.
+    /// Parse `subframe.toml` text and resolve relative paths against `base_dir`.
     pub(crate) fn parse_with_base(text: &str, base_dir: &Path) -> Result<Self, String> {
         let mut m = Self::default();
         let mut section = String::new();

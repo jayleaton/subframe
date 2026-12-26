@@ -1,157 +1,157 @@
-//! `#[repr(C)]` bindings mirroring `include/lmframe_core.h` v1.0.
+//! `#[repr(C)]` bindings mirroring `include/subframe_core.h` v1.0.
 #![allow(dead_code)]
 
 use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
 
-pub const LMF_ABI_VERSION_MAJOR: u32 = 1;
-pub const LMF_ABI_VERSION_MINOR: u32 = 0;
-pub const LMF_ABI_VERSION: u32 = (LMF_ABI_VERSION_MAJOR << 16) | LMF_ABI_VERSION_MINOR;
+pub const SF_ABI_VERSION_MAJOR: u32 = 1;
+pub const SF_ABI_VERSION_MINOR: u32 = 0;
+pub const SF_ABI_VERSION: u32 = (SF_ABI_VERSION_MAJOR << 16) | SF_ABI_VERSION_MINOR;
 
-pub const LMF_INVALID_SLOT_ID: u32 = u32::MAX;
+pub const SF_INVALID_SLOT_ID: u32 = u32::MAX;
 
-// Status codes (`LmfStatus`)
-pub const LMF_OK: i32 = 0;
-pub const LMF_ERR_INVALID_ARG: i32 = -1;
-pub const LMF_ERR_ABI_MISMATCH: i32 = -2;
-pub const LMF_ERR_OUT_OF_MEMORY: i32 = -3;
-pub const LMF_ERR_NO_FREE_SLOTS: i32 = -4;
-pub const LMF_ERR_INVALID_SLOT: i32 = -5;
-pub const LMF_ERR_UNSUPPORTED: i32 = -6;
-pub const LMF_ERR_IO: i32 = -7;
-pub const LMF_ERR_BACKEND: i32 = -8;
-pub const LMF_ERR_WEIGHTS: i32 = -9;
-pub const LMF_ERR_STATE_NOT_REPLAYABLE: i32 = -10;
-pub const LMF_ERR_BUFFER_TOO_SMALL: i32 = -11;
-pub const LMF_ERR_INTERNAL: i32 = -12;
+// Status codes (`SfStatus`)
+pub const SF_OK: i32 = 0;
+pub const SF_ERR_INVALID_ARG: i32 = -1;
+pub const SF_ERR_ABI_MISMATCH: i32 = -2;
+pub const SF_ERR_OUT_OF_MEMORY: i32 = -3;
+pub const SF_ERR_NO_FREE_SLOTS: i32 = -4;
+pub const SF_ERR_INVALID_SLOT: i32 = -5;
+pub const SF_ERR_UNSUPPORTED: i32 = -6;
+pub const SF_ERR_IO: i32 = -7;
+pub const SF_ERR_BACKEND: i32 = -8;
+pub const SF_ERR_WEIGHTS: i32 = -9;
+pub const SF_ERR_STATE_NOT_REPLAYABLE: i32 = -10;
+pub const SF_ERR_BUFFER_TOO_SMALL: i32 = -11;
+pub const SF_ERR_INTERNAL: i32 = -12;
 
-// Backend kind (`enum LmfBackendKind`)
-pub const LMF_BACKEND_CPU_MOCK: u32 = 0;
-pub const LMF_BACKEND_CUDA: u32 = 1;
-pub const LMF_BACKEND_HIP: u32 = 2;
-pub const LMF_BACKEND_METAL: u32 = 3;
+// Backend kind (`enum SfBackendKind`)
+pub const SF_BACKEND_CPU_MOCK: u32 = 0;
+pub const SF_BACKEND_CUDA: u32 = 1;
+pub const SF_BACKEND_HIP: u32 = 2;
+pub const SF_BACKEND_METAL: u32 = 3;
 
-// ISA feature bits (`LmfIsaCaps.feature_flags`)
-pub const LMF_ISA_FEAT_FP16_MMA: u64 = 1u64 << 0;
-pub const LMF_ISA_FEAT_BF16_MMA: u64 = 1u64 << 1;
-pub const LMF_ISA_FEAT_FP8_MMA: u64 = 1u64 << 2;
-pub const LMF_ISA_FEAT_MXFP8: u64 = 1u64 << 3;
-pub const LMF_ISA_FEAT_FP4_MMA: u64 = 1u64 << 4;
-pub const LMF_ISA_FEAT_INT8_WMMA: u64 = 1u64 << 5;
-pub const LMF_ISA_FEAT_TCGEN05: u64 = 1u64 << 6;
-pub const LMF_ISA_FEAT_WMMA11: u64 = 1u64 << 7;
-pub const LMF_ISA_FEAT_WMMA12: u64 = 1u64 << 8;
-pub const LMF_ISA_FEAT_PDL: u64 = 1u64 << 9;
-pub const LMF_ISA_FEAT_METAL_TENSOR_UNIT: u64 = 1u64 << 10;
-pub const LMF_ISA_FEAT_ASYNC_COPY: u64 = 1u64 << 11;
-pub const LMF_ISA_FEAT_WGMMA: u64 = 1u64 << 12;
+// ISA feature bits (`SfIsaCaps.feature_flags`)
+pub const SF_ISA_FEAT_FP16_MMA: u64 = 1u64 << 0;
+pub const SF_ISA_FEAT_BF16_MMA: u64 = 1u64 << 1;
+pub const SF_ISA_FEAT_FP8_MMA: u64 = 1u64 << 2;
+pub const SF_ISA_FEAT_MXFP8: u64 = 1u64 << 3;
+pub const SF_ISA_FEAT_FP4_MMA: u64 = 1u64 << 4;
+pub const SF_ISA_FEAT_INT8_WMMA: u64 = 1u64 << 5;
+pub const SF_ISA_FEAT_TCGEN05: u64 = 1u64 << 6;
+pub const SF_ISA_FEAT_WMMA11: u64 = 1u64 << 7;
+pub const SF_ISA_FEAT_WMMA12: u64 = 1u64 << 8;
+pub const SF_ISA_FEAT_PDL: u64 = 1u64 << 9;
+pub const SF_ISA_FEAT_METAL_TENSOR_UNIT: u64 = 1u64 << 10;
+pub const SF_ISA_FEAT_ASYNC_COPY: u64 = 1u64 << 11;
+pub const SF_ISA_FEAT_WGMMA: u64 = 1u64 << 12;
 
-// Device runtime feature bits (`LmfDeviceCaps.runtime_flags`)
-pub const LMF_DEV_FLAG_UNIFIED_MEMORY: u64 = 1u64 << 0;
-pub const LMF_DEV_FLAG_P2P_SAME_HOST: u64 = 1u64 << 1;
-pub const LMF_DEV_FLAG_METAL4_QUEUES: u64 = 1u64 << 2;
-pub const LMF_DEV_FLAG_ANE_AVAILABLE: u64 = 1u64 << 3;
-pub const LMF_DEV_FLAG_TENSOR_LAYOUT_VERIFIED: u64 = 1u64 << 4;
-pub const LMF_DEV_FLAG_GRAPHS_SUPPORTED: u64 = 1u64 << 5;
-pub const LMF_DEV_FLAG_NVME_DIRECT: u64 = 1u64 << 6;
+// Device runtime feature bits (`SfDeviceCaps.runtime_flags`)
+pub const SF_DEV_FLAG_UNIFIED_MEMORY: u64 = 1u64 << 0;
+pub const SF_DEV_FLAG_P2P_SAME_HOST: u64 = 1u64 << 1;
+pub const SF_DEV_FLAG_METAL4_QUEUES: u64 = 1u64 << 2;
+pub const SF_DEV_FLAG_ANE_AVAILABLE: u64 = 1u64 << 3;
+pub const SF_DEV_FLAG_TENSOR_LAYOUT_VERIFIED: u64 = 1u64 << 4;
+pub const SF_DEV_FLAG_GRAPHS_SUPPORTED: u64 = 1u64 << 5;
+pub const SF_DEV_FLAG_NVME_DIRECT: u64 = 1u64 << 6;
 
-// Collective transport (`enum LmfCommTransport`)
-pub const LMF_COMM_NONE: u32 = 0;
-pub const LMF_COMM_PCIE_P2P: u32 = 1;
-pub const LMF_COMM_NVLINK: u32 = 2;
-pub const LMF_COMM_IPC: u32 = 3;
-pub const LMF_COMM_ROCE: u32 = 4;
-pub const LMF_COMM_ROCE_MULTI: u32 = 5;
-pub const LMF_COMM_ROCE_RELAY: u32 = 6;
+// Collective transport (`enum SfCommTransport`)
+pub const SF_COMM_NONE: u32 = 0;
+pub const SF_COMM_PCIE_P2P: u32 = 1;
+pub const SF_COMM_NVLINK: u32 = 2;
+pub const SF_COMM_IPC: u32 = 3;
+pub const SF_COMM_ROCE: u32 = 4;
+pub const SF_COMM_ROCE_MULTI: u32 = 5;
+pub const SF_COMM_ROCE_RELAY: u32 = 6;
 
-// KV group sharding (`enum LmfKvGroupMode`)
-pub const LMF_KV_GROUP_EVEN_SHARD: u32 = 0;
-pub const LMF_KV_GROUP_REPLICATED: u32 = 1;
-pub const LMF_KV_GROUP_UNEVEN_SPLIT: u32 = 2;
+// KV group sharding (`enum SfKvGroupMode`)
+pub const SF_KV_GROUP_EVEN_SHARD: u32 = 0;
+pub const SF_KV_GROUP_REPLICATED: u32 = 1;
+pub const SF_KV_GROUP_UNEVEN_SPLIT: u32 = 2;
 
-// Execution kind (`enum LmfExecutionKind`)
-pub const LMF_EXEC_CAUSAL_LM: u32 = 0;
-pub const LMF_EXEC_MULTIMODAL_LM: u32 = 1;
-pub const LMF_EXEC_DIFFUSION: u32 = 2;
-pub const LMF_EXEC_AUDIO_ENCODER: u32 = 3;
-pub const LMF_EXEC_TTS_CODEC: u32 = 4;
-pub const LMF_EXEC_DECISION_HEAD: u32 = 5;
+// Execution kind (`enum SfExecutionKind`)
+pub const SF_EXEC_CAUSAL_LM: u32 = 0;
+pub const SF_EXEC_MULTIMODAL_LM: u32 = 1;
+pub const SF_EXEC_DIFFUSION: u32 = 2;
+pub const SF_EXEC_AUDIO_ENCODER: u32 = 3;
+pub const SF_EXEC_TTS_CODEC: u32 = 4;
+pub const SF_EXEC_DECISION_HEAD: u32 = 5;
 
-// Weight format (`enum LmfWeightFormat`)
-pub const LMF_FMT_UNKNOWN: u32 = 0;
-pub const LMF_FMT_BF16: u32 = 1;
-pub const LMF_FMT_FP16: u32 = 2;
-pub const LMF_FMT_FP8_BLOCK128: u32 = 3;
-pub const LMF_FMT_MXFP8: u32 = 4;
-pub const LMF_FMT_NVFP4: u32 = 5;
-pub const LMF_FMT_EXL3: u32 = 6;
-pub const LMF_FMT_AWQ: u32 = 7;
-pub const LMF_FMT_GGML: u32 = 8;
-pub const LMF_FMT_MIXED: u32 = 9;
-pub const LMF_FMT_CUSTOM: u32 = 255;
+// Weight format (`enum SfWeightFormat`)
+pub const SF_FMT_UNKNOWN: u32 = 0;
+pub const SF_FMT_BF16: u32 = 1;
+pub const SF_FMT_FP16: u32 = 2;
+pub const SF_FMT_FP8_BLOCK128: u32 = 3;
+pub const SF_FMT_MXFP8: u32 = 4;
+pub const SF_FMT_NVFP4: u32 = 5;
+pub const SF_FMT_EXL3: u32 = 6;
+pub const SF_FMT_AWQ: u32 = 7;
+pub const SF_FMT_GGML: u32 = 8;
+pub const SF_FMT_MIXED: u32 = 9;
+pub const SF_FMT_CUSTOM: u32 = 255;
 
-// Vision encoder placement (`enum LmfVisionPlacement`)
-pub const LMF_VISION_NONE: u32 = 0;
-pub const LMF_VISION_REPLICATED: u32 = 1;
-pub const LMF_VISION_STAGE0: u32 = 2;
-pub const LMF_VISION_LAST_RANK: u32 = 3;
-pub const LMF_VISION_HOST_STAGED: u32 = 4;
+// Vision encoder placement (`enum SfVisionPlacement`)
+pub const SF_VISION_NONE: u32 = 0;
+pub const SF_VISION_REPLICATED: u32 = 1;
+pub const SF_VISION_STAGE0: u32 = 2;
+pub const SF_VISION_LAST_RANK: u32 = 3;
+pub const SF_VISION_HOST_STAGED: u32 = 4;
 
-// Hybrid state topology bits (`LmfModelDesc.state_flags`)
-pub const LMF_STATE_PAGED_KV: u64 = 1u64 << 0;
-pub const LMF_STATE_RECURRENT_SSM: u64 = 1u64 << 1;
-pub const LMF_STATE_RECURRENT_REPLAY: u64 = 1u64 << 2;
-pub const LMF_STATE_MLA_LATENT: u64 = 1u64 << 3;
-pub const LMF_STATE_CONV_RING: u64 = 1u64 << 4;
-pub const LMF_STATE_PLE_CONV: u64 = 1u64 << 5;
-pub const LMF_STATE_LOOPED_STEPS: u64 = 1u64 << 6;
+// Hybrid state topology bits (`SfModelDesc.state_flags`)
+pub const SF_STATE_PAGED_KV: u64 = 1u64 << 0;
+pub const SF_STATE_RECURRENT_SSM: u64 = 1u64 << 1;
+pub const SF_STATE_RECURRENT_REPLAY: u64 = 1u64 << 2;
+pub const SF_STATE_MLA_LATENT: u64 = 1u64 << 3;
+pub const SF_STATE_CONV_RING: u64 = 1u64 << 4;
+pub const SF_STATE_PLE_CONV: u64 = 1u64 << 5;
+pub const SF_STATE_LOOPED_STEPS: u64 = 1u64 << 6;
 
-// Core capability bits (`LmfModelDesc.core_cap_flags`)
-pub const LMF_CORE_CAP_SLOT_COW: u64 = 1u64 << 0;
-pub const LMF_CORE_CAP_SLOT_SPILL: u64 = 1u64 << 1;
-pub const LMF_CORE_CAP_IN_MODEL_MTP: u64 = 1u64 << 2;
-pub const LMF_CORE_CAP_EXT_DRAFTER: u64 = 1u64 << 3;
-pub const LMF_CORE_CAP_VISION_ENCODE: u64 = 1u64 << 4;
-pub const LMF_CORE_CAP_LOGITS_TOPK: u64 = 1u64 << 5;
-pub const LMF_CORE_CAP_BATCHED_PREFILL: u64 = 1u64 << 6;
-pub const LMF_CORE_CAP_DETERMINISTIC: u64 = 1u64 << 7;
+// Core capability bits (`SfModelDesc.core_cap_flags`)
+pub const SF_CORE_CAP_SLOT_COW: u64 = 1u64 << 0;
+pub const SF_CORE_CAP_SLOT_SPILL: u64 = 1u64 << 1;
+pub const SF_CORE_CAP_IN_MODEL_MTP: u64 = 1u64 << 2;
+pub const SF_CORE_CAP_EXT_DRAFTER: u64 = 1u64 << 3;
+pub const SF_CORE_CAP_VISION_ENCODE: u64 = 1u64 << 4;
+pub const SF_CORE_CAP_LOGITS_TOPK: u64 = 1u64 << 5;
+pub const SF_CORE_CAP_BATCHED_PREFILL: u64 = 1u64 << 6;
+pub const SF_CORE_CAP_DETERMINISTIC: u64 = 1u64 << 7;
 
-// Step mode (`enum LmfStepMode`)
-pub const LMF_STEP_PREFILL: u32 = 0;
-pub const LMF_STEP_DECODE: u32 = 1;
-pub const LMF_STEP_VERIFY_REPLAY: u32 = 2;
+// Step mode (`enum SfStepMode`)
+pub const SF_STEP_PREFILL: u32 = 0;
+pub const SF_STEP_DECODE: u32 = 1;
+pub const SF_STEP_VERIFY_REPLAY: u32 = 2;
 
-// Step flags (`LmfStepInput.flags`)
-pub const LMF_STEP_FLAG_DETERMINISTIC: u32 = 1u32 << 0;
-pub const LMF_STEP_FLAG_USE_MTP: u32 = 1u32 << 1;
-pub const LMF_STEP_FLAG_RETURN_TOPK: u32 = 1u32 << 2;
-pub const LMF_STEP_FLAG_CAPTURE_PHASE: u32 = 1u32 << 3;
-pub const LMF_STEP_FLAG_ALL_ROW_LOGITS: u32 = 1u32 << 4;
-pub const LMF_STEP_FLAG_PREFILL_NO_LOGITS: u32 = 1u32 << 5;
+// Step flags (`SfStepInput.flags`)
+pub const SF_STEP_FLAG_DETERMINISTIC: u32 = 1u32 << 0;
+pub const SF_STEP_FLAG_USE_MTP: u32 = 1u32 << 1;
+pub const SF_STEP_FLAG_RETURN_TOPK: u32 = 1u32 << 2;
+pub const SF_STEP_FLAG_CAPTURE_PHASE: u32 = 1u32 << 3;
+pub const SF_STEP_FLAG_ALL_ROW_LOGITS: u32 = 1u32 << 4;
+pub const SF_STEP_FLAG_PREFILL_NO_LOGITS: u32 = 1u32 << 5;
 
-// Drafter flags (`LmfDrafterDesc.drafter_flags`)
-pub const LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB: u32 = 1u32 << 0;
-pub const LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT: u32 = 1u32 << 1;
-pub const LMF_DRAFTER_FLAG_EMITS_CONFIDENCES: u32 = 1u32 << 2;
+// Drafter flags (`SfDrafterDesc.drafter_flags`)
+pub const SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB: u32 = 1u32 << 0;
+pub const SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT: u32 = 1u32 << 1;
+pub const SF_DRAFTER_FLAG_EMITS_CONFIDENCES: u32 = 1u32 << 2;
 
-// Vision tensor dtype (`enum LmfTensorDtype`)
-pub const LMF_DTYPE_U8: u32 = 0;
-pub const LMF_DTYPE_FP16: u32 = 1;
-pub const LMF_DTYPE_BF16: u32 = 2;
-pub const LMF_DTYPE_FP32: u32 = 3;
+// Vision tensor dtype (`enum SfTensorDtype`)
+pub const SF_DTYPE_U8: u32 = 0;
+pub const SF_DTYPE_FP16: u32 = 1;
+pub const SF_DTYPE_BF16: u32 = 2;
+pub const SF_DTYPE_FP32: u32 = 3;
 
 #[repr(C)]
-pub struct LmfDrafter {
+pub struct SfDrafter {
     _opaque: [u8; 0],
 }
 
 #[repr(C)]
-pub struct LmfVisionSpan {
+pub struct SfVisionSpan {
     _opaque: [u8; 0],
 }
 
 #[repr(C)]
-pub struct LmfIsaCaps {
+pub struct SfIsaCaps {
     pub struct_size: u32,
     pub abi_version: u32,
     pub backend_kind: u32,
@@ -162,7 +162,7 @@ pub struct LmfIsaCaps {
 }
 
 #[repr(C)]
-pub struct LmfDeviceCaps {
+pub struct SfDeviceCaps {
     pub struct_size: u32,
     pub abi_version: u32,
     pub device_index: u32,
@@ -178,7 +178,7 @@ pub struct LmfDeviceCaps {
 }
 
 #[repr(C)]
-pub struct LmfTopologyConfig {
+pub struct SfTopologyConfig {
     pub struct_size: u32,
     pub abi_version: u32,
     pub tp_size: u32,
@@ -200,7 +200,7 @@ pub struct LmfTopologyConfig {
 }
 
 #[repr(C)]
-pub struct LmfModelDesc {
+pub struct SfModelDesc {
     pub struct_size: u32,
     pub abi_version: u32,
     pub execution_kind: u32,
@@ -223,19 +223,19 @@ pub struct LmfModelDesc {
 }
 
 #[repr(C)]
-pub struct LmfCoreCreateParams {
+pub struct SfCoreCreateParams {
     pub struct_size: u32,
     pub abi_version: u32,
     pub device_index: u32,
     pub max_batch_slots: u32,
     pub max_seq_len: u32,
     pub flags: u32,
-    pub topology: *const LmfTopologyConfig,
+    pub topology: *const SfTopologyConfig,
     pub core_options_json: *const c_char,
 }
 
 #[repr(C)]
-pub struct LmfWeightLoadParams {
+pub struct SfWeightLoadParams {
     pub struct_size: u32,
     pub abi_version: u32,
     pub flags: u32,
@@ -246,7 +246,7 @@ pub struct LmfWeightLoadParams {
 }
 
 #[repr(C)]
-pub struct LmfSlotStats {
+pub struct SfSlotStats {
     pub struct_size: u32,
     pub abi_version: u32,
     pub active_slots: u32,
@@ -258,7 +258,7 @@ pub struct LmfSlotStats {
 }
 
 #[repr(C)]
-pub struct LmfStepInput {
+pub struct SfStepInput {
     pub struct_size: u32,
     pub abi_version: u32,
     pub mode: u32,
@@ -272,11 +272,11 @@ pub struct LmfStepInput {
     pub row_counts: *const u32,
     pub token_ids: *const u32,
     pub vision_span_counts: *const u32,
-    pub vision_spans: *const *mut LmfVisionSpan,
+    pub vision_spans: *const *mut SfVisionSpan,
 }
 
 #[repr(C)]
-pub struct LmfStepOutput {
+pub struct SfStepOutput {
     pub struct_size: u32,
     pub abi_version: u32,
     pub out_tokens_cap: u32,
@@ -289,7 +289,7 @@ pub struct LmfStepOutput {
 }
 
 #[repr(C)]
-pub struct LmfPhaseSample {
+pub struct SfPhaseSample {
     pub phase_id: u32,
     pub launches: u32,
     pub duration_ns: u64,
@@ -297,7 +297,7 @@ pub struct LmfPhaseSample {
 }
 
 #[repr(C)]
-pub struct LmfStepTelemetry {
+pub struct SfStepTelemetry {
     pub struct_size: u32,
     pub abi_version: u32,
     pub graphs_replayed: u32,
@@ -308,87 +308,80 @@ pub struct LmfStepTelemetry {
     pub _pad0: u32,
     pub core_host_ns: u64,
     pub gpu_step_ns: u64,
-    pub phases: *mut LmfPhaseSample,
+    pub phases: *mut SfPhaseSample,
 }
 
 #[repr(C)]
-pub struct LmfCoreVtableV1 {
+pub struct SfCoreVtableV1 {
     pub struct_size: u32,
     pub abi_version: u32,
-    pub probe_caps: Option<unsafe extern "C" fn(u32, *mut LmfIsaCaps, *mut LmfDeviceCaps) -> i32>,
+    pub probe_caps: Option<unsafe extern "C" fn(u32, *mut SfIsaCaps, *mut SfDeviceCaps) -> i32>,
     pub core_create:
-        Option<unsafe extern "C" fn(*const LmfCoreCreateParams, *mut *mut crate::LmfCore) -> i32>,
+        Option<unsafe extern "C" fn(*const SfCoreCreateParams, *mut *mut crate::SfCore) -> i32>,
     pub core_load_weights:
-        Option<unsafe extern "C" fn(*mut crate::LmfCore, *const LmfWeightLoadParams) -> i32>,
-    pub core_describe:
-        Option<unsafe extern "C" fn(*const crate::LmfCore, *mut LmfModelDesc) -> i32>,
+        Option<unsafe extern "C" fn(*mut crate::SfCore, *const SfWeightLoadParams) -> i32>,
+    pub core_describe: Option<unsafe extern "C" fn(*const crate::SfCore, *mut SfModelDesc) -> i32>,
     pub core_capabilities_json:
-        Option<unsafe extern "C" fn(*const crate::LmfCore, *mut c_char, usize, *mut usize) -> i32>,
-    pub core_destroy: Option<unsafe extern "C" fn(*mut crate::LmfCore)>,
-    pub core_last_error: Option<unsafe extern "C" fn(*const crate::LmfCore) -> *const c_char>,
-    pub slot_alloc: Option<unsafe extern "C" fn(*mut crate::LmfCore, *mut u32) -> i32>,
-    pub slot_free: Option<unsafe extern "C" fn(*mut crate::LmfCore, u32) -> i32>,
-    pub slot_reset: Option<unsafe extern "C" fn(*mut crate::LmfCore, u32) -> i32>,
-    pub slot_clone_cow:
-        Option<unsafe extern "C" fn(*mut crate::LmfCore, u32, u32, *mut u32) -> i32>,
-    pub slot_snapshot: Option<unsafe extern "C" fn(*mut crate::LmfCore, u32) -> i32>,
+        Option<unsafe extern "C" fn(*const crate::SfCore, *mut c_char, usize, *mut usize) -> i32>,
+    pub core_destroy: Option<unsafe extern "C" fn(*mut crate::SfCore)>,
+    pub core_last_error: Option<unsafe extern "C" fn(*const crate::SfCore) -> *const c_char>,
+    pub slot_alloc: Option<unsafe extern "C" fn(*mut crate::SfCore, *mut u32) -> i32>,
+    pub slot_free: Option<unsafe extern "C" fn(*mut crate::SfCore, u32) -> i32>,
+    pub slot_reset: Option<unsafe extern "C" fn(*mut crate::SfCore, u32) -> i32>,
+    pub slot_clone_cow: Option<unsafe extern "C" fn(*mut crate::SfCore, u32, u32, *mut u32) -> i32>,
+    pub slot_snapshot: Option<unsafe extern "C" fn(*mut crate::SfCore, u32) -> i32>,
     pub slot_commit_batch:
-        Option<unsafe extern "C" fn(*mut crate::LmfCore, *const u32, *const u32, u32) -> i32>,
-    pub slot_rollback: Option<unsafe extern "C" fn(*mut crate::LmfCore, u32) -> i32>,
-    pub slot_spill: Option<unsafe extern "C" fn(*mut crate::LmfCore, u32) -> i32>,
-    pub slot_restore: Option<unsafe extern "C" fn(*mut crate::LmfCore, u32) -> i32>,
-    pub slot_stats: Option<unsafe extern "C" fn(*const crate::LmfCore, *mut LmfSlotStats) -> i32>,
+        Option<unsafe extern "C" fn(*mut crate::SfCore, *const u32, *const u32, u32) -> i32>,
+    pub slot_rollback: Option<unsafe extern "C" fn(*mut crate::SfCore, u32) -> i32>,
+    pub slot_spill: Option<unsafe extern "C" fn(*mut crate::SfCore, u32) -> i32>,
+    pub slot_restore: Option<unsafe extern "C" fn(*mut crate::SfCore, u32) -> i32>,
+    pub slot_stats: Option<unsafe extern "C" fn(*const crate::SfCore, *mut SfSlotStats) -> i32>,
     pub step: Option<
         unsafe extern "C" fn(
-            *mut crate::LmfCore,
-            *const LmfStepInput,
-            *mut LmfStepOutput,
-            *mut LmfStepTelemetry,
+            *mut crate::SfCore,
+            *const SfStepInput,
+            *mut SfStepOutput,
+            *mut SfStepTelemetry,
         ) -> i32,
     >,
     pub draft_load: Option<
         unsafe extern "C" fn(
-            *mut crate::LmfCore,
+            *mut crate::SfCore,
             *const c_void,
-            *mut *mut LmfDrafter,
+            *mut *mut SfDrafter,
             *mut c_void,
         ) -> i32,
     >,
-    pub draft_destroy: Option<unsafe extern "C" fn(*mut crate::LmfCore, *mut LmfDrafter)>,
+    pub draft_destroy: Option<unsafe extern "C" fn(*mut crate::SfCore, *mut SfDrafter)>,
     pub draft_reset_slot:
-        Option<unsafe extern "C" fn(*mut crate::LmfCore, *mut LmfDrafter, u32) -> i32>,
+        Option<unsafe extern "C" fn(*mut crate::SfCore, *mut SfDrafter, u32) -> i32>,
     pub draft_clone_slot:
-        Option<unsafe extern "C" fn(*mut crate::LmfCore, *mut LmfDrafter, u32, u32, u32) -> i32>,
+        Option<unsafe extern "C" fn(*mut crate::SfCore, *mut SfDrafter, u32, u32, u32) -> i32>,
     pub draft_absorb: Option<
         unsafe extern "C" fn(
-            *mut crate::LmfCore,
-            *mut LmfDrafter,
+            *mut crate::SfCore,
+            *mut SfDrafter,
             *const u32,
             *const u32,
             u32,
         ) -> i32,
     >,
     pub draft_propose: Option<
-        unsafe extern "C" fn(
-            *mut crate::LmfCore,
-            *mut LmfDrafter,
-            *const c_void,
-            *mut c_void,
-        ) -> i32,
+        unsafe extern "C" fn(*mut crate::SfCore, *mut SfDrafter, *const c_void, *mut c_void) -> i32,
     >,
     pub vision_encode: Option<
-        unsafe extern "C" fn(*mut crate::LmfCore, *const c_void, *mut *mut LmfVisionSpan) -> i32,
+        unsafe extern "C" fn(*mut crate::SfCore, *const c_void, *mut *mut SfVisionSpan) -> i32,
     >,
-    pub vision_span_free: Option<unsafe extern "C" fn(*mut crate::LmfCore, *mut LmfVisionSpan)>,
+    pub vision_span_free: Option<unsafe extern "C" fn(*mut crate::SfCore, *mut SfVisionSpan)>,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<LmfIsaCaps>() == 32);
-    assert!(size_of::<LmfDeviceCaps>() == 128);
-    assert!(size_of::<LmfModelDesc>() == 160);
-    assert!(size_of::<LmfStepInput>() == 80);
-    assert!(size_of::<LmfStepOutput>() == 56);
-    assert!(size_of::<LmfCoreVtableV1>() == 216);
-    assert!(offset_of!(LmfCoreVtableV1, step) == 144);
+    assert!(size_of::<SfIsaCaps>() == 32);
+    assert!(size_of::<SfDeviceCaps>() == 128);
+    assert!(size_of::<SfModelDesc>() == 160);
+    assert!(size_of::<SfStepInput>() == 80);
+    assert!(size_of::<SfStepOutput>() == 56);
+    assert!(size_of::<SfCoreVtableV1>() == 216);
+    assert!(offset_of!(SfCoreVtableV1, step) == 144);
 };

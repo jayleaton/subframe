@@ -1,4 +1,4 @@
-//! `lmf` CLI entrypoint: `new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`,
+//! `subframe` CLI entrypoint: `new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`,
 //! `capabilities`, `inspect`, `gate`, and `info`.
 
 mod bench;
@@ -13,8 +13,8 @@ mod profile;
 mod serve;
 
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLaunchConfig, CoreLibrary, LMF_ABI_VERSION_MAJOR,
-    LMF_ABI_VERSION_MINOR, WeightLoadConfig,
+    CoreCreateConfig, CoreHandle, CoreLaunchConfig, CoreLibrary, SF_ABI_VERSION_MAJOR,
+    SF_ABI_VERSION_MINOR, WeightLoadConfig,
 };
 use rk_server::ENDPOINTS;
 use std::process::ExitCode;
@@ -24,7 +24,7 @@ pub(crate) fn load_core_library(spec: &str) -> Result<Arc<CoreLibrary>, String> 
     if spec == "mock" {
         CoreLibrary::from_static_vtable(rk_mock_core::vtable()).map_err(|e| e.to_string())
     } else {
-        // SAFETY: Caller explicitly selected a core shared library path via `--core` or `lmframe.toml`.
+        // SAFETY: Caller explicitly selected a core shared library path via `--core` or `subframe.toml`.
         unsafe { CoreLibrary::load_dynamic(spec) }.map_err(|e| e.to_string())
     }
 }
@@ -104,17 +104,17 @@ fn cmd_info(args: &[String]) -> Result<String, String> {
             "--help" | "-h" => return Ok(help::info_help()),
             other => {
                 return Err(format!(
-                    "unknown `lmf info` option `{other}` (run `lmf info --help`)"
+                    "unknown `subframe info` option `{other}` (run `subframe info --help`)"
                 ));
             }
         }
     }
     let meta = load_mock_metadata()?;
     Ok(format!(
-        "lmframe {} (abi v{}.{}, default mock backend={}, model={}, endpoints={})",
+        "subframe {} (abi v{}.{}, default mock backend={}, model={}, endpoints={})",
         env!("CARGO_PKG_VERSION"),
-        LMF_ABI_VERSION_MAJOR,
-        LMF_ABI_VERSION_MINOR,
+        SF_ABI_VERSION_MAJOR,
+        SF_ABI_VERSION_MINOR,
         meta.backend_name(),
         meta.model_id(),
         ENDPOINTS.join(",")
@@ -125,7 +125,7 @@ fn run(args: &[String]) -> Result<String, String> {
     match args.first().map(String::as_str) {
         None => cmd_info(&[]),
         Some("info") => cmd_info(&args[1..]),
-        Some("--version" | "-V") => Ok(format!("lmf {}", env!("CARGO_PKG_VERSION"))),
+        Some("--version" | "-V") => Ok(format!("subframe {}", env!("CARGO_PKG_VERSION"))),
         Some("--help" | "-h" | "help") => Ok(help::usage()),
         Some("new") => new_cmd::cmd_new(&args[1..]),
         Some("check-abi") => check_abi::cmd_check_abi(&args[1..]),
@@ -136,7 +136,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("inspect") => inspect::cmd_inspect(&args[1..]),
         Some("gate") => gate::cmd_gate(&args[1..]),
         Some(other) => Err(format!(
-            "unknown subcommand `{other}`\n  fix: run `lmf --help` for available subcommands"
+            "unknown subcommand `{other}`\n  fix: run `subframe --help` for available subcommands"
         )),
     }
 }
@@ -151,7 +151,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("lmf: {err}");
+            eprintln!("subframe: {err}");
             ExitCode::from(2)
         }
     }
@@ -297,16 +297,16 @@ mod tests {
         for sub in subcommands {
             for flag in ["-h", "--help"] {
                 let out = run(&[sub.to_string(), flag.to_string()])
-                    .unwrap_or_else(|e| panic!("`lmf {sub} {flag}` failed: {e}"));
+                    .unwrap_or_else(|e| panic!("`subframe {sub} {flag}` failed: {e}"));
                 assert!(
-                    out.contains(&format!("Usage: lmf {sub}")),
-                    "`lmf {sub} {flag}` missing usage header:\n{out}"
+                    out.contains(&format!("Usage: subframe {sub}")),
+                    "`subframe {sub} {flag}` missing usage header:\n{out}"
                 );
             }
         }
         let top = run(&["--help".to_string()]).expect("top --help");
-        assert!(top.contains("Usage: lmf <subcommand>"));
+        assert!(top.contains("Usage: subframe <subcommand>"));
         let err = run(&["info".to_string(), "--bogus".to_string()]).unwrap_err();
-        assert!(err.contains("unknown `lmf info` option"));
+        assert!(err.contains("unknown `subframe info` option"));
     }
 }

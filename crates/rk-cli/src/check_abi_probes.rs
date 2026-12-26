@@ -1,9 +1,9 @@
-//! Positive and negative optional-capability probes for `lmf check-abi`.
+//! Positive and negative optional-capability probes for `subframe check-abi`.
 
 use rk_abi::{
-    AbiError, CoreHandle, CoreMetadata, LMF_CORE_CAP_DETERMINISTIC, LMF_INVALID_SLOT_ID,
-    LMF_STEP_DECODE, LMF_STEP_FLAG_ALL_ROW_LOGITS, LMF_STEP_FLAG_DETERMINISTIC,
-    LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP, LMF_STEP_PREFILL, StatusCode, StepInputView,
+    AbiError, CoreHandle, CoreMetadata, SF_CORE_CAP_DETERMINISTIC, SF_INVALID_SLOT_ID,
+    SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_DETERMINISTIC,
+    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL, StatusCode, StepInputView,
     StepOutputView,
 };
 
@@ -64,8 +64,8 @@ pub(crate) fn clone_cow_if_supported(
     }
     let cloned = handle
         .slot_clone_cow(slot_id, prefix_tokens)
-        .map_err(|e| format!("slot_clone_cow failed despite LMF_CORE_CAP_SLOT_COW: {e}"))?;
-    if cloned == slot_id || cloned == LMF_INVALID_SLOT_ID {
+        .map_err(|e| format!("slot_clone_cow failed despite SF_CORE_CAP_SLOT_COW: {e}"))?;
+    if cloned == slot_id || cloned == SF_INVALID_SLOT_ID {
         return Err(format!(
             "slot_clone_cow returned invalid/duplicate dst slot {cloned} (src={slot_id})"
         ));
@@ -94,8 +94,8 @@ pub(crate) fn verify_and_free_cow_slot(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &[cow_slot],
                 pos_offsets: &[pos_offset],
@@ -121,11 +121,11 @@ pub(crate) fn verify_and_free_cow_slot(
             cow_decode_out[0], meta.model.vocab_size
         ));
     }
-    if (meta.model.core_cap_flags & LMF_CORE_CAP_DETERMINISTIC) != 0
+    if (meta.model.core_cap_flags & SF_CORE_CAP_DETERMINISTIC) != 0
         && cow_decode_out[0] != expected_src_tok
     {
         return Err(format!(
-            "slot_clone_cow dst diverged from src under LMF_CORE_CAP_DETERMINISTIC: dst={} != src={expected_src_tok}",
+            "slot_clone_cow dst diverged from src under SF_CORE_CAP_DETERMINISTIC: dst={} != src={expected_src_tok}",
             cow_decode_out[0]
         ));
     }
@@ -150,10 +150,10 @@ pub(crate) fn check_positive_logits_topk(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
-                flags: LMF_STEP_FLAG_DETERMINISTIC
-                    | LMF_STEP_FLAG_RETURN_TOPK
-                    | LMF_STEP_FLAG_ALL_ROW_LOGITS,
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC
+                    | SF_STEP_FLAG_RETURN_TOPK
+                    | SF_STEP_FLAG_ALL_ROW_LOGITS,
                 top_k: k as u32,
                 slot_ids: &[slot_id],
                 pos_offsets: &[0],
@@ -198,8 +198,8 @@ pub(crate) fn check_positive_logits_topk(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_RETURN_TOPK,
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_RETURN_TOPK,
                 top_k: k as u32,
                 slot_ids: &[slot_id],
                 pos_offsets: &[n_rows as u32],
@@ -246,7 +246,7 @@ pub(crate) fn check_positive_in_model_mtp(
 ) -> Result<(), String> {
     if meta.model.max_draft_width == 0 {
         return Err(
-            "core advertises LMF_CORE_CAP_IN_MODEL_MTP but reports max_draft_width=0".to_string(),
+            "core advertises SF_CORE_CAP_IN_MODEL_MTP but reports max_draft_width=0".to_string(),
         );
     }
     let max_emit = meta.model.max_draft_width as usize + 1;
@@ -256,8 +256,8 @@ pub(crate) fn check_positive_in_model_mtp(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[0],
@@ -283,8 +283,8 @@ pub(crate) fn check_positive_in_model_mtp(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_USE_MTP,
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_USE_MTP,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[prompt.len() as u32],
@@ -303,7 +303,7 @@ pub(crate) fn check_positive_in_model_mtp(
             },
             None,
         )
-        .map_err(|e| format!("DECODE|USE_MTP failed despite LMF_CORE_CAP_IN_MODEL_MTP: {e}"))?;
+        .map_err(|e| format!("DECODE|USE_MTP failed despite SF_CORE_CAP_IN_MODEL_MTP: {e}"))?;
 
     let emitted = accepted[0] as usize;
     if emitted == 0 || emitted > max_emit {
@@ -319,7 +319,7 @@ pub(crate) fn check_positive_in_model_mtp(
         }
     }
 
-    if (meta.model.core_cap_flags & LMF_CORE_CAP_DETERMINISTIC) != 0 {
+    if (meta.model.core_cap_flags & SF_CORE_CAP_DETERMINISTIC) != 0 {
         handle
             .slot_reset(slot_id)
             .map_err(|e| format!("slot_reset for MTP parity check failed: {e}"))?;
@@ -327,8 +327,8 @@ pub(crate) fn check_positive_in_model_mtp(
         handle
             .step(
                 &StepInputView {
-                    mode: LMF_STEP_PREFILL,
-                    flags: LMF_STEP_FLAG_DETERMINISTIC,
+                    mode: SF_STEP_PREFILL,
+                    flags: SF_STEP_FLAG_DETERMINISTIC,
                     top_k: 0,
                     slot_ids: &[slot_id],
                     pos_offsets: &[0],
@@ -355,8 +355,8 @@ pub(crate) fn check_positive_in_model_mtp(
             handle
                 .step(
                     &StepInputView {
-                        mode: LMF_STEP_DECODE,
-                        flags: LMF_STEP_FLAG_DETERMINISTIC,
+                        mode: SF_STEP_DECODE,
+                        flags: SF_STEP_FLAG_DETERMINISTIC,
                         top_k: 0,
                         slot_ids: &[slot_id],
                         pos_offsets: &[(prompt.len() + j) as u32],
@@ -402,8 +402,8 @@ pub(crate) fn check_unsupported_flags(
         let mut lse = [0.0f32; 1];
         let res = handle.step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_RETURN_TOPK,
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_RETURN_TOPK,
                 top_k: 4,
                 slot_ids: &[slot_id],
                 pos_offsets: &[pos_offset],
@@ -429,8 +429,8 @@ pub(crate) fn check_unsupported_flags(
             }) => {}
             other => {
                 return Err(format!(
-                    "core does not advertise LMF_CORE_CAP_LOGITS_TOPK, expected \
-                     LMF_ERR_UNSUPPORTED on LMF_STEP_FLAG_RETURN_TOPK, got {other:?}"
+                    "core does not advertise SF_CORE_CAP_LOGITS_TOPK, expected \
+                     SF_ERR_UNSUPPORTED on SF_STEP_FLAG_RETURN_TOPK, got {other:?}"
                 ));
             }
         }
@@ -440,8 +440,8 @@ pub(crate) fn check_unsupported_flags(
         let mut accepted = [0u32; 1];
         let res = handle.step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_USE_MTP,
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_USE_MTP,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[pos_offset],
@@ -467,8 +467,8 @@ pub(crate) fn check_unsupported_flags(
             }) => {}
             other => {
                 return Err(format!(
-                    "core does not advertise LMF_CORE_CAP_IN_MODEL_MTP, expected \
-                     LMF_ERR_UNSUPPORTED on LMF_STEP_FLAG_USE_MTP, got {other:?}"
+                    "core does not advertise SF_CORE_CAP_IN_MODEL_MTP, expected \
+                     SF_ERR_UNSUPPORTED on SF_STEP_FLAG_USE_MTP, got {other:?}"
                 ));
             }
         }

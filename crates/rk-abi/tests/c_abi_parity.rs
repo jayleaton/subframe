@@ -1,6 +1,6 @@
 //! Automated C11-vs-Rust ABI layout, offset, and constant parity test (P2-2).
 //!
-//! Compiles a C11 probe against `include/lmframe_core.h` and checks every struct size,
+//! Compiles a C11 probe against `include/subframe_core.h` and checks every struct size,
 //! field offset, and constant against BOTH `crates/rk-abi` and `templates/rust/src/abi.rs`.
 
 use core::mem::{offset_of, size_of};
@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Stub opaque core type so `templates/rust/src/abi.rs` compiles directly inside this test crate.
 #[repr(C)]
-pub struct LmfCore {
+pub struct SfCore {
     _opaque: [u8; 0],
 }
 
@@ -34,7 +34,7 @@ fn run_c11_probe(body: &str) -> BTreeMap<String, String> {
     let bin_path = work_dir.join("probe");
 
     let c_src = format!(
-        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include \"lmframe_core.h\"\n\
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include \"subframe_core.h\"\n\
          #define P_SZ(T) printf(\"size.%s=%zu\\n\", #T, sizeof(T))\n\
          #define P_OFF(T, F) printf(\"off.%s.%s=%zu\\n\", #T, #F, offsetof(T, F))\n\
          #define P_I64(C) printf(\"const.%s=%lld\\n\", #C, (long long)(C))\n\
@@ -165,44 +165,44 @@ macro_rules! parity_suite {
 fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
     parity_suite! {
         both_structs {
-            LmfIsaCaps {
+            SfIsaCaps {
                 struct_size, abi_version, backend_kind, arch_id, arch_variant, wave_size,
                 feature_flags,
             },
-            LmfDeviceCaps {
+            SfDeviceCaps {
                 device_index, sm_or_cu_count, os_major, os_minor, vram_bytes, uma_carveout_bytes,
                 l2_bytes, mem_bw_gbps_x10, runtime_flags, device_name,
             },
-            LmfTopologyConfig {
+            SfTopologyConfig {
                 tp_size, world_size, comm_transport, kv_group_mode, kv_group_start, kv_group_count,
                 rendezvous_port, rendezvous_addr, comm_ext,
             },
-            LmfModelDesc {
+            SfModelDesc {
                 execution_kind, weight_format, vocab_size, max_seq_len, kv_page_tokens,
                 max_batch_slots, max_draft_width, vision_placement, state_flags, core_cap_flags,
                 weights_bytes, kv_pool_bytes, recurrent_pool_bytes, scratch_arena_bytes, model_id,
             },
-            LmfCoreCreateParams {
+            SfCoreCreateParams {
                 device_index, max_batch_slots, max_seq_len, flags, topology, core_options_json,
             },
-            LmfWeightLoadParams { flags, model_dir, aux_dir, spill_dir },
-            LmfSlotStats {
+            SfWeightLoadParams { flags, model_dir, aux_dir, spill_dir },
+            SfSlotStats {
                 active_slots, free_slots, kv_pages_used, kv_pages_total, spilled_slots,
             },
-            LmfStepInput {
+            SfStepInput {
                 mode, flags, num_slots, total_tokens, top_k, slot_ids, pos_offsets, row_counts,
                 token_ids, vision_span_counts, vision_spans,
             },
-            LmfStepOutput {
+            SfStepOutput {
                 out_tokens_cap, out_topk_rows_cap, out_tokens, out_accepted_counts, out_top_ids,
                 out_top_logits, out_row_lse,
             },
-            LmfPhaseSample { phase_id, launches, duration_ns, name },
-            LmfStepTelemetry {
+            SfPhaseSample { phase_id, launches, duration_ns, name },
+            SfStepTelemetry {
                 graphs_replayed, total_launches, kv_pages_used, phases_cap, phases_written,
                 core_host_ns, gpu_step_ns, phases,
             },
-            LmfCoreVtableV1 {
+            SfCoreVtableV1 {
                 struct_size, abi_version, probe_caps, core_create, core_load_weights,
                 core_describe, core_capabilities_json, core_destroy, core_last_error, slot_alloc,
                 slot_free, slot_reset, slot_clone_cow, slot_snapshot, slot_commit_batch,
@@ -212,57 +212,57 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
             },
         }
         rk_only_structs {
-            LmfDraftLoadParams { max_draft_width, flags, drafter_dir },
-            LmfDrafterDesc { max_draft_width, step1_width, est_draft_us, drafter_flags },
-            LmfDraftProposeInput {
+            SfDraftLoadParams { max_draft_width, flags, drafter_dir },
+            SfDrafterDesc { max_draft_width, step1_width, est_draft_us, drafter_flags },
+            SfDraftProposeInput {
                 num_slots, flags, slot_ids, pos_offsets, anchor_tokens, target_widths,
             },
-            LmfDraftProposeOutput {
+            SfDraftProposeOutput {
                 out_tokens_cap, out_draft_tokens, out_widths, out_confidences,
             },
-            LmfVisionInput {
+            SfVisionInput {
                 dtype, width, height, channels, insert_token_pos, data_bytes, data,
             },
         }
         i64_consts {
-            LMF_OK, LMF_ERR_INVALID_ARG, LMF_ERR_ABI_MISMATCH, LMF_ERR_OUT_OF_MEMORY,
-            LMF_ERR_NO_FREE_SLOTS, LMF_ERR_INVALID_SLOT, LMF_ERR_UNSUPPORTED, LMF_ERR_IO,
-            LMF_ERR_BACKEND, LMF_ERR_WEIGHTS, LMF_ERR_STATE_NOT_REPLAYABLE,
-            LMF_ERR_BUFFER_TOO_SMALL, LMF_ERR_INTERNAL,
+            SF_OK, SF_ERR_INVALID_ARG, SF_ERR_ABI_MISMATCH, SF_ERR_OUT_OF_MEMORY,
+            SF_ERR_NO_FREE_SLOTS, SF_ERR_INVALID_SLOT, SF_ERR_UNSUPPORTED, SF_ERR_IO,
+            SF_ERR_BACKEND, SF_ERR_WEIGHTS, SF_ERR_STATE_NOT_REPLAYABLE,
+            SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INTERNAL,
         }
         u64_consts {
-            LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR, LMF_ABI_VERSION, LMF_INVALID_SLOT_ID,
-            LMF_BACKEND_CPU_MOCK, LMF_BACKEND_CUDA, LMF_BACKEND_HIP, LMF_BACKEND_METAL,
-            LMF_ISA_FEAT_FP16_MMA, LMF_ISA_FEAT_BF16_MMA, LMF_ISA_FEAT_FP8_MMA,
-            LMF_ISA_FEAT_MXFP8, LMF_ISA_FEAT_FP4_MMA, LMF_ISA_FEAT_INT8_WMMA,
-            LMF_ISA_FEAT_TCGEN05, LMF_ISA_FEAT_WMMA11, LMF_ISA_FEAT_WMMA12, LMF_ISA_FEAT_PDL,
-            LMF_ISA_FEAT_METAL_TENSOR_UNIT, LMF_ISA_FEAT_ASYNC_COPY, LMF_ISA_FEAT_WGMMA,
-            LMF_DEV_FLAG_UNIFIED_MEMORY, LMF_DEV_FLAG_P2P_SAME_HOST,
-            LMF_DEV_FLAG_METAL4_QUEUES, LMF_DEV_FLAG_ANE_AVAILABLE,
-            LMF_DEV_FLAG_TENSOR_LAYOUT_VERIFIED, LMF_DEV_FLAG_GRAPHS_SUPPORTED,
-            LMF_DEV_FLAG_NVME_DIRECT,
-            LMF_COMM_NONE, LMF_COMM_PCIE_P2P, LMF_COMM_NVLINK, LMF_COMM_IPC, LMF_COMM_ROCE,
-            LMF_COMM_ROCE_MULTI, LMF_COMM_ROCE_RELAY,
-            LMF_KV_GROUP_EVEN_SHARD, LMF_KV_GROUP_REPLICATED, LMF_KV_GROUP_UNEVEN_SPLIT,
-            LMF_EXEC_CAUSAL_LM, LMF_EXEC_MULTIMODAL_LM, LMF_EXEC_DIFFUSION,
-            LMF_EXEC_AUDIO_ENCODER, LMF_EXEC_TTS_CODEC, LMF_EXEC_DECISION_HEAD,
-            LMF_FMT_UNKNOWN, LMF_FMT_BF16, LMF_FMT_FP16, LMF_FMT_FP8_BLOCK128, LMF_FMT_MXFP8,
-            LMF_FMT_NVFP4, LMF_FMT_EXL3, LMF_FMT_AWQ, LMF_FMT_GGML, LMF_FMT_MIXED, LMF_FMT_CUSTOM,
-            LMF_VISION_NONE, LMF_VISION_REPLICATED, LMF_VISION_STAGE0, LMF_VISION_LAST_RANK,
-            LMF_VISION_HOST_STAGED,
-            LMF_STATE_PAGED_KV, LMF_STATE_RECURRENT_SSM, LMF_STATE_RECURRENT_REPLAY,
-            LMF_STATE_MLA_LATENT, LMF_STATE_CONV_RING, LMF_STATE_PLE_CONV,
-            LMF_STATE_LOOPED_STEPS,
-            LMF_CORE_CAP_SLOT_COW, LMF_CORE_CAP_SLOT_SPILL, LMF_CORE_CAP_IN_MODEL_MTP,
-            LMF_CORE_CAP_EXT_DRAFTER, LMF_CORE_CAP_VISION_ENCODE, LMF_CORE_CAP_LOGITS_TOPK,
-            LMF_CORE_CAP_BATCHED_PREFILL, LMF_CORE_CAP_DETERMINISTIC,
-            LMF_STEP_PREFILL, LMF_STEP_DECODE, LMF_STEP_VERIFY_REPLAY,
-            LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_FLAG_USE_MTP, LMF_STEP_FLAG_RETURN_TOPK,
-            LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_ALL_ROW_LOGITS,
-            LMF_STEP_FLAG_PREFILL_NO_LOGITS,
-            LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
-            LMF_DRAFTER_FLAG_EMITS_CONFIDENCES,
-            LMF_DTYPE_U8, LMF_DTYPE_FP16, LMF_DTYPE_BF16, LMF_DTYPE_FP32,
+            SF_ABI_VERSION_MAJOR, SF_ABI_VERSION_MINOR, SF_ABI_VERSION, SF_INVALID_SLOT_ID,
+            SF_BACKEND_CPU_MOCK, SF_BACKEND_CUDA, SF_BACKEND_HIP, SF_BACKEND_METAL,
+            SF_ISA_FEAT_FP16_MMA, SF_ISA_FEAT_BF16_MMA, SF_ISA_FEAT_FP8_MMA,
+            SF_ISA_FEAT_MXFP8, SF_ISA_FEAT_FP4_MMA, SF_ISA_FEAT_INT8_WMMA,
+            SF_ISA_FEAT_TCGEN05, SF_ISA_FEAT_WMMA11, SF_ISA_FEAT_WMMA12, SF_ISA_FEAT_PDL,
+            SF_ISA_FEAT_METAL_TENSOR_UNIT, SF_ISA_FEAT_ASYNC_COPY, SF_ISA_FEAT_WGMMA,
+            SF_DEV_FLAG_UNIFIED_MEMORY, SF_DEV_FLAG_P2P_SAME_HOST,
+            SF_DEV_FLAG_METAL4_QUEUES, SF_DEV_FLAG_ANE_AVAILABLE,
+            SF_DEV_FLAG_TENSOR_LAYOUT_VERIFIED, SF_DEV_FLAG_GRAPHS_SUPPORTED,
+            SF_DEV_FLAG_NVME_DIRECT,
+            SF_COMM_NONE, SF_COMM_PCIE_P2P, SF_COMM_NVLINK, SF_COMM_IPC, SF_COMM_ROCE,
+            SF_COMM_ROCE_MULTI, SF_COMM_ROCE_RELAY,
+            SF_KV_GROUP_EVEN_SHARD, SF_KV_GROUP_REPLICATED, SF_KV_GROUP_UNEVEN_SPLIT,
+            SF_EXEC_CAUSAL_LM, SF_EXEC_MULTIMODAL_LM, SF_EXEC_DIFFUSION,
+            SF_EXEC_AUDIO_ENCODER, SF_EXEC_TTS_CODEC, SF_EXEC_DECISION_HEAD,
+            SF_FMT_UNKNOWN, SF_FMT_BF16, SF_FMT_FP16, SF_FMT_FP8_BLOCK128, SF_FMT_MXFP8,
+            SF_FMT_NVFP4, SF_FMT_EXL3, SF_FMT_AWQ, SF_FMT_GGML, SF_FMT_MIXED, SF_FMT_CUSTOM,
+            SF_VISION_NONE, SF_VISION_REPLICATED, SF_VISION_STAGE0, SF_VISION_LAST_RANK,
+            SF_VISION_HOST_STAGED,
+            SF_STATE_PAGED_KV, SF_STATE_RECURRENT_SSM, SF_STATE_RECURRENT_REPLAY,
+            SF_STATE_MLA_LATENT, SF_STATE_CONV_RING, SF_STATE_PLE_CONV,
+            SF_STATE_LOOPED_STEPS,
+            SF_CORE_CAP_SLOT_COW, SF_CORE_CAP_SLOT_SPILL, SF_CORE_CAP_IN_MODEL_MTP,
+            SF_CORE_CAP_EXT_DRAFTER, SF_CORE_CAP_VISION_ENCODE, SF_CORE_CAP_LOGITS_TOPK,
+            SF_CORE_CAP_BATCHED_PREFILL, SF_CORE_CAP_DETERMINISTIC,
+            SF_STEP_PREFILL, SF_STEP_DECODE, SF_STEP_VERIFY_REPLAY,
+            SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_USE_MTP, SF_STEP_FLAG_RETURN_TOPK,
+            SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_ALL_ROW_LOGITS,
+            SF_STEP_FLAG_PREFILL_NO_LOGITS,
+            SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
+            SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+            SF_DTYPE_U8, SF_DTYPE_FP16, SF_DTYPE_BF16, SF_DTYPE_FP32,
         }
     }
 }

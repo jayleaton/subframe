@@ -1,6 +1,6 @@
 /*
  * qwen35b_safetensors.h — Zero-dependency config.json & sharded safetensors
- * loader built on primitives/common/lmf_mmap_weights.h, plus host PLE gather.
+ * loader built on primitives/common/sf_mmap_weights.h, plus host PLE gather.
  */
 #ifndef QWEN35B_SAFETENSORS_H
 #define QWEN35B_SAFETENSORS_H
@@ -17,8 +17,8 @@ void qwen_config_init_defaults(QwenConfig *cfg);
 char *qwen_read_text_file(const char *path, size_t *out_len);
 const char *qwen_find_json_key(const char *hay, const char *key);
 
-/* Returns LMF_OK; sets *out_found=1 if config.json was loaded, 0 if missing. */
-LmfStatus qwen_config_load(
+/* Returns SF_OK; sets *out_found=1 if config.json was loaded, 0 if missing. */
+SfStatus qwen_config_load(
     const char *model_dir,
     QwenConfig *cfg,
     int *out_found,
@@ -26,8 +26,8 @@ LmfStatus qwen_config_load(
     size_t err_cap
 );
 
-/* Open sharded or single-file safetensors in model_dir via lmf_mmap_weights.h. */
-LmfStatus qwen_st_open(
+/* Open sharded or single-file safetensors in model_dir via sf_mmap_weights.h. */
+SfStatus qwen_st_open(
     const char *model_dir,
     const QwenConfig *cfg,
     QwenStIndex *out_idx,

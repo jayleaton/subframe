@@ -1,7 +1,7 @@
 //! Integration tests for deterministic SplitMix64 seeded sampling, teacher-force,
 //! chunk-boundary & step-boundary cancellation, and multimodal prefix caching via `EngineHandle`.
 
-use rk_abi::{CoreCreateConfig, CoreHandle, CoreLibrary, LMF_DTYPE_U8, WeightLoadConfig};
+use rk_abi::{CoreCreateConfig, CoreHandle, CoreLibrary, SF_DTYPE_U8, WeightLoadConfig};
 use rk_kv::KvBudget;
 use rk_mock_core::state::{INIT_STATE, MOCK_VOCAB_SIZE, advance_state, exact_vocab_logit};
 use rk_scheduler::{
@@ -166,7 +166,7 @@ fn run_sampling_and_teacher_force(lib: Arc<CoreLibrary>) {
         },
     );
     req_img_a.vision_inputs.push(VisionPayload {
-        dtype: LMF_DTYPE_U8,
+        dtype: SF_DTYPE_U8,
         width: 8,
         height: 8,
         channels: 3,
@@ -197,7 +197,7 @@ fn run_sampling_and_teacher_force(lib: Arc<CoreLibrary>) {
         },
     );
     req_img_b.vision_inputs.push(VisionPayload {
-        dtype: LMF_DTYPE_U8,
+        dtype: SF_DTYPE_U8,
         width: 8,
         height: 8,
         channels: 3,

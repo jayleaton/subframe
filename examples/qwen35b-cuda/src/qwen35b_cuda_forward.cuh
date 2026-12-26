@@ -1,7 +1,7 @@
 /*
  * qwen35b_cuda_forward.cuh — Full 40-layer forward pass (PLE + Hyper-Connections
  * + GDN / Full-Attn+QSA + Sparse MoE + final HC mixer + lm_head) and
- * LmfCudaGraphCache capture/replay callbacks.
+ * SfCudaGraphCache capture/replay callbacks.
  */
 #ifndef QWEN35B_CUDA_FORWARD_CUH
 #define QWEN35B_CUDA_FORWARD_CUH
@@ -60,7 +60,7 @@ static inline void qwen_linear_f32(
     }
 }
 
-static inline LmfStatus qwen_run_forward(
+static inline SfStatus qwen_run_forward(
     QwenBackend *be,
     uint32_t T,
     int is_decode,
@@ -83,38 +83,38 @@ static inline LmfStatus qwen_run_forward(
     const uint32_t I = c->moe_intermediate_size;
     const uint32_t Kexp = c->num_experts_per_tok;
 
-    lmf_arena_reset(&be->arena);
-    __nv_bfloat16 *d_H        = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * HCD * 2u);
-    __nv_bfloat16 *d_Hn       = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * HCD * 2u);
-    __nv_bfloat16 *d_hc_d     = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * c->hc_lowrank * 2u);
-    __nv_bfloat16 *d_hc_u     = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * HCD * 2u);
-    __nv_bfloat16 *d_hc_inj   = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * HC * 2u);
-    __nv_bfloat16 *d_mixed    = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * H * 2u);
-    __nv_bfloat16 *d_blk_out  = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * H * 2u);
+    sf_arena_reset(&be->arena);
+    __nv_bfloat16 *d_H        = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * HCD * 2u);
+    __nv_bfloat16 *d_Hn       = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * HCD * 2u);
+    __nv_bfloat16 *d_hc_d     = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * c->hc_lowrank * 2u);
+    __nv_bfloat16 *d_hc_u     = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * HCD * 2u);
+    __nv_bfloat16 *d_hc_inj   = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * HC * 2u);
+    __nv_bfloat16 *d_mixed    = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * H * 2u);
+    __nv_bfloat16 *d_blk_out  = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * H * 2u);
 
-    __nv_bfloat16 *d_qkv      = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 8192u * 2u);
-    __nv_bfloat16 *d_z_or_q   = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 4096u * 2u);
-    __nv_bfloat16 *d_aout     = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 4096u * 2u);
-    __nv_bfloat16 *d_fa_gate  = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 4096u * 2u);
-    __nv_bfloat16 *d_k_raw    = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 512u * 2u);
-    __nv_bfloat16 *d_v_raw    = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 512u * 2u);
-    __nv_bfloat16 *d_idx_qk   = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 640u * 2u);
-    __nv_bfloat16 *d_idx_q    = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 512u * 2u);
-    __nv_bfloat16 *d_gdn_b    = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 32u * 2u);
-    __nv_bfloat16 *d_gdn_a    = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 32u * 2u);
-    float         *d_qsa_sc   = (float *)lmf_arena_alloc(&be->arena, (size_t)T * (be->max_seq_len >> 2) * 4u);
-    uint32_t      *d_qsa_sel  = (uint32_t *)lmf_arena_alloc(&be->arena, (size_t)T * QWEN_QSA_BUDGET_GROUPS * 4u);
+    __nv_bfloat16 *d_qkv      = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 8192u * 2u);
+    __nv_bfloat16 *d_z_or_q   = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 4096u * 2u);
+    __nv_bfloat16 *d_aout     = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 4096u * 2u);
+    __nv_bfloat16 *d_fa_gate  = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 4096u * 2u);
+    __nv_bfloat16 *d_k_raw    = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 512u * 2u);
+    __nv_bfloat16 *d_v_raw    = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 512u * 2u);
+    __nv_bfloat16 *d_idx_qk   = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 640u * 2u);
+    __nv_bfloat16 *d_idx_q    = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 512u * 2u);
+    __nv_bfloat16 *d_gdn_b    = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 32u * 2u);
+    __nv_bfloat16 *d_gdn_a    = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 32u * 2u);
+    float         *d_qsa_sc   = (float *)sf_arena_alloc(&be->arena, (size_t)T * (be->max_seq_len >> 2) * 4u);
+    uint32_t      *d_qsa_sel  = (uint32_t *)sf_arena_alloc(&be->arena, (size_t)T * QWEN_QSA_BUDGET_GROUPS * 4u);
 
-    float         *d_rlogits  = (float *)lmf_arena_alloc(&be->arena, (size_t)T * c->num_experts * 4u);
-    uint32_t      *d_topk_ids = (uint32_t *)lmf_arena_alloc(&be->arena, (size_t)T * Kexp * 4u);
-    float         *d_topk_w   = (float *)lmf_arena_alloc(&be->arena, (size_t)T * Kexp * 4u);
-    __nv_bfloat16 *d_inter    = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * Kexp * I * 2u);
-    __nv_bfloat16 *d_sh_g     = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * I * 2u);
-    __nv_bfloat16 *d_sh_u     = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * I * 2u);
-    __nv_bfloat16 *d_sh_out   = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * H * 2u);
-    __nv_bfloat16 *d_sh_gate  = (__nv_bfloat16 *)lmf_arena_alloc(&be->arena, (size_t)T * 1u * 2u);
+    float         *d_rlogits  = (float *)sf_arena_alloc(&be->arena, (size_t)T * c->num_experts * 4u);
+    uint32_t      *d_topk_ids = (uint32_t *)sf_arena_alloc(&be->arena, (size_t)T * Kexp * 4u);
+    float         *d_topk_w   = (float *)sf_arena_alloc(&be->arena, (size_t)T * Kexp * 4u);
+    __nv_bfloat16 *d_inter    = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * Kexp * I * 2u);
+    __nv_bfloat16 *d_sh_g     = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * I * 2u);
+    __nv_bfloat16 *d_sh_u     = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * I * 2u);
+    __nv_bfloat16 *d_sh_out   = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * H * 2u);
+    __nv_bfloat16 *d_sh_gate  = (__nv_bfloat16 *)sf_arena_alloc(&be->arena, (size_t)T * 1u * 2u);
     if (be->arena.overflow_count != 0u || d_sh_gate == NULL) {
-        return LMF_ERR_OUT_OF_MEMORY;
+        return SF_ERR_OUT_OF_MEMORY;
     }
 
     dim3 emb_g((H + 255u) / 256u, T);
@@ -239,7 +239,7 @@ static inline LmfStatus qwen_run_forward(
         k_hc_inject<<<dim3((H + 255u) / 256u, T), 256u, 0, be->stream>>>(d_H, d_blk_out, d_hc_inj, T, H, HC);
     }
 
-    if (!compute_logits) return LMF_OK;
+    if (!compute_logits) return SF_OK;
 
     uint32_t out_rows = (all_rows_logits || is_decode) ? T : 1u;
     const __nv_bfloat16 *h_tail = (all_rows_logits || is_decode) ? d_H : (d_H + (size_t)(T - 1u) * HCD);
@@ -253,12 +253,12 @@ static inline LmfStatus qwen_run_forward(
     qwen_linear_bf16(be, d_hc_d, be->w_final_hc.up, d_hc_u, out_rows, HCD, c->hc_lowrank);
     k_hc_mix<<<dim3((H + 255u) / 256u, out_rows), 256u, 0, be->stream>>>(d_Hn, d_hc_u, d_mixed, out_rows, H, HC);
 
-    float *d_logits  = (float *)lmf_arena_alloc(&be->arena, (size_t)16u * V * sizeof(float));
-    float *d_pmax    = (float *)lmf_arena_alloc(&be->arena, (size_t)16u * QWEN_LOGITS_BLOCKS * sizeof(float));
-    float *d_psum    = (float *)lmf_arena_alloc(&be->arena, (size_t)16u * QWEN_LOGITS_BLOCKS * sizeof(float));
-    uint32_t *d_parg = (uint32_t *)lmf_arena_alloc(&be->arena, (size_t)16u * QWEN_LOGITS_BLOCKS * sizeof(uint32_t));
+    float *d_logits  = (float *)sf_arena_alloc(&be->arena, (size_t)16u * V * sizeof(float));
+    float *d_pmax    = (float *)sf_arena_alloc(&be->arena, (size_t)16u * QWEN_LOGITS_BLOCKS * sizeof(float));
+    float *d_psum    = (float *)sf_arena_alloc(&be->arena, (size_t)16u * QWEN_LOGITS_BLOCKS * sizeof(float));
+    uint32_t *d_parg = (uint32_t *)sf_arena_alloc(&be->arena, (size_t)16u * QWEN_LOGITS_BLOCKS * sizeof(uint32_t));
     if (be->arena.overflow_count != 0u || d_parg == NULL) {
-        return LMF_ERR_OUT_OF_MEMORY;
+        return SF_ERR_OUT_OF_MEMORY;
     }
 
     for (uint32_t r0 = 0u; r0 < out_rows; r0 += 16u) {
@@ -276,11 +276,11 @@ static inline LmfStatus qwen_run_forward(
             rcnt, V, top_k, (uint32_t)return_topk
         );
     }
-    return LMF_OK;
+    return SF_OK;
 }
 
-static LmfStatus cuda_graph_instantiate(
-    const LmfCudaGraphKey *key,
+static SfStatus cuda_graph_instantiate(
+    const SfCudaGraphKey *key,
     void *stream_ptr,
     void **out_exec,
     void *user_ctx
@@ -292,9 +292,9 @@ static LmfStatus cuda_graph_instantiate(
     int ret_topk = (key->flags != 0u) ? 1 : 0;
 
     if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        return LMF_ERR_BACKEND;
+        return SF_ERR_BACKEND;
     }
-    LmfStatus fwd_st = qwen_run_forward(
+    SfStatus fwd_st = qwen_run_forward(
         be, B, 1, 0u, 0u, 1, 1, top_k, ret_topk,
         be->d_out_tokens,
         ret_topk ? be->d_out_top_ids : NULL,
@@ -303,29 +303,29 @@ static LmfStatus cuda_graph_instantiate(
     );
     cudaGraph_t graph = NULL;
     cudaError_t end_err = cudaStreamEndCapture(st, &graph);
-    if (fwd_st != LMF_OK) {
+    if (fwd_st != SF_OK) {
         if (graph != NULL) (void)cudaGraphDestroy(graph);
         return fwd_st;
     }
     if (end_err != cudaSuccess || graph == NULL) {
-        return LMF_ERR_BACKEND;
+        return SF_ERR_BACKEND;
     }
     cudaGraphExec_t exec = NULL;
     cudaError_t err = cudaGraphInstantiate(&exec, graph, 0ull);
     (void)cudaGraphDestroy(graph);
     if (err != cudaSuccess || exec == NULL) {
-        return LMF_ERR_BACKEND;
+        return SF_ERR_BACKEND;
     }
     *out_exec = (void *)exec;
-    return LMF_OK;
+    return SF_OK;
 }
 
-static LmfStatus cuda_graph_launch(void *exec_ptr, void *stream_ptr, void *user_ctx) {
+static SfStatus cuda_graph_launch(void *exec_ptr, void *stream_ptr, void *user_ctx) {
     QwenBackend *be = (QwenBackend *)user_ctx;
     cudaError_t err = cudaGraphLaunch((cudaGraphExec_t)exec_ptr, (cudaStream_t)stream_ptr);
-    if (err != cudaSuccess) return LMF_ERR_BACKEND;
+    if (err != cudaSuccess) return SF_ERR_BACKEND;
     be->total_graph_launches += 1u;
-    return LMF_OK;
+    return SF_OK;
 }
 
 static void cuda_graph_destroy(void *exec_ptr, void *user_ctx) {

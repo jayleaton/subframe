@@ -1,13 +1,13 @@
-//! Buffer-capacity, no-state-advance-on-error, and step-geometry probes for `lmf check-abi`.
+//! Buffer-capacity, no-state-advance-on-error, and step-geometry probes for `subframe check-abi`.
 
 use rk_abi::{
-    AbiError, CoreHandle, CoreMetadata, LMF_CORE_CAP_DETERMINISTIC, LMF_STEP_DECODE,
-    LMF_STEP_FLAG_ALL_ROW_LOGITS, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_FLAG_PREFILL_NO_LOGITS,
-    LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY, StatusCode, StepInputView,
+    AbiError, CoreHandle, CoreMetadata, SF_CORE_CAP_DETERMINISTIC, SF_STEP_DECODE,
+    SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_PREFILL_NO_LOGITS,
+    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, StatusCode, StepInputView,
     StepOutputView,
 };
 
-/// Verify short-by-one output buffer rejection (`LMF_ERR_BUFFER_TOO_SMALL`), no-state-advance
+/// Verify short-by-one output buffer rejection (`SF_ERR_BUFFER_TOO_SMALL`), no-state-advance
 /// on rejected steps with valid retry, `PREFILL_NO_LOGITS`, and bad geometry rejection.
 pub(crate) fn check_step_buffer_and_geometry(
     handle: &mut CoreHandle,
@@ -18,14 +18,14 @@ pub(crate) fn check_step_buffer_and_geometry(
     expected_decode_tok: u32,
 ) -> Result<(), String> {
     assert!(prompt.len() >= 4, "probe prompt must have >= 4 tokens");
-    let deterministic = (meta.model.core_cap_flags & LMF_CORE_CAP_DETERMINISTIC) != 0;
+    let deterministic = (meta.model.core_cap_flags & SF_CORE_CAP_DETERMINISTIC) != 0;
 
     // 1. PREFILL_NO_LOGITS accepts out_tokens = None and advances slot cleanly.
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
-                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_PREFILL_NO_LOGITS,
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_PREFILL_NO_LOGITS,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[0],
@@ -51,8 +51,8 @@ pub(crate) fn check_step_buffer_and_geometry(
     let mut empty_out = [0u32; 0];
     let short_prefill = handle.step(
         &StepInputView {
-            mode: LMF_STEP_PREFILL,
-            flags: LMF_STEP_FLAG_DETERMINISTIC,
+            mode: SF_STEP_PREFILL,
+            flags: SF_STEP_FLAG_DETERMINISTIC,
             top_k: 0,
             slot_ids: &[slot_id],
             pos_offsets: &[2],
@@ -81,8 +81,8 @@ pub(crate) fn check_step_buffer_and_geometry(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[2],
@@ -112,8 +112,8 @@ pub(crate) fn check_step_buffer_and_geometry(
     // 3. Short-by-one DECODE (cap=0 for 1 slot) must fail with BUFFER_TOO_SMALL and not advance state.
     let short_decode = handle.step(
         &StepInputView {
-            mode: LMF_STEP_DECODE,
-            flags: LMF_STEP_FLAG_DETERMINISTIC,
+            mode: SF_STEP_DECODE,
+            flags: SF_STEP_FLAG_DETERMINISTIC,
             top_k: 0,
             slot_ids: &[slot_id],
             pos_offsets: &[prompt.len() as u32],
@@ -142,8 +142,8 @@ pub(crate) fn check_step_buffer_and_geometry(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[prompt.len() as u32],
@@ -183,8 +183,8 @@ pub(crate) fn check_step_buffer_and_geometry(
     let mut short_verify_buf = [0u32; 2];
     let short_verify = handle.step(
         &StepInputView {
-            mode: LMF_STEP_VERIFY_REPLAY,
-            flags: LMF_STEP_FLAG_DETERMINISTIC,
+            mode: SF_STEP_VERIFY_REPLAY,
+            flags: SF_STEP_FLAG_DETERMINISTIC,
             top_k: 0,
             slot_ids: &[slot_id],
             pos_offsets: &[(prompt.len() + 1) as u32],
@@ -215,8 +215,8 @@ pub(crate) fn check_step_buffer_and_geometry(
     handle
         .step(
             &StepInputView {
-                mode: LMF_STEP_VERIFY_REPLAY,
-                flags: LMF_STEP_FLAG_DETERMINISTIC,
+                mode: SF_STEP_VERIFY_REPLAY,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[(prompt.len() + 1) as u32],
@@ -244,8 +244,8 @@ pub(crate) fn check_step_buffer_and_geometry(
     let mut bad_out = [0u32; 2];
     let bad_decode = handle.step(
         &StepInputView {
-            mode: LMF_STEP_DECODE,
-            flags: LMF_STEP_FLAG_DETERMINISTIC,
+            mode: SF_STEP_DECODE,
+            flags: SF_STEP_FLAG_DETERMINISTIC,
             top_k: 0,
             slot_ids: &[slot_id],
             pos_offsets: &[(prompt.len() + 1) as u32],
@@ -272,8 +272,8 @@ pub(crate) fn check_step_buffer_and_geometry(
 
     let bad_prefill_zero = handle.step(
         &StepInputView {
-            mode: LMF_STEP_PREFILL,
-            flags: LMF_STEP_FLAG_DETERMINISTIC,
+            mode: SF_STEP_PREFILL,
+            flags: SF_STEP_FLAG_DETERMINISTIC,
             top_k: 0,
             slot_ids: &[slot_id],
             pos_offsets: &[(prompt.len() + 1) as u32],
@@ -311,10 +311,10 @@ pub(crate) fn check_step_buffer_and_geometry(
         let mut row_lse = [0.0f32; 1];
         let short_topk = handle.step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
-                flags: LMF_STEP_FLAG_DETERMINISTIC
-                    | LMF_STEP_FLAG_RETURN_TOPK
-                    | LMF_STEP_FLAG_ALL_ROW_LOGITS,
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC
+                    | SF_STEP_FLAG_RETURN_TOPK
+                    | SF_STEP_FLAG_ALL_ROW_LOGITS,
                 top_k,
                 slot_ids: &[slot_id],
                 pos_offsets: &[0],
@@ -343,8 +343,8 @@ pub(crate) fn check_step_buffer_and_geometry(
         handle
             .step(
                 &StepInputView {
-                    mode: LMF_STEP_PREFILL,
-                    flags: LMF_STEP_FLAG_DETERMINISTIC,
+                    mode: SF_STEP_PREFILL,
+                    flags: SF_STEP_FLAG_DETERMINISTIC,
                     top_k: 0,
                     slot_ids: &[slot_id],
                     pos_offsets: &[0],

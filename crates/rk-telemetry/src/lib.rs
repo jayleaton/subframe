@@ -11,7 +11,7 @@ pub use histogram::{
 pub use phase_ring::{MAX_PHASES_PER_STEP, PhaseRecord, PhaseRing};
 pub use sha256::{Sha256, TokenHashDigest, TokenHasher};
 
-use rk_abi::{LMF_STEP_DECODE, LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY};
+use rk_abi::{SF_STEP_DECODE, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -244,7 +244,7 @@ impl MetricsRegistry {
     }
 
     /// Record measured draft proposals, verified accepted drafts, and caller-delivered drafts
-    /// for one `LMF_STEP_VERIFY_REPLAY` slot-step.
+    /// for one `SF_STEP_VERIFY_REPLAY` slot-step.
     #[inline]
     pub fn record_speculative_verify(&self, drafted: u64, accepted: u64, delivered: u64) {
         if drafted > 0 {
@@ -329,15 +329,15 @@ impl MetricsRegistry {
     ) {
         self.step_batches_total.fetch_add(1, Ordering::Relaxed);
         match mode {
-            LMF_STEP_PREFILL => {
+            SF_STEP_PREFILL => {
                 self.step_prefill_batches_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-            LMF_STEP_DECODE => {
+            SF_STEP_DECODE => {
                 self.step_decode_batches_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-            LMF_STEP_VERIFY_REPLAY => {
+            SF_STEP_VERIFY_REPLAY => {
                 self.step_verify_batches_total
                     .fetch_add(1, Ordering::Relaxed);
             }
@@ -459,7 +459,7 @@ mod tests {
             .fetch_add(4096, Ordering::Relaxed);
         reg.record_speculative_verify(10, 7, 5);
         reg.record_native_mtp(14, 3, 2);
-        reg.record_step(LMF_STEP_DECODE, 2, 120, 1, 1, 8);
+        reg.record_step(SF_STEP_DECODE, 2, 120, 1, 1, 8);
         reg.load.set_running(2);
         reg.load.set_waiting(1);
         reg.load.inc_chat_active();

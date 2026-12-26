@@ -1,13 +1,13 @@
-//! Tests for positive-path `SLOT_COW` and `LOGITS_TOPK` validation in `lmf check-abi`.
+//! Tests for positive-path `SLOT_COW` and `LOGITS_TOPK` validation in `subframe check-abi`.
 
 use super::*;
 use rk_abi::{
-    LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP, LmfCore, LmfCoreVtableV1, LmfStatus,
-    LmfStepInput, LmfStepOutput, LmfStepTelemetry,
+    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, SfCore, SfCoreVtableV1, SfStatus, SfStepInput,
+    SfStepOutput, SfStepTelemetry,
 };
 
-fn leak_vtable(vt: LmfCoreVtableV1) -> Arc<CoreLibrary> {
-    let static_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
+fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
+    let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
     CoreLibrary::from_static_vtable(static_ref).expect("valid vtable")
 }
 
@@ -40,15 +40,15 @@ fn mock_core_reports_positive_slot_cow_and_logits_topk_checks() {
 #[test]
 fn planted_slot_cow_duplicate_dst_fails_check_abi() {
     unsafe extern "C" fn bad_clone_cow(
-        _core: *mut LmfCore,
+        _core: *mut SfCore,
         src_slot_id: u32,
         _prefix_tokens: u32,
         out_dst_slot_id: *mut u32,
-    ) -> LmfStatus {
+    ) -> SfStatus {
         unsafe {
             *out_dst_slot_id = src_slot_id;
         }
-        rk_abi::LMF_OK
+        rk_abi::SF_OK
     }
 
     let mut vt = *rk_mock_core::vtable();
@@ -65,17 +65,17 @@ fn planted_slot_cow_duplicate_dst_fails_check_abi() {
 #[test]
 fn planted_topk_unsorted_logits_fails_check_abi() {
     unsafe extern "C" fn bad_step_unsorted(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let base_step = rk_mock_core::vtable().step.unwrap();
         let st = unsafe { base_step(core, input, output, opt_tel) };
-        if st == rk_abi::LMF_OK {
+        if st == rk_abi::SF_OK {
             let inp = unsafe { &*input };
             let out = unsafe { &mut *output };
-            if (inp.flags & LMF_STEP_FLAG_RETURN_TOPK) != 0
+            if (inp.flags & SF_STEP_FLAG_RETURN_TOPK) != 0
                 && inp.top_k >= 2
                 && !out.out_top_logits.is_null()
             {
@@ -101,17 +101,17 @@ fn planted_topk_unsorted_logits_fails_check_abi() {
 #[test]
 fn planted_topk_nan_lse_fails_check_abi() {
     unsafe extern "C" fn bad_step_nan_lse(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let base_step = rk_mock_core::vtable().step.unwrap();
         let st = unsafe { base_step(core, input, output, opt_tel) };
-        if st == rk_abi::LMF_OK {
+        if st == rk_abi::SF_OK {
             let inp = unsafe { &*input };
             let out = unsafe { &mut *output };
-            if (inp.flags & LMF_STEP_FLAG_RETURN_TOPK) != 0 && !out.out_row_lse.is_null() {
+            if (inp.flags & SF_STEP_FLAG_RETURN_TOPK) != 0 && !out.out_row_lse.is_null() {
                 unsafe {
                     *out.out_row_lse = f32::NAN;
                 }
@@ -134,18 +134,18 @@ fn planted_topk_nan_lse_fails_check_abi() {
 #[test]
 fn planted_topk_argmax_mismatch_fails_check_abi() {
     unsafe extern "C" fn bad_step_argmax(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let base_step = rk_mock_core::vtable().step.unwrap();
         let st = unsafe { base_step(core, input, output, opt_tel) };
-        if st == rk_abi::LMF_OK {
+        if st == rk_abi::SF_OK {
             let inp = unsafe { &*input };
             let out = unsafe { &mut *output };
-            if inp.mode == LMF_STEP_DECODE
-                && (inp.flags & LMF_STEP_FLAG_RETURN_TOPK) != 0
+            if inp.mode == SF_STEP_DECODE
+                && (inp.flags & SF_STEP_FLAG_RETURN_TOPK) != 0
                 && !out.out_top_ids.is_null()
             {
                 unsafe {
@@ -170,17 +170,17 @@ fn planted_topk_argmax_mismatch_fails_check_abi() {
 #[test]
 fn planted_mtp_zero_accepted_count_fails_check_abi() {
     unsafe extern "C" fn bad_step_mtp_zero(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let base_step = rk_mock_core::vtable().step.unwrap();
         let st = unsafe { base_step(core, input, output, opt_tel) };
-        if st == rk_abi::LMF_OK {
+        if st == rk_abi::SF_OK {
             let inp = unsafe { &*input };
             let out = unsafe { &mut *output };
-            if (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 && !out.out_accepted_counts.is_null() {
+            if (inp.flags & SF_STEP_FLAG_USE_MTP) != 0 && !out.out_accepted_counts.is_null() {
                 unsafe {
                     *out.out_accepted_counts = 0;
                 }
@@ -203,17 +203,17 @@ fn planted_mtp_zero_accepted_count_fails_check_abi() {
 #[test]
 fn planted_mtp_overflow_accepted_count_fails_check_abi() {
     unsafe extern "C" fn bad_step_mtp_overflow(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let base_step = rk_mock_core::vtable().step.unwrap();
         let st = unsafe { base_step(core, input, output, opt_tel) };
-        if st == rk_abi::LMF_OK {
+        if st == rk_abi::SF_OK {
             let inp = unsafe { &*input };
             let out = unsafe { &mut *output };
-            if (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 && !out.out_accepted_counts.is_null() {
+            if (inp.flags & SF_STEP_FLAG_USE_MTP) != 0 && !out.out_accepted_counts.is_null() {
                 unsafe {
                     *out.out_accepted_counts = 999;
                 }
@@ -242,17 +242,17 @@ fn planted_mtp_overflow_accepted_count_fails_check_abi() {
 #[test]
 fn planted_mtp_token_divergence_fails_check_abi() {
     unsafe extern "C" fn bad_step_mtp_diverge(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let base_step = rk_mock_core::vtable().step.unwrap();
         let st = unsafe { base_step(core, input, output, opt_tel) };
-        if st == rk_abi::LMF_OK {
+        if st == rk_abi::SF_OK {
             let inp = unsafe { &*input };
             let out = unsafe { &mut *output };
-            if (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 && !out.out_tokens.is_null() {
+            if (inp.flags & SF_STEP_FLAG_USE_MTP) != 0 && !out.out_tokens.is_null() {
                 unsafe {
                     *out.out_tokens = (*out.out_tokens + 1) % 32_768;
                 }
@@ -275,15 +275,15 @@ fn planted_mtp_token_divergence_fails_check_abi() {
 #[test]
 fn planted_short_verify_buffer_silent_truncation_fails_check_abi() {
     unsafe extern "C" fn silent_trunc_verify(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let inp = unsafe { &*input };
         let out = unsafe { &*output };
-        if inp.mode == LMF_STEP_VERIFY_REPLAY && out.out_tokens_cap < inp.total_tokens {
-            return rk_abi::LMF_OK;
+        if inp.mode == SF_STEP_VERIFY_REPLAY && out.out_tokens_cap < inp.total_tokens {
+            return rk_abi::SF_OK;
         }
         let base_step = rk_mock_core::vtable().step.unwrap();
         unsafe { base_step(core, input, output, opt_tel) }
@@ -301,7 +301,7 @@ fn planted_short_verify_buffer_silent_truncation_fails_check_abi() {
     )
     .expect_err("silent verify truncation must fail check-abi");
     assert!(
-        err.contains("VERIFY_REPLAY with short-by-one") && err.contains("LMF_ERR_BUFFER_TOO_SMALL"),
+        err.contains("VERIFY_REPLAY with short-by-one") && err.contains("SF_ERR_BUFFER_TOO_SMALL"),
         "unexpected error: {err}"
     );
 }
@@ -309,22 +309,22 @@ fn planted_short_verify_buffer_silent_truncation_fails_check_abi() {
 #[test]
 fn planted_short_decode_buffer_state_advance_fails_check_abi() {
     unsafe extern "C" fn mutate_on_short_decode(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let inp = unsafe { &*input };
         let out = unsafe { &*output };
         let base_step = rk_mock_core::vtable().step.unwrap();
-        if inp.mode == LMF_STEP_DECODE && out.out_tokens_cap < inp.num_slots {
+        if inp.mode == SF_STEP_DECODE && out.out_tokens_cap < inp.num_slots {
             // Planted bug: advance slot state even though we return BUFFER_TOO_SMALL.
             let mut scratch_tok = [0u32; 1];
             let mut tmp_out = *out;
             tmp_out.out_tokens = scratch_tok.as_mut_ptr();
             tmp_out.out_tokens_cap = 1;
             let _ = unsafe { base_step(core, input, &mut tmp_out, opt_tel) };
-            return rk_abi::LMF_ERR_BUFFER_TOO_SMALL;
+            return rk_abi::SF_ERR_BUFFER_TOO_SMALL;
         }
         unsafe { base_step(core, input, output, opt_tel) }
     }
@@ -350,36 +350,36 @@ fn planted_short_decode_buffer_state_advance_fails_check_abi() {
 #[test]
 fn strict_zero_draft_width_core_passes_check_abi() {
     unsafe extern "C" fn zero_draft_describe(
-        core: *const LmfCore,
-        out_desc: *mut rk_abi::LmfModelDesc,
-    ) -> LmfStatus {
+        core: *const SfCore,
+        out_desc: *mut rk_abi::SfModelDesc,
+    ) -> SfStatus {
         let base_desc = rk_mock_core::vtable().core_describe.unwrap();
         let st = unsafe { base_desc(core, out_desc) };
-        if st == rk_abi::LMF_OK && !out_desc.is_null() {
+        if st == rk_abi::SF_OK && !out_desc.is_null() {
             unsafe {
                 (*out_desc).max_draft_width = 0;
-                (*out_desc).core_cap_flags &= !rk_abi::LMF_CORE_CAP_IN_MODEL_MTP;
+                (*out_desc).core_cap_flags &= !rk_abi::SF_CORE_CAP_IN_MODEL_MTP;
             }
         }
         st
     }
 
     unsafe extern "C" fn zero_draft_step(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         if !input.is_null() {
             let inp = unsafe { &*input };
-            if (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 {
-                return rk_abi::LMF_ERR_UNSUPPORTED;
+            if (inp.flags & SF_STEP_FLAG_USE_MTP) != 0 {
+                return rk_abi::SF_ERR_UNSUPPORTED;
             }
-            if inp.mode == LMF_STEP_VERIFY_REPLAY && !inp.row_counts.is_null() {
+            if inp.mode == SF_STEP_VERIFY_REPLAY && !inp.row_counts.is_null() {
                 let rows =
                     unsafe { core::slice::from_raw_parts(inp.row_counts, inp.num_slots as usize) };
                 if rows.iter().any(|&rc| rc > 1) {
-                    return rk_abi::LMF_ERR_INVALID_ARG;
+                    return rk_abi::SF_ERR_INVALID_ARG;
                 }
             }
         }

@@ -1,14 +1,13 @@
 //! Error and status types for the safe `rk-abi` wrapper.
 
 use crate::consts::{
-    LMF_ERR_ABI_MISMATCH, LMF_ERR_BACKEND, LMF_ERR_BUFFER_TOO_SMALL, LMF_ERR_INTERNAL,
-    LMF_ERR_INVALID_ARG, LMF_ERR_INVALID_SLOT, LMF_ERR_IO, LMF_ERR_NO_FREE_SLOTS,
-    LMF_ERR_OUT_OF_MEMORY, LMF_ERR_STATE_NOT_REPLAYABLE, LMF_ERR_UNSUPPORTED, LMF_ERR_WEIGHTS,
-    LMF_OK, LmfStatus,
+    SF_ERR_ABI_MISMATCH, SF_ERR_BACKEND, SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INTERNAL,
+    SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_ERR_IO, SF_ERR_NO_FREE_SLOTS, SF_ERR_OUT_OF_MEMORY,
+    SF_ERR_STATE_NOT_REPLAYABLE, SF_ERR_UNSUPPORTED, SF_ERR_WEIGHTS, SF_OK, SfStatus,
 };
 use core::fmt;
 
-/// Typed representation of C ABI `LmfStatus` values.
+/// Typed representation of C ABI `SfStatus` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusCode {
     Ok,
@@ -24,46 +23,46 @@ pub enum StatusCode {
     StateNotReplayable,
     BufferTooSmall,
     Internal,
-    Unknown(LmfStatus),
+    Unknown(SfStatus),
 }
 
 impl StatusCode {
     #[must_use]
-    pub const fn from_raw(raw: LmfStatus) -> Self {
+    pub const fn from_raw(raw: SfStatus) -> Self {
         match raw {
-            LMF_OK => Self::Ok,
-            LMF_ERR_INVALID_ARG => Self::InvalidArg,
-            LMF_ERR_ABI_MISMATCH => Self::AbiMismatch,
-            LMF_ERR_OUT_OF_MEMORY => Self::OutOfMemory,
-            LMF_ERR_NO_FREE_SLOTS => Self::NoFreeSlots,
-            LMF_ERR_INVALID_SLOT => Self::InvalidSlot,
-            LMF_ERR_UNSUPPORTED => Self::Unsupported,
-            LMF_ERR_IO => Self::Io,
-            LMF_ERR_BACKEND => Self::Backend,
-            LMF_ERR_WEIGHTS => Self::Weights,
-            LMF_ERR_STATE_NOT_REPLAYABLE => Self::StateNotReplayable,
-            LMF_ERR_BUFFER_TOO_SMALL => Self::BufferTooSmall,
-            LMF_ERR_INTERNAL => Self::Internal,
+            SF_OK => Self::Ok,
+            SF_ERR_INVALID_ARG => Self::InvalidArg,
+            SF_ERR_ABI_MISMATCH => Self::AbiMismatch,
+            SF_ERR_OUT_OF_MEMORY => Self::OutOfMemory,
+            SF_ERR_NO_FREE_SLOTS => Self::NoFreeSlots,
+            SF_ERR_INVALID_SLOT => Self::InvalidSlot,
+            SF_ERR_UNSUPPORTED => Self::Unsupported,
+            SF_ERR_IO => Self::Io,
+            SF_ERR_BACKEND => Self::Backend,
+            SF_ERR_WEIGHTS => Self::Weights,
+            SF_ERR_STATE_NOT_REPLAYABLE => Self::StateNotReplayable,
+            SF_ERR_BUFFER_TOO_SMALL => Self::BufferTooSmall,
+            SF_ERR_INTERNAL => Self::Internal,
             other => Self::Unknown(other),
         }
     }
 
     #[must_use]
-    pub const fn as_raw(self) -> LmfStatus {
+    pub const fn as_raw(self) -> SfStatus {
         match self {
-            Self::Ok => LMF_OK,
-            Self::InvalidArg => LMF_ERR_INVALID_ARG,
-            Self::AbiMismatch => LMF_ERR_ABI_MISMATCH,
-            Self::OutOfMemory => LMF_ERR_OUT_OF_MEMORY,
-            Self::NoFreeSlots => LMF_ERR_NO_FREE_SLOTS,
-            Self::InvalidSlot => LMF_ERR_INVALID_SLOT,
-            Self::Unsupported => LMF_ERR_UNSUPPORTED,
-            Self::Io => LMF_ERR_IO,
-            Self::Backend => LMF_ERR_BACKEND,
-            Self::Weights => LMF_ERR_WEIGHTS,
-            Self::StateNotReplayable => LMF_ERR_STATE_NOT_REPLAYABLE,
-            Self::BufferTooSmall => LMF_ERR_BUFFER_TOO_SMALL,
-            Self::Internal => LMF_ERR_INTERNAL,
+            Self::Ok => SF_OK,
+            Self::InvalidArg => SF_ERR_INVALID_ARG,
+            Self::AbiMismatch => SF_ERR_ABI_MISMATCH,
+            Self::OutOfMemory => SF_ERR_OUT_OF_MEMORY,
+            Self::NoFreeSlots => SF_ERR_NO_FREE_SLOTS,
+            Self::InvalidSlot => SF_ERR_INVALID_SLOT,
+            Self::Unsupported => SF_ERR_UNSUPPORTED,
+            Self::Io => SF_ERR_IO,
+            Self::Backend => SF_ERR_BACKEND,
+            Self::Weights => SF_ERR_WEIGHTS,
+            Self::StateNotReplayable => SF_ERR_STATE_NOT_REPLAYABLE,
+            Self::BufferTooSmall => SF_ERR_BUFFER_TOO_SMALL,
+            Self::Internal => SF_ERR_INTERNAL,
             Self::Unknown(code) => code,
         }
     }
@@ -72,20 +71,20 @@ impl StatusCode {
 impl fmt::Display for StatusCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Ok => write!(f, "LMF_OK"),
-            Self::InvalidArg => write!(f, "LMF_ERR_INVALID_ARG"),
-            Self::AbiMismatch => write!(f, "LMF_ERR_ABI_MISMATCH"),
-            Self::OutOfMemory => write!(f, "LMF_ERR_OUT_OF_MEMORY"),
-            Self::NoFreeSlots => write!(f, "LMF_ERR_NO_FREE_SLOTS"),
-            Self::InvalidSlot => write!(f, "LMF_ERR_INVALID_SLOT"),
-            Self::Unsupported => write!(f, "LMF_ERR_UNSUPPORTED"),
-            Self::Io => write!(f, "LMF_ERR_IO"),
-            Self::Backend => write!(f, "LMF_ERR_BACKEND"),
-            Self::Weights => write!(f, "LMF_ERR_WEIGHTS"),
-            Self::StateNotReplayable => write!(f, "LMF_ERR_STATE_NOT_REPLAYABLE"),
-            Self::BufferTooSmall => write!(f, "LMF_ERR_BUFFER_TOO_SMALL"),
-            Self::Internal => write!(f, "LMF_ERR_INTERNAL"),
-            Self::Unknown(code) => write!(f, "LMF_ERR_UNKNOWN({code})"),
+            Self::Ok => write!(f, "SF_OK"),
+            Self::InvalidArg => write!(f, "SF_ERR_INVALID_ARG"),
+            Self::AbiMismatch => write!(f, "SF_ERR_ABI_MISMATCH"),
+            Self::OutOfMemory => write!(f, "SF_ERR_OUT_OF_MEMORY"),
+            Self::NoFreeSlots => write!(f, "SF_ERR_NO_FREE_SLOTS"),
+            Self::InvalidSlot => write!(f, "SF_ERR_INVALID_SLOT"),
+            Self::Unsupported => write!(f, "SF_ERR_UNSUPPORTED"),
+            Self::Io => write!(f, "SF_ERR_IO"),
+            Self::Backend => write!(f, "SF_ERR_BACKEND"),
+            Self::Weights => write!(f, "SF_ERR_WEIGHTS"),
+            Self::StateNotReplayable => write!(f, "SF_ERR_STATE_NOT_REPLAYABLE"),
+            Self::BufferTooSmall => write!(f, "SF_ERR_BUFFER_TOO_SMALL"),
+            Self::Internal => write!(f, "SF_ERR_INTERNAL"),
+            Self::Unknown(code) => write!(f, "SF_ERR_UNKNOWN({code})"),
         }
     }
 }
@@ -141,9 +140,9 @@ impl fmt::Display for AbiError {
             }
             Self::LibraryLoad(err) => write!(f, "failed to load core library: {err}"),
             Self::SymbolNotFound(err) => {
-                write!(f, "core library missing lmf_core_export_v1 symbol: {err}")
+                write!(f, "core library missing sf_core_export_v1 symbol: {err}")
             }
-            Self::NullVtable => write!(f, "lmf_core_export_v1 returned NULL"),
+            Self::NullVtable => write!(f, "sf_core_export_v1 returned NULL"),
             Self::VtableTooSmall { found, expected } => {
                 write!(f, "vtable struct_size {found} < expected {expected}")
             }

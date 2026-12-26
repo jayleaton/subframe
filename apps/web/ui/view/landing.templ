@@ -1,0 +1,84 @@
+package view
+
+import (
+	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
+	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
+	"github.com/jayleaton/recipe-kit/apps/web/ui/static"
+	"github.com/jayleaton/recipe-kit/packages/uikit"
+)
+
+// LandingPage renders the SubFrame blueprint landing page.
+templ LandingPage(data apiclient.LandingView) {
+	@ShellLayout(PageMeta{
+		Title:       data.Brand.Name + ": the " + data.Brand.Kind,
+		Description: data.Brand.Description,
+		Path:        config.AppRoutes.Home,
+		BodyClass:   "is-landing",
+		IsDocs:      false,
+		Index:       true,
+	}) {
+		<main id="main">
+			<section class="wrap hero">
+				<div>
+					<p class="label">0.x pre-freeze &nbsp;/&nbsp; Rust serving shell &nbsp;/&nbsp; C11 ABI v1.0-candidate</p>
+					<h1>
+						for index, line := range data.Brand.Headline {
+							if index > 0 {
+								<br/>
+								{ " " }
+							}
+							{ line }
+						}
+					</h1>
+					<p class="intro">
+						Write your model’s <code>step()</code> function behind a <code>v1.0-candidate</code> C11 ABI. { data.Brand.Name } handles batching, Hugging Face tokenization, Jinja chat templates and SSE streaming over an OpenAI-compatible text API.
+					</p>
+					@StarterBox(data.Scaffold)
+				</div>
+				<figure>
+					<div class="plate">
+						@templ.Raw(static.HeroExplainerSVG())
+					</div>
+					<figcaption class="caption">
+						<span>Fig. 01 &nbsp; / &nbsp; Model assembly</span>
+						<button type="button" data-pause>Ⅱ &nbsp; Pause</button>
+					</figcaption>
+				</figure>
+			</section>
+			<section class="wrap" id="architecture">
+				@uikit.SectionLine("01", "Architecture", data.Brand.HeaderFile+" (v1.0-candidate)", false)
+				<div class="spread">
+					<div>
+						<h2>You write<br/> <code>step()</code></h2>
+						<p>One call takes a whole batch. Your core owns weights, forward pass, quantization and KV state. Starter templates in C, C++, Rust and Zig are CI-verified; any language with C11 FFI can target the same pre-freeze ABI.</p>
+						<a class="link ruled" href={ templ.SafeURL(config.AppRoutes.DocsABI) }>Read the ABI contract ↗</a>
+					</div>
+					<div>
+						for _, part := range data.Architecture {
+							<div class="spec">
+								<h3>{ part.Code } &nbsp; { part.Name }</h3>
+								<p>{ part.Text }</p>
+							</div>
+						}
+					</div>
+				</div>
+			</section>
+			<section class="proof" id="receipts">
+				<div class="wrap">
+					@uikit.SectionLine("02", "Receipts", "Verification harness", false)
+					<h2 class="sr">Receipts</h2>
+					<div class="spread">
+						for _, receipt := range data.Receipts {
+							<div>
+								<strong>{ receipt.Value }</strong>
+								<h3>{ receipt.Heading }</h3>
+								<p>{ receipt.Detail }</p>
+								<a class="link ruled" href={ templ.SafeURL(receipt.LinkHref) }>{ receipt.LinkText }</a>
+							</div>
+						}
+					</div>
+				</div>
+			</section>
+		</main>
+	}
+}

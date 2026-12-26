@@ -1,0 +1,97 @@
+package view
+
+import (
+	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
+	"github.com/jayleaton/recipe-kit/packages/uikit"
+)
+
+// DocsPage renders one documentation page with sidebar navigation, prose, and right-hand TOC.
+templ DocsPage(docs []apiclient.DocSummary, doc apiclient.DocPage) {
+	{{ state := StateFrom(ctx) }}
+	{{ groups := GroupDocs(docs) }}
+	{{ toc := TocHeadings(doc.Headings) }}
+	@ShellLayout(PageMeta{
+		Title:       doc.NavTitle + " | " + state.AppName + " docs",
+		Description: doc.Description,
+		Path:        doc.Path,
+		BodyClass:   "is-docs",
+		IsDocs:      true,
+		Index:       true,
+	}) {
+		<div class="docs wrap">
+			<button class="drawer-open" type="button" data-drawer aria-expanded="false" aria-controls="docs-nav">
+				<svg viewBox="0 0 16 16" aria-hidden="true">
+					<path d="M1 4h14M1 8h14M1 12h14"></path>
+				</svg>
+				<span>{ doc.Group }</span>
+				{ " " + doc.NavTitle }
+			</button>
+			<nav class="docs-nav" id="docs-nav" aria-label="Docs">
+				for _, group := range groups {
+					<section>
+						<h2>{ group.Name }</h2>
+						<ul>
+							for _, item := range group.Items {
+								<li>
+									<a
+										href={ templ.SafeURL(item.Path) }
+										if item.Path == doc.Path {
+											aria-current="page"
+										}
+									>{ item.NavTitle }</a>
+								</li>
+							}
+						</ul>
+					</section>
+				}
+			</nav>
+			<main id="main" class="prose">
+				@uikit.SectionLine(FormatDocNumber(doc.Number), doc.Group, doc.Source, true)
+				@templ.Raw(doc.HTML)
+				<p class="source">
+					<a href={ templ.SafeURL(doc.SourceURL) }>
+						Source on GitHub
+						if state.RepoPrivate {
+							@uikit.LockIcon()
+						}
+					</a>
+					<a href={ templ.SafeURL(doc.MarkdownPath) }>View as Markdown</a>
+				</p>
+				@docsPager(doc.Previous, doc.Next)
+			</main>
+			<aside class="toc" aria-label="On this page">
+				if len(toc) > 1 {
+					<h2>On this page</h2>
+					<ul>
+						for _, heading := range toc {
+							<li class={ TocDepthClass(heading.Depth) }>
+								<a href={ templ.SafeURL("#" + heading.ID) }>{ heading.Text }</a>
+							</li>
+						}
+					</ul>
+				}
+			</aside>
+		</div>
+	}
+}
+
+templ docsPager(previous, next *apiclient.DocSummary) {
+	<nav class="pager" aria-label="More pages">
+		if previous != nil {
+			<a rel="prev" href={ templ.SafeURL(previous.Path) }>
+				<span>Previous</span>
+				{ previous.NavTitle }
+			</a>
+		} else {
+			<span></span>
+		}
+		if next != nil {
+			<a rel="next" href={ templ.SafeURL(next.Path) }>
+				<span>Next</span>
+				{ next.NavTitle }
+			</a>
+		} else {
+			<span></span>
+		}
+	</nav>
+}

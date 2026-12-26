@@ -19,6 +19,8 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 | `primitives/{common,cuda,hip,metal}/` | Strictly opt-in header-only/C11 runtime & kernel building blocks (zero compile-time GPU SDK lock-in) |
 | `hardware/*.toml` | Hardware-only profiles (chip, memory floors, NVMe cache, `[comm]` transport metadata; use `roofline-probe` to capture measured `[roofline]` receipts) |
 | `testkit/` | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (gates with planted faults, ABBA, soak, roofline-probe, `publish-check`) |
+| `apps/web/` | `subframe.sh` Go + Datastar + `templ` web app (`cmd/server`, layered `internal/`, `ui/`) |
+| `packages/uikit/` | Shared `templ` components and blueprint design tokens (`theme.css`, `base.css`) |
 | `docs/agent/` | Agent-first specs: [ABI contract](docs/agent/abi-contract.md), [any-language ABI](docs/agent/any-language-abi.md), [CLI & manifest](docs/agent/cli-and-manifest.md), [request lifecycle](docs/agent/request-lifecycle.md), [extensibility recipes](docs/agent/extensibility-recipes.md), [failure modes](docs/agent/failure-modes.md), [verification](docs/agent/verification.md) |
 | `skills/*/SKILL.md` | Drop-in agent skills (`subframe-new-core`, `subframe-verify`, `subframe-primitives`, `subframe-rust-embed`) |
 | `docs/guide/` | Human walkthroughs for building cores, embedding in Rust, adopting primitives, and running gates/benchmarks |

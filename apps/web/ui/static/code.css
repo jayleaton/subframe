@@ -1,0 +1,108 @@
+.code {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--rule);
+  background: var(--well);
+}
+.code pre {
+  margin: 0;
+  padding: 16px 18px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule) transparent;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  tab-size: 4;
+}
+.code pre:focus-visible {
+  outline-offset: -3px;
+}
+.code.wrapped pre {
+  padding-right: 88px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.code-label {
+  padding: 12px 90px 11px 18px;
+  border-bottom: 1px solid var(--rule);
+  color: var(--soft);
+  font: 500 0.8125rem/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+.code-copy {
+  position: absolute;
+  top: 5px;
+  right: 7px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: var(--panel);
+  font: 700 0.75rem/1 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.code-copy:active {
+  transform: translateY(1px);
+}
+/* Chroma token classes mapped to the SubFrame light/dark blueprint palette. */
+.tok-c,
+.tok-ch,
+.tok-cm,
+.tok-c1,
+.tok-cs,
+.tok-cp {
+  color: light-dark(#54698c, #93a6c2);
+}
+.tok-k,
+.tok-kc,
+.tok-kd,
+.tok-kn,
+.tok-kp,
+.tok-kr,
+.tok-ow {
+  color: light-dark(#b03206, #ff9d78);
+}
+.tok-kt,
+.tok-nc,
+.tok-na,
+.tok-nt,
+.tok-nn {
+  color: light-dark(#164f9f, #87baff);
+}
+.tok-s,
+.tok-sa,
+.tok-sb,
+.tok-sc,
+.tok-dl,
+.tok-sd,
+.tok-s2,
+.tok-se,
+.tok-sh,
+.tok-si,
+.tok-sx,
+.tok-sr,
+.tok-s1,
+.tok-ss {
+  color: light-dark(#11663a, #a5dfb9);
+}
+.tok-m,
+.tok-mb,
+.tok-mf,
+.tok-mh,
+.tok-mi,
+.tok-il,
+.tok-mo,
+.tok-nb,
+.tok-nv,
+.tok-vc,
+.tok-vg,
+.tok-vi,
+.tok-vm,
+.tok-bp {
+  color: light-dark(#765000, #f0cf8a);
+}
+.tok-nf,
+.tok-fm {
+  color: light-dark(#092752, #ffffff);
+}

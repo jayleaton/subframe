@@ -6,6 +6,8 @@
 *.egg-info/
 dist/
 build/
+/bin/
+.cache/
 .venv/
 .check-public.local
 .DS_Store

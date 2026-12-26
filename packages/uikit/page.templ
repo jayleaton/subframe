@@ -1,0 +1,59 @@
+package uikit
+
+// Page renders the root HTML document with strict nonce CSP support for Datastar.
+templ Page(document Document) {
+	<!doctype html>
+	<html
+		lang={ document.Lang }
+		if document.Theme != "" {
+			data-theme={ document.Theme }
+		}
+		if templ.GetNonce(ctx) != "" {
+			data-nonce={ templ.GetNonce(ctx) }
+		}
+	>
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<title>{ document.Title }</title>
+			<meta name="description" content={ document.Description }/>
+			if document.Index {
+				<link rel="canonical" href={ document.CanonicalURL }/>
+			} else {
+				<meta name="robots" content="noindex"/>
+			}
+			<meta property="og:type" content="website"/>
+			<meta property="og:site_name" content={ document.SiteName }/>
+			<meta property="og:title" content={ document.Title }/>
+			<meta property="og:description" content={ document.Description }/>
+			<meta property="og:url" content={ document.CanonicalURL }/>
+			<meta property="og:image" content={ document.OGImageURL }/>
+			<meta property="og:image:width" content="1200"/>
+			<meta property="og:image:height" content="630"/>
+			<meta property="og:image:alt" content={ document.OGImageAlt }/>
+			<meta name="twitter:card" content="summary_large_image"/>
+			<meta name="twitter:title" content={ document.Title }/>
+			<meta name="twitter:description" content={ document.Description }/>
+			<meta name="twitter:image" content={ document.OGImageURL }/>
+			<meta name="theme-color" content="#f6f9ff" media="(prefers-color-scheme: light)"/>
+			<meta name="theme-color" content="#091a32" media="(prefers-color-scheme: dark)"/>
+			<link rel="icon" href={ document.FaviconICOURL } sizes="32x32"/>
+			<link rel="icon" href={ document.FaviconSVGURL } type="image/svg+xml"/>
+			<link rel="apple-touch-icon" href={ document.TouchIconURL }/>
+			if document.PreloadFontURL != "" {
+				<link rel="preload" href={ document.PreloadFontURL } as="font" type="font/woff2" crossorigin/>
+			}
+			<link rel="stylesheet" href={ document.CSSURL }/>
+			if document.DatastarURL != "" {
+				<script type="module" src={ document.DatastarURL } nonce={ templ.GetNonce(ctx) }></script>
+			}
+			if document.SiteScriptURL != "" {
+				<script type="module" src={ document.SiteScriptURL } nonce={ templ.GetNonce(ctx) }></script>
+			}
+		</head>
+		<body class={ document.BodyClass }>
+			<a class="skip" href="#main">Skip to content</a>
+			{ children... }
+		</body>
+	</html>
+}

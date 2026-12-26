@@ -15,7 +15,12 @@ use std::time::Instant;
 impl Scheduler {
     pub(crate) fn run_verify_replay_batch(&mut self) -> Result<(), EngineError> {
         let n = self.scratch.decode_verify_idx.len();
-        let max_w = self.scratch.max_draft_width;
+        let max_w = self.spec_limits.verify_max_draft_width as usize;
+        let stride = self.scratch.draft_stride;
+        assert!(
+            max_w > 0 && max_w <= stride,
+            "run_verify_replay_batch requires 0 < verify_max_draft_width <= draft_stride"
+        );
         let max_seq = self.model_desc.max_seq_len;
 
         self.scratch.draft_slot_ids.clear();
@@ -91,7 +96,7 @@ impl Scheduler {
                 let raw_reported = self.scratch.draft_out_widths[i] as usize;
                 let avail = draft_buf_len.saturating_sub(cursor);
                 let raw_k = raw_reported.min(max_w).min(avail);
-                let grid_base = i * max_w;
+                let grid_base = i * stride;
                 let max_for_slot = (self.scratch.draft_target_widths[i] as usize).min(max_w);
 
                 let calibrated_k = if n == 1 && have_confs && raw_k > 0 {
@@ -156,7 +161,7 @@ impl Scheduler {
             // Pure CopyIndex speculative drafting (no external drafter).
             for i in 0..n {
                 let idx = self.scratch.decode_verify_idx[i];
-                let grid_base = i * max_w;
+                let grid_base = i * stride;
                 let cap = (self.scratch.draft_target_widths[i] as usize).min(max_w);
                 let k = self.copy_indices[idx].propose_copy(
                     self.scratch.draft_anchors[i],
@@ -190,7 +195,7 @@ impl Scheduler {
                 &self.verify_curve,
                 &self.scratch.verify_avail_widths[..n],
                 &self.scratch.verify_step_surv,
-                max_w,
+                stride,
                 max_batch_rows,
                 draft_us,
                 min_k_floor,
@@ -202,7 +207,7 @@ impl Scheduler {
         self.scratch.clear_step_inputs();
         for i in 0..n {
             let k = self.scratch.verify_draft_widths[i] as usize;
-            let grid_base = i * max_w;
+            let grid_base = i * stride;
             self.scratch.slot_ids.push(self.scratch.draft_slot_ids[i]);
             self.scratch
                 .pos_offsets
@@ -280,7 +285,7 @@ impl Scheduler {
             let k = self.scratch.verify_draft_widths[i] as usize;
             let raw_reported = self.scratch.draft_out_widths[i] as usize;
             let calibrated_k = self.scratch.verify_calibrated_widths[i] as usize;
-            let grid_base = i * max_w;
+            let grid_base = i * stride;
 
             let mut accepted_drafts = 0usize;
             while accepted_drafts < k
@@ -321,14 +326,20 @@ impl Scheduler {
                         accepted_drafts.min(observed_k),
                     );
                 }
+                let delivered_drafts = commit_count.saturating_sub(1);
                 if let Some(m) = &self.metrics {
-                    m.record_speculative(k as u64, accepted_drafts as u64);
+                    m.record_speculative_verify(
+                        k as u64,
+                        accepted_drafts as u64,
+                        delivered_drafts as u64,
+                    );
                 }
                 if let Some(slot) = self.active[idx].as_mut() {
                     let rate = (accepted_drafts as f32) / (k as f32);
                     slot.spec_accept_ema = 0.80 * slot.spec_accept_ema + 0.20 * rate;
                     slot.spec_drafted += k as u64;
                     slot.spec_accepted += accepted_drafts as u64;
+                    slot.spec_delivered += delivered_drafts as u64;
                 }
             }
 

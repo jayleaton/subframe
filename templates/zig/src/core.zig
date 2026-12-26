@@ -146,6 +146,12 @@ fn coreLoadWeights(
     const state = asState(core) orelse return abi.LMF_ERR_INVALID_ARG;
     const p = params orelse return abi.LMF_ERR_INVALID_ARG;
     if (p.model_dir == null) return abi.LMF_ERR_INVALID_ARG;
+    if (p.struct_size < @sizeOf(abi.LmfWeightLoadParams)) {
+        return failCore(state, abi.LMF_ERR_INVALID_ARG, "LmfWeightLoadParams.struct_size too small");
+    }
+    if ((p.abi_version >> 16) != abi.LMF_ABI_VERSION_MAJOR) {
+        return failCore(state, abi.LMF_ERR_ABI_MISMATCH, "LmfWeightLoadParams ABI major mismatch");
+    }
     state.last_error[0] = 0;
     return abi.LMF_OK;
 }
@@ -310,6 +316,23 @@ fn step(
     const inp = in_ptr orelse return abi.LMF_ERR_INVALID_ARG;
     const out = out_ptr orelse return abi.LMF_ERR_INVALID_ARG;
 
+    if (inp.struct_size < @sizeOf(abi.LmfStepInput) or out.struct_size < @sizeOf(abi.LmfStepOutput)) {
+        return failCore(state, abi.LMF_ERR_INVALID_ARG, "step input/output struct_size too small");
+    }
+    if ((inp.abi_version >> 16) != abi.LMF_ABI_VERSION_MAJOR or
+        (out.abi_version >> 16) != abi.LMF_ABI_VERSION_MAJOR)
+    {
+        return failCore(state, abi.LMF_ERR_ABI_MISMATCH, "step input/output ABI major mismatch");
+    }
+    if (opt_tel) |tel| {
+        if (tel.struct_size < @sizeOf(abi.LmfStepTelemetry)) {
+            return failCore(state, abi.LMF_ERR_INVALID_ARG, "LmfStepTelemetry.struct_size too small");
+        }
+        if ((tel.abi_version >> 16) != abi.LMF_ABI_VERSION_MAJOR) {
+            return failCore(state, abi.LMF_ERR_ABI_MISMATCH, "LmfStepTelemetry ABI major mismatch");
+        }
+    }
+
     if ((inp.flags & (abi.LMF_STEP_FLAG_RETURN_TOPK | abi.LMF_STEP_FLAG_USE_MTP)) != 0) {
         return failCore(
             state,
@@ -317,57 +340,86 @@ fn step(
             "LMF_STEP_FLAG_RETURN_TOPK and LMF_STEP_FLAG_USE_MTP are not implemented in starter core",
         );
     }
+    if (inp.mode != abi.LMF_STEP_PREFILL and
+        inp.mode != abi.LMF_STEP_DECODE and
+        inp.mode != abi.LMF_STEP_VERIFY_REPLAY)
+    {
+        return failCore(state, abi.LMF_ERR_INVALID_ARG, "unknown LmfStepMode");
+    }
 
-    if (inp.num_slots > 0) {
-        if (inp.slot_ids == null or inp.pos_offsets == null or inp.row_counts == null) {
-            return failCore(state, abi.LMF_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");
+    if (inp.num_slots == 0) {
+        if (inp.total_tokens != 0) {
+            return failCore(state, abi.LMF_ERR_INVALID_ARG, "total_tokens must be 0 when num_slots == 0");
         }
-        const slot_ids = inp.slot_ids;
-        const pos_offsets = inp.pos_offsets;
-        const row_counts = inp.row_counts;
+        if (opt_tel) |tel| {
+            tel.graphs_replayed = 0;
+            tel.total_launches = 0;
+            tel.phases_written = 0;
+        }
+        return abi.LMF_OK;
+    }
 
-        var total_rows: u64 = 0;
-        for (0..inp.num_slots) |i| {
-            total_rows +|= row_counts[i];
-        }
-        if (total_rows > inp.total_tokens) {
-            return failCore(state, abi.LMF_ERR_INVALID_ARG, "sum of row_counts exceeds total_tokens");
-        }
-        if (total_rows > 0 and inp.token_ids == null) {
-            return failCore(state, abi.LMF_ERR_INVALID_ARG, "token_ids is NULL with nonzero row_counts");
-        }
+    if (inp.slot_ids == null or inp.pos_offsets == null or inp.row_counts == null) {
+        return failCore(state, abi.LMF_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");
+    }
+    const slot_ids = inp.slot_ids;
+    const pos_offsets = inp.pos_offsets;
+    const row_counts = inp.row_counts;
 
-        var cursor: usize = 0;
-        for (0..inp.num_slots) |i| {
-            const id = slot_ids[i];
-            const rc = row_counts[i];
-            if (id >= state.max_slots) {
-                return failCore(state, abi.LMF_ERR_INVALID_SLOT, "slot_id out of range");
+    // Preflight all slots, row counts, bounds, and output capacities before mutating state.
+    var total_rows: u64 = 0;
+    for (0..inp.num_slots) |i| {
+        const id = slot_ids[i];
+        const rc = row_counts[i];
+        const pos = pos_offsets[i];
+        if (id >= state.max_slots or (state.active_mask & (@as(u32, 1) << @intCast(id))) == 0) {
+            return failCore(state, abi.LMF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
+        }
+        if (inp.mode == abi.LMF_STEP_DECODE) {
+            if (rc != 1) {
+                return failCore(state, abi.LMF_ERR_INVALID_ARG, "LMF_STEP_DECODE requires row_counts[i] == 1");
             }
-            if (inp.mode == abi.LMF_STEP_VERIFY_REPLAY) {
-                state.snap_lens[id] = state.seq_lens[id];
-                if (inp.token_ids != null and out.out_tokens != null) {
-                    for (0..rc) |r| {
-                        const idx = cursor +% r;
-                        if (idx < out.out_tokens_cap) {
-                            out.out_tokens[idx] = (inp.token_ids[idx] +% 1) % VOCAB_SIZE;
-                        }
-                    }
-                }
-            } else {
-                const last_tok: u32 = if (rc > 0 and inp.token_ids != null)
-                    inp.token_ids[cursor +% (rc - 1)]
-                else
-                    0;
-                if ((inp.flags & abi.LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0 and out.out_tokens != null) {
-                    if (i < out.out_tokens_cap) {
-                        out.out_tokens[i] = (last_tok +% 1) % VOCAB_SIZE;
-                    }
-                }
-            }
-            state.seq_lens[id] = pos_offsets[i] +| rc;
-            cursor +|= rc;
+        } else if (rc == 0) {
+            return failCore(state, abi.LMF_ERR_INVALID_ARG, "row_counts[i] must be >= 1");
         }
+        if (pos > MAX_SEQ_LEN or rc > MAX_SEQ_LEN - pos) {
+            return failCore(state, abi.LMF_ERR_INVALID_ARG, "pos_offset + row_count exceeds max_seq_len");
+        }
+        total_rows +|= rc;
+    }
+    if (total_rows != inp.total_tokens) {
+        return failCore(state, abi.LMF_ERR_INVALID_ARG, "sum of row_counts must equal total_tokens");
+    }
+    if (total_rows > 0 and inp.token_ids == null) {
+        return failCore(state, abi.LMF_ERR_INVALID_ARG, "token_ids is NULL with nonzero row_counts");
+    }
+
+    const required_out: u64 = if (inp.mode == abi.LMF_STEP_VERIFY_REPLAY)
+        total_rows
+    else if (inp.mode == abi.LMF_STEP_DECODE or (inp.flags & abi.LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0)
+        inp.num_slots
+    else
+        0;
+    if (required_out > 0 and (out.out_tokens == null or out.out_tokens_cap < required_out)) {
+        return failCore(state, abi.LMF_ERR_BUFFER_TOO_SMALL, "out_tokens buffer too small");
+    }
+
+    var cursor: usize = 0;
+    for (0..inp.num_slots) |i| {
+        const id = slot_ids[i];
+        const rc = row_counts[i];
+        if (inp.mode == abi.LMF_STEP_VERIFY_REPLAY) {
+            state.snap_lens[id] = state.seq_lens[id];
+            for (0..rc) |r| {
+                const idx = cursor +% r;
+                out.out_tokens[idx] = (inp.token_ids[idx] +% 1) % VOCAB_SIZE;
+            }
+        } else if (required_out > 0) {
+            const last_tok = inp.token_ids[cursor +% (rc - 1)];
+            out.out_tokens[i] = (last_tok +% 1) % VOCAB_SIZE;
+        }
+        state.seq_lens[id] = pos_offsets[i] +| rc;
+        cursor +|= rc;
     }
 
     if (opt_tel) |tel| {

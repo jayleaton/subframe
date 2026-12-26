@@ -301,6 +301,19 @@ static LmfStatus core_step(
     if (core == NULL || in == NULL || out == NULL) {
         return fail_core(core, LMF_ERR_INVALID_ARG, "step received NULL pointer");
     }
+    if (in->struct_size < (uint32_t)sizeof(LmfStepInput)
+        || out->struct_size < (uint32_t)sizeof(LmfStepOutput)) {
+        return fail_core(core, LMF_ERR_INVALID_ARG, "step input/output struct_size too small");
+    }
+    if ((in->abi_version >> 16u) != LMF_ABI_VERSION_MAJOR
+        || (out->abi_version >> 16u) != LMF_ABI_VERSION_MAJOR) {
+        return fail_core(core, LMF_ERR_ABI_MISMATCH, "step input/output ABI major mismatch");
+    }
+    if (in->mode != LMF_STEP_PREFILL
+        && in->mode != LMF_STEP_DECODE
+        && in->mode != LMF_STEP_VERIFY_REPLAY) {
+        return fail_core(core, LMF_ERR_INVALID_ARG, "unknown LmfStepMode");
+    }
     if ((in->flags & LMF_STEP_FLAG_USE_MTP) != 0u) {
         return fail_core(core, LMF_ERR_UNSUPPORTED, "LMF_STEP_FLAG_USE_MTP not supported");
     }
@@ -310,16 +323,31 @@ static LmfStatus core_step(
     }
     uint64_t total_rows = 0u;
     for (uint32_t i = 0u; i < in->num_slots; ++i) {
-        if (in->row_counts[i] == 0u) {
+        if (in->mode == LMF_STEP_DECODE) {
+            if (in->row_counts[i] != 1u) {
+                return fail_core(core, LMF_ERR_INVALID_ARG, "LMF_STEP_DECODE requires row_counts[i] == 1");
+            }
+        } else if (in->row_counts[i] == 0u) {
             return fail_core(core, LMF_ERR_INVALID_ARG, "row_counts[i] must be > 0");
         }
         total_rows += (uint64_t)in->row_counts[i];
     }
-    if (total_rows > (uint64_t)in->total_tokens) {
-        return fail_core(core, LMF_ERR_INVALID_ARG, "sum of row_counts exceeds total_tokens");
+    if (total_rows != (uint64_t)in->total_tokens) {
+        return fail_core(core, LMF_ERR_INVALID_ARG, "sum of row_counts must equal total_tokens");
     }
     if (total_rows > 0u && in->token_ids == NULL) {
         return fail_core(core, LMF_ERR_INVALID_ARG, "token_ids is NULL with nonzero row_counts");
+    }
+    uint64_t required_out = 0u;
+    if (in->mode == LMF_STEP_VERIFY_REPLAY) {
+        required_out = total_rows;
+    } else if (in->mode == LMF_STEP_DECODE
+               || (in->flags & LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0u) {
+        required_out = (uint64_t)in->num_slots;
+    }
+    if (required_out > 0u
+        && (out->out_tokens == NULL || (uint64_t)out->out_tokens_cap < required_out)) {
+        return fail_core(core, LMF_ERR_BUFFER_TOO_SMALL, "out_tokens buffer too small");
     }
     if ((in->flags & LMF_STEP_FLAG_RETURN_TOPK) != 0u) {
         if (in->top_k == 0u || out->out_top_ids == NULL || out->out_top_logits == NULL

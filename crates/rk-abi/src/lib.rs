@@ -12,8 +12,9 @@ pub mod types;
 pub mod vtable;
 
 pub use config::{
-    CoreCreateConfig, CoreMetadata, StepInputView, StepOutputView, StepTelemetryView,
-    TopologyConfig, WeightLoadConfig,
+    CoreCreateConfig, CoreLaunchConfig, CoreMetadata, StepInputView, StepOutputView,
+    StepTelemetryView, TopologyConfig, ValidatedCoreFeatures, WeightLoadConfig,
+    validate_core_metadata,
 };
 pub use consts::*;
 pub use error::{AbiError, StatusCode};
@@ -21,7 +22,10 @@ pub use ext_handles::{DrafterHandle, VisionSpanHandle};
 pub use handle::CoreHandle;
 pub use loader::CoreLibrary;
 pub use types::*;
-pub use vtable::{LmfCoreExportV1Fn, LmfCoreVtableV1};
+pub use vtable::{
+    LMF_CORE_QUERY_EXTENSION_V1_SYMBOL, LMF_CORE_VTABLE_V1_0_MIN_SIZE, LmfCoreExportV1Fn,
+    LmfCoreQueryExtensionV1Fn, LmfCoreVtableV1, LmfExtensionHeader,
+};
 
 /// Element storage data type across weight manifests and tensor descriptors.
 #[repr(u32)]

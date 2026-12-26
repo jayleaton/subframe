@@ -49,40 +49,35 @@ impl Scheduler {
                 && self.config.spec_mode != SpecMode::Off
                 && slot.allow_speculation
                 && remaining > 1
-                && self.scratch.max_draft_width > 0
             {
+                let verify_w = self.spec_limits.verify_max_draft_width;
+                let mtp_w = self.spec_limits.mtp_max_draft_width;
                 match self.config.spec_mode {
                     SpecMode::Off => self.scratch.decode_plain_idx.push(idx),
                     SpecMode::Mtp => {
-                        if self.core_supports_in_model_mtp
-                            && remaining > self.scratch.max_draft_width as u32
-                        {
+                        if mtp_w > 0 && remaining > mtp_w {
                             self.scratch.decode_mtp_idx.push(idx);
                         } else {
                             self.scratch.decode_plain_idx.push(idx);
                         }
                     }
                     SpecMode::Draft => {
-                        if (has_ext_drafter || self.config.enable_copy_draft)
-                            && self.core_supports_replay
-                        {
+                        if (has_ext_drafter || self.config.enable_copy_draft) && verify_w > 0 {
                             self.scratch.decode_verify_idx.push(idx);
                         } else {
                             self.scratch.decode_plain_idx.push(idx);
                         }
                     }
                     SpecMode::Auto => {
-                        if has_ext_drafter && self.core_supports_replay {
+                        if has_ext_drafter && verify_w > 0 {
                             self.scratch.decode_verify_idx.push(idx);
-                        } else if !has_ext_drafter && self.core_supports_in_model_mtp {
-                            if remaining > self.scratch.max_draft_width as u32 {
+                        } else if !has_ext_drafter && mtp_w > 0 {
+                            if remaining > mtp_w {
                                 self.scratch.decode_mtp_idx.push(idx);
                             } else {
                                 self.scratch.decode_plain_idx.push(idx);
                             }
-                        } else if !has_ext_drafter
-                            && self.config.enable_copy_draft
-                            && self.core_supports_replay
+                        } else if !has_ext_drafter && self.config.enable_copy_draft && verify_w > 0
                         {
                             self.scratch.decode_verify_idx.push(idx);
                         } else {
@@ -112,6 +107,11 @@ impl Scheduler {
     }
 
     fn run_mtp_batch(&mut self) -> Result<(), EngineError> {
+        let mtp_max_w = self.spec_limits.mtp_max_draft_width;
+        assert!(
+            mtp_max_w > 0,
+            "run_mtp_batch requires positive mtp_max_draft_width"
+        );
         let n = self.scratch.decode_mtp_idx.len();
         self.scratch.clear_step_inputs();
 
@@ -214,16 +214,16 @@ impl Scheduler {
                 }
             }
 
-            let bonus = actual_emitted.saturating_sub(1) as u64;
-            let proposed = (self.scratch.max_draft_width as u64).max(bonus);
-            if proposed > 0 {
-                if let Some(m) = &self.metrics {
-                    m.record_speculative(proposed, bonus);
-                }
-                if let Some(slot) = self.active[idx].as_mut() {
-                    slot.spec_drafted += proposed;
-                    slot.spec_accepted += bonus;
-                }
+            let bonus_emitted = raw_emitted.saturating_sub(1) as u64;
+            let bonus_delivered = actual_emitted.saturating_sub(1) as u64;
+            let capacity = u64::from(mtp_max_w).max(bonus_emitted);
+            if let Some(m) = &self.metrics {
+                m.record_native_mtp(capacity, bonus_emitted, bonus_delivered);
+            }
+            if let Some(slot) = self.active[idx].as_mut() {
+                slot.mtp_capacity_tokens += capacity;
+                slot.mtp_bonus_emitted += bonus_emitted;
+                slot.mtp_bonus_delivered += bonus_delivered;
             }
 
             if let Some(reason) = done_reason {
@@ -323,7 +323,7 @@ impl Scheduler {
             self.scratch.token_ids.push(slot.anchor_token);
         }
 
-        let top_k = self.config.sampling_top_k;
+        let top_k = self.sampling_policy.top_k;
         let flags = LMF_STEP_FLAG_DETERMINISTIC
             | LMF_STEP_FLAG_RETURN_TOPK
             | if self.config.capture_phase {
@@ -494,6 +494,10 @@ impl Scheduler {
             token_sha256: digest.0,
             spec_drafted: slot.spec_drafted,
             spec_accepted: slot.spec_accepted,
+            spec_delivered: slot.spec_delivered,
+            mtp_capacity_tokens: slot.mtp_capacity_tokens,
+            mtp_bonus_emitted: slot.mtp_bonus_emitted,
+            mtp_bonus_delivered: slot.mtp_bonus_delivered,
         };
         match slot.tx.try_send(ev) {
             Ok(()) => {}

@@ -7,6 +7,8 @@
 - [docs/agent/abi-contract.md](docs/agent/abi-contract.md): Exact `include/lmframe_core.h` v1.0 C11 ABI contract, vtable layout, struct sizes/offsets, status codes, flags, and zero-alloc hot-path rules.
 - [docs/agent/any-language-abi.md](docs/agent/any-language-abi.md): 1-page "Any Language" C11 ABI specification with FFI checklists for Go (cgo), Swift, Mojo, and Python/Cython.
 - [docs/agent/cli-and-manifest.md](docs/agent/cli-and-manifest.md): Exact `lmf` CLI subcommands, flags, `lmframe.toml` schema, precedence rules, hardware profiles, and HTTP endpoints.
+- [docs/agent/request-lifecycle.md](docs/agent/request-lifecycle.md): End-to-end request lifecycle, ownership boundaries, exact prefix-hit rules, and precisely scoped zero-allocation claims.
+- [docs/agent/extensibility-recipes.md](docs/agent/extensibility-recipes.md): Concrete recipes for adding a new hardware backend, adding a new `testkit` gate with planted fault, or querying optional v1.x ABI extensions.
 - [docs/agent/failure-modes.md](docs/agent/failure-modes.md): Real failure modes, exact error strings, root causes, and exact fix commands.
 - [docs/agent/verification.md](docs/agent/verification.md): Copy-pasteable verification recipes (`make check`, `lmf check-abi`, `lmf bench-decode`, `lmf kl-eval`, `lmf gate`, `ZERO_ALLOC_SCHEDULER_RECEIPT`, `publish-check --history .`).
 

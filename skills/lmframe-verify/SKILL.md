@@ -88,7 +88,7 @@ Minimal Schema 1 `gates/hashes.json` (populate hex digests from `recipe_kit.toke
 
 ## 3. Zero-Allocation Hot-Path Proof
 
-Whenever `crates/rk-abi` or `crates/rk-scheduler` changes, confirm zero steady-state allocations:
+Whenever `crates/rk-abi` or `crates/rk-scheduler` changes, confirm zero steady-state engine-thread heap allocations across decode/verify ticks (per-request HTTP parsing, tokenization, and request admission allocate normally; see [`docs/agent/request-lifecycle.md`](../../docs/agent/request-lifecycle.md)):
 
 ```sh
 cargo test -p rk-scheduler --test zero_alloc_scheduler -- --nocapture
@@ -108,7 +108,7 @@ make check
 PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
 ```
 
-All 12 `make check` targets (`rust-check`, `abi-check`, `primitives-check`, `templates-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`) and `publish-check --history .` must exit `0`.
+All 13 `make check` targets (`rust-check`, `abi-check`, `primitives-check`, `templates-check`, `examples-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`) and `publish-check --history .` must exit `0`.
 
 ## 5. Troubleshooting
 

@@ -162,7 +162,12 @@ impl Scheduler {
             if slot.phase != SlotPhase::Prefill {
                 continue;
             }
-            let remaining = slot.prompt_tokens.len() - slot.prefill_cursor;
+            let remaining = slot.prompt_tokens.len().saturating_sub(slot.prefill_cursor);
+            assert!(
+                remaining > 0,
+                "prefill slot {} has zero remaining prompt tokens",
+                slot.core_slot_id
+            );
             if remaining > chunk_budget {
                 self.scratch.prefill_nonfinal_idx.push(idx);
             } else if slot.temperature > 0.0 {
@@ -273,6 +278,10 @@ impl Scheduler {
             self.scratch.vision_counts.push(vcount);
         }
 
+        assert!(
+            !self.scratch.token_ids.is_empty() && self.scratch.row_counts.iter().all(|&r| r > 0),
+            "nonfinal prefill dispatch requires positive row counts and non-empty token_ids"
+        );
         let any_vision = !vision_refs.is_empty();
         let flags = LMF_STEP_FLAG_DETERMINISTIC
             | LMF_STEP_FLAG_PREFILL_NO_LOGITS
@@ -358,7 +367,12 @@ impl Scheduler {
             let slot = self.active[idx].as_ref().expect("active slot");
             let start = slot.prefill_cursor;
             let end = slot.prompt_tokens.len();
-            let take = end - start;
+            let take = end.saturating_sub(start);
+            assert!(
+                take > 0,
+                "final prefill slot {} has zero remaining prompt tokens",
+                slot.core_slot_id
+            );
             if k > start_k && self.scratch.token_ids.len() + take > self.scratch.max_step_tokens {
                 break;
             }
@@ -382,9 +396,15 @@ impl Scheduler {
         }
 
         let admitted = self.scratch.slot_ids.len();
+        assert!(
+            admitted > 0
+                && !self.scratch.token_ids.is_empty()
+                && self.scratch.row_counts.iter().all(|&r| r > 0),
+            "final prefill dispatch requires positive row counts and non-empty token_ids"
+        );
         let any_vision = !vision_refs.is_empty();
         let top_k = if sampled {
-            self.config.sampling_top_k
+            self.sampling_policy.top_k
         } else {
             0
         };

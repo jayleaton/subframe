@@ -13,8 +13,8 @@ mod profile;
 mod serve;
 
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR,
-    WeightLoadConfig,
+    CoreCreateConfig, CoreHandle, CoreLaunchConfig, CoreLibrary, LMF_ABI_VERSION_MAJOR,
+    LMF_ABI_VERSION_MINOR, WeightLoadConfig,
 };
 use rk_server::ENDPOINTS;
 use std::process::ExitCode;
@@ -29,6 +29,22 @@ pub(crate) fn load_core_library(spec: &str) -> Result<Arc<CoreLibrary>, String> 
     }
 }
 
+pub(crate) fn open_loaded_core_with_launch(
+    core_spec: &str,
+    launch: &CoreLaunchConfig,
+) -> Result<(Arc<CoreLibrary>, CoreHandle), String> {
+    launch
+        .validate()
+        .map_err(|e| format!("invalid core launch config: {e}"))?;
+    let lib = load_core_library(core_spec)?;
+    let mut handle = CoreHandle::create(Arc::clone(&lib), &launch.create)
+        .map_err(|e| format!("core_create failed: {e}"))?;
+    handle
+        .load_weights(&launch.weights)
+        .map_err(|e| format!("core_load_weights failed: {e}"))?;
+    Ok((lib, handle))
+}
+
 pub(crate) fn open_loaded_core(
     core_spec: &str,
     model_dir: &str,
@@ -36,22 +52,19 @@ pub(crate) fn open_loaded_core(
     max_batch_slots: u32,
     max_seq_len: u32,
 ) -> Result<(Arc<CoreLibrary>, CoreHandle), String> {
-    let lib = load_core_library(core_spec)?;
-    let create_cfg = CoreCreateConfig {
-        device_index,
-        max_batch_slots,
-        max_seq_len,
-        ..Default::default()
-    };
-    let mut handle = CoreHandle::create(Arc::clone(&lib), &create_cfg)
-        .map_err(|e| format!("core_create failed: {e}"))?;
-    handle
-        .load_weights(&WeightLoadConfig {
+    let launch = CoreLaunchConfig {
+        create: CoreCreateConfig {
+            device_index,
+            max_batch_slots,
+            max_seq_len,
+            ..Default::default()
+        },
+        weights: WeightLoadConfig {
             model_dir: model_dir.to_string(),
             ..Default::default()
-        })
-        .map_err(|e| format!("core_load_weights failed: {e}"))?;
-    Ok((lib, handle))
+        },
+    };
+    open_loaded_core_with_launch(core_spec, &launch)
 }
 
 pub(crate) fn next_arg<'a>(

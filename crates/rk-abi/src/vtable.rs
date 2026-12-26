@@ -7,8 +7,32 @@ use crate::types::{
     LmfStepInput, LmfStepOutput, LmfStepTelemetry, LmfTopologyConfig, LmfVisionInput,
     LmfWeightLoadParams,
 };
-use core::ffi::c_char;
+use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
+
+/// Frozen minimum byte size of the baseline v1.0 `LmfCoreVtableV1`
+/// (`struct_size` + `abi_version` + 26 function pointers = 216 bytes on 64-bit).
+///
+/// Future v1.x minor extensions must be queried via `lmf_core_query_extension_v1` or gated
+/// behind `vtable.struct_size` checks rather than raising this baseline minimum.
+pub const LMF_CORE_VTABLE_V1_0_MIN_SIZE: u32 = (8 + 26 * size_of::<usize>()) as u32;
+
+/// Optional C symbol exported by v1.x cores to expose named extension tables without
+/// altering the baseline v1.0 `LmfCoreVtableV1` layout.
+pub const LMF_CORE_QUERY_EXTENSION_V1_SYMBOL: &[u8] = b"lmf_core_query_extension_v1\0";
+
+/// Common leading header shared by every opt-in v1.x extension table returned by
+/// `lmf_core_query_extension_v1`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LmfExtensionHeader {
+    pub struct_size: u32,
+    pub abi_version: u32,
+}
+
+/// Optional C export symbol (`lmf_core_query_extension_v1`) allowing v1.x cores to expose
+/// named extension tables. Unknown extension IDs return `NULL`.
+pub type LmfCoreQueryExtensionV1Fn = unsafe extern "C" fn(*const c_char) -> *const c_void;
 
 /// Core vtable exported by `lmf_core_export_v1`.
 #[repr(C)]
@@ -101,6 +125,8 @@ pub type LmfCoreExportV1Fn = unsafe extern "C" fn() -> *const LmfCoreVtableV1;
 
 // Compile-time ABI layout assertions mirroring all 44 LMF_STATIC_ASSERTs in include/lmframe_core.h.
 const _: () = {
+    assert!(LMF_CORE_VTABLE_V1_0_MIN_SIZE as usize == size_of::<LmfCoreVtableV1>());
+    assert!(size_of::<LmfExtensionHeader>() == 8);
     assert!(size_of::<LmfIsaCaps>() == 32);
     assert!(offset_of!(LmfIsaCaps, feature_flags) == 24);
     assert!(size_of::<LmfDeviceCaps>() == 128);

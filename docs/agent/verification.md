@@ -2,28 +2,29 @@
 
 Every command below is verified against the real `lmf` binary and `make check` targets.
 
-## 1. Full Repository CI (`make check`)
+## 1. Full Repository CI (`make check` — 13 Targets)
 
-Run before every commit (`scripts/ci-local.sh` invokes this in pre-commit):
+Run before every commit (`scripts/ci-local.sh` invokes this in pre-commit). Prerequisites: `cargo`/`rustc`, `cc`, `c++`, `zig` (for `templates-check`), Python 3.11+, `uv` (`uvx`), `pytest`, `shellcheck`, and `git`.
 
 ```sh
 make check
 ```
 
-| Target | What It Proves |
-| --- | --- |
-| `rust-check` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
-| `abi-check` | `include/lmframe_core.h` compiles cleanly under strict C11 & C++17 (`-Wall -Wextra -Werror -Wpedantic -Wpadded`) |
-| `primitives-check` | All headers in `primitives/{common,cuda,hip,metal}` pass C11/C++17 syntax checks + host unit tests (`test_common`, `test_phase_timer_disabled`, `test_backends`, `test_cxx17`) |
-| `templates-check` | Scaffolds `c` (`cpu`+`cuda`), `cpp` (`cuda`+`hip`+`metal`), `rust`, and `zig` via `lmf new`, compiles each with its native toolchain, runs `lmf check-abi`, and verifies `kl-eval` rejects cores without `LMF_CORE_CAP_LOGITS_TOPK` |
-| `py-lint` | `uvx ruff@0.17.6 check` and `format --check` on `testkit` and `scripts` |
-| `py-test` | `PYTHONPATH=testkit/src pytest -q testkit/tests` |
-| `selftest` | `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest` (all 11 gates green clean, red on planted fault) |
-| `scrub` | `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check .` |
-| `shell` | `shellcheck scripts/*.sh` |
-| `names` | `python3 scripts/real_names.py` (no real model/recipe/machine names in shared code) |
-| `lines` | `python3 scripts/max_lines.py 600` (no text file > 600 lines) |
-| `whitespace` | `git diff --check` on working tree and staged changes |
+| Tier | Target | What It Proves |
+| --- | --- | --- |
+| **Static / Lint / Parity** | `rust-check` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including automated C11-vs-Rust ABI parity `c_abi_parity` against `include/lmframe_core.h` and `templates/rust/src/abi.rs`) |
+| **Static / Lint / Parity** | `abi-check` | `include/lmframe_core.h` compiles cleanly under strict C11 & C++17 (`-Wall -Wextra -Werror -Wpedantic -Wpadded`) |
+| **Static / Lint / Parity** | `primitives-check` | All headers in `primitives/{common,cuda,hip,metal}` pass C11/C++17 syntax checks + host unit tests (`test_common`, `test_phase_timer_disabled`, `test_backends`, `test_cxx17`) |
+| **Starter & CPU Smoke** | `templates-check` | Scaffolds `c` (`cpu`+`cuda`), `cpp` (`cuda`+`hip`+`metal`), `rust`, and `zig` via `lmf new`, compiles each with its native toolchain (requires `zig`), runs `lmf check-abi`, and verifies `kl-eval` rejects cores without `LMF_CORE_CAP_LOGITS_TOPK` |
+| **Starter & CPU Smoke** | `examples-check` | Compiles each `examples/*/Makefile` with `BACKEND=cpu`, runs `lmf check-abi`, and runs a self-reference `lmf kl-eval` (`--core lib --ref-core lib`, proving CPU plumbing & determinism — not cross-engine accuracy; real GPU accuracy requires an independent reference core) |
+| **Static / Lint / Parity** | `py-lint` | `uvx ruff@0.17.6 check` and `format --check` on `testkit` and `scripts` |
+| **Synthetic Selftest** | `py-test` | `PYTHONPATH=testkit/src pytest -q testkit/tests` |
+| **Synthetic Selftest** | `selftest` | `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest` (all 11 gates green clean, red on planted fault) |
+| **Static / Lint / Parity** | `scrub` | `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check .` |
+| **Static / Lint / Parity** | `shell` | `shellcheck scripts/*.sh` |
+| **Static / Lint / Parity** | `names` | `python3 scripts/real_names.py --selftest` and repo scan (no real model/recipe/machine names in shared code) |
+| **Static / Lint / Parity** | `lines` | `python3 scripts/max_lines.py 600` (no text file > 600 lines) |
+| **Static / Lint / Parity** | `whitespace` | `git diff --check` on working tree and staged changes |
 
 ## 2. Public-Identifier Hygiene (Tree + Full Git History)
 
@@ -60,7 +61,7 @@ lmf bench-decode --core ./libmy_core.so --batch-size 1 --prompt-tokens 64 --step
 lmf bench-decode --core ./libmy_core.so --steps 64 --warmup 8 --profile --json
 ```
 
-JSON fields: `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, `phase_mean_us`.
+JSON fields: `mode` (`"plain_decode"` — direct `LMF_STEP_DECODE` without speculation), `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, `phase_mean_us`.
 
 ## 5. Exact Float64 Teacher-Forced KL Evaluation (`lmf kl-eval`)
 
@@ -80,7 +81,7 @@ Self-consistency check (`--core mock --ref-core mock`) must report `mean_kl == 0
 
 ## 6. Zero-Allocation Scheduler Receipt (`ZERO_ALLOC_SCHEDULER_RECEIPT`)
 
-Proves zero heap allocations across steady-state plain decode, speculative `VERIFY_REPLAY` + Option B + VL3 + CopyIndex, native MTP, and seeded SplitMix64 `RETURN_TOPK` sampling:
+Proves zero heap allocations on the engine thread during steady-state decode/verify ticks (no request admission, completion, or >64 vision spans in the measured ticks) across plain decode, speculative `VERIFY_REPLAY` + Option B + VL3 + CopyIndex, native MTP, and seeded SplitMix64 `RETURN_TOPK` sampling:
 
 ```sh
 cargo test -p rk-scheduler --test zero_alloc_scheduler -- --nocapture

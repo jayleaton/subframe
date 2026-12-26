@@ -271,3 +271,78 @@ fn planted_mtp_token_divergence_fails_check_abi() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn planted_short_verify_buffer_silent_truncation_fails_check_abi() {
+    unsafe extern "C" fn silent_trunc_verify(
+        core: *mut LmfCore,
+        input: *const LmfStepInput,
+        output: *mut LmfStepOutput,
+        opt_tel: *mut LmfStepTelemetry,
+    ) -> LmfStatus {
+        let inp = unsafe { &*input };
+        let out = unsafe { &*output };
+        if inp.mode == LMF_STEP_VERIFY_REPLAY && out.out_tokens_cap < inp.total_tokens {
+            return rk_abi::LMF_OK;
+        }
+        let base_step = rk_mock_core::vtable().step.unwrap();
+        unsafe { base_step(core, input, output, opt_tel) }
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.step = Some(silent_trunc_verify);
+    let lib = leak_vtable(vt);
+    let err = verify_core_library(
+        lib,
+        "bad-short-verify",
+        "mock/weights".to_string(),
+        0,
+        false,
+    )
+    .expect_err("silent verify truncation must fail check-abi");
+    assert!(
+        err.contains("VERIFY_REPLAY with short-by-one") && err.contains("LMF_ERR_BUFFER_TOO_SMALL"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn planted_short_decode_buffer_state_advance_fails_check_abi() {
+    unsafe extern "C" fn mutate_on_short_decode(
+        core: *mut LmfCore,
+        input: *const LmfStepInput,
+        output: *mut LmfStepOutput,
+        opt_tel: *mut LmfStepTelemetry,
+    ) -> LmfStatus {
+        let inp = unsafe { &*input };
+        let out = unsafe { &*output };
+        let base_step = rk_mock_core::vtable().step.unwrap();
+        if inp.mode == LMF_STEP_DECODE && out.out_tokens_cap < inp.num_slots {
+            // Planted bug: advance slot state even though we return BUFFER_TOO_SMALL.
+            let mut scratch_tok = [0u32; 1];
+            let mut tmp_out = *out;
+            tmp_out.out_tokens = scratch_tok.as_mut_ptr();
+            tmp_out.out_tokens_cap = 1;
+            let _ = unsafe { base_step(core, input, &mut tmp_out, opt_tel) };
+            return rk_abi::LMF_ERR_BUFFER_TOO_SMALL;
+        }
+        unsafe { base_step(core, input, output, opt_tel) }
+    }
+
+    let mut vt = *rk_mock_core::vtable();
+    vt.step = Some(mutate_on_short_decode);
+    let lib = leak_vtable(vt);
+    let err = verify_core_library(
+        lib,
+        "bad-mutate-on-error",
+        "mock/weights".to_string(),
+        0,
+        false,
+    )
+    .expect_err("slot state mutation on BUFFER_TOO_SMALL must fail check-abi");
+    assert!(
+        err.contains("valid DECODE retry after BUFFER_TOO_SMALL failed")
+            || err.contains("slot mutated on error"),
+        "unexpected error: {err}"
+    );
+}

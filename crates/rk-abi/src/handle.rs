@@ -1,6 +1,9 @@
 //! Engine-thread-exclusive (`!Send + !Sync`) `CoreHandle` with zero-alloc hot paths.
 
-use crate::config::{CoreCreateConfig, CoreMetadata, WeightLoadConfig};
+use crate::config::{
+    CoreCreateConfig, CoreMetadata, WeightLoadConfig, validate_core_metadata,
+    validate_descriptor_header,
+};
 use crate::consts::{
     LMF_ABI_VERSION, LMF_ERR_BUFFER_TOO_SMALL, LMF_INVALID_SLOT_ID, LMF_OK, LmfCore, LmfDrafter,
     LmfStatus, LmfVisionSpan,
@@ -68,6 +71,7 @@ pub struct CoreHandle {
 impl CoreHandle {
     /// Create a new core instance on the calling engine thread.
     pub fn create(library: Arc<CoreLibrary>, cfg: &CoreCreateConfig) -> Result<Self, AbiError> {
+        cfg.validate()?;
         let create_fn = library
             .vtable()
             .core_create
@@ -140,6 +144,7 @@ impl CoreHandle {
     }
 
     pub fn load_weights(&mut self, cfg: &WeightLoadConfig) -> Result<(), AbiError> {
+        cfg.validate()?;
         let load_fn = self
             .inner
             .library
@@ -175,6 +180,12 @@ impl CoreHandle {
         // SAFETY: `desc` is initialized with `struct_size` and `abi_version`.
         let status = unsafe { f(self.inner.raw.as_ptr(), &mut desc) };
         self.inner.check(status)?;
+        validate_descriptor_header(
+            "LmfModelDesc",
+            desc.struct_size,
+            size_of::<LmfModelDesc>(),
+            desc.abi_version,
+        )?;
         Ok(desc)
     }
 
@@ -196,34 +207,55 @@ impl CoreHandle {
                 &mut out_len,
             )
         };
-        if status == LMF_ERR_BUFFER_TOO_SMALL && out_len > buf.len() {
-            buf.resize(out_len + 1, 0);
-            // SAFETY: `buf` was resized to hold the full output plus NUL terminator.
-            status = unsafe {
-                f(
-                    self.inner.raw.as_ptr(),
-                    buf.as_mut_ptr().cast::<c_char>(),
-                    buf.len(),
-                    &mut out_len,
-                )
-            };
+        if status == LMF_ERR_BUFFER_TOO_SMALL {
+            let required = out_len.checked_add(1).ok_or(AbiError::InvalidDescriptor {
+                descriptor: "core_capabilities_json",
+                reason: "reported length overflowed usize".to_string(),
+            })?;
+            if required > buf.len() {
+                buf.resize(required, 0);
+                out_len = 0;
+                // SAFETY: `buf` was resized to hold `out_len` bytes plus the NUL terminator.
+                status = unsafe {
+                    f(
+                        self.inner.raw.as_ptr(),
+                        buf.as_mut_ptr().cast::<c_char>(),
+                        buf.len(),
+                        &mut out_len,
+                    )
+                };
+            }
         }
         self.inner.check(status)?;
-        let used = out_len.min(buf.len());
-        let end = buf[..used].iter().position(|&b| b == 0).unwrap_or(used);
+        if out_len >= buf.len() {
+            return Err(AbiError::InvalidDescriptor {
+                descriptor: "core_capabilities_json",
+                reason: format!(
+                    "returned out_len ({out_len}) leaves no room for NUL terminator in buffer of {} bytes",
+                    buf.len()
+                ),
+            });
+        }
+        let end = buf[..out_len]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(out_len);
         Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
     }
 
-    /// Snapshot immutable startup metadata (`LmfIsaCaps`, `LmfDeviceCaps`, `LmfModelDesc`, JSON).
+    /// Snapshot and validate immutable startup metadata (`LmfIsaCaps`, `LmfDeviceCaps`,
+    /// `LmfModelDesc`, capabilities JSON, and shell-authoritative `ValidatedCoreFeatures`).
     pub fn snapshot_metadata(&self) -> Result<CoreMetadata, AbiError> {
         let (isa, device) = self.inner.library.probe_caps(self.device_index)?;
         let model = self.describe()?;
+        let features = validate_core_metadata(&self.inner.library, &isa, &device, &model)?;
         let capabilities_json = self.capabilities_json()?;
         Ok(CoreMetadata {
             isa,
             device,
             model,
             capabilities_json,
+            features,
         })
     }
 

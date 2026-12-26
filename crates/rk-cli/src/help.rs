@@ -23,17 +23,34 @@ pub(crate) fn usage() -> String {
 }
 
 pub(crate) fn new_help() -> String {
+    let langs = crate::new_cmd::lang_choices_pipe();
+    let backends = crate::new_cmd::backend_choices_pipe();
+    let restrictions = crate::new_cmd::backend_restrictions_note();
+    let langs_csv: Vec<&str> = crate::new_cmd::LANG_SPECS
+        .iter()
+        .map(|s| s.canonical)
+        .collect();
+    let backends_csv = crate::new_cmd::ALL_BACKENDS.join(", ");
     [
-        "Usage: lmf new <name> [--lang <c|cpp|rust|zig>] [--backend <cpu|cuda|hip|metal>] [--dir <path>] [--force]",
-        "",
-        "Scaffold a new LmFrame model core with vendored include/lmframe_core.h and lmframe.toml.",
-        "",
-        "Options:",
-        "  -l, --lang <lang>        Core language: c (default), cpp, rust, zig",
-        "  -b, --backend <backend>  Target backend: cpu (default), cuda, hip, metal (c supports cpu|cuda)",
-        "  -o, --dir <path>         Output directory (default: ./<name>)",
-        "      --force              Overwrite an existing target directory",
-        "  -h, --help               Print this help and exit 0",
+        format!(
+            "Usage: lmf new <name> [--lang <{langs}>] [--backend <{backends}>] [--dir <path>] [--force]"
+        ),
+        String::new(),
+        "Scaffold a new LmFrame model core with vendored include/lmframe_core.h and lmframe.toml."
+            .to_string(),
+        String::new(),
+        "Options:".to_string(),
+        format!(
+            "  -l, --lang <lang>        Core language: {} (default: {})",
+            langs_csv.join(", "),
+            langs_csv[0]
+        ),
+        format!(
+            "  -b, --backend <backend>  Target backend: {backends_csv} (default: cpu){restrictions}"
+        ),
+        "  -o, --dir <path>         Output directory (default: ./<name>)".to_string(),
+        "      --force              Overwrite an existing target directory".to_string(),
+        "  -h, --help               Print this help and exit 0".to_string(),
     ]
     .join("\n")
 }
@@ -69,6 +86,9 @@ pub(crate) fn serve_help() -> String {
         "  --manifest <path>        Explicit lmframe.toml path (auto-discovers ./lmframe.toml)",
         "  --core <path|mock>       Core shared library path or `mock`",
         "  --model <dir>            Model weights directory",
+        "  --aux-dir <dir>          Optional auxiliary weights/assets directory",
+        "  --spill-dir <dir>        Optional KV spill directory",
+        "  --core-options-json <s>  Optional core-specific JSON options string",
         "  --model-name <name>      Override served /v1/models ID",
         "  --profile <path>         Hardware profile TOML (hardware/*.toml)",
         "  --drafter <path|mock|none>  External drafter weights dir, `mock`, or `none`",

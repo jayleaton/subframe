@@ -2,74 +2,25 @@
 //! (and optional `DrafterHandle`) with chunked prefill, prefix caching, and cancellation.
 
 use crate::api::{
-    EngineConfig, EngineError, EventNotifier, FinishReason, RequestId, RequestStream,
-    SubmitRequest, TokenEvent, bounded_token_channel,
+    EngineConfig, EngineError, FinishReason, RequestId, RequestStream, SubmitRequest, TokenEvent,
+    bounded_token_channel,
 };
 use crate::sampler::{DEFAULT_SAMPLING_SEED, SplitMix64};
 use crate::scheduler_prefill::encode_vision_spans;
-use crate::scratch::StepScratchBuffers;
+use crate::scratch::{SamplingPolicy, SpeculationLimits, StepScratchBuffers};
+pub(crate) use crate::slot::{ActiveSlot, SlotPhase, WaitingRequest};
 use crate::spec::{CopyIndex, PairState, VerifyLatencyCurve, Vl3Calibrator};
 use rk_abi::{
-    AbiError, CoreHandle, CoreMetadata, DrafterHandle, LMF_CORE_CAP_BATCHED_PREFILL,
-    LMF_CORE_CAP_IN_MODEL_MTP, LMF_CORE_CAP_LOGITS_TOPK, LMF_CORE_CAP_VISION_ENCODE,
-    LMF_DRAFTER_FLAG_EMITS_CONFIDENCES, LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
-    LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LMF_STATE_RECURRENT_REPLAY, LmfModelDesc, StatusCode,
-    VisionSpanHandle,
+    AbiError, CoreHandle, CoreMetadata, DrafterHandle, LMF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+    LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LmfModelDesc,
+    StatusCode,
 };
 use rk_kv::{PrefixCache, PrefixCacheConfig, VisionHashSpan};
 use rk_telemetry::{MetricsRegistry, PhaseRing, TokenHasher};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
 use std::time::Instant;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SlotPhase {
-    Prefill,
-    Decode,
-}
-
-pub(crate) struct ActiveSlot {
-    pub(crate) request_id: RequestId,
-    pub(crate) core_slot_id: u32,
-    pub(crate) phase: SlotPhase,
-    pub(crate) prompt_tokens: Vec<u32>,
-    pub(crate) vision_hashes: Vec<VisionHashSpan>,
-    pub(crate) vision_spans: Vec<(u32, VisionSpanHandle)>,
-    pub(crate) prefill_cursor: usize,
-    pub(crate) cached_tokens: u32,
-    pub(crate) pos: u32,
-    pub(crate) anchor_token: u32,
-    pub(crate) generated_tokens: u32,
-    pub(crate) max_tokens: u32,
-    pub(crate) temperature: f32,
-    pub(crate) top_p: f32,
-    pub(crate) min_p: f32,
-    pub(crate) ignore_eos: bool,
-    pub(crate) stop_token_ids: Vec<u32>,
-    pub(crate) allow_speculation: bool,
-    pub(crate) first_decode_step: bool,
-    pub(crate) in_verify: bool,
-    pub(crate) rng: SplitMix64,
-    pub(crate) hasher: TokenHasher,
-    pub(crate) spec_drafted: u64,
-    pub(crate) spec_accepted: u64,
-    pub(crate) spec_accept_ema: f32,
-    pub(crate) cancel_flag: Arc<AtomicBool>,
-    pub(crate) tx: SyncSender<TokenEvent>,
-    pub(crate) on_event: Option<EventNotifier>,
-    pub(crate) submitted_at: Instant,
-    pub(crate) recorded_ttft: bool,
-}
-
-pub(crate) struct WaitingRequest {
-    pub(crate) request_id: RequestId,
-    pub(crate) req: SubmitRequest,
-    pub(crate) cancel_flag: Arc<AtomicBool>,
-    pub(crate) tx: SyncSender<TokenEvent>,
-    pub(crate) submitted_at: Instant,
-}
 
 /// Dedicated `!Send + !Sync` engine-thread scheduler.
 pub struct Scheduler {
@@ -82,6 +33,8 @@ pub struct Scheduler {
     pub(crate) metrics: Option<Arc<MetricsRegistry>>,
     pub(crate) phase_ring: PhaseRing,
     pub(crate) scratch: StepScratchBuffers,
+    pub(crate) spec_limits: SpeculationLimits,
+    pub(crate) sampling_policy: SamplingPolicy,
     pub(crate) pair_state: PairState,
     pub(crate) vl3: Vl3Calibrator,
     pub(crate) verify_curve: VerifyLatencyCurve,
@@ -92,9 +45,7 @@ pub struct Scheduler {
     pub(crate) waiting: VecDeque<WaitingRequest>,
     pub(crate) next_request_id: u64,
     pub(crate) core_supports_batched_prefill: bool,
-    pub(crate) core_supports_in_model_mtp: bool,
     pub(crate) core_supports_logits_topk: bool,
-    pub(crate) core_supports_replay: bool,
     pub(crate) core_supports_vision: bool,
     pub(crate) drafter_emits_confidences: bool,
     pub(crate) drafter_requires_prefill_absorb: bool,
@@ -115,12 +66,17 @@ impl Scheduler {
             .max_batch_size
             .min(model_desc.max_batch_slots.max(1) as usize)
             .max(1);
-        let max_draft_width = drafter.as_ref().map_or(model_desc.max_draft_width, |d| {
-            d.desc().max_draft_width.min(model_desc.max_draft_width)
-        });
+        let features = metadata.features;
+        let spec_limits = SpeculationLimits::new(
+            model_desc.max_draft_width,
+            drafter.as_ref().map(|d| d.desc().max_draft_width),
+            features.in_model_mtp,
+            features.recurrent_replay,
+        );
+        let verify_w = spec_limits.verify_max_draft_width;
         let step1_width = drafter
             .as_ref()
-            .map_or(max_draft_width.min(7), |d| d.desc().step1_width);
+            .map_or(verify_w.min(7), |d| d.desc().step1_width.min(verify_w));
         let est_draft_us = drafter.as_ref().map_or(25, |d| d.desc().est_draft_us);
         let drafter_emits_confidences = drafter
             .as_ref()
@@ -133,11 +89,13 @@ impl Scheduler {
             PrefixCacheConfig::from_model_desc(&model_desc, config.scheduler.kv_budget)
         });
 
+        let max_enabled_w = spec_limits.max_enabled_width() as usize;
         let max_step_tokens = config
             .prefill_chunk_cold
             .max(config.prefill_chunk_mixed)
-            .max(max_batch_slots * (max_draft_width as usize + 1));
+            .max(max_batch_slots * (max_enabled_w + 1));
         let top_k = config.sampling_top_k.clamp(1, model_desc.vocab_size.max(1));
+        let sampling_policy = SamplingPolicy { top_k };
 
         let mut copy_indices = Vec::with_capacity(max_batch_slots);
         let mut active = Vec::with_capacity(max_batch_slots);
@@ -163,10 +121,12 @@ impl Scheduler {
             scratch: StepScratchBuffers::new(
                 max_batch_slots,
                 max_step_tokens,
-                max_draft_width as usize,
+                max_enabled_w,
                 top_k as usize,
             ),
-            pair_state: PairState::new(max_draft_width.max(1), step1_width.max(1), est_draft_us),
+            spec_limits,
+            sampling_policy,
+            pair_state: PairState::new(verify_w.max(1), step1_width.max(1), est_draft_us),
             vl3: Vl3Calibrator::new(),
             verify_curve: VerifyLatencyCurve::new(100.0),
             copy_indices,
@@ -175,14 +135,9 @@ impl Scheduler {
             active_context_tokens: 0,
             waiting: VecDeque::new(),
             next_request_id: 1,
-            core_supports_batched_prefill: (model_desc.core_cap_flags
-                & LMF_CORE_CAP_BATCHED_PREFILL)
-                != 0,
-            core_supports_in_model_mtp: (model_desc.core_cap_flags & LMF_CORE_CAP_IN_MODEL_MTP)
-                != 0,
-            core_supports_logits_topk: (model_desc.core_cap_flags & LMF_CORE_CAP_LOGITS_TOPK) != 0,
-            core_supports_replay: (model_desc.state_flags & LMF_STATE_RECURRENT_REPLAY) != 0,
-            core_supports_vision: (model_desc.core_cap_flags & LMF_CORE_CAP_VISION_ENCODE) != 0,
+            core_supports_batched_prefill: features.batched_prefill,
+            core_supports_logits_topk: features.logits_topk,
+            core_supports_vision: features.vision_encode,
             drafter_emits_confidences,
             drafter_requires_prefill_absorb,
         })
@@ -379,6 +334,10 @@ impl Scheduler {
                     token_sha256: TokenHasher::new().digest().0,
                     spec_drafted: 0,
                     spec_accepted: 0,
+                    spec_delivered: 0,
+                    mtp_capacity_tokens: 0,
+                    mtp_bonus_emitted: 0,
+                    mtp_bonus_delivered: 0,
                 });
                 if let Some(n) = &w.req.on_event {
                     n.notify();
@@ -431,6 +390,10 @@ impl Scheduler {
                     token_sha256: TokenHasher::new().digest().0,
                     spec_drafted: 0,
                     spec_accepted: 0,
+                    spec_delivered: 0,
+                    mtp_capacity_tokens: 0,
+                    mtp_bonus_emitted: 0,
+                    mtp_bonus_delivered: 0,
                 });
                 if let Some(n) = &waiting.req.on_event {
                     n.notify();
@@ -561,6 +524,10 @@ impl Scheduler {
                 hasher: TokenHasher::new(),
                 spec_drafted: 0,
                 spec_accepted: 0,
+                spec_delivered: 0,
+                mtp_capacity_tokens: 0,
+                mtp_bonus_emitted: 0,
+                mtp_bonus_delivered: 0,
                 spec_accept_ema: 0.65,
                 cancel_flag: waiting.cancel_flag,
                 tx: waiting.tx,
@@ -584,6 +551,10 @@ impl Scheduler {
                     self.finish_slot(free_idx, reason)?;
                 }
             } else {
+                assert!(
+                    slot.prefill_cursor < slot.prompt_tokens.len(),
+                    "non-exact admission must leave at least 1 token to prefill"
+                );
                 self.active[free_idx] = Some(slot);
             }
         }

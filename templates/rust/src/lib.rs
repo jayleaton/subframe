@@ -6,10 +6,11 @@ use abi::{
     LMF_ABI_VERSION, LMF_ABI_VERSION_MAJOR, LMF_BACKEND_CPU_MOCK, LMF_BACKEND_CUDA,
     LMF_BACKEND_HIP, LMF_BACKEND_METAL, LMF_CORE_CAP_DETERMINISTIC, LMF_ERR_ABI_MISMATCH,
     LMF_ERR_BUFFER_TOO_SMALL, LMF_ERR_INVALID_ARG, LMF_ERR_INVALID_SLOT, LMF_ERR_NO_FREE_SLOTS,
-    LMF_ERR_UNSUPPORTED, LMF_EXEC_CAUSAL_LM, LMF_FMT_CUSTOM, LMF_OK,
+    LMF_ERR_UNSUPPORTED, LMF_EXEC_CAUSAL_LM, LMF_FMT_CUSTOM, LMF_OK, LMF_STEP_DECODE,
     LMF_STEP_FLAG_PREFILL_NO_LOGITS, LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP,
-    LMF_STEP_VERIFY_REPLAY, LmfCoreCreateParams, LmfCoreVtableV1, LmfDeviceCaps, LmfIsaCaps,
-    LmfModelDesc, LmfSlotStats, LmfStepInput, LmfStepOutput, LmfStepTelemetry, LmfWeightLoadParams,
+    LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY, LmfCoreCreateParams, LmfCoreVtableV1, LmfDeviceCaps,
+    LmfIsaCaps, LmfModelDesc, LmfSlotStats, LmfStepInput, LmfStepOutput, LmfStepTelemetry,
+    LmfWeightLoadParams,
 };
 use core::cell::RefCell;
 use core::ffi::c_char;
@@ -168,7 +169,15 @@ unsafe extern "C" fn core_load_weights(
     if core.is_null() || params.is_null() || unsafe { (*params).model_dir.is_null() } {
         return LMF_ERR_INVALID_ARG;
     }
-    unsafe { (*core).last_error[0] = 0 };
+    let c = unsafe { &mut *core };
+    let p = unsafe { &*params };
+    if p.struct_size < size_of::<LmfWeightLoadParams>() as u32 {
+        return fail_core(c, LMF_ERR_INVALID_ARG, "LmfWeightLoadParams.struct_size too small");
+    }
+    if (p.abi_version >> 16) != LMF_ABI_VERSION_MAJOR {
+        return fail_core(c, LMF_ERR_ABI_MISMATCH, "LmfWeightLoadParams ABI major mismatch");
+    }
+    c.last_error[0] = 0;
     LMF_OK
 }
 
@@ -401,6 +410,25 @@ unsafe extern "C" fn step(
     let c = unsafe { &mut *core };
     let inp = unsafe { &*input };
     let out = unsafe { &mut *output };
+    if inp.struct_size < size_of::<LmfStepInput>() as u32
+        || out.struct_size < size_of::<LmfStepOutput>() as u32
+    {
+        return fail_core(c, LMF_ERR_INVALID_ARG, "step input/output struct_size too small");
+    }
+    if (inp.abi_version >> 16) != LMF_ABI_VERSION_MAJOR
+        || (out.abi_version >> 16) != LMF_ABI_VERSION_MAJOR
+    {
+        return fail_core(c, LMF_ERR_ABI_MISMATCH, "step input/output ABI major mismatch");
+    }
+    if !opt_tel.is_null() {
+        let tel = unsafe { &*opt_tel };
+        if tel.struct_size < size_of::<LmfStepTelemetry>() as u32 {
+            return fail_core(c, LMF_ERR_INVALID_ARG, "LmfStepTelemetry.struct_size too small");
+        }
+        if (tel.abi_version >> 16) != LMF_ABI_VERSION_MAJOR {
+            return fail_core(c, LMF_ERR_ABI_MISMATCH, "LmfStepTelemetry ABI major mismatch");
+        }
+    }
     if (inp.flags & (LMF_STEP_FLAG_RETURN_TOPK | LMF_STEP_FLAG_USE_MTP)) != 0 {
         return fail_core(
             c,
@@ -408,49 +436,83 @@ unsafe extern "C" fn step(
             "LMF_STEP_FLAG_RETURN_TOPK and LMF_STEP_FLAG_USE_MTP are not implemented in starter core",
         );
     }
+    if inp.mode != LMF_STEP_PREFILL
+        && inp.mode != LMF_STEP_DECODE
+        && inp.mode != LMF_STEP_VERIFY_REPLAY
+    {
+        return fail_core(c, LMF_ERR_INVALID_ARG, "unknown LmfStepMode");
+    }
     let n = inp.num_slots as usize;
-    if n > 0 && (inp.slot_ids.is_null() || inp.pos_offsets.is_null() || inp.row_counts.is_null()) {
+    if n == 0 {
+        if inp.total_tokens != 0 {
+            return fail_core(c, LMF_ERR_INVALID_ARG, "total_tokens must be 0 when num_slots == 0");
+        }
+        if !opt_tel.is_null() {
+            let tel = unsafe { &mut *opt_tel };
+            tel.graphs_replayed = 0;
+            tel.total_launches = 0;
+            tel.phases_written = 0;
+        }
+        return LMF_OK;
+    }
+    if inp.slot_ids.is_null() || inp.pos_offsets.is_null() || inp.row_counts.is_null() {
         return fail_core(c, LMF_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");
     }
+
+    // Preflight all slots, row counts, bounds, and output capacities before mutating state.
     let mut total_rows: u64 = 0;
     for i in 0..n {
-        total_rows = total_rows.saturating_add(u64::from(unsafe { *inp.row_counts.add(i) }));
+        let id = unsafe { *inp.slot_ids.add(i) };
+        let rc = unsafe { *inp.row_counts.add(i) };
+        let pos = unsafe { *inp.pos_offsets.add(i) };
+        if id >= c.max_slots || (c.active_mask & (1u32 << id)) == 0 {
+            return fail_core(c, LMF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
+        }
+        if inp.mode == LMF_STEP_DECODE {
+            if rc != 1 {
+                return fail_core(c, LMF_ERR_INVALID_ARG, "LMF_STEP_DECODE requires row_counts[i] == 1");
+            }
+        } else if rc == 0 {
+            return fail_core(c, LMF_ERR_INVALID_ARG, "row_counts[i] must be >= 1");
+        }
+        if pos > MAX_SEQ_LEN || rc > MAX_SEQ_LEN - pos {
+            return fail_core(c, LMF_ERR_INVALID_ARG, "pos_offset + row_count exceeds max_seq_len");
+        }
+        total_rows = total_rows.saturating_add(u64::from(rc));
     }
-    if total_rows > u64::from(inp.total_tokens) {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "sum of row_counts exceeds total_tokens");
+    if total_rows != u64::from(inp.total_tokens) {
+        return fail_core(c, LMF_ERR_INVALID_ARG, "sum of row_counts must equal total_tokens");
     }
     if total_rows > 0 && inp.token_ids.is_null() {
         return fail_core(c, LMF_ERR_INVALID_ARG, "token_ids is NULL with nonzero row_counts");
+    }
+
+    let required_out: u64 = if inp.mode == LMF_STEP_VERIFY_REPLAY {
+        total_rows
+    } else if inp.mode == LMF_STEP_DECODE || (inp.flags & LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0 {
+        n as u64
+    } else {
+        0
+    };
+    if required_out > 0 && (out.out_tokens.is_null() || u64::from(out.out_tokens_cap) < required_out)
+    {
+        return fail_core(c, LMF_ERR_BUFFER_TOO_SMALL, "out_tokens buffer too small");
     }
 
     let mut cursor: usize = 0;
     for i in 0..n {
         let id = unsafe { *inp.slot_ids.add(i) };
         let rc = unsafe { *inp.row_counts.add(i) } as usize;
-        if id >= c.max_slots {
-            return fail_core(c, LMF_ERR_INVALID_SLOT, "slot_id out of range");
-        }
         if inp.mode == LMF_STEP_VERIFY_REPLAY {
             c.snap_lens[id as usize] = c.seq_lens[id as usize];
             for r in 0..rc {
                 let idx = cursor.wrapping_add(r);
-                if !out.out_tokens.is_null() && idx < out.out_tokens_cap as usize {
-                    let tok = unsafe { *inp.token_ids.add(idx) };
-                    unsafe { *out.out_tokens.add(idx) = tok.wrapping_add(1) % VOCAB_SIZE };
-                }
+                let tok = unsafe { *inp.token_ids.add(idx) };
+                unsafe { *out.out_tokens.add(idx) = tok.wrapping_add(1) % VOCAB_SIZE };
             }
-        } else {
-            let last_tok = if rc > 0 {
-                unsafe { *inp.token_ids.add(cursor.wrapping_add(rc - 1)) }
-            } else {
-                0
-            };
-            if (inp.flags & LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0
-                && !out.out_tokens.is_null()
-                && i < out.out_tokens_cap as usize
-            {
-                unsafe { *out.out_tokens.add(i) = last_tok.wrapping_add(1) % VOCAB_SIZE };
-            }
+        } else if required_out > 0 {
+            let last_tok = unsafe { *inp.token_ids.add(cursor.wrapping_add(rc - 1)) };
+            unsafe { *out.out_tokens.add(i) = last_tok.wrapping_add(1) % VOCAB_SIZE };
         }
         c.seq_lens[id as usize] = unsafe { *inp.pos_offsets.add(i) }.saturating_add(rc as u32);
         cursor = cursor.saturating_add(rc);

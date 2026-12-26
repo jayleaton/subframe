@@ -10,7 +10,7 @@ Before committing any change to `recipe-kit`, run:
 make check
 ```
 
-This runs all 12 checks in one command: Rust formatting/clippy/tests, strict C11/C++17 ABI header compilation, primitive header + host unit tests, scaffolding + building + ABI-checking all 4 `lmf new` templates (`c`, `cpp`, `rust`, `zig`), Python ruff lint/format, `pytest`, `recipe_testkit selftest`, `publish-check`, `shellcheck`, `real_names.py`, `max_lines.py 600`, and `git diff --check`.
+This runs all 13 checks in one command: Rust formatting/clippy/tests, strict C11/C++17 ABI header compilation, primitive header + host unit tests, scaffolding + building + ABI-checking all 4 `lmf new` templates (`c`, `cpp`, `rust`, `zig`), CPU mock-mode smoke checks on example cores (`examples-check`), Python ruff lint/format, `pytest`, `recipe_testkit selftest`, `publish-check`, `shellcheck`, `real_names.py`, `max_lines.py 600`, and `git diff --check`.
 
 Before opening a pull request, also scan full commit history:
 
@@ -31,7 +31,7 @@ Verifies vtable layout, `probe_caps`, `core_create`, `core_load_weights`, `core_
 lmf bench-decode --core ./libmy_core.so --model /path/to/weights \
   --batch-size 1 --prompt-tokens 64 --steps 64 --warmup 8 --profile --json
 ```
-Measures decode throughput directly through `CoreHandle` with zero HTTP/tokenizer noise, reporting `tokens_per_sec`, `ms_per_token`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, and per-phase `phase_mean_us`.
+Measures plain-decode throughput directly through `CoreHandle` with zero HTTP/tokenizer noise, reporting `mode: "plain_decode"`, `tokens_per_sec`, `ms_per_token`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, and per-phase `phase_mean_us`.
 
 ### Teacher-Forced Float64 KL Divergence (`lmf kl-eval`)
 Once your core advertises `LMF_CORE_CAP_LOGITS_TOPK` and populates `out_top_ids`, raw FP32 `out_top_logits`, and full-vocab `out_row_lse`:
@@ -121,7 +121,7 @@ Minimal Schema 1 `gates/hashes.json` (copy 12- or 64-char lowercase hex digests 
   PYTHONPATH=testkit/src python3 -m recipe_testkit soak --url http://127.0.0.1:8080 \
     --model my-core --minutes 30 --workers 4 --floor-gib 4.0 --hard-c 90
   ```
-- **Zero-Allocation Scheduler Check**: Prove zero heap allocations across steady-state decode, speculative `VERIFY_REPLAY`, native MTP, and seeded sampling:
+- **Zero-Allocation Scheduler Check**: Prove zero heap allocations on the dedicated engine thread across steady-state decode, speculative `VERIFY_REPLAY`, native MTP, and seeded sampling ticks (HTTP parsing, tokenization, and request admission still allocate per request):
   ```sh
   cargo test -p rk-scheduler --test zero_alloc_scheduler -- --nocapture
   ```

@@ -24,25 +24,105 @@ const TPL_ZIG_SRC: &str = include_str!("../../../templates/zig/src/core.zig");
 const TPL_ZIG_README: &str = include_str!("../../../templates/zig/README.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lang {
+pub(crate) enum Lang {
     C,
     Cpp,
     Rust,
     Zig,
 }
 
+/// Single source of truth for `lmf new` language/backend support and help text.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LangSpec {
+    pub(crate) lang: Lang,
+    pub(crate) canonical: &'static str,
+    pub(crate) aliases: &'static [&'static str],
+    pub(crate) backends: &'static [&'static str],
+    pub(crate) build_cmd: &'static str,
+}
+
+pub(crate) const ALL_BACKENDS: &[&str] = &["cpu", "cuda", "hip", "metal"];
+
+pub(crate) const LANG_SPECS: &[LangSpec] = &[
+    LangSpec {
+        lang: Lang::C,
+        canonical: "c",
+        aliases: &["c"],
+        backends: &["cpu", "cuda"],
+        build_cmd: "make",
+    },
+    LangSpec {
+        lang: Lang::Cpp,
+        canonical: "cpp",
+        aliases: &["cpp", "c++", "cxx"],
+        backends: ALL_BACKENDS,
+        build_cmd: "make",
+    },
+    LangSpec {
+        lang: Lang::Rust,
+        canonical: "rust",
+        aliases: &["rust", "rs"],
+        backends: ALL_BACKENDS,
+        build_cmd: "cargo build",
+    },
+    LangSpec {
+        lang: Lang::Zig,
+        canonical: "zig",
+        aliases: &["zig"],
+        backends: ALL_BACKENDS,
+        build_cmd: "zig build",
+    },
+];
+
+pub(crate) fn lang_choices_pipe() -> String {
+    LANG_SPECS
+        .iter()
+        .map(|s| s.canonical)
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+pub(crate) fn backend_choices_pipe() -> String {
+    ALL_BACKENDS.join("|")
+}
+
+pub(crate) fn backend_restrictions_note() -> String {
+    let notes: Vec<String> = LANG_SPECS
+        .iter()
+        .filter(|s| s.backends.len() < ALL_BACKENDS.len())
+        .map(|s| format!("{} supports {}", s.canonical, s.backends.join("|")))
+        .collect();
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join("; "))
+    }
+}
+
 impl Lang {
+    fn spec(self) -> &'static LangSpec {
+        LANG_SPECS
+            .iter()
+            .find(|s| s.lang == self)
+            .expect("all Lang variants listed in LANG_SPECS")
+    }
+
     fn parse(raw: &str) -> Result<Self, String> {
-        match raw.to_ascii_lowercase().as_str() {
-            "c" => Ok(Self::C),
-            "cpp" | "c++" | "cxx" => Ok(Self::Cpp),
-            "rust" | "rs" => Ok(Self::Rust),
-            "zig" => Ok(Self::Zig),
-            other => Err(format!(
-                "unsupported --lang `{other}` (expected c, cpp, rust, or zig)\n  \
-                 fix: e.g. `lmf new my-core --lang c`"
-            )),
+        let lower = raw.to_ascii_lowercase();
+        for spec in LANG_SPECS {
+            if spec.aliases.contains(&lower.as_str()) {
+                return Ok(spec.lang);
+            }
         }
+        Err(format!(
+            "unsupported --lang `{raw}` (expected {})\n  \
+             fix: e.g. `lmf new my-core --lang c`",
+            LANG_SPECS
+                .iter()
+                .map(|s| s.canonical)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
     }
 
     const fn as_str(self) -> &'static str {
@@ -54,12 +134,8 @@ impl Lang {
         }
     }
 
-    const fn build_cmd(self) -> &'static str {
-        match self {
-            Self::C | Self::Cpp => "make",
-            Self::Rust => "cargo build",
-            Self::Zig => "zig build",
-        }
+    fn build_cmd(self) -> &'static str {
+        self.spec().build_cmd
     }
 
     fn library_rel_path(self, lib_name: &str) -> String {
@@ -108,20 +184,12 @@ fn validate_name(name: &str) -> Result<(), String> {
 
 fn validate_backend(lang: Lang, backend: &str) -> Result<String, String> {
     let lower = backend.to_ascii_lowercase();
-    let ok = match lang {
-        Lang::C => matches!(lower.as_str(), "cpu" | "cuda"),
-        Lang::Cpp | Lang::Rust | Lang::Zig => {
-            matches!(lower.as_str(), "cpu" | "cuda" | "hip" | "metal")
-        }
-    };
-    if !ok {
-        let allowed = match lang {
-            Lang::C => "cpu, cuda",
-            Lang::Cpp | Lang::Rust | Lang::Zig => "cpu, cuda, hip, metal",
-        };
+    let allowed = lang.spec().backends;
+    if !allowed.contains(&lower.as_str()) {
         return Err(format!(
-            "unsupported --backend `{backend}` for --lang {} (allowed: {allowed})",
-            lang.as_str()
+            "unsupported --backend `{backend}` for --lang {} (allowed: {})",
+            lang.as_str(),
+            allowed.join(", ")
         ));
     }
     Ok(lower)
@@ -158,7 +226,10 @@ fn parse_args(args: &[String]) -> Result<Option<NewArgs>, String> {
     }
 
     let name = name.ok_or_else(|| {
-        "missing project name\n  fix: run `lmf new <name> --lang <c|cpp|rust|zig>`".to_string()
+        format!(
+            "missing project name\n  fix: run `lmf new <name> --lang <{}>`",
+            lang_choices_pipe()
+        )
     })?;
     validate_name(&name)?;
     let backend = validate_backend(lang, &backend)?;
@@ -358,5 +429,21 @@ mod tests {
             assert!(err.contains("--force"));
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lang_specs_table_matches_help_and_backend_validation() {
+        let help_text = help::new_help();
+        assert!(help_text.contains(&format!("--lang <{}>", lang_choices_pipe())));
+        assert!(help_text.contains(&format!("--backend <{}>", backend_choices_pipe())));
+        for spec in LANG_SPECS {
+            for &alias in spec.aliases {
+                assert_eq!(Lang::parse(alias).unwrap(), spec.lang);
+            }
+            for &b in ALL_BACKENDS {
+                let res = validate_backend(spec.lang, b);
+                assert_eq!(res.is_ok(), spec.backends.contains(&b));
+            }
+        }
     }
 }

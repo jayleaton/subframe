@@ -19,7 +19,7 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 | `primitives/{common,cuda,hip,metal}/` | Strictly opt-in header-only/C11 runtime & kernel building blocks (zero compile-time GPU SDK lock-in) |
 | `hardware/*.toml` | Hardware-only profiles (chip, memory floors, NVMe cache, measured `[roofline]` receipts, `[comm]` transport facts) |
 | `testkit/` | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (gates with planted faults, ABBA, soak, roofline-probe, `publish-check`) |
-| `docs/agent/` | Agent-first specs: [ABI contract](docs/agent/abi-contract.md), [any-language ABI](docs/agent/any-language-abi.md), [CLI & manifest](docs/agent/cli-and-manifest.md), [failure modes](docs/agent/failure-modes.md), [verification](docs/agent/verification.md) |
+| `docs/agent/` | Agent-first specs: [ABI contract](docs/agent/abi-contract.md), [any-language ABI](docs/agent/any-language-abi.md), [CLI & manifest](docs/agent/cli-and-manifest.md), [request lifecycle](docs/agent/request-lifecycle.md), [extensibility recipes](docs/agent/extensibility-recipes.md), [failure modes](docs/agent/failure-modes.md), [verification](docs/agent/verification.md) |
 | `skills/*/SKILL.md` | Drop-in agent skills (`lmframe-new-core`, `lmframe-verify`, `lmframe-primitives`, `lmframe-rust-embed`) |
 | `docs/guide/` | Human walkthroughs for building cores, embedding in Rust, adopting primitives, and running gates/benchmarks |
 
@@ -35,8 +35,8 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 
 ## Workflow & Verification
 
-- Run `make check` before every commit (`scripts/ci-local.sh` invokes it in pre-commit). All 12 gates must be green:
-  `rust-check`, `abi-check`, `primitives-check`, `templates-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`.
+- Run `make check` before every commit (`scripts/ci-local.sh` invokes it in pre-commit). All 13 gates must be green:
+  `rust-check`, `abi-check`, `primitives-check`, `templates-check`, `examples-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`.
 - Before opening or updating a PR, also verify full git history hygiene:
   `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .`
 - Verify any new or modified model core against the compiled `lmf` binary:

@@ -394,6 +394,7 @@ impl InferenceBackend for SchedulerBackend {
             let res = engine
                 .reload(ReloadConfig {
                     library,
+                    create_cfg: None,
                     weight_cfg: None,
                     model_dir: req.model_dir,
                     drafter_cfg: None,

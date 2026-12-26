@@ -2,14 +2,15 @@
 
 #[path = "check_abi_probes.rs"]
 mod probes;
+#[path = "check_abi_step_probes.rs"]
+mod step_probes;
 
 use crate::manifest::Manifest;
 use crate::{help, load_core_library, next_arg, parse_u32};
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR,
+    CoreHandle, CoreLaunchConfig, CoreLibrary, LMF_ABI_VERSION_MAJOR, LMF_ABI_VERSION_MINOR,
     LMF_STEP_DECODE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY,
     LmfDeviceCaps, LmfIsaCaps, LmfModelDesc, StepInputView, StepOutputView, StepTelemetryView,
-    WeightLoadConfig,
 };
 use serde_json::{Value, json};
 use std::mem::size_of;
@@ -56,6 +57,7 @@ fn parse_args(args: &[String]) -> Result<Option<CheckAbiArgs>, String> {
     Ok(Some(cfg))
 }
 
+#[cfg(test)]
 pub(crate) fn verify_core_library(
     lib: Arc<CoreLibrary>,
     core_spec: &str,
@@ -63,6 +65,31 @@ pub(crate) fn verify_core_library(
     device: u32,
     json_out: bool,
 ) -> Result<String, String> {
+    let launch = CoreLaunchConfig {
+        create: rk_abi::CoreCreateConfig {
+            device_index: device,
+            max_batch_slots: 4,
+            max_seq_len: 256,
+            ..Default::default()
+        },
+        weights: rk_abi::WeightLoadConfig {
+            model_dir,
+            ..Default::default()
+        },
+    };
+    verify_core_library_with_launch(lib, core_spec, &launch, json_out)
+}
+
+pub(crate) fn verify_core_library_with_launch(
+    lib: Arc<CoreLibrary>,
+    core_spec: &str,
+    launch: &CoreLaunchConfig,
+    json_out: bool,
+) -> Result<String, String> {
+    launch
+        .validate()
+        .map_err(|e| format!("invalid core launch config: {e}"))?;
+    let device = launch.create.device_index;
     // 1. Probe ISA + device caps and verify struct sizes & ABI major version.
     let (isa, dev) = lib
         .probe_caps(device)
@@ -83,22 +110,11 @@ pub(crate) fn verify_core_library(
     }
 
     // 2. Create core (4-slot probe instance), load weights, inspect descriptor & capabilities JSON.
-    let mut handle = CoreHandle::create(
-        lib,
-        &CoreCreateConfig {
-            device_index: device,
-            max_batch_slots: 4,
-            max_seq_len: 256,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| format!("core_create failed: {e}"))?;
+    let mut handle =
+        CoreHandle::create(lib, &launch.create).map_err(|e| format!("core_create failed: {e}"))?;
 
     handle
-        .load_weights(&WeightLoadConfig {
-            model_dir,
-            ..Default::default()
-        })
+        .load_weights(&launch.weights)
         .map_err(|e| format!("core_load_weights failed: {e}"))?;
 
     let meta = handle
@@ -283,6 +299,19 @@ pub(crate) fn verify_core_library(
         .slot_reset(slot_id)
         .map_err(|e| format!("slot_reset failed: {e}"))?;
 
+    step_probes::check_step_buffer_and_geometry(
+        &mut handle,
+        &meta,
+        slot_id,
+        &prompt,
+        prefill_out[0],
+        decode_out[0],
+    )?;
+    checks.push("step_buffer_and_geometry");
+    handle
+        .slot_reset(slot_id)
+        .map_err(|e| format!("slot_reset after step_buffer_and_geometry failed: {e}"))?;
+
     if meta.supports_logits_topk() {
         probes::check_positive_logits_topk(&mut handle, slot_id, &prompt, meta.model.vocab_size)?;
         checks.push("logits_topk");
@@ -374,7 +403,8 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
         )
     })?;
 
-    verify_core_library(lib, &core_spec, model_dir, device, cfg.json_out)
+    let launch = Manifest::resolve_launch_config(manifest, model_dir, device, 4, 256)?;
+    verify_core_library_with_launch(lib, &core_spec, &launch, cfg.json_out)
 }
 
 #[cfg(test)]

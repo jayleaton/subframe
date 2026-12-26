@@ -102,13 +102,19 @@ fn b1_max_seq_len_parity_and_sequential_positions_across_plain_verify_and_mtp() 
         let accepted = metrics
             .speculative_draft_accepted_total
             .load(Ordering::Relaxed);
+        let mtp_cap = metrics
+            .speculative_mtp_capacity_tokens_total
+            .load(Ordering::Relaxed);
+        let mtp_bonus = metrics
+            .speculative_mtp_bonus_delivered_total
+            .load(Ordering::Relaxed);
         engine.shutdown().expect("shutdown");
-        (pairs, drafted, accepted)
+        (pairs, drafted, accepted, mtp_cap, mtp_bonus)
     };
 
-    let (plain, _, _) = run_mode(SpecMode::Off, false);
-    let (verify, _, _) = run_mode(SpecMode::Draft, true);
-    let (mtp, mtp_drafted, mtp_accepted) = run_mode(SpecMode::Mtp, false);
+    let (plain, _, _, _, _) = run_mode(SpecMode::Off, false);
+    let (verify, _, _, _, _) = run_mode(SpecMode::Draft, true);
+    let (mtp, mtp_drafted, mtp_accepted, mtp_cap, mtp_bonus) = run_mode(SpecMode::Mtp, false);
 
     let expected_len = 1 + (max_seq_len as usize - prompt.len());
     assert_eq!(
@@ -126,9 +132,17 @@ fn b1_max_seq_len_parity_and_sequential_positions_across_plain_verify_and_mtp() 
     for (idx, &(_, pos)) in plain.iter().enumerate() {
         assert_eq!(pos, prompt.len() as u32 + idx as u32);
     }
+    assert_eq!(
+        mtp_drafted, 0,
+        "native MTP must not increment draft_tokens_total"
+    );
+    assert_eq!(
+        mtp_accepted, 0,
+        "native MTP must not increment draft_accepted_total"
+    );
     assert!(
-        mtp_accepted <= mtp_drafted && mtp_drafted <= expected_len as u64,
-        "MTP spec counters must reflect capped emissions: drafted={mtp_drafted} accepted={mtp_accepted}"
+        mtp_bonus <= mtp_cap && mtp_bonus <= expected_len as u64,
+        "MTP bonus counters must reflect capped emissions: cap={mtp_cap} bonus={mtp_bonus}"
     );
 }
 
@@ -569,9 +583,8 @@ fn s6_reload_drops_old_core_before_loading_replacement_and_s8_teacher_force_pos0
     engine
         .reload(ReloadConfig {
             library: Some(Arc::clone(&lib)),
-            weight_cfg: None,
             model_dir: Some("mock/weights".to_string()),
-            drafter_cfg: None,
+            ..Default::default()
         })
         .expect("reload");
     assert_eq!(

@@ -287,12 +287,26 @@ async fn http_and_sse_24_prompt_plain_vs_speculative_sha256_parity() {
 
     let (st, prom_mtp) = http_req(mtp.addr, "GET", "/metrics", None).await;
     assert_eq!(st, 200);
-    assert!(
-        parse_metric(&prom_mtp, "rk:speculative_draft_tokens_total") > 0,
-        "expected MTP mode to draft tokens"
+    assert_eq!(
+        parse_metric(&prom_mtp, "rk:speculative_draft_tokens_total"),
+        0,
+        "native MTP must not pollute measured VERIFY_REPLAY draft_tokens_total"
+    );
+    assert_eq!(
+        parse_metric(&prom_mtp, "rk:speculative_draft_accepted_total"),
+        0,
+        "native MTP must not pollute measured VERIFY_REPLAY draft_accepted_total"
     );
     assert!(
-        parse_metric(&prom_mtp, "rk:speculative_draft_accepted_total") > 0,
-        "expected MTP mode to accept tokens"
+        parse_metric(&prom_mtp, "rk:speculative_mtp_steps_total") > 0,
+        "expected MTP mode to record mtp_steps_total"
+    );
+    assert!(
+        parse_metric(&prom_mtp, "rk:speculative_mtp_capacity_tokens_total") > 0,
+        "expected MTP mode to record mtp_capacity_tokens_total"
+    );
+    assert!(
+        parse_metric(&prom_mtp, "rk:speculative_mtp_bonus_delivered_total") > 0,
+        "expected MTP mode to record mtp_bonus_delivered_total"
     );
 }

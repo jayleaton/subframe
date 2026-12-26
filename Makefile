@@ -8,6 +8,8 @@ ZIG ?= zig
 GO ?= go
 GOLANGCI_LINT ?= $(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 WEB_BIN := bin/server
+PLATFORM_FILE ?= platform.yaml
+DEPLOY_SETUP := cd deploy && $(GO) build -o ../bin/railway-setup ./cmd/railway-setup && ../bin/railway-setup
 ABI_WARN_FLAGS := -Wall -Wextra -Werror -Wpedantic -Wpadded
 PRIMITIVES_INC := -Iinclude -Iprimitives/common -Iprimitives/cuda -Iprimitives/hip -Iprimitives/metal
 PRIMITIVES_HEADERS := $(sort $(wildcard primitives/common/*.h primitives/cuda/*.h primitives/hip/*.h primitives/metal/*.h))
@@ -24,7 +26,7 @@ else
 LIB_EXT := so
 endif
 
-.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check examples-check web-generate web-build web-test web-lint web-dev web-check py-lint py-test selftest scrub shell names lines whitespace
+.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check examples-check web-generate web-build web-test web-lint web-dev web-check deploy-check railway-doctor railway-plan railway-apply railway-setup railway-up railway-verify py-lint py-test selftest scrub shell names lines whitespace
 
 check: rust-check abi-check primitives-check templates-check examples-check web-check py-lint py-test selftest scrub shell names lines whitespace
 
@@ -129,7 +131,29 @@ web-lint:
 web-dev:
 	$(GO) run ./apps/web/cmd/server serve
 
-web-check: web-lint web-test web-build
+web-check: web-lint web-test web-build deploy-check
+
+deploy-check:
+	@test -z "$$(gofmt -l deploy)" || (gofmt -l deploy && echo 'gofmt: run gofmt -w deploy' && exit 1)
+	$(GO) build -o bin/namelint ./scripts/namelint
+	cd deploy && $(GO) vet ./... && (cd .railway && $(GO) vet railway.go) && $(GOLANGCI_LINT) run -c ../.golangci.yml ./... && ../bin/namelint ./...
+
+railway-doctor:
+	@$(DEPLOY_SETUP) doctor -config $(PLATFORM_FILE) $(ARGS)
+
+railway-plan:
+	@$(DEPLOY_SETUP) plan -config $(PLATFORM_FILE) $(ARGS)
+
+railway-apply:
+	@$(DEPLOY_SETUP) apply -config $(PLATFORM_FILE) $(if $(filter 1,$(CONFIRM_DESTRUCTIVE)),-confirm-destructive) $(ARGS)
+
+railway-setup: railway-apply
+
+railway-up:
+	@$(DEPLOY_SETUP) up -config $(PLATFORM_FILE) $(if $(PLATFORM_ENV),-env $(PLATFORM_ENV)) $(ARGS)
+
+railway-verify:
+	@$(DEPLOY_SETUP) verify -config $(PLATFORM_FILE) $(ARGS)
 
 py-lint:
 	$(RUFF) check testkit scripts

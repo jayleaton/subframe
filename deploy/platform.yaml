@@ -1,0 +1,48 @@
+# Declarative Railway configuration for SubFrame's stateless web app (apps/web).
+# Edit this file, then run:
+#   make railway-doctor  # verify CLI login, workspace, Go toolchain, and Dockerfile
+#   make railway-plan    # preview changes (read-only; exit 2 when changes are pending)
+#   make railway-apply   # converge Railway to match this file, upload, and verify /healthz
+#
+# Re-running converges; never hand-edit managed Railway settings in the dashboard.
+# Removing resources never deletes them unless CONFIRM_DESTRUCTIVE=1 is set.
+version: 1
+
+# Railway project name: created on first apply if absent, else reused by exact
+# name inside the selected workspace.
+project: subframe
+
+# Railway workspace name or ID. Leave empty in git when you belong to several
+# workspaces and pass PLATFORM_WORKSPACE or --workspace at runtime instead.
+workspace: ""
+
+# Upload-only mode (""). Never connects Railway's GitHub auto-deploy integration,
+# keeping repository visibility and release gating decoupled from Railway.
+# Deploy new builds with: make railway-up
+repo: ""
+
+# production | staging,production | staging,qa,production
+environments: production
+
+# Railway region for the web service. Empty uses Railway's default region.
+region: ""
+
+# Per-environment overrides for PUBLIC_URL:
+#   railway              -> https://${{RAILWAY_PUBLIC_DOMAIN}} (default)
+#   https://subframe.sh  -> custom origin after attaching DNS
+#   manual               -> managed by hand in Railway; IaC never touches it
+# per_environment:
+#   production:
+#     public_url: https://subframe.sh
+
+# Per-replica caps for the stateless Go web server.
+resources:
+  web: { cpu: 1, memory_mb: 512, replicas: 1 }
+
+# Optional runtime variables IaC leaves alone when set in Railway.
+unmanaged_variables:
+  - APP_NAME
+  - INTERNAL_URL
+  - REPO_URL
+  - REPO_PRIVATE
+  - TRUSTED_ORIGINS

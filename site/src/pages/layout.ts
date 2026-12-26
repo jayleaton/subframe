@@ -1,7 +1,8 @@
 import { absoluteUrl, brand, url } from '../brand.ts';
 import { esc } from '../html.ts';
+import { logo } from '../logo.ts';
 
-export const mark = `<svg class="mark" viewBox="0 0 50 38" aria-hidden="true"><path class="mark-shell" d="M8 0h34v13H8z"/><path class="mark-line" d="M0 17h50v4H0z"/><path class="mark-core" d="M8 25h34v13H8z"/></svg>`;
+const mark = logo('class="mark" aria-hidden="true"');
 
 interface PageOptions {
   title: string;

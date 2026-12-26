@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, normalize } from 'node:path';
 import { Marked } from 'marked';
-import { rebrand, sourceUrl, url } from '../src/brand.ts';
+import { sourceUrl, url } from '../src/brand.ts';
 import { esc } from '../src/html.ts';
 import { codeBlock } from './highlight.ts';
 
@@ -61,7 +61,7 @@ function listEntries(root: string): Entry[] {
     })),
     ...skills.sort().map((name) => ({
       source: `skills/${name}/SKILL.md`,
-      path: `/docs/skills/${rebrand(name)}/`,
+      path: `/docs/skills/${name}/`,
       group: 'Agent skills',
     })),
     { source: 'llms.txt', path: '/docs/llms/', group: 'Agent skills' },
@@ -115,7 +115,7 @@ function resolveLink(root: string, source: string, href: string, pages: Map<stri
     return href;
   }
   const [target = '', anchor] = href.split('#');
-  const hash = anchor ? `#${rebrand(anchor)}` : '';
+  const hash = anchor ? `#${anchor}` : '';
   if (!target) return hash;
   const path = normalize(join(dirname(source), target)).replace(/\/$/, '');
   const page = pages.get(path);
@@ -126,11 +126,10 @@ function resolveLink(root: string, source: string, href: string, pages: Map<stri
 
 function rewriteMarkdown(root: string, source: string, text: string, pages: Map<string, string>): string {
   return text
-    .replace(' (working title)', '')
     .split(/(\]\([^)\s]+\))/)
     .map((part) => {
       const link = part.match(/^\]\(([^)\s]+)\)$/);
-      return link ? `](${resolveLink(root, source, link[1] ?? '', pages)})` : rebrand(part);
+      return link ? `](${resolveLink(root, source, link[1] ?? '', pages)})` : part;
     })
     .join('');
 }
@@ -199,12 +198,12 @@ export function loadDocs(root: string): DocPage[] {
     const firstParagraph = plain(html.match(/<p>([\s\S]*?)<\/p>/)?.[1] ?? '').replace(/\s+/g, ' ');
     const navTitle =
       { 'README.md': 'Overview', 'llms.txt': 'llms.txt' }[entry.source] ??
-      (entry.group === 'Agent skills' ? rebrand(basename(dirname(entry.source))) : navLabel(entry.source));
+      (entry.group === 'Agent skills' ? basename(dirname(entry.source)) : navLabel(entry.source));
     return {
       ...entry,
       navTitle,
       title,
-      description: fields['description'] ? rebrand(fields['description']) : firstParagraph,
+      description: fields['description'] || firstParagraph,
       markdown,
       html,
       headings,

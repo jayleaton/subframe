@@ -16,7 +16,7 @@ export interface Gate {
 
 export const gatesSource: Source = {
   command: 'PYTHONPATH=testkit/src python3 -m recipe_testkit selftest',
-  revision: '4560346',
+  revision: 'a6aa08e',
   date: '2026-12-26',
 };
 
@@ -31,19 +31,19 @@ export const gates: Gate[] = [
   {
     name: 'cache_parity',
     proves: 'A cached prefix answers the same as a cold one.',
-    clean: 'resumed == fresh (d564abd25fb3, cached 170 tokens)',
-    planted: 'repeat 30efb9648c4d differs from fresh dac05f5ff3c9',
+    clean: 'resumed == fresh (6d831c6884c7, cached 170 tokens)',
+    planted: 'repeat 5b4e95990615 differs from fresh 751ad5c49f48',
   },
   {
     name: 'long_context',
     proves: 'Resuming a long context changes nothing.',
-    clean: '256 (bda11838c276)',
-    planted: '256: resumed dd99a63209ab differs from fresh 125790a5630e',
+    clean: '256 (9bdccf58fd86)',
+    planted: '256: resumed 2aea1daf226f differs from fresh 03d22709b64a',
   },
   {
     name: 'nondeterminism',
     proves: 'Concurrent copies of a prompt agree.',
-    clean: '16 copies (up to 16 open at once); one output per mode',
+    clean: '16 copies (up to 15 open at once); one output per mode',
     planted: 'greedy: 2 different outputs over 8 copies',
   },
   {
@@ -93,7 +93,7 @@ export const gates: Gate[] = [
 /** Printed `ZERO_ALLOC_SCHEDULER_RECEIPT: plain=0 verify_replay=0 mtp=0 sampled=0`. */
 export const zeroAllocSource: Source = {
   command: 'cargo test --offline --locked -p rk-scheduler --test zero_alloc_scheduler -- --nocapture',
-  revision: '4560346',
+  revision: 'a6aa08e',
   date: '2026-12-26',
 };
 
@@ -107,7 +107,7 @@ export const zeroAlloc = [
 /**
  * Recorded once, not re-recorded: the numbers are quoted from that run, rounded to two decimals.
  * The core was built with `zig build -Doptimize=ReleaseFast`. `revision` is the tip of main when
- * the CLI it used was built.
+ * the CLI it used was built, before the rename, so the commands are given with today's name.
  */
 export const dogfood = {
   source: {

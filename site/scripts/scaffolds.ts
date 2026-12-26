@@ -1,28 +1,25 @@
 /**
  * Run the landing page's quickstart on fresh scaffolds and fail if any recorded output differs.
- * Needs the CLI (`cargo build --bin <cli>`) and the C, C++, Rust and Zig toolchains.
+ * Needs the CLI (`cargo build --bin subframe`) and the C, C++, Rust and Zig toolchains.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { brand, rebrand, sourceNames } from '../src/brand.ts';
+import { manifest } from '../src/brand.ts';
 import { languages, pluginManifest, quickstart } from '../src/data/languages.ts';
 import type { Language } from '../src/data/languages.ts';
 
 const root = join(import.meta.dirname, '../..');
 const work = mkdtempSync(join(tmpdir(), 'scaffolds-'));
-const bin = join(work, 'bin');
-mkdirSync(bin);
-symlinkSync(join(root, 'target/debug', sourceNames.cli), join(bin, brand.cli));
-const env = { ...process.env, PATH: `${bin}:${process.env['PATH']}` };
+const env = { ...process.env, PATH: `${join(root, 'target/debug')}:${process.env['PATH']}` };
 
 function run(command: string, cwd: string): string {
   const { status, stdout, stderr } = spawnSync('bash', ['-ec', command], { cwd, env, encoding: 'utf8' });
   if (status !== 0) throw new Error(`exit ${status}: ${command}\n${stdout}${stderr}`);
-  return rebrand(stdout + stderr);
+  return stdout + stderr;
 }
 
 function expectLine(output: string, line: string): void {
@@ -54,7 +51,7 @@ async function serve(command: string, expected: string, cwd: string): Promise<vo
       server.stdout.on('data', read);
       server.stderr.on('data', read);
     });
-    expectLine(rebrand(line).replace(port, '8080'), expected);
+    expectLine(line.replace(port, '8080'), expected);
     const health = await fetch(`http://127.0.0.1:${port}/health`);
     if (!health.ok) throw new Error(`/health answered ${health.status}`);
   } finally {
@@ -73,7 +70,7 @@ async function check(language: Language): Promise<void> {
   run(bench.command, cwd);
   await serve(server.command, server.output, cwd);
   if (language.id === 'zig') {
-    const actual = rebrand(readFileSync(join(cwd, `${sourceNames.crate}.toml`), 'utf8')).trim();
+    const actual = readFileSync(join(cwd, manifest), 'utf8').trim();
     if (actual !== pluginManifest) throw new Error(`the scaffolded manifest differs:\n${actual}`);
   }
 }

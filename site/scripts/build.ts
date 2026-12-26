@@ -2,8 +2,9 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { build } from 'esbuild';
-import { absoluteUrl, basePath, brand, siteUrlIsPlaceholder } from '../src/brand.ts';
+import { absoluteUrl, basePath, brand } from '../src/brand.ts';
 import { labelRepoLinks } from '../src/html.ts';
+import { favicon } from '../src/logo.ts';
 import { docsPage, markdownPath, notFoundPage } from '../src/pages/docs.ts';
 import { landingPage } from '../src/pages/landing.ts';
 import { checkCoverage, checkSite } from './check.ts';
@@ -45,10 +46,7 @@ for (const output of bundle.outputFiles) {
 const svg = ogSvg();
 files.set('og-card.svg', svg);
 files.set('og-card.png', await renderPng(svg));
-files.set(
-  'favicon.svg',
-  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="10" fill="#0b1524"/><path fill="#7db1ff" d="M14 12h36v14H14z"/><path fill="#fff" d="M6 30h52v4H6z"/><path fill="#ff5a26" d="M14 38h36v14H14z"/></svg>`,
-);
+files.set('favicon.svg', favicon);
 files.set('robots.txt', `User-agent: *\nAllow: /\nSitemap: ${absoluteUrl('/sitemap.xml')}\n`);
 files.set(
   'sitemap.xml',
@@ -81,4 +79,3 @@ for (const [path, body] of files) {
   writeFileSync(join(dist, path), body);
 }
 console.log(`${brand.name}: ${docs.length} docs pages, ${files.size} files, base "${basePath}/" -> dist/`);
-if (siteUrlIsPlaceholder) console.warn(`Not ready to deploy: siteUrl in src/brand.ts is still ${brand.siteUrl}`);

@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { initWasm, Resvg } from '@resvg/resvg-wasm';
-import { brand, ctype, exportSymbol } from '../src/brand.ts';
+import { brand, ctype, exportSymbol, siteHost } from '../src/brand.ts';
 import { esc } from '../src/html.ts';
+import { logo } from '../src/logo.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -19,8 +20,8 @@ export function ogSvg(): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
 <rect width="1200" height="630" fill="#0b1524"/>
 <rect y="352" width="1200" height="278" fill="#ff5a26"/>
-<rect x="64" y="60" width="34" height="13" fill="#7db1ff"/><rect x="64" y="85" width="34" height="13" fill="#ff5a26"/><rect x="56" y="77" width="50" height="4" fill="#fff"/>
-<text x="124" y="92" ${sans} font-weight="700" font-size="36" fill="#fff">${esc(brand.name)}</text>
+${logo('x="64" y="54" width="48" height="48"')}
+<text x="130" y="91" ${sans} font-weight="700" font-size="36" fill="#fff">${esc(brand.name)}</text>
 <text x="60" y="222" ${sans} font-weight="800" font-size="92" letter-spacing="-3" fill="#fff">We wrote the server.</text>
 <text x="64" y="296" ${mono} font-size="23" fill="#a9c4e8">HTTP + SSE / batching / speculation / prefix cache</text>
 ${request(48, 7, 866)}${request(80, 4, 866)}${request(112, 9, 866)}
@@ -30,6 +31,7 @@ ${request(48, 7, 866)}${request(80, 4, 866)}${request(112, 9, 866)}
 <text x="60" y="484" ${sans} font-weight="800" font-size="92" letter-spacing="-3" fill="#0b1524">You write step().</text>
 <text x="64" y="548" ${mono} font-size="23" fill="#0b1524">const ${esc(ctype('CoreVtableV1'))} *${esc(exportSymbol)}(void);</text>
 <text x="64" y="586" ${mono} font-size="23" fill="#0b1524">C / C++ / Rust / Zig / anything with a C ABI</text>
+<text x="1136" y="586" ${sans} font-weight="700" font-size="32" text-anchor="end" fill="#0b1524">${esc(siteHost)}</text>
 </svg>`;
 }
 

@@ -1,10 +1,9 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ctype, macro, rebrand } from '../src/brand.ts';
+import { ctype, macro } from '../src/brand.ts';
 import { STARTER_VOCAB } from '../src/data/languages.ts';
 
-/** Repo text is rebranded here and nowhere else, so generated brand names are never rewritten. */
-const read = (root: string, path: string) => rebrand(readFileSync(join(root, path), 'utf8'));
+const read = (root: string, path: string) => readFileSync(join(root, path), 'utf8');
 
 function capture(text: string, pattern: RegExp, what: string): string {
   const match = text.match(pattern);
@@ -110,7 +109,7 @@ function fromTemplate(root: string, spec: TemplateSpec): Snippet {
     shortenVtable(capture(text, spec.vtable, `${spec.file} vtable`), spec.comment),
     capture(text, spec.exported, `${spec.file} export`),
   ].join('\n\n');
-  return { code, language: spec.language, file: rebrand(spec.file) };
+  return { code, language: spec.language, file: spec.file };
 }
 
 function fromHeader(root: string): Snippet {
@@ -141,7 +140,7 @@ function fromHeader(root: string): Snippet {
     `    /* ${vision} optional vision_* hooks: all set or all null */`,
     `} ${ctype('CoreVtableV1')};`,
   ].join('\n');
-  return { code, language: 'c', file: rebrand(file) };
+  return { code, language: 'c', file };
 }
 
 export function loadSnippets(root: string) {

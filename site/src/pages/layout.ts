@@ -34,7 +34,7 @@ ${index ? `<link rel="canonical" href="${absoluteUrl(path)}">` : '<meta name="ro
 <meta property="og:image" content="${absoluteUrl('/og-card.png')}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="${esc(`${brand.name}, the ${brand.kind}. ${brand.tagline}`)}">
+<meta property="og:image:alt" content="${esc(`${brand.name}: ${brand.headline}. You write step().`)}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="${esc(title)}">
 <meta name="twitter:description" content="${esc(description)}">

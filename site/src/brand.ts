@@ -11,9 +11,9 @@ export const brand = {
   symbol: 'sf',
   /** `SF_ABI_VERSION` in the header. */
   abiVersion: '1.0',
-  /** What the product is. Shown above the fold, in page titles and on the share card. */
+  /** What the product is. Used in page titles and the footer. */
   kind: 'inference engine framework',
-  tagline: 'We wrote the server. You write step().',
+  headline: 'The Inference Engine Framework',
   description:
     'The inference engine framework: a Rust serving shell, a zero-overhead C11 step() ABI, opt-in GPU primitives and verification gates. You write the model core.',
   repoUrl: 'https://github.com/jayleaton/recipe-kit',

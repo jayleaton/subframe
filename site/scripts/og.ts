@@ -16,6 +16,8 @@ export function ogSvg(): string {
     `<rect x="820" y="${y}" width="316" height="96" fill="${GROUND}" stroke="${color}" stroke-width="2"/><rect x="820" y="${y}" width="20" height="96" fill="url(#${hatch})" stroke="${color}" stroke-width="2"/><text x="860" y="${y + 43}" ${sans} font-weight="700" font-size="28" fill="${text}">${esc(name)}</text><text x="860" y="${y + 74}" ${mono} font-size="19" fill="#a9c0e2">${esc(detail)}</text>`;
   const cell = (x: number, label: string, value: string) =>
     `<path d="M${x} 540v58" stroke="${RULE}"/><text x="${x + 18}" y="562" ${mono} font-size="15" fill="#a9c0e2">${label}</text><text x="${x + 18}" y="586" ${mono} font-size="20" fill="#eaf2ff">${esc(value)}</text>`;
+  const split = brand.headline.lastIndexOf(' ');
+  const [first, second] = [brand.headline.slice(0, split), brand.headline.slice(split + 1)];
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
 <defs>
 <pattern id="minor" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="${BLUE}" stroke-opacity="0.035"/></pattern>
@@ -30,11 +32,10 @@ export function ogSvg(): string {
 ${cross(32, 32)}${cross(1168, 32)}${cross(32, 598)}${cross(1168, 598)}
 ${logoOnDark('x="64" y="56" width="52" height="52"')}
 <text x="134" y="95" ${sans} font-weight="700" font-size="38" fill="#fff">${esc(brand.name)}</text>
-<text x="64" y="148" ${mono} font-size="28" fill="${BLUE}">The ${esc(brand.kind)}</text>
 ${layer(62, BLUE, BLUE, `${brand.name} chassis`, 'Rust serving shell', 'ours')}
 ${layer(400, ORANGE, '#ff8052', 'Your model core', 'Kernels + weights', 'yours')}
-<text x="60" y="246" ${sans} font-weight="800" font-size="92" letter-spacing="-3" fill="#eaf2ff">We wrote the server.</text>
-<text x="64" y="293" ${mono} font-size="22" fill="#a9c0e2">HTTP + SSE / batching / speculation / prefix cache</text>
+<text ${sans} font-weight="800" font-size="78" letter-spacing="-2.5" fill="#eaf2ff"><tspan x="61" y="184">${esc(first)}</tspan><tspan x="61" y="258">${esc(second)}</tspan></text>
+<text x="64" y="302" ${mono} font-size="22" fill="#a9c0e2">HTTP + SSE / batching / speculation / prefix cache</text>
 <path d="M32 334H1168" stroke="${ORANGE}" stroke-width="3" stroke-dasharray="34 8 6 8"/>
 <rect x="820" y="310" width="316" height="48" fill="${GROUND}" stroke="${ORANGE}" stroke-width="2"/>
 <text x="978" y="342" ${mono} font-size="24" text-anchor="middle" fill="#ff8052">${esc(header)}</text>

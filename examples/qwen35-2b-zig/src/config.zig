@@ -141,6 +141,8 @@ pub const Config = struct {
         if (self.linear_num_value_heads % self.linear_num_key_heads != 0) return error.InvalidConfig;
         if (self.linear_key_head_dim == 0 or self.linear_value_head_dim == 0) return error.InvalidConfig;
         if (self.linear_conv_kernel_dim < 2) return error.InvalidConfig;
+        if (!std.math.isFinite(self.rms_norm_eps) or self.rms_norm_eps <= 0.0) return error.InvalidConfig;
+        if (!std.math.isFinite(self.rope_theta) or self.rope_theta <= 0.0) return error.InvalidConfig;
     }
 
     pub fn parseJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Config {
@@ -185,7 +187,10 @@ pub const Config = struct {
             if (readF32(ro, "rope_theta")) |v| cfg.rope_theta = v;
             if (readF32(ro, "partial_rotary_factor")) |v| prf = v;
         }
-        const computed_rotary: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(cfg.head_dim)) * prf));
+        if (!std.math.isFinite(prf) or prf <= 0.0 or prf > 1.0) return error.InvalidConfig;
+        const scaled_rotary = @round(@as(f64, @floatFromInt(cfg.head_dim)) * @as(f64, prf));
+        const clamped_rotary = @min(scaled_rotary, @as(f64, @floatFromInt(cfg.head_dim)));
+        const computed_rotary: u32 = @intFromFloat(clamped_rotary);
         cfg.rotary_dim = if (computed_rotary > 0 and computed_rotary <= cfg.head_dim) computed_rotary else cfg.head_dim;
         cfg.rotary_dim &= ~@as(u32, 1);
 

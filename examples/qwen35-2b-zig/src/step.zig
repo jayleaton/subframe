@@ -21,10 +21,27 @@ pub fn commitBatch(
     num_slots: u32,
     last_error: []u8,
 ) abi.SfStatus {
+    // Preflight-validate every entry before mutating any slot state.
     for (0..num_slots) |i| {
-        if (!pool.isActive(ids[i])) {
-            writeCStr(last_error, "invalid slot_id in slot_commit_batch");
-            return abi.SF_ERR_INVALID_SLOT;
+        const id = ids[i];
+        const accepted = acc[i];
+        if (!pool.isActive(id)) {
+            return fail(last_error, abi.SF_ERR_INVALID_SLOT, "invalid slot_id in slot_commit_batch");
+        }
+        for (0..i) |j| {
+            if (ids[j] == id) {
+                return fail(last_error, abi.SF_ERR_INVALID_ARG, "duplicate slot_id in slot_commit_batch");
+            }
+        }
+        const s = &pool.slots[id];
+        if (s.verify_rows == 0) {
+            return fail(last_error, abi.SF_ERR_INVALID_ARG, "slot_commit_batch requires pending VERIFY_REPLAY");
+        }
+        if (accepted > s.verify_rows) {
+            return fail(last_error, abi.SF_ERR_INVALID_ARG, "accepted_counts exceeds pending verify_rows");
+        }
+        if (s.snap_len > pool.max_seq_len or accepted > pool.max_seq_len - s.snap_len) {
+            return fail(last_error, abi.SF_ERR_INVALID_ARG, "slot_commit_batch exceeds max_seq_len");
         }
     }
 
@@ -35,7 +52,7 @@ pub fn commitBatch(
         const s = &pool.slots[id];
         if (accepted == 0) {
             pool.rollbackSlot(id);
-        } else if (s.verify_rows > 0 and accepted < s.verify_rows) {
+        } else if (accepted < s.verify_rows) {
             const pos0 = s.verify_pos0;
             const toks: [kv.MAX_VERIFY_TOKENS]u32 = s.verify_tokens;
             pool.rollbackSlot(id);
@@ -58,12 +75,12 @@ pub fn commitBatch(
                 );
             }
             s.seq_len = s.snap_len + accepted;
-            s.snap_len = s.seq_len;
             s.verify_rows = 0;
+            pool.snapshotSlot(id);
         } else {
             s.seq_len = s.snap_len + accepted;
-            s.snap_len = s.seq_len;
             s.verify_rows = 0;
+            pool.snapshotSlot(id);
         }
     }
     return abi.SF_OK;
@@ -195,7 +212,10 @@ pub fn executeStep(
         if (inp.top_k == 0 or inp.top_k > layers.MAX_TOP_K) {
             return fail(last_error, abi.SF_ERR_INVALID_ARG, "RETURN_TOPK top_k must be in 1..=256");
         }
-        effective_topk = @min(inp.top_k, cfg.vocab_size);
+        if (inp.top_k > cfg.vocab_size) {
+            return fail(last_error, abi.SF_ERR_INVALID_ARG, "RETURN_TOPK top_k exceeds vocab_size");
+        }
+        effective_topk = inp.top_k;
         const required_topk_rows: u64 = if (inp.mode == abi.SF_STEP_VERIFY_REPLAY)
             total_rows
         else if (inp.mode == abi.SF_STEP_DECODE)

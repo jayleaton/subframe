@@ -266,10 +266,12 @@ fn coreCapabilitiesJson(
         (if (m.is_synthetic) "synthetic_smoke" else "safetensors")
     else
         "unloaded";
-    const quant_str: []const u8 = if (state.mw) |m|
-        (if (m.has_mlx_quant) "mlx_affine_4bit" else "dense")
-    else
-        "none";
+    const quant_str: []const u8 = if (state.mw) |m| switch (m.mlx_quant) {
+        .affine_4bit => "mlx_affine_4bit",
+        .affine_8bit => "mlx_affine_8bit",
+        .affine_mixed => "mlx_affine_mixed",
+        .none => "dense",
+    } else "none";
 
     var tmp: [512]u8 = undefined;
     const json = std.fmt.bufPrint(

@@ -26,7 +26,7 @@ Qwen3.5-2B pairs 18 recurrent Gated DeltaNet (`linear_attention`) layers with 6 
 | `src/kv.zig` | Pre-allocated per-slot hybrid KV cache (BF16) + GDN FP32 recurrent & conv1d pools, COW clone, snapshot/rollback |
 | `src/math.zig` | Scratch workspace, monotonic timing, RMSNorm, partial NeoX RoPE, embedding lookup, and SIMD matvec kernels |
 | `src/layers.zig` | Hybrid forward pass (GQA + output gate, Gated DeltaNet, SwiGLU, LM head, exact top-K + FP64 LSE) |
-| `src/tests.zig` | Unit tests + end-to-end real `.safetensors` + `config.json` integration tests (MLX 4-bit and HF BF16) |
+| `src/tests.zig`, `src/tests_regression.zig` | Unit, safetensors integration (MLX 4-bit/8-bit and HF BF16), and ABI regression tests |
 
 Advertised capabilities:
 - `SF_CORE_CAP_LOGITS_TOPK` (`SF_STEP_FLAG_RETURN_TOPK`, `SF_STEP_FLAG_ALL_ROW_LOGITS`, exact FP32 `out_row_lse` computed in FP64)

@@ -8,6 +8,10 @@ const core_mod = @import("core.zig");
 
 const t = std.testing;
 
+comptime {
+    _ = @import("tests_regression.zig");
+}
+
 extern fn sf_core_export_v1() callconv(.c) *const abi.SfCoreVtableV1;
 
 test "config parses nested Qwen3.5-2B HF/MLX config.json" {
@@ -109,14 +113,14 @@ test "mlx affine 4-bit matvec matches exact float32 dequantized dot product" {
     }
 }
 
-const TensorEntry = struct {
+pub const TensorEntry = struct {
     name: []const u8,
     dtype: []const u8,
     shape: []const usize,
     data: []const u8,
 };
 
-fn writeAllFd(fd: std.c.fd_t, data: []const u8) !void {
+pub fn writeAllFd(fd: std.c.fd_t, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
         const n = std.c.write(fd, data[off..].ptr, data.len - off);
@@ -125,7 +129,7 @@ fn writeAllFd(fd: std.c.fd_t, data: []const u8) !void {
     }
 }
 
-fn writeSafetensorsFile(allocator: std.mem.Allocator, path_z: [*:0]const u8, entries: []const TensorEntry) !void {
+pub fn writeSafetensorsFile(allocator: std.mem.Allocator, path_z: [*:0]const u8, entries: []const TensorEntry) !void {
     var hdr: std.ArrayListUnmanaged(u8) = .empty;
     defer hdr.deinit(allocator);
     try hdr.append(allocator, '{');
@@ -162,7 +166,7 @@ fn writeSafetensorsFile(allocator: std.mem.Allocator, path_z: [*:0]const u8, ent
     }
 }
 
-fn appendBf16Vec(
+pub fn appendBf16Vec(
     aa: std.mem.Allocator,
     list: *std.ArrayListUnmanaged(TensorEntry),
     name: []const u8,
@@ -231,7 +235,7 @@ fn appendMlx4Linear(
     });
 }
 
-fn removeDirTree(allocator: std.mem.Allocator, dir_path: []const u8) void {
+pub fn removeDirTree(allocator: std.mem.Allocator, dir_path: []const u8) void {
     const cfg_p = std.fmt.allocPrintSentinel(allocator, "{s}/config.json", .{dir_path}, 0) catch return;
     defer allocator.free(cfg_p);
     _ = std.c.unlink(cfg_p);

@@ -77,6 +77,8 @@ pub const LayerWeights = struct {
     mlp_down: LinearWeight,
 };
 
+pub const MlxQuantKind = enum { none, affine_4bit, affine_8bit, affine_mixed };
+
 pub const ModelWeights = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -88,7 +90,7 @@ pub const ModelWeights = struct {
     weight_format: u32,
     weights_bytes: u64,
     is_synthetic: bool,
-    has_mlx_quant: bool,
+    mlx_quant: MlxQuantKind,
 
     pub fn deinit(self: *ModelWeights) void {
         if (self.store) |*s| s.deinit();
@@ -109,11 +111,12 @@ pub const ModelWeights = struct {
         var has_bf16 = false;
         var has_f16 = false;
         var has_f32 = false;
-        var has_mlx = false;
+        var has_mlx_4bit = false;
+        var has_mlx_8bit = false;
 
         const embed_name = try std.fmt.allocPrint(aa, "{s}embed_tokens", .{prefix});
         const embed_w = try resolveLinear(&store, embed_name, cfg.vocab_size, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size);
-        trackFormat(embed_w, &has_bf16, &has_f16, &has_f32, &has_mlx);
+        trackFormat(embed_w, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
 
         const lm_head_w = blk: {
             if (!cfg.tie_word_embeddings) {
@@ -122,7 +125,7 @@ pub const ModelWeights = struct {
                 else
                     "lm_head";
                 if (resolveLinear(&store, lm_prefix, cfg.vocab_size, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size)) |w| {
-                    trackFormat(w, &has_bf16, &has_f16, &has_f32, &has_mlx);
+                    trackFormat(w, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
                     break :blk w;
                 } else |_| {}
             }
@@ -145,9 +148,9 @@ pub const ModelWeights = struct {
             const mlp_gate = try resolveLinear(&store, mlp_gate_name, cfg.intermediate_size, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size);
             const mlp_up = try resolveLinear(&store, mlp_up_name, cfg.intermediate_size, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size);
             const mlp_down = try resolveLinear(&store, mlp_down_name, cfg.hidden_size, cfg.intermediate_size, cfg.quant_bits, cfg.quant_group_size);
-            trackFormat(mlp_gate, &has_bf16, &has_f16, &has_f32, &has_mlx);
-            trackFormat(mlp_up, &has_bf16, &has_f16, &has_f32, &has_mlx);
-            trackFormat(mlp_down, &has_bf16, &has_f16, &has_f32, &has_mlx);
+            trackFormat(mlp_gate, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+            trackFormat(mlp_up, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+            trackFormat(mlp_down, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
 
             const attn_w: LayerKindWeights = if (cfg.layer_is_full[li]) blk: {
                 const q_out = cfg.attnQProjOut();
@@ -158,7 +161,10 @@ pub const ModelWeights = struct {
                 const k_p = try resolveLinear(&store, try std.fmt.allocPrint(aa, "{s}.self_attn.k_proj", .{lp}), kv_out, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size);
                 const v_p = try resolveLinear(&store, try std.fmt.allocPrint(aa, "{s}.self_attn.v_proj", .{lp}), kv_out, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size);
                 const o_p = try resolveLinear(&store, try std.fmt.allocPrint(aa, "{s}.self_attn.o_proj", .{lp}), cfg.hidden_size, attn_dim, cfg.quant_bits, cfg.quant_group_size);
-                trackFormat(q_p, &has_bf16, &has_f16, &has_f32, &has_mlx);
+                trackFormat(q_p, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+                trackFormat(k_p, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+                trackFormat(v_p, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+                trackFormat(o_p, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
 
                 const q_norm = try loadVecF32(aa, &store, try std.fmt.allocPrint(aa, "{s}.self_attn.q_norm.weight", .{lp}), cfg.head_dim);
                 const k_norm = try loadVecF32(aa, &store, try std.fmt.allocPrint(aa, "{s}.self_attn.k_norm.weight", .{lp}), cfg.head_dim);
@@ -182,7 +188,11 @@ pub const ModelWeights = struct {
                 const a_p = try resolveLinear(&store, try std.fmt.allocPrint(aa, "{s}.linear_attn.in_proj_a", .{lp}), nv, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size);
                 const b_p = try resolveLinear(&store, try std.fmt.allocPrint(aa, "{s}.linear_attn.in_proj_b", .{lp}), nv, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size);
                 const o_p = try resolveLinear(&store, try std.fmt.allocPrint(aa, "{s}.linear_attn.out_proj", .{lp}), cfg.hidden_size, val_dim, cfg.quant_bits, cfg.quant_group_size);
-                trackFormat(qkv_p, &has_bf16, &has_f16, &has_f32, &has_mlx);
+                trackFormat(qkv_p, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+                trackFormat(z_p, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+                trackFormat(a_p, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+                trackFormat(b_p, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+                trackFormat(o_p, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
 
                 const conv1d_w = try loadVecF32(aa, &store, try std.fmt.allocPrint(aa, "{s}.linear_attn.conv1d.weight", .{lp}), conv_dim * kdim);
                 const a_log = try loadVecF32(aa, &store, try std.fmt.allocPrint(aa, "{s}.linear_attn.A_log", .{lp}), nv);
@@ -211,6 +221,16 @@ pub const ModelWeights = struct {
             };
         }
 
+        const mlx_quant: MlxQuantKind = if (has_mlx_4bit and has_mlx_8bit)
+            .affine_mixed
+        else if (has_mlx_4bit)
+            .affine_4bit
+        else if (has_mlx_8bit)
+            .affine_8bit
+        else
+            .none;
+        const has_mlx = mlx_quant != .none;
+
         // If MLX quantized tensors were detected, ensure norm_weight_shift is disabled.
         if (has_mlx) cfg.norm_weight_shift = false;
 
@@ -235,7 +255,7 @@ pub const ModelWeights = struct {
             .weight_format = weight_fmt,
             .weights_bytes = total,
             .is_synthetic = false,
-            .has_mlx_quant = has_mlx,
+            .mlx_quant = mlx_quant,
         };
     }
 
@@ -308,7 +328,7 @@ pub const ModelWeights = struct {
             .weight_format = abi.SF_FMT_CUSTOM,
             .weights_bytes = bytes_total,
             .is_synthetic = true,
-            .has_mlx_quant = false,
+            .mlx_quant = .none,
         };
     }
 };
@@ -319,7 +339,7 @@ fn detectPrefix(store: *const st.ShardStore) ?[]const u8 {
     return null;
 }
 
-fn resolveLinear(
+pub fn resolveLinear(
     store: *const st.ShardStore,
     base: []const u8,
     rows: usize,
@@ -341,21 +361,31 @@ fn resolveLinear(
         if (w.dtype != .u32 or w.rank != 2 or scales.rank != 2 or biases.rank != 2) {
             return error.InvalidTensorShape;
         }
+        if ((scales.dtype != .bf16 and scales.dtype != .f16 and scales.dtype != .f32) or
+            (biases.dtype != .bf16 and biases.dtype != .f16 and biases.dtype != .f32))
+        {
+            return error.UnsupportedDType;
+        }
         if (w.shape[0] != rows or scales.shape[0] != rows or biases.shape[0] != rows) {
             return error.InvalidTensorShape;
         }
         if (scales.shape[1] != biases.shape[1] or scales.shape[1] == 0) return error.InvalidTensorShape;
         const groups = scales.shape[1];
-        if (cols % groups != 0) return error.InvalidTensorShape;
-        const group_size: u32 = @intCast(cols / groups);
+        if (cols == 0 or cols % groups != 0) return error.InvalidTensorShape;
+        const group_size_usize = cols / groups;
+        if (group_size_usize == 0 or group_size_usize > std.math.maxInt(u32)) return error.InvalidTensorShape;
+        const group_size: u32 = @intCast(group_size_usize);
         if (cfg_group != 0 and group_size != cfg_group) return error.InvalidTensorShape;
 
         const words = w.shape[1];
-        const packed_bits = words * 32;
+        const packed_bits = std.math.mul(usize, words, 32) catch return error.InvalidTensorShape;
         if (packed_bits % cols != 0) return error.InvalidTensorShape;
-        const bits: u8 = @intCast(packed_bits / cols);
-        if (bits != 4 and bits != 8) return error.UnsupportedQuantBits;
+        const bits_usize = packed_bits / cols;
+        if (bits_usize != 4 and bits_usize != 8) return error.UnsupportedQuantBits;
+        const bits: u8 = @intCast(bits_usize);
         if (cfg_bits != 0 and bits != cfg_bits) return error.InvalidTensorShape;
+        const vals_per_word: u32 = 32 / @as(u32, bits);
+        if (group_size % vals_per_word != 0) return error.InvalidTensorShape;
 
         return .{ .mlx_affine = .{
             .rows = rows,
@@ -413,12 +443,25 @@ fn loadVecF32(
     return out;
 }
 
-fn trackFormat(w: LinearWeight, has_bf16: *bool, has_f16: *bool, has_f32: *bool, has_mlx: *bool) void {
+fn trackFormat(
+    w: LinearWeight,
+    has_bf16: *bool,
+    has_f16: *bool,
+    has_f32: *bool,
+    has_mlx_4bit: *bool,
+    has_mlx_8bit: *bool,
+) void {
     switch (w) {
         .dense_bf16 => has_bf16.* = true,
         .dense_f16 => has_f16.* = true,
         .dense_f32 => has_f32.* = true,
-        .mlx_affine => has_mlx.* = true,
+        .mlx_affine => |q| {
+            if (q.bits == 4) {
+                has_mlx_4bit.* = true;
+            } else if (q.bits == 8) {
+                has_mlx_8bit.* = true;
+            }
+        },
     }
 }
 

@@ -1,7 +1,6 @@
 import { absoluteUrl, brand, url } from '../brand.ts';
 import { esc } from '../html.ts';
 import { logo } from '../logo.ts';
-import { abiLabel } from './sheet.ts';
 
 const mark = logo('class="mark" aria-hidden="true"');
 
@@ -34,17 +33,17 @@ ${index ? `<link rel="canonical" href="${absoluteUrl(path)}">` : '<meta name="ro
 <meta property="og:image" content="${absoluteUrl('/og-card.png')}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="${esc(`${brand.name}: ${brand.headline}. You write step().`)}">
+<meta property="og:image:alt" content="${esc(`${brand.name}: ${brand.headline.join(' ')}. Plug in your model.`)}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="${esc(title)}">
 <meta name="twitter:description" content="${esc(description)}">
 <meta name="twitter:image" content="${absoluteUrl('/og-card.png')}">
-<meta name="theme-color" content="#f5f8fc" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0b1c36" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f9ff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#091a32" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="${url('/favicon.ico')}" sizes="32x32">
 <link rel="icon" href="${url('/favicon.svg')}" type="image/svg+xml">
 <link rel="apple-touch-icon" href="${url('/apple-touch-icon.png')}">
-<link rel="preload" href="${url('/fonts/archivo.woff2')}" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="${url('/fonts/space-grotesk.woff2')}" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="${url('/site.css')}">
 <script>${themeScript}</script>
 <script type="module" src="${url('/site.js')}"></script>
@@ -63,21 +62,23 @@ ${body}
 }
 
 export function siteHeader(options: { docs: boolean }): string {
-  const links = options.docs
-    ? ''
-    : `<a class="wide" href="#boundary">How it works</a><a class="wide" href="#receipts">Receipts</a><a class="wide" href="#compare">Compare</a>`;
-  return `<header class="site-header"><div class="site-header-in">
+  const docsControls = `<a class="wide" href="${brand.repoUrl}">GitHub</a>
+<button class="search-open" type="button" data-search-open aria-label="Search the docs"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 4 4"/></svg><span>Search</span><kbd>/</kbd></button>`;
+  return `<header class="site-header" id="top"><div class="wrap">
 <a class="wordmark" href="${url('/')}">${mark}${esc(brand.name)}</a>
-<nav aria-label="Site">${links}<a href="${url('/docs/')}"${options.docs ? ' aria-current="true"' : ''}>Docs</a><a class="wide" href="${brand.repoUrl}">GitHub</a></nav>
-<button class="search-open" type="button" data-search-open aria-label="Search the docs"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 4 4"/></svg><span>Search</span><kbd>/</kbd></button>
-<button class="theme" type="button" data-theme-toggle aria-label="Switch between light and dark"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 2a6 6 0 0 1 0 12z"/></svg></button>
+<nav aria-label="Site"><a href="${url('/#architecture')}"><i>01</i>Architecture</a><a href="${url('/#receipts')}"><i>02</i>Receipts</a></nav>
+<div class="controls">${options.docs ? docsControls : `<a href="${url('/docs/')}">Docs ↗</a>`}
+<button class="dial" type="button" data-theme-toggle aria-label="Switch between light and dark"></button></div>
 </div></header>`;
 }
 
-export const siteFooter = () => `<footer class="site-footer"><div class="wrap"><div class="title-block drawn">
-<div><small>The ${esc(brand.kind)}</small><a class="wordmark" href="${url('/')}">${mark}${esc(brand.name)}</a></div>
-<div><small>Interface</small><code>${esc(abiLabel)}</code></div>
-<div><small>License</small><span>${esc(brand.license)}</span></div>
-<nav aria-label="Footer"><a href="${url('/docs/guide/getting-started/')}">Get started</a><a href="${url('/docs/')}">Docs</a><a href="${url('/llms.txt')}">llms.txt</a><a href="${brand.repoUrl}">GitHub</a></nav>
-</div>${brand.repoPrivate ? '\n<p class="access">The GitHub repository is private for now. Links with a lock need access.</p>' : ''}
+/** The landing page links to GitHub once the repo is open. Docs pages always do, with a lock and a note until then. */
+export function siteFooter(options: { docs: boolean }): string {
+  const github = options.docs || !brand.repoPrivate ? `<a href="${brand.repoUrl}">GitHub</a>` : '';
+  const links = options.docs ? `<a href="${url('/llms.txt')}">llms.txt</a>` : `<a href="${url('/docs/')}">Documentation ↗</a>`;
+  const note = options.docs && brand.repoPrivate ? '<p>The GitHub repository is private for now. Links with a lock need access.</p>' : '';
+  return `<footer class="site-footer"><div class="wrap">
+<a class="wordmark" href="#top">${esc(brand.name)} ↑</a>${note}
+<nav aria-label="Footer">${links}${github}</nav>
 </div></footer>`;
+}

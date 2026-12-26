@@ -5,8 +5,8 @@ const CORE =
 
 const ON_LIGHT = { frame: '#174e99', core: '#e04409' };
 const ON_DARK = { frame: '#80b4ff', core: '#ff6028' };
-/** Follows the page theme; `--server` and `--yours` hold the same two pairs. */
-const THEMED = { frame: 'var(--server)', core: 'var(--yours)' };
+/** Follows the page theme; the two custom properties hold the same pairs. */
+const THEMED = { frame: 'var(--logo-frame)', core: 'var(--logo-core)' };
 
 export const favicon = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 16 16">
 <title>SubFrame — Nested SubFrame</title>
@@ -23,4 +23,4 @@ export const logo = (attributes: string) => draw(attributes, THEMED);
 export const logoOnDark = (attributes: string) => draw(attributes, ON_DARK);
 
 /** iOS rounds the corners itself and shows transparency as black, so this one has a ground. */
-export const touchIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28"><rect width="28" height="28" fill="#0b1c36"/>${logoOnDark('x="6" y="6" width="16" height="16"')}</svg>`;
+export const touchIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28"><rect width="28" height="28" fill="#091a32"/>${logoOnDark('x="6" y="6" width="16" height="16"')}</svg>`;

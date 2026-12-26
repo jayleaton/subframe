@@ -1,5 +1,4 @@
 import { startSearch } from './search.ts';
-import { startTabs } from './tabs.ts';
 
 function startCopy() {
   document.addEventListener('click', async (event) => {
@@ -13,7 +12,7 @@ function startCopy() {
       const selection = getSelection();
       const target = button.parentElement?.querySelector('code');
       if (target) selection?.selectAllChildren(target);
-      button.textContent = 'Press Ctrl+C';
+      button.textContent = 'Ctrl+C';
     }
     setTimeout(() => (button.textContent = 'Copy'), 1600);
   });
@@ -66,40 +65,29 @@ function startToc() {
   update();
 }
 
-function startDiagram() {
-  for (const part of document.querySelectorAll<HTMLButtonElement>('[data-part]')) {
-    part.addEventListener('click', () => {
-      const owner = part.dataset['part'];
-      for (const other of document.querySelectorAll(`[data-part="${owner}"]`)) {
-        other.setAttribute('aria-pressed', String(other === part));
-      }
-      const detail = document.querySelector(`[data-detail-for="${owner}"]`);
-      if (detail) detail.textContent = part.dataset['detail'] ?? '';
+function startStarter() {
+  const command = document.querySelector('[data-command]');
+  const keys = document.querySelectorAll<HTMLButtonElement>('[data-lang]');
+  for (const key of keys) {
+    key.addEventListener('click', () => {
+      for (const other of keys) other.setAttribute('aria-pressed', String(other === key));
+      if (command) command.textContent = key.dataset['lang'] ?? '';
     });
   }
-  document.querySelector('[data-part="shell"]:nth-child(3)')?.setAttribute('aria-pressed', 'true');
-  document.querySelector('[data-part="core"]')?.setAttribute('aria-pressed', 'true');
 }
 
-function startFaults() {
-  const board = document.querySelector('[data-faults]');
-  const toggle = board?.querySelector('[data-faults-toggle]');
-  const count = board?.querySelector('[data-faults-count]');
-  if (!board || !toggle || !count) return;
-  const total = board.querySelectorAll('li').length;
-  toggle.addEventListener('click', () => {
-    const planted = toggle.getAttribute('aria-checked') !== 'true';
-    toggle.setAttribute('aria-checked', String(planted));
-    board.classList.toggle('planted', planted);
-    count.textContent = planted ? `${total} of ${total} faults caught` : `${total} of ${total} gates pass`;
+function startFigure() {
+  const button = document.querySelector('[data-pause]');
+  button?.addEventListener('click', () => {
+    const paused = button.closest('figure')?.classList.toggle('paused');
+    button.textContent = paused ? '▶ \u00a0 Play' : 'Ⅱ \u00a0 Pause';
   });
 }
 
 startCopy();
 startTheme();
-startTabs();
+startStarter();
+startFigure();
 startDrawer();
 startToc();
-startDiagram();
-startFaults();
 startSearch();

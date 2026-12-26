@@ -6,7 +6,7 @@ The landing page and docs for [subframe.sh](https://subframe.sh): static HTML, b
 npm ci
 npm run build            # type-check, build and link-check into dist/
 npm run preview          # serve dist/ on http://127.0.0.1:4173
-npm run check:scaffolds  # run the quickstart for C, C++, Rust and Zig
+npm run check:scaffolds  # run the hero command for Rust, C, C++ and Zig, up to a live server
 ```
 
 `check:scaffolds` needs the toolchains listed in [CONTRIBUTING.md](../CONTRIBUTING.md).

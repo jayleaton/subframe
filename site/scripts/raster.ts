@@ -7,12 +7,12 @@ const load = (path: string) => readFileSync(require.resolve(path));
 
 await initWasm(load('@resvg/resvg-wasm/index_bg.wasm'));
 const fontBuffers = [
-  load('@fontsource-variable/archivo/files/archivo-latin-standard-normal.woff2'),
-  load('@fontsource/commit-mono/files/commit-mono-latin-400-normal.woff2'),
+  load('@fontsource/space-grotesk/files/space-grotesk-latin-700-normal.woff2'),
+  load('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff2'),
 ];
 
 export const renderPng = (svg: string, width: number): Uint8Array =>
-  new Resvg(svg, { fitTo: { mode: 'width', value: width }, font: { fontBuffers, defaultFontFamily: 'Archivo' } })
+  new Resvg(svg, { fitTo: { mode: 'width', value: width }, font: { fontBuffers, defaultFontFamily: 'Space Grotesk' } })
     .render()
     .asPng();
 

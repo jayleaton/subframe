@@ -56,5 +56,5 @@ export function codeBlock(code: string, language: string, label = ''): string {
   const text = code.replace(/\n$/, '');
   const wrapped = !label && text.split('\n').length <= WRAPPED_LINES;
   const title = label || (languageNames[aliases[language] ?? language] ?? 'Text');
-  return `<div class="code${wrapped ? ' wrapped' : ''}">${wrapped ? '' : `<div class="code-label">${esc(title)}</div>`}<button class="copy" type="button" data-copy aria-label="Copy code">Copy</button><pre tabindex="0"><code>${highlight(text, language)}</code></pre></div>`;
+  return `<div class="code${wrapped ? ' wrapped' : ''}">${wrapped ? '' : `<div class="code-label">${esc(title)}</div>`}<button class="code-copy" type="button" data-copy aria-label="Copy code">Copy</button><pre tabindex="0"><code>${highlight(text, language)}</code></pre></div>`;
 }

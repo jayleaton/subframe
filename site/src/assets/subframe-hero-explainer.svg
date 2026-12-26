@@ -2,11 +2,11 @@
 <title id="sf-title">How SubFrame works</title>
 <desc id="sf-desc">A question arrives. Your orange model clicks into the blue SubFrame chassis and the answer streams out.</desc>
 <style>
-/* The page colours follow both the system theme and the theme button. */
-.sf-demo{--sf-b:var(--server);--sf-o:var(--yours);--sf-i:var(--ink);--sf-p:light-dark(#f5f8fc,#0d2140);--sf-loop:5.6s ease-in-out infinite;color:var(--sf-b)}
+.sf-demo{--sf-b:var(--server,#80b4ff);--sf-o:var(--yours,#ff6028);--sf-i:var(--ink,#eef4ff);--sf-p:var(--panel,#0d2140);--sf-loop:5.6s ease-in-out infinite;color:var(--sf-b);overflow:hidden}
+@media(prefers-color-scheme:light){
+.sf-demo{--sf-b:var(--server,#174e99);--sf-o:var(--yours,#e04409);--sf-i:var(--ink,#0e2954);--sf-p:var(--panel,#f5f8fc)}
+}
 .sf-demo text{font:600 18px Arial,sans-serif;text-anchor:middle;fill:var(--sf-i)}
-.sf-demo .sf-plug{fill:light-dark(#b53407,#ff6028)}
-@media(max-width:480px){.sf-demo text{font-size:24px}}
 .sf-demo .sf-model{animation:sf-seat var(--sf-loop)}
 .sf-demo .sf-in{animation:sf-arrive var(--sf-loop)}
 .sf-demo .sf-out{animation:sf-send var(--sf-loop)}
@@ -85,8 +85,8 @@
 <path class="sf-line" style="animation-delay:-4.68s" d="M479 216h25" fill="none" stroke="var(--sf-i)" stroke-width="3.5" stroke-dasharray="120" pathLength="120"/>
 
 </g>
-<text x="280" y="30" class="sf-plug">Plug in your model</text>
+<text x="280" y="30" style="fill:var(--sf-o)">Plug in your model</text>
 <text x="280" y="415" style="fill:var(--sf-b)">SubFrame chassis</text>
 <text x="60" y="160">Requests in</text>
-<text x="501" y="138">Streaming<tspan x="501" dy="1.22em">answers</tspan></text>
+<text x="501" y="138">Streaming<tspan x="501" dy="22">answers</tspan></text>
 </svg>

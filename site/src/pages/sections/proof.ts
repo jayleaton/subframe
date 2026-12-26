@@ -3,18 +3,21 @@ import { brand, url } from '../../brand.ts';
 import { gates, gatesSource, zeroAlloc, zeroAllocSource } from '../../data/receipts.ts';
 import { each, esc } from '../../html.ts';
 import { recorded } from '../recorded.ts';
+import { landingTag } from '../sheet.ts';
 
-export const zeroes = () => `<section class="zeroes" id="receipts"><div class="wrap">
+export const zeroes = () => `<section class="zeroes sheet wash" id="receipts"><div class="wrap">
+${landingTag('RECEIPTS', 'MEASURED, NOT ESTIMATED')}
 <h2>Heap allocations per steady-state scheduler tick</h2>
 <dl>${each(zeroAlloc, (row) => `<div><dt>${esc(row.label)}</dt><dd>0</dd></div>`)}</dl>
 <div class="zeroes-foot"><p>Counted by a test with a counting allocator, not estimated. It covers decode and verify ticks on the engine thread. Admitting and finishing requests, HTTP handling and the inside of your <code>step()</code> are outside the count. <a href="${url('/docs/agent/request-lifecycle/')}">Exact scope</a></p>
 <div>${codeBlock(zeroAllocSource.command, 'sh')}<p class="recorded">${recorded(zeroAllocSource, { command: false })}</p></div></div>
 </div></section>`;
 
-export const faults = () => `<section class="band" id="gates"><div class="wrap">
+export const faults = () => `<section class="sheet" id="gates"><div class="wrap">
+${landingTag('GATES', `${gates.length} CHECKS, ${gates.length} PLANTED FAULTS`)}
 <div class="section-head"><h2>Tests that have been caught failing</h2>
 <p>A check that cannot fail tells you nothing. Every gate ships with a fault planted for it to find, and the build breaks if the gate misses it. Go on, plant them.</p></div>
-<div class="faults" data-faults>
+<div class="faults drawn" data-faults>
 <div class="faults-bar"><button type="button" class="switch" role="switch" aria-checked="false" data-faults-toggle><span class="switch-track"></span>Plant the faults</button><output data-faults-count>${gates.length} of ${gates.length} gates pass</output></div>
 <ul>${each(
     gates,

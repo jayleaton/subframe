@@ -1,9 +1,3 @@
-.band {
-  padding-block: clamp(64px, 9vw, 120px);
-}
-.tint {
-  background: var(--tint);
-}
 .section-head {
   max-width: 46rem;
   margin-bottom: 40px;
@@ -26,10 +20,6 @@
 .recorded code {
   overflow-wrap: anywhere;
 }
-.zeroes-foot a,
-.agents .recorded a {
-  color: inherit;
-}
 .access {
   margin-top: 12px;
   font-size: 0.875rem;
@@ -37,7 +27,7 @@
 
 #quickstart .tabs,
 .crossing .tabs {
-  border-bottom: 2px solid var(--line);
+  border-bottom: 1px solid var(--rule);
 }
 #quickstart .tabs button,
 .crossing .tabs button {
@@ -45,7 +35,7 @@
 }
 #quickstart .tabs [aria-selected='true'],
 .crossing .tabs [aria-selected='true'] {
-  box-shadow: inset 0 -4px var(--yours);
+  box-shadow: inset 0 -2px var(--yours);
   color: var(--ink);
 }
 .steps {
@@ -64,11 +54,11 @@
 }
 .steps h3::before {
   content: counter(step) '. ';
-  color: var(--yours);
+  color: var(--yours-text);
 }
 .output {
   padding: 12px 18px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--rule);
   border-top: 0;
   background: var(--raised);
   color: var(--soft);
@@ -76,22 +66,37 @@
   overflow-wrap: anywhere;
 }
 
+/* Cut faces are hatched, one direction per material, as on a section drawing. */
 .zone {
+  --hatch: var(--server);
+  --angle: 45deg;
+  position: relative;
   padding: clamp(20px, 3vw, 36px);
+  padding-left: calc(clamp(20px, 3vw, 36px) + 14px);
+  border: 1px solid var(--hatch);
+  background: var(--ground);
+}
+.zone.core {
+  --hatch: var(--yours);
+  --angle: -45deg;
+}
+.zone::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 14px;
+  border-right: 1px solid var(--hatch);
+  background: repeating-linear-gradient(var(--angle), var(--hatch) 0 1px, transparent 1px 6px);
 }
 .zone h3 {
   margin-bottom: 16px;
   font-size: 1.375rem;
 }
-.zone.shell {
-  background: var(--navy);
-  color: #fff;
-  border: 1px solid #2a3b57;
-  border-bottom: 0;
+.shell h3 {
+  color: var(--server);
 }
-.zone.core {
-  background: var(--flame);
-  color: var(--navy);
+.core h3 {
+  color: var(--yours-text);
 }
 .parts {
   display: flex;
@@ -101,31 +106,22 @@
 .part {
   min-height: 48px;
   padding: 10px 18px;
-  border: 2px solid currentcolor;
-  background: none;
+  border: 1px solid var(--rule);
+  background: var(--raised);
   font-weight: 650;
 }
-.shell .part {
-  border-color: #4d6a96;
+.part:hover {
+  border-color: var(--hatch);
 }
 .shell .part[aria-pressed='true'] {
-  border-color: var(--sky);
-  background: var(--sky);
-  color: var(--navy);
-}
-.shell .part:hover {
-  border-color: var(--sky);
-}
-.core .part:hover {
-  background: rgb(11 21 36 / 12%);
+  border-color: var(--server);
+  background: var(--server);
+  color: var(--on-accent);
 }
 .core .part[aria-pressed='true'] {
-  border-color: var(--navy);
-  background: var(--navy);
-  color: #fff;
-}
-.zone :focus-visible {
-  outline-color: #fff;
+  border-color: var(--yours-text);
+  background: var(--yours-text);
+  color: var(--on-accent);
 }
 .part-detail {
   min-height: 3.2em;
@@ -133,13 +129,18 @@
   margin-top: 18px;
   font-size: 1.125rem;
 }
-.core .part-detail {
-  font-weight: 500;
-}
 .crossing {
   padding: 8px clamp(20px, 3vw, 36px) 24px;
-  border: 1px solid var(--line);
-  background: var(--raised);
+  border-inline: 1px solid var(--rule);
+  background: var(--ground);
+}
+.diagram::after {
+  inset: -7px;
+}
+.diagram .cut {
+  margin-block: -1px;
+  border-inline: 1px solid var(--rule);
+  background: var(--ground);
 }
 .flow {
   display: grid;
@@ -167,7 +168,7 @@
   color: var(--server);
 }
 .flow-out h4 {
-  color: var(--yours);
+  color: var(--yours-text);
 }
 .lane {
   display: flex;
@@ -184,21 +185,21 @@
 .lane i {
   padding: 3px 9px;
   background: var(--server);
-  color: var(--raised);
+  color: var(--on-accent);
   font: 400 0.875rem/1.5 var(--mono);
 }
 .lane .draft {
   background: none;
-  box-shadow: inset 0 0 0 2px var(--server);
+  box-shadow: inset 0 0 0 1px var(--server);
   color: var(--server);
 }
 .flow-out .lane i {
-  background: var(--yours);
+  background: var(--yours-text);
 }
 .call {
   padding: 10px 14px;
-  background: var(--navy);
-  color: #fff;
+  border: 1px solid var(--yours);
+  color: var(--yours-text);
   overflow-wrap: anywhere;
 }
 .crossing p {
@@ -223,7 +224,7 @@
   display: grid;
   gap: 4px;
   padding: 16px 18px;
-  border-left: 6px solid var(--line);
+  border: 1px solid var(--line);
   text-align: left;
   white-space: normal;
 }
@@ -232,8 +233,10 @@
   font-weight: 400;
 }
 .stacked [aria-selected='true'] {
-  border-color: var(--yours);
+  border-color: var(--rule);
+  box-shadow: inset 3px 0 var(--yours);
   background: var(--raised);
+  color: var(--ink);
 }
 #modes .code + .code {
   margin-top: 12px;
@@ -246,7 +249,7 @@
 }
 .backends h3 {
   padding-bottom: 12px;
-  border-bottom: 2px solid var(--ink);
+  border-bottom: 1px solid var(--rule);
 }
 .backends a {
   color: inherit;
@@ -283,7 +286,7 @@
   background: var(--raised);
 }
 .compare thead th:nth-child(2) {
-  box-shadow: inset 0 6px var(--yours);
+  box-shadow: inset 0 2px var(--yours);
 }
 .compare td:nth-child(2) {
   font-weight: 600;

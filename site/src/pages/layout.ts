@@ -1,6 +1,7 @@
 import { absoluteUrl, brand, url } from '../brand.ts';
 import { esc } from '../html.ts';
 import { logo } from '../logo.ts';
+import { abiLabel } from './sheet.ts';
 
 const mark = logo('class="mark" aria-hidden="true"');
 
@@ -10,11 +11,13 @@ interface PageOptions {
   path: string;
   body: string;
   bodyClass: string;
+  /** False keeps the page out of search engines. */
+  index?: boolean;
 }
 
 const themeScript = `try{const t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch{}`;
 
-export function page({ title, description, path, body, bodyClass }: PageOptions): string {
+export function page({ title, description, path, body, bodyClass, index = true }: PageOptions): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -22,7 +25,7 @@ export function page({ title, description, path, body, bodyClass }: PageOptions)
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title>
 <meta name="description" content="${esc(description)}">
-<link rel="canonical" href="${absoluteUrl(path)}">
+${index ? `<link rel="canonical" href="${absoluteUrl(path)}">` : '<meta name="robots" content="noindex">'}
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="${esc(brand.name)}">
 <meta property="og:title" content="${esc(title)}">
@@ -31,9 +34,16 @@ export function page({ title, description, path, body, bodyClass }: PageOptions)
 <meta property="og:image" content="${absoluteUrl('/og-card.png')}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="${esc(brand.tagline)}">
+<meta property="og:image:alt" content="${esc(`${brand.name}, the ${brand.kind}. ${brand.tagline}`)}">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${esc(title)}">
+<meta name="twitter:description" content="${esc(description)}">
+<meta name="twitter:image" content="${absoluteUrl('/og-card.png')}">
+<meta name="theme-color" content="#f5f8fc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b1c36" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="${url('/favicon.ico')}" sizes="32x32">
 <link rel="icon" href="${url('/favicon.svg')}" type="image/svg+xml">
+<link rel="apple-touch-icon" href="${url('/apple-touch-icon.png')}">
 <link rel="preload" href="${url('/fonts/archivo.woff2')}" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="${url('/site.css')}">
 <script>${themeScript}</script>
@@ -64,8 +74,10 @@ export function siteHeader(options: { docs: boolean }): string {
 </div></header>`;
 }
 
-export const siteFooter = () => `<footer class="site-footer"><div class="wrap">
-<a class="wordmark" href="${url('/')}">${mark}${esc(brand.name)}</a>
+export const siteFooter = () => `<footer class="site-footer"><div class="wrap"><div class="title-block drawn">
+<div><small>The ${esc(brand.kind)}</small><a class="wordmark" href="${url('/')}">${mark}${esc(brand.name)}</a></div>
+<div><small>Interface</small><code>${esc(abiLabel)}</code></div>
+<div><small>License</small><span>${esc(brand.license)}</span></div>
 <nav aria-label="Footer"><a href="${url('/docs/guide/getting-started/')}">Get started</a><a href="${url('/docs/')}">Docs</a><a href="${url('/llms.txt')}">llms.txt</a><a href="${brand.repoUrl}">GitHub</a></nav>
-<p>${esc(brand.license)} licensed</p>${brand.repoPrivate ? '\n<p class="access">The GitHub repository is private for now. Links with a lock need access.</p>' : ''}
+</div>${brand.repoPrivate ? '\n<p class="access">The GitHub repository is private for now. Links with a lock need access.</p>' : ''}
 </div></footer>`;

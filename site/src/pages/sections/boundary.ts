@@ -1,5 +1,6 @@
 import { ctype, macro, url } from '../../brand.ts';
 import { each, esc } from '../../html.ts';
+import { abiLabel, cutLine, landingTag } from '../sheet.ts';
 
 interface Part {
   id: string;
@@ -67,11 +68,13 @@ const parts = (list: Part[], owner: string) =>
   each(list, (part) => `<button type="button" class="part" data-part="${owner}" data-detail="${esc(part.detail)}" aria-pressed="false">${esc(part.name)}</button>`);
 
 export function boundary(): string {
-  return `<section class="band" id="boundary"><div class="wrap">
+  return `<section class="sheet" id="boundary"><div class="wrap">
+${landingTag('ARCH', `SCALE 1:1 · ${abiLabel}`)}
 <div class="section-head"><h2>One line. Everything above it is done.</h2>
-<p>The server and your model meet at a single batched call. Pick a part to see who does what, or switch the call to see what crosses the line.</p></div>
-<div class="diagram" data-diagram>
+<p>A framework for engines needs one clear seam. Here the serving shell and your model meet at a single batched call. Pick a part to see who does what, or switch the call to see what crosses the line.</p></div>
+<div class="diagram drawn" data-diagram>
 <div class="zone shell"><h3>The server owns</h3><div class="parts">${parts(shell, 'shell')}</div><p class="part-detail" data-detail-for="shell" aria-live="polite">${esc(shell[2]?.detail ?? '')}</p></div>
+${cutLine()}
 <div class="crossing">
 <div class="tabs" role="tablist" aria-label="Step mode">${each(stepModes, (mode, index) => `<button type="button" role="tab" id="mode-tab-${mode.id}" aria-controls="mode-${mode.id}" aria-selected="${index === 1}" tabindex="${index === 1 ? 0 : -1}" data-tab="${mode.id}">${mode.label}</button>`)}</div>
 ${each(

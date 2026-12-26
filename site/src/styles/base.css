@@ -20,52 +20,33 @@
 
 /* Blue is the server. Orange is yours. Neither colour is used for anything else. */
 :root {
-  color-scheme: light;
-  --navy: #0b1524;
-  --navy-2: #14233a;
-  --sky: #7db1ff;
-  --flame: #ff5a26;
-  --ground: #f4f7fb;
-  --raised: #ffffff;
-  --tint: #e6edf7;
-  --line: #c9d4e3;
-  --ink: #0b1524;
-  --soft: #4a5a72;
-  --server: #1a57c2;
-  --yours: #bb3409;
-  --pass: #11713c;
-  --fail: #c01832;
+  color-scheme: light dark;
+  --ground: light-dark(#f5f8fc, #0b1c36);
+  --raised: light-dark(#ffffff, #0f2342);
+  --tint: light-dark(#e6eef9, #142c50);
+  --wash: light-dark(rgb(23 78 153 / 5%), rgb(4 12 28 / 42%));
+  --plate: light-dark(#fcfdff, #09172e);
+  --line: light-dark(#b9cae2, #2c4a75);
+  --rule: light-dark(#7894bd, #5b82b8);
+  --grid-minor: light-dark(rgb(23 78 153 / 5%), rgb(128 180 255 / 4%));
+  --grid-major: light-dark(rgb(23 78 153 / 11%), rgb(128 180 255 / 9%));
+  --ink: light-dark(#0e2954, #eaf2ff);
+  --soft: light-dark(#455c80, #a9c0e2);
+  --server: light-dark(#174e99, #80b4ff);
+  --yours: light-dark(#e04409, #ff6028);
+  --yours-text: light-dark(#b53407, #ff8052);
+  --on-accent: light-dark(#ffffff, #09172e);
+  --pass: light-dark(#11713c, #5fd394);
+  --fail: light-dark(#c01832, #ff7d8e);
   --sans: Archivo, system-ui, sans-serif;
   --mono: 'Commit Mono', ui-monospace, Menlo, Consolas, monospace;
   --gutter: clamp(16px, 4vw, 48px);
 }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    color-scheme: dark;
-    --ground: #060c16;
-    --raised: #101c30;
-    --tint: #0e1929;
-    --line: #2a3b57;
-    --ink: #eaf0f9;
-    --soft: #a3b3ca;
-    --server: #7db1ff;
-    --yours: #ff8157;
-    --pass: #5fd394;
-    --fail: #ff7d8e;
-  }
+:root[data-theme='light'] {
+  color-scheme: light;
 }
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --ground: #060c16;
-  --raised: #101c30;
-  --tint: #0e1929;
-  --line: #2a3b57;
-  --ink: #eaf0f9;
-  --soft: #a3b3ca;
-  --server: #7db1ff;
-  --yours: #ff8157;
-  --pass: #5fd394;
-  --fail: #ff7d8e;
 }
 
 *,
@@ -140,7 +121,7 @@ kbd {
   display: none !important;
 }
 :focus-visible {
-  outline: 3px solid var(--server);
+  outline: 2px solid var(--server);
   outline-offset: 2px;
 }
 .wrap {

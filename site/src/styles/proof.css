@@ -1,8 +1,3 @@
-.zeroes {
-  padding-block: clamp(56px, 8vw, 104px);
-  background: var(--navy);
-  color: #fff;
-}
 .zeroes h2 {
   max-width: 18em;
 }
@@ -15,15 +10,17 @@
 .zeroes dl > div {
   display: flex;
   flex-direction: column-reverse;
-  border-top: 6px solid var(--sky);
 }
 .zeroes dd {
+  color: var(--server);
   font-size: clamp(6rem, 17vw, 15rem);
   font-weight: 800;
   line-height: 0.95;
   letter-spacing: -0.05em;
 }
 .zeroes dt {
+  padding-top: 12px;
+  border-top: 1px solid var(--rule);
   font-size: 1.125rem;
   font-weight: 600;
 }
@@ -32,14 +29,11 @@
   grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
   gap: 24px 48px;
   align-items: center;
-  color: #c5d4ea;
-}
-.zeroes .code {
-  background: #050c18;
+  color: var(--soft);
 }
 
 .faults {
-  border: 1px solid var(--line);
+  border: 1px solid var(--rule);
   background: var(--raised);
 }
 .faults-bar {
@@ -73,13 +67,13 @@
   position: relative;
   width: 64px;
   height: 34px;
-  border: 2px solid var(--soft);
+  border: 1px solid var(--soft);
   background: var(--tint);
 }
 .switch-track::after {
   content: '';
   position: absolute;
-  inset: 4px auto 4px 4px;
+  inset: 5px auto 5px 5px;
   width: 24px;
   background: var(--soft);
   transition: transform 0.15s;
@@ -150,24 +144,11 @@
   }
 }
 
-.agents {
-  padding-block: clamp(64px, 9vw, 120px);
-  background: var(--flame);
-  color: var(--navy);
-}
 .agents .section-head {
   max-width: 56rem;
 }
-.agents .section-head > p,
-.agents .note {
-  color: inherit;
-  font-weight: 500;
-}
 .agents .section-head > p {
   max-width: 40em;
-}
-.agents :focus-visible {
-  outline-color: var(--navy);
 }
 .agent-grid {
   display: grid;
@@ -185,23 +166,23 @@
   justify-content: flex-end;
   gap: 18px;
   padding-block: 12px;
-  border-top: 2px solid var(--navy);
+  border-top: 1px solid var(--rule);
 }
 .agent-stats dd {
   flex: 0 0 6.5rem;
+  color: var(--yours-text);
   font-size: 2.25rem;
   font-weight: 800;
   letter-spacing: -0.04em;
 }
 .agent-stats dt {
   line-height: 1.35;
-  font-weight: 500;
 }
 .phases {
   align-self: start;
   padding: 24px;
-  background: var(--navy);
-  color: #fff;
+  border: 1px solid var(--rule);
+  background: var(--ground);
 }
 .phases figcaption {
   margin-bottom: 18px;
@@ -221,13 +202,13 @@
 }
 .bar {
   height: 18px;
-  background: var(--navy-2);
+  background: var(--tint);
 }
 .bar i {
   display: block;
   min-width: 2px;
   height: 100%;
-  background: var(--flame);
+  background: var(--yours);
 }
 .agent-start {
   display: grid;
@@ -240,7 +221,7 @@
   font-size: 1.5rem;
 }
 .skills li {
-  border-top: 2px solid var(--navy);
+  border-top: 1px solid var(--rule);
 }
 .skills a {
   display: flex;
@@ -258,7 +239,7 @@
   text-decoration: underline;
 }
 .skills span {
-  font-weight: 500;
+  color: var(--soft);
 }
 @media (max-width: 900px) {
   .agent-grid,

@@ -1,7 +1,7 @@
 .docs {
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr) 208px;
-  gap: 0 48px;
+  grid-template-columns: 216px minmax(0, 1fr) 192px;
+  gap: 0 32px;
   max-width: 1320px;
   margin-inline: auto;
   padding-inline: var(--gutter);
@@ -30,7 +30,7 @@
 .docs-nav a {
   display: block;
   padding: 7px 12px;
-  border-left: 4px solid var(--line);
+  border-left: 1px solid var(--line);
   color: var(--soft);
   line-height: 1.4;
   text-decoration: none;
@@ -42,6 +42,7 @@
 }
 .docs-nav a[aria-current] {
   border-color: var(--yours);
+  box-shadow: inset 2px 0 var(--yours);
   color: var(--ink);
   font-weight: 650;
 }
@@ -69,13 +70,20 @@
 }
 
 .prose {
+  /* An opaque sheet: the grid stays in the margins, away from the text. */
+  position: relative;
   min-width: 0;
-  max-width: 800px;
-  padding-block: 40px 72px;
+  margin-block: 32px 72px;
+  padding: 20px clamp(20px, 3vw, 36px) 36px;
+  border: 1px solid var(--rule);
+  background: var(--ground);
   overflow-wrap: break-word;
 }
 .prose > * + * {
   margin-top: 18px;
+}
+.prose .sheet-tag + * {
+  margin-top: 0;
 }
 .prose h1 {
   font-size: clamp(2rem, 4vw, 2.75rem);
@@ -83,7 +91,9 @@
   letter-spacing: -0.035em;
 }
 .prose h2 {
-  margin-top: 52px;
+  margin-top: 48px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
   font-size: 1.625rem;
   letter-spacing: -0.02em;
 }
@@ -133,7 +143,9 @@
 .prose blockquote {
   margin-inline: 0;
   padding: 14px 18px;
-  background: var(--tint);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--yours);
+  background: var(--raised);
 }
 .prose blockquote p {
   margin: 0;
@@ -156,7 +168,7 @@
   vertical-align: top;
 }
 .table th {
-  border-bottom: 2px solid var(--ink);
+  border-bottom: 1px solid var(--rule);
 }
 .source {
   display: flex;
@@ -173,7 +185,7 @@
 .pager a {
   display: grid;
   padding: 14px 18px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--rule);
   background: var(--raised);
   color: var(--ink);
   font-weight: 650;
@@ -206,7 +218,7 @@
 
 @media (max-width: 1160px) {
   .docs {
-    grid-template-columns: 220px minmax(0, 1fr);
+    grid-template-columns: 216px minmax(0, 1fr);
   }
   .toc {
     display: none;

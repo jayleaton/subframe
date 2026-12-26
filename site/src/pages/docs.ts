@@ -2,6 +2,7 @@ import type { DocPage } from '../../scripts/docs.ts';
 import { brand, sourceUrl, url } from '../brand.ts';
 import { each, esc } from '../html.ts';
 import { page, siteFooter, siteHeader } from './layout.ts';
+import { sheetTag } from './sheet.ts';
 
 export const markdownPath = (doc: DocPage) => `${doc.path.replace(/\/$/, '')}.md`;
 
@@ -30,7 +31,8 @@ export function docsPage(docs: DocPage[], doc: DocPage, description: string): st
 <div class="docs">
 <button class="drawer-open" type="button" data-drawer aria-expanded="false" aria-controls="docs-nav"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 4h14M1 8h14M1 12h14"/></svg><span>${esc(doc.group)}</span> ${esc(doc.navTitle)}</button>
 <nav class="docs-nav" id="docs-nav" aria-label="Docs">${sidebar(docs, doc)}</nav>
-<main id="main" class="prose">
+<main id="main" class="prose drawn">
+${sheetTag(`SHEET ${String(docs.indexOf(doc) + 1).padStart(2, '0')} / ${doc.group.toUpperCase()}`, doc.source)}
 ${doc.html}
 <p class="source"><a href="${sourceUrl(doc.source)}">Source on GitHub</a><a href="${url(markdownPath(doc))}">View as Markdown</a></p>
 ${pager(docs, doc)}
@@ -52,6 +54,7 @@ export function notFoundPage(): string {
     title: `Page not found | ${brand.name}`,
     description: 'This page does not exist.',
     path: '/404.html',
+    index: false,
     bodyClass: 'is-docs',
     body: `${siteHeader({ docs: true })}<main id="main" class="not-found"><h1>There is no page here.</h1><p>The address may be old or mistyped. Search the docs, or start from the overview.</p><p><a class="button" href="${url('/docs/')}">Go to the docs</a></p></main>${siteFooter()}`,
   });

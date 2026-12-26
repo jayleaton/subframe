@@ -1,46 +1,50 @@
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { initWasm, Resvg } from '@resvg/resvg-wasm';
-import { brand, ctype, exportSymbol, siteHost } from '../src/brand.ts';
+import { brand, ctype, exportSymbol, header, siteHost } from '../src/brand.ts';
 import { esc } from '../src/html.ts';
-import { logo } from '../src/logo.ts';
+import { logoOnDark } from '../src/logo.ts';
 
-const require = createRequire(import.meta.url);
+const BLUE = '#80b4ff';
+const ORANGE = '#ff6028';
+const GROUND = '#0b1c36';
+const RULE = '#5b82b8';
 
-/** The 1200x630 share card. The card is split by the same line as the product. */
+/** The 1200x630 share card: one drawing sheet, cut by the same line as the product. */
 export function ogSvg(): string {
   const sans = 'font-family="Archivo, Archivo Variable, sans-serif"';
   const mono = 'font-family="CommitMonoV143 ExtLt, Commit Mono, monospace"';
-  const request = (y: number, tokens: number, x: number) =>
-    Array.from(
-      { length: 9 },
-      (_, i) =>
-        `<rect x="${x + i * 30}" y="${y}" width="24" height="24" fill="#7db1ff" fill-opacity="${i < tokens ? 1 : 0.16}"/>`,
-    ).join('');
+  const cross = (x: number, y: number) => `<path d="M${x - 12} ${y}h24M${x} ${y - 12}v24" stroke="#eaf2ff" stroke-width="2"/>`;
+  const slot = (y: number, tokens: number) =>
+    Array.from({ length: 9 }, (_, i) => {
+      const color = i === tokens - 1 ? ORANGE : BLUE;
+      return `<rect x="${857 + i * 30}" y="${y}" width="22" height="22" stroke="${i < tokens ? color : '#2c4a75'}" fill="${i < tokens ? color : 'none'}"/>`;
+    }).join('');
+  const cell = (x: number, label: string, value: string) =>
+    `<path d="M${x} 540v58" stroke="${RULE}"/><text x="${x + 18}" y="562" ${mono} font-size="15" fill="#a9c0e2">${label}</text><text x="${x + 18}" y="586" ${mono} font-size="20" fill="#eaf2ff">${esc(value)}</text>`;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-<rect width="1200" height="630" fill="#0b1524"/>
-<rect y="352" width="1200" height="278" fill="#ff5a26"/>
-${logo('x="64" y="54" width="48" height="48"')}
-<text x="130" y="91" ${sans} font-weight="700" font-size="36" fill="#fff">${esc(brand.name)}</text>
-<text x="60" y="222" ${sans} font-weight="800" font-size="92" letter-spacing="-3" fill="#fff">We wrote the server.</text>
-<text x="64" y="296" ${mono} font-size="23" fill="#a9c4e8">HTTP + SSE / batching / speculation / prefix cache</text>
-${request(48, 7, 866)}${request(80, 4, 866)}${request(112, 9, 866)}
-<rect y="348" width="1200" height="8" fill="#fff"/>
-<rect x="832" y="322" width="304" height="60" fill="#fff"/>
-<text x="984" y="361" ${mono} font-size="24" text-anchor="middle" fill="#0b1524">one C11 header</text>
-<text x="60" y="484" ${sans} font-weight="800" font-size="92" letter-spacing="-3" fill="#0b1524">You write step().</text>
-<text x="64" y="548" ${mono} font-size="23" fill="#0b1524">const ${esc(ctype('CoreVtableV1'))} *${esc(exportSymbol)}(void);</text>
-<text x="64" y="586" ${mono} font-size="23" fill="#0b1524">C / C++ / Rust / Zig / anything with a C ABI</text>
-<text x="1136" y="586" ${sans} font-weight="700" font-size="32" text-anchor="end" fill="#0b1524">${esc(siteHost)}</text>
+<defs>
+<pattern id="minor" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="${BLUE}" stroke-opacity="0.09"/></pattern>
+<pattern id="major" width="100" height="100" patternUnits="userSpaceOnUse"><path d="M100 0H0V100" fill="none" stroke="${BLUE}" stroke-opacity="0.2"/></pattern>
+</defs>
+<rect width="1200" height="630" fill="${GROUND}"/>
+<rect width="1200" height="630" fill="url(#minor)"/>
+<rect width="1200" height="630" fill="url(#major)"/>
+<rect x="32" y="32" width="1136" height="566" fill="none" stroke="${RULE}" stroke-width="1.5"/>
+${cross(32, 32)}${cross(1168, 32)}${cross(32, 598)}${cross(1168, 598)}
+${logoOnDark('x="64" y="56" width="52" height="52"')}
+<text x="134" y="95" ${sans} font-weight="700" font-size="38" fill="#fff">${esc(brand.name)}</text>
+<text x="64" y="148" ${mono} font-size="28" fill="${BLUE}">The ${esc(brand.kind)}</text>
+<path d="M857 58v14M1119 58v14M857 65h84M1035 65h84" stroke="${RULE}" stroke-width="1.5"/>
+<text x="988" y="70" ${mono} font-size="15" text-anchor="middle" fill="#a9c0e2">one batch</text>
+${slot(86, 7)}${slot(116, 4)}${slot(146, 9)}
+<text x="60" y="246" ${sans} font-weight="800" font-size="92" letter-spacing="-3" fill="#eaf2ff">We wrote the server.</text>
+<text x="64" y="293" ${mono} font-size="22" fill="#a9c0e2">HTTP + SSE / batching / speculation / prefix cache</text>
+<path d="M32 334H1168" stroke="${ORANGE}" stroke-width="3" stroke-dasharray="34 8 6 8"/>
+<rect x="820" y="310" width="316" height="48" fill="${GROUND}" stroke="${ORANGE}" stroke-width="2"/>
+<text x="978" y="342" ${mono} font-size="24" text-anchor="middle" fill="#ff8052">${esc(header)}</text>
+<text x="60" y="448" ${sans} font-weight="800" font-size="92" letter-spacing="-1" fill="${GROUND}" stroke="${ORANGE}" stroke-width="5" paint-order="stroke">You write step().</text>
+<text x="64" y="502" ${mono} font-size="22" fill="#a9c0e2">const ${esc(ctype('CoreVtableV1'))} *${esc(exportSymbol)}(void);</text>
+<rect x="32" y="540" width="1136" height="58" fill="${GROUND}" stroke="${RULE}" stroke-width="1.5"/>
+${cell(32, 'LANGUAGE', 'C / C++ / Rust / Zig / any C ABI')}${cell(520, 'ABI', `v${brand.abiVersion}`)}${cell(640, 'SCALE', '1:1')}
+<path d="M860 540v58" stroke="${RULE}"/>
+<text x="1144" y="580" ${sans} font-weight="700" font-size="32" text-anchor="end" fill="#fff">${esc(siteHost)}</text>
 </svg>`;
-}
-
-export async function renderPng(svg: string): Promise<Uint8Array> {
-  await initWasm(readFileSync(require.resolve('@resvg/resvg-wasm/index_bg.wasm')));
-  const font = (path: string) => readFileSync(require.resolve(path));
-  const fontBuffers = [
-    font('@fontsource-variable/archivo/files/archivo-latin-standard-normal.woff2'),
-    font('@fontsource/commit-mono/files/commit-mono-latin-400-normal.woff2'),
-  ];
-  return new Resvg(svg, { font: { fontBuffers, defaultFontFamily: 'Archivo' } }).render().asPng();
 }

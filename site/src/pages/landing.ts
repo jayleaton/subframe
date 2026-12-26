@@ -11,7 +11,7 @@ import { modes, primitives } from './sections/run.ts';
 
 export function landingPage(snippets: Snippets): string {
   return page({
-    title: `${brand.name}: ${brand.tagline}`,
+    title: `${brand.name}: the ${brand.kind}`,
     description: brand.description,
     path: '/',
     bodyClass: 'is-landing',

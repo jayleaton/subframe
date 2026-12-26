@@ -9,9 +9,13 @@ export const brand = {
   crate: 'subframe',
   /** C ABI prefix: `sf_core_export_v1`, `SF_OK`, `SfStepInput`. */
   symbol: 'sf',
+  /** `SF_ABI_VERSION` in the header. */
+  abiVersion: '1.0',
+  /** What the product is. Shown above the fold, in page titles and on the share card. */
+  kind: 'inference engine framework',
   tagline: 'We wrote the server. You write step().',
   description:
-    'Write a model core in any language behind one C11 header. Get an OpenAI-compatible Rust server, continuous batching, speculative decoding, prefix caching and verification gates.',
+    'The inference engine framework: a Rust serving shell, a zero-overhead C11 step() ABI, opt-in GPU primitives and verification gates. You write the model core.',
   repoUrl: 'https://github.com/jayleaton/recipe-kit',
   /** While true, every repo link is marked as needing access. Set to false when the repo opens. */
   repoPrivate: true,

@@ -3,6 +3,7 @@ import { brand, url } from '../../brand.ts';
 import { dogfood } from '../../data/receipts.ts';
 import { each, esc } from '../../html.ts';
 import { recorded } from '../recorded.ts';
+import { landingTag } from '../sheet.ts';
 
 const skills = [
   { name: `${brand.crate}-new-core`, job: 'Scaffold, implement and serve a core' },
@@ -14,7 +15,8 @@ const skills = [
 export function agents(): string {
   const total = dogfood.phases.reduce((sum, phase) => sum + phase.us, 0);
   const prompt = `Read llms.txt, then use the ${brand.crate}-new-core skill to build a model core in Zig. Prove it with ${brand.cli} check-abi and ${brand.cli} gate.`;
-  return `<section class="agents" id="agents"><div class="wrap">
+  return `<section class="agents sheet" id="agents"><div class="wrap">
+${landingTag('FIELD TEST', 'ZIG · CPU · SEEDED WEIGHTS')}
 <div class="section-head"><h2>We gave the docs to a coding agent. It wrote a transformer.</h2>
 <p>Two layers, in Zig, with rotary embeddings, grouped-query attention and a copy-on-write KV cache. It had never seen the project, and it changed nothing in our repo.</p></div>
 <div class="agent-grid">
@@ -23,7 +25,7 @@ export function agents(): string {
 <div><dt>gates run and passed: token hashes, cache parity, nondeterminism, KL</dt><dd>4/4</dd></div>
 <div><dt>KL divergence against itself</dt><dd>0.0</dd></div>
 </dl>
-<figure class="phases"><figcaption><code>--profile</code> shows where each token's time goes</figcaption>
+<figure class="phases drawn"><figcaption><code>--profile</code> shows where each token's time goes</figcaption>
 ${each(dogfood.phases, (phase) => `<div class="phase"><span>${esc(phase.name)}</span><span class="bar"><i style="width:${((phase.us / total) * 100).toFixed(2)}%"></i></span><b>${phase.us.toFixed(2)} µs</b></div>`)}
 </figure>
 </div>

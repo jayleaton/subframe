@@ -176,14 +176,6 @@ func NewDocsService(store ContentStore, options DocsOptions) (*DocsService, erro
 		if renderErr != nil {
 			return nil, fmt.Errorf("render %s: %w", entry.source, renderErr)
 		}
-		if options.RepoPrivate && options.RepoURL != "" {
-			renderedHTML = labelRepoLinks(renderedHTML, options.RepoURL)
-		}
-		markdownOut := rewritten
-		if options.RepoPrivate && options.RepoURL != "" && strings.Contains(markdownOut, options.RepoURL) {
-			markdownOut = strings.TrimRight(markdownOut, "\n") +
-				"\n\n> The repository is private for now. Links to " + options.RepoURL + " need access.\n"
-		}
 
 		title := entry.source
 		for _, heading := range headings {
@@ -203,6 +195,15 @@ func NewDocsService(store ContentStore, options DocsOptions) (*DocsService, erro
 		navTitle := deriveNavTitle(entry)
 		mdPath := strings.TrimSuffix(entry.path, "/") + ".md"
 		sections := splitSections(renderedHTML, title)
+
+		if options.RepoPrivate && options.RepoURL != "" {
+			renderedHTML = labelRepoLinks(renderedHTML, options.RepoURL)
+		}
+		markdownOut := rewritten
+		if options.RepoPrivate && options.RepoURL != "" && strings.Contains(markdownOut, options.RepoURL) {
+			markdownOut = strings.TrimRight(markdownOut, "\n") +
+				"\n\n> The repository is private for now. Links to " + options.RepoURL + " need access.\n"
+		}
 
 		page := DocPage{
 			Number:       index + 1,
@@ -505,8 +506,9 @@ func normalizeDocPath(rawPath string) string {
 }
 
 func trimMetaDescription(text string) string {
-	if len(text) <= maxMetaDescription {
+	runes := []rune(text)
+	if len(runes) <= maxMetaDescription {
 		return text
 	}
-	return strings.TrimRight(text[:metaDescriptionTrim], " \t\n") + "..."
+	return strings.TrimRight(string(runes[:metaDescriptionTrim]), " \t\n") + "..."
 }

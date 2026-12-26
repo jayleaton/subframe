@@ -157,6 +157,21 @@ func TestInProcessClient(test *testing.T) {
 		test.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
 
+	for _, badPath := range []string{"/docs/foo..bar/", "/docs/" + strings.Repeat("a", 270) + "/"} {
+		_, err := client.GetDoc(ctx, apiclient.GetDoc{Path: badPath})
+		var validationErr *apiclient.ValidationError
+		if !errors.As(err, &validationErr) {
+			test.Fatalf("GetDoc(%q) err = %v, want *apiclient.ValidationError", badPath, err)
+		}
+	}
+	for _, badMarkdownPath := range []string{"/docs/foo..bar.md", "/docs/" + strings.Repeat("a", 270) + ".md"} {
+		_, err := client.GetDocMarkdown(ctx, apiclient.GetDoc{Path: badMarkdownPath})
+		var validationErr *apiclient.ValidationError
+		if !errors.As(err, &validationErr) {
+			test.Fatalf("GetDocMarkdown(%q) err = %v, want *apiclient.ValidationError", badMarkdownPath, err)
+		}
+	}
+
 	docsMock.EXPECT().Search(gomock.Any(), "abi", 0).Return(services.SearchResponse{Query: "abi"})
 	searchRes, err := client.SearchDocs(ctx, apiclient.SearchDocs{Query: "  abi  "})
 	if err != nil || searchRes.Query != "abi" {

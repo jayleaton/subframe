@@ -39,7 +39,7 @@ func (app *UI) docsPage(writer http.ResponseWriter, request *http.Request, _ api
 	}
 	doc, err := app.api.GetDoc(request.Context(), apiclient.GetDoc{Path: requestPath})
 	if err != nil {
-		if errors.Is(err, apiclient.ErrDocNotFound) || errors.Is(err, apiclient.ErrValidation) {
+		if isNotFoundOrInvalid(err) {
 			app.render(writer, request, http.StatusNotFound, view.NotFoundPage())
 			return
 		}
@@ -61,7 +61,7 @@ func (app *UI) docsMarkdown(writer http.ResponseWriter, request *http.Request, _
 func (app *UI) serveMarkdown(writer http.ResponseWriter, request *http.Request, markdownPath string) {
 	doc, err := app.api.GetDocMarkdown(request.Context(), apiclient.GetDoc{Path: markdownPath})
 	if err != nil {
-		if errors.Is(err, apiclient.ErrDocNotFound) || errors.Is(err, apiclient.ErrValidation) {
+		if isNotFoundOrInvalid(err) {
 			app.render(writer, request, http.StatusNotFound, view.NotFoundPage())
 			return
 		}
@@ -71,6 +71,13 @@ func (app *UI) serveMarkdown(writer http.ResponseWriter, request *http.Request, 
 	writer.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	writer.WriteHeader(http.StatusOK)
 	_, _ = writer.Write([]byte(doc.Content))
+}
+
+func isNotFoundOrInvalid(err error) bool {
+	var validationErr *apiclient.ValidationError
+	return errors.Is(err, apiclient.ErrDocNotFound) ||
+		errors.Is(err, apiclient.ErrValidation) ||
+		errors.As(err, &validationErr)
 }
 
 func (app *UI) llmsTxt(writer http.ResponseWriter, request *http.Request, _ apiclient.Caller) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"go.uber.org/mock/gomock"
 
@@ -85,6 +86,17 @@ func TestDocsServiceLoadAndNavigation(test *testing.T) {
 	}
 	if !strings.Contains(overview.HTML, `(private repository)`) {
 		test.Fatalf("expected private repository lock label in HTML: %s", overview.HTML)
+	}
+	if strings.Contains(overview.Description, "(private repository)") {
+		test.Fatalf("private repository label leaked into Description: %q", overview.Description)
+	}
+	for _, section := range overview.Sections {
+		if strings.Contains(section.Text, "(private repository)") {
+			test.Fatalf("private repository label leaked into section %q: %q", section.ID, section.Text)
+		}
+	}
+	if privateSearch := service.Search(context.Background(), "private repository", 5); len(privateSearch.Results) != 0 {
+		test.Fatalf("private repository label leaked into search index: %+v", privateSearch.Results)
 	}
 	if overview.Previous != nil || overview.Next == nil || overview.Next.Path != "/docs/guide/getting-started/" {
 		test.Fatalf("unexpected overview pager: prev=%+v next=%+v", overview.Previous, overview.Next)
@@ -182,5 +194,37 @@ func TestDocsServiceRejectsUnsafeLinksAndMissingFiles(test *testing.T) {
 	missingStore := setupFixtureStore(test, missingFiles, missingDirs)
 	if _, err := services.NewDocsService(missingStore, services.DocsOptions{VerifyLinks: true}); err == nil {
 		test.Fatal("expected broken relative link to fail when VerifyLinks is true")
+	}
+}
+
+func TestDocsServiceTrimsMultibyteMetaDescriptionSafely(test *testing.T) {
+	test.Parallel()
+	files, dirs := baseFixtureDocs()
+	// Place multi-byte runes (em-dash and arrow) across the 197-rune truncation boundary.
+	longParagraph := strings.Repeat("SubFrame—ABI↗ ", 20)
+	files["README.md"] = "# SubFrame\n\n" + longParagraph + "\n"
+	store := setupFixtureStore(test, files, dirs)
+
+	service, err := services.NewDocsService(store, services.DocsOptions{
+		RepoURL:     "https://github.com/jayleaton/recipe-kit",
+		RepoPrivate: true,
+		VerifyLinks: true,
+	})
+	if err != nil {
+		test.Fatalf("NewDocsService failed: %v", err)
+	}
+
+	overview, err := service.GetPage(context.Background(), "/docs/")
+	if err != nil {
+		test.Fatalf("GetPage(/docs/) failed: %v", err)
+	}
+	if !utf8.ValidString(overview.Description) {
+		test.Fatalf("truncated description is invalid UTF-8: %q", overview.Description)
+	}
+	if !strings.HasSuffix(overview.Description, "...") {
+		test.Fatalf("expected ellipsis suffix on truncated description: %q", overview.Description)
+	}
+	if runeCount := utf8.RuneCountInString(overview.Description); runeCount > 200 {
+		test.Fatalf("expected truncated description <= 200 runes, got %d", runeCount)
 	}
 }

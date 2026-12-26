@@ -229,6 +229,7 @@ impl Scheduler {
         let request_id = RequestId(self.next_request_id);
         self.next_request_id += 1;
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let cap = self
             .config
             .token_channel_capacity
@@ -245,11 +246,12 @@ impl Scheduler {
             request_id,
             req,
             cancel_flag: Arc::clone(&cancel_flag),
+            stop_flag: Arc::clone(&stop_flag),
             tx,
             submitted_at: Instant::now(),
         });
         self.sync_load_gauges();
-        Ok(RequestStream::new(request_id, cancel_flag, rx))
+        Ok(RequestStream::new(request_id, cancel_flag, stop_flag, rx))
     }
 
     /// Execute one scheduler tick (cancellation -> admission -> prefill chunk -> decode/verify step).
@@ -324,10 +326,17 @@ impl Scheduler {
     fn drain_cancellations(&mut self) -> Result<(), EngineError> {
         let mut idx = 0;
         while idx < self.waiting.len() {
-            if self.waiting[idx].cancel_flag.load(Ordering::Acquire) {
+            let stopped = self.waiting[idx].stop_flag.load(Ordering::Acquire);
+            let cancelled = !stopped && self.waiting[idx].cancel_flag.load(Ordering::Acquire);
+            if stopped || cancelled {
                 let w = self.waiting.remove(idx).expect("index in bounds");
+                let reason = if stopped {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::Cancelled
+                };
                 let _ = w.tx.try_send(TokenEvent::Finished {
-                    reason: FinishReason::Cancelled,
+                    reason,
                     prompt_tokens: w.req.prompt_tokens.len() as u32,
                     cached_tokens: 0,
                     generated_tokens: 0,
@@ -342,7 +351,7 @@ impl Scheduler {
                 if let Some(n) = &w.req.on_event {
                     n.notify();
                 }
-                if let Some(m) = &self.metrics {
+                if cancelled && let Some(m) = &self.metrics {
                     m.record_disconnect();
                 }
             } else {
@@ -351,12 +360,20 @@ impl Scheduler {
         }
 
         for slot_idx in 0..self.active.len() {
-            let cancelled = self.active[slot_idx]
-                .as_ref()
-                .is_some_and(|s| s.cancel_flag.load(Ordering::Acquire));
-            if cancelled {
-                self.finish_slot(slot_idx, FinishReason::Cancelled)?;
-                if let Some(m) = &self.metrics {
+            let stop_or_cancel = self.active[slot_idx].as_ref().and_then(|s| {
+                if s.stop_flag.load(Ordering::Acquire) {
+                    Some(FinishReason::Stop)
+                } else if s.cancel_flag.load(Ordering::Acquire) {
+                    Some(FinishReason::Cancelled)
+                } else {
+                    None
+                }
+            });
+            if let Some(reason) = stop_or_cancel {
+                self.finish_slot(slot_idx, reason)?;
+                if reason == FinishReason::Cancelled
+                    && let Some(m) = &self.metrics
+                {
                     m.record_disconnect();
                 }
             }
@@ -381,9 +398,15 @@ impl Scheduler {
                 break;
             };
             let waiting = self.waiting.pop_front().expect("checked front");
-            if waiting.cancel_flag.load(Ordering::Acquire) {
+            let stopped = waiting.stop_flag.load(Ordering::Acquire);
+            let cancelled = !stopped && waiting.cancel_flag.load(Ordering::Acquire);
+            if stopped || cancelled {
                 let _ = waiting.tx.try_send(TokenEvent::Finished {
-                    reason: FinishReason::Cancelled,
+                    reason: if stopped {
+                        FinishReason::Stop
+                    } else {
+                        FinishReason::Cancelled
+                    },
                     prompt_tokens: prompt_len as u32,
                     cached_tokens: 0,
                     generated_tokens: 0,
@@ -398,7 +421,7 @@ impl Scheduler {
                 if let Some(n) = &waiting.req.on_event {
                     n.notify();
                 }
-                if let Some(m) = &self.metrics {
+                if cancelled && let Some(m) = &self.metrics {
                     m.record_disconnect();
                 }
                 continue;
@@ -530,6 +553,7 @@ impl Scheduler {
                 mtp_bonus_delivered: 0,
                 spec_accept_ema: 0.65,
                 cancel_flag: waiting.cancel_flag,
+                stop_flag: waiting.stop_flag,
                 tx: waiting.tx,
                 on_event: waiting.req.on_event,
                 submitted_at: waiting.submitted_at,

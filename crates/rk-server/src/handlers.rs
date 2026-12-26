@@ -5,11 +5,13 @@ use crate::routes::{AppState, parse_json_body};
 use crate::sse::{
     ActiveCounterGuard, SseContext, chat_sse_response, completion_sse_response, finish_reason_str,
 };
-use crate::tools::extract_tool_calls;
+use crate::stop::StopStringMatcher;
+use crate::tools::{TokenHasher, extract_tool_calls};
 use crate::types::{
     ApiError, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatResponseMessage,
     CompletionChoice, CompletionRequest, CompletionResponse, PromptTokensDetails,
-    RecipeKitRuntimeInfo, UsageInfo, extract_prompt_text, normalize_messages, validate_common,
+    SubframeRuntimeInfo, UsageInfo, extract_prompt_text, normalize_messages,
+    parse_chat_template_kwargs, parse_stop_sequences, validate_common, validate_unsupported_params,
 };
 use axum::Json;
 use axum::body::Bytes;
@@ -17,7 +19,8 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use rk_scheduler::FinishReason;
 use rk_tokenizer::{
-    ChatFormatOptions, Tokenizer, TokenizerConfig, render_chat_prompt, split_think,
+    ChatFormatOptions, StreamingDetokenizer, Tokenizer, TokenizerConfig, render_chat_prompt,
+    split_think_with_tags,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -29,11 +32,7 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn resolve_request_eos_ids(
-    tokenizer: &dyn Tokenizer,
-    config: &TokenizerConfig,
-    is_chat: bool,
-) -> Vec<u32> {
+fn resolve_request_eos_ids(tokenizer: &dyn Tokenizer, config: &TokenizerConfig) -> Vec<u32> {
     let mut ids = Vec::new();
     let mut push_unique = |id: u32| {
         if !ids.contains(&id) {
@@ -46,11 +45,11 @@ fn resolve_request_eos_ids(
     for &id in &config.eos_token_ids {
         push_unique(id);
     }
-    if is_chat && let Some(stop_tok) = config.template_kind.stop_token_str() {
-        if let Some(id) = tokenizer.token_id(stop_tok) {
+    if let Some(eos) = config.eos_token.as_deref() {
+        if let Some(id) = tokenizer.token_id(eos) {
             push_unique(id);
         }
-        if let Some(id) = config.added_token_id(stop_tok) {
+        if let Some(id) = config.added_token_id(eos) {
             push_unique(id);
         }
     }
@@ -84,6 +83,15 @@ pub(crate) async fn completions_handler(
         req.seed,
         req.ignore_eos,
     )?;
+    validate_unsupported_params(
+        req.top_k.as_ref(),
+        req.repetition_penalty.as_ref(),
+        req.logit_bias.as_ref(),
+        None,
+        None,
+        None,
+    )?;
+    let stop_sequences = parse_stop_sequences(req.stop.as_ref())?;
 
     let prompt_text = extract_prompt_text(&req.prompt)?;
     let prompt_tokens = tokenizer.encode(&prompt_text);
@@ -107,7 +115,7 @@ pub(crate) async fn completions_handler(
 
     let prompt_len = prompt_tokens.len();
     let tokenizer_config = state.tokenizer_config();
-    let eos_token_ids = resolve_request_eos_ids(tokenizer.as_ref(), &tokenizer_config, false);
+    let eos_token_ids = resolve_request_eos_ids(tokenizer.as_ref(), &tokenizer_config);
     let stop_token_ids = if sampling.ignore_eos {
         Vec::new()
     } else {
@@ -149,6 +157,8 @@ pub(crate) async fn completions_handler(
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
                 allow_tools: false,
                 stop_token_ids,
+                stop_sequences,
+                think_tags: None,
                 tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
@@ -156,17 +166,15 @@ pub(crate) async fn completions_handler(
         ));
     }
 
-    let (emitted_ids, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
-        collect_non_stream(stream, guard).await?;
-    let visible_ids: Vec<u32> = if stop_token_ids.is_empty() {
-        emitted_ids
-    } else {
-        emitted_ids
-            .into_iter()
-            .filter(|id| !stop_token_ids.contains(id))
-            .collect()
-    };
-    let text = tokenizer.decode(&visible_ids);
+    let (text, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
+        collect_non_stream(
+            stream,
+            guard,
+            tokenizer.as_ref(),
+            &stop_token_ids,
+            stop_sequences,
+        )
+        .await?;
 
     Ok(Json(CompletionResponse {
         id: req_id,
@@ -184,7 +192,7 @@ pub(crate) async fn completions_handler(
             total_tokens: prompt_len + completion_tokens,
             prompt_tokens_details: PromptTokensDetails { cached_tokens },
         },
-        recipe_kit: RecipeKitRuntimeInfo {
+        subframe: SubframeRuntimeInfo {
             token_sha,
             token_sha256,
         },
@@ -221,35 +229,41 @@ pub(crate) async fn chat_completions_handler(
         req.seed,
         req.ignore_eos,
     )?;
+    validate_unsupported_params(
+        req.top_k.as_ref(),
+        req.repetition_penalty.as_ref(),
+        req.logit_bias.as_ref(),
+        req.response_format.as_ref(),
+        req.tool_choice.as_ref(),
+        req.parallel_tool_calls,
+    )?;
+    let stop_sequences = parse_stop_sequences(req.stop.as_ref())?;
+    let chat_template_kwargs = parse_chat_template_kwargs(req.chat_template_kwargs.as_ref())?;
 
-    let enable_thinking = req
-        .chat_template_kwargs
+    let enable_thinking = chat_template_kwargs
         .as_ref()
-        .and_then(|v| v.get("enable_thinking"))
+        .and_then(|m| m.get("enable_thinking"))
         .and_then(Value::as_bool);
-    let tools_json = req
-        .tools
-        .as_ref()
-        .filter(|t| !t.is_empty())
-        .and_then(|t| serde_json::to_string(t).ok());
+    let tools = req.tools.filter(|t| !t.is_empty());
     let tool_choice_str = req.tool_choice.as_ref().and_then(Value::as_str);
-    let allow_tools = tools_json.is_some() && tool_choice_str != Some("none");
-    let prompt_tools_json = allow_tools.then_some(tools_json).flatten();
-    let tool_choice_required = allow_tools && tool_choice_str == Some("required");
+    let allow_tools = tools.is_some() && tool_choice_str != Some("none");
+    let prompt_tools = allow_tools.then_some(tools).flatten();
 
     let tokenizer = state.tokenizer();
     let tokenizer_config = state.tokenizer_config();
-    let normalized = normalize_messages(&req.messages);
+    let think_tags = state.effective_think_tags();
+    let normalized = normalize_messages(&req.messages)?;
     let prompt_text = render_chat_prompt(
         &normalized,
         &ChatFormatOptions {
             add_generation_prompt: true,
             enable_thinking,
-            tools_json: prompt_tools_json,
-            tool_choice_required,
+            tools: prompt_tools,
+            chat_template_kwargs,
         },
         &tokenizer_config,
-    );
+    )
+    .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?;
     let prompt_tokens = tokenizer.encode(&prompt_text);
     let max_ctx = state
         .config
@@ -264,7 +278,7 @@ pub(crate) async fn chat_completions_handler(
     }
 
     let prompt_len = prompt_tokens.len();
-    let eos_token_ids = resolve_request_eos_ids(tokenizer.as_ref(), &tokenizer_config, true);
+    let eos_token_ids = resolve_request_eos_ids(tokenizer.as_ref(), &tokenizer_config);
     let stop_token_ids = if sampling.ignore_eos {
         Vec::new()
     } else {
@@ -306,6 +320,8 @@ pub(crate) async fn chat_completions_handler(
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
                 allow_tools,
                 stop_token_ids,
+                stop_sequences,
+                think_tags,
                 tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
@@ -313,18 +329,16 @@ pub(crate) async fn chat_completions_handler(
         ));
     }
 
-    let (emitted_ids, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
-        collect_non_stream(stream, guard).await?;
-    let visible_ids: Vec<u32> = if stop_token_ids.is_empty() {
-        emitted_ids
-    } else {
-        emitted_ids
-            .into_iter()
-            .filter(|id| !stop_token_ids.contains(id))
-            .collect()
-    };
-    let raw_text = tokenizer.decode(&visible_ids);
-    let (reasoning_content, visible) = split_think(&raw_text);
+    let (raw_text, finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
+        collect_non_stream(
+            stream,
+            guard,
+            tokenizer.as_ref(),
+            &stop_token_ids,
+            stop_sequences,
+        )
+        .await?;
+    let (reasoning_content, visible) = split_think_with_tags(&raw_text, think_tags.as_ref());
     let (clean_content, tool_calls) = extract_tool_calls(&visible, allow_tools);
     let effective_finish = if !tool_calls.is_empty() {
         FinishReason::ToolCalls
@@ -358,7 +372,7 @@ pub(crate) async fn chat_completions_handler(
             total_tokens: prompt_len + completion_tokens,
             prompt_tokens_details: PromptTokensDetails { cached_tokens },
         },
-        recipe_kit: RecipeKitRuntimeInfo {
+        subframe: SubframeRuntimeInfo {
             token_sha,
             token_sha256,
         },
@@ -366,17 +380,62 @@ pub(crate) async fn chat_completions_handler(
     .into_response())
 }
 
-type CollectedStream = (Vec<u32>, FinishReason, String, String, usize, usize);
+type CollectedStream = (String, FinishReason, String, String, usize, usize);
 
 async fn collect_non_stream(
     mut stream: InferenceStream,
     guard: ActiveCounterGuard,
+    tokenizer: &dyn Tokenizer,
+    stop_token_ids: &[u32],
+    stop_sequences: Vec<String>,
 ) -> Result<CollectedStream, ApiError> {
+    let mut stop_matcher = StopStringMatcher::new(stop_sequences);
+    let mut detok = StreamingDetokenizer::new();
+    let mut hasher = TokenHasher::new();
     let mut emitted_ids = Vec::new();
+    let mut out_text = String::new();
+    let mut matched_tokens = 0usize;
     let mut final_info = None;
+
     while let Some(ev) = stream.recv().await {
         match ev {
-            TokenEvent::Token(id) => emitted_ids.push(id),
+            TokenEvent::Token(id) => {
+                if stop_matcher.is_active() {
+                    matched_tokens += 1;
+                    hasher.push_token(id);
+                    if stop_token_ids.contains(&id) {
+                        continue;
+                    }
+                    let piece = detok.push_token(tokenizer, id);
+                    let (safe, hit) = stop_matcher.push(&piece);
+                    out_text.push_str(&safe);
+                    if hit {
+                        stream.stop();
+                        let mut cached_tokens = 0;
+                        while let Some(tail_ev) = stream.recv().await {
+                            if let TokenEvent::Done {
+                                cached_tokens: c, ..
+                            } = tail_ev
+                            {
+                                cached_tokens = c;
+                                break;
+                            }
+                        }
+                        let digest = hasher.digest();
+                        drop(guard);
+                        return Ok((
+                            out_text,
+                            FinishReason::Stop,
+                            digest.hex12(),
+                            digest.hex64(),
+                            matched_tokens,
+                            cached_tokens,
+                        ));
+                    }
+                } else {
+                    emitted_ids.push(id);
+                }
+            }
             TokenEvent::Done {
                 finish_reason,
                 token_sha,
@@ -399,9 +458,35 @@ async fn collect_non_stream(
     drop(guard);
     let (finish_reason, token_sha, token_sha256, completion_tokens, cached_tokens) =
         final_info.ok_or_else(|| ApiError::internal("backend stream closed unexpectedly"))?;
+
+    let (text, effective_finish) = if stop_matcher.is_active() {
+        let tail = detok.finish();
+        let (safe, hit) = stop_matcher.push(&tail);
+        out_text.push_str(&safe);
+        if !hit {
+            out_text.push_str(&stop_matcher.finish());
+        }
+        let reason = if stop_matcher.is_matched() {
+            FinishReason::Stop
+        } else {
+            finish_reason
+        };
+        (out_text, reason)
+    } else {
+        let visible_ids: Vec<u32> = if stop_token_ids.is_empty() {
+            emitted_ids
+        } else {
+            emitted_ids
+                .into_iter()
+                .filter(|id| !stop_token_ids.contains(id))
+                .collect()
+        };
+        (tokenizer.decode(&visible_ids), finish_reason)
+    };
+
     Ok((
-        emitted_ids,
-        finish_reason,
+        text,
+        effective_finish,
         token_sha,
         token_sha256,
         completion_tokens,

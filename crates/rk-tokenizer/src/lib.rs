@@ -1,24 +1,25 @@
-//! Offline tokenization, chat template rendering, incremental UTF-8 detokenization,
-//! and `<think>...</think>` reasoning-content splitting outside the GPU hot path.
+//! Offline tokenization (`tokenizers`), Jinja2 chat template rendering (`minijinja`),
+//! incremental UTF-8 detokenization, and opt-in reasoning-content splitting outside the hot path.
 
 pub mod chat_template;
-mod chatml;
 pub mod hf;
 pub mod stream;
 
 pub use chat_template::{
-    ChatContentPart, ChatFormatOptions, ChatMessage, ChatTemplateKind, TokenizerConfig,
-    ToolCallRef, ToolFunctionRef, render_chat_prompt,
+    ChatFormatOptions, ChatMessage, DEFAULT_MOCK_CHAT_TEMPLATE, TokenizerConfig, ToolCallRef,
+    ToolFunctionRef, render_chat_prompt,
 };
 pub use hf::HfTokenizer;
-pub use stream::{StreamingDetokenizer, ThinkDelta, ThinkSplitter, split_think};
+pub use stream::{
+    StreamingDetokenizer, ThinkDelta, ThinkSplitter, ThinkTags, split_think, split_think_with_tags,
+};
 
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Minimal tokenizer contract implemented by BPE/WordPiece/ByteLevel and mock adapters.
+/// Minimal tokenizer contract implemented by HuggingFace `tokenizers` and mock adapters.
 pub trait Tokenizer: Send + Sync {
     fn encode(&self, text: &str) -> Vec<u32>;
     fn decode(&self, tokens: &[u32]) -> String;
@@ -26,7 +27,7 @@ pub trait Tokenizer: Send + Sync {
     fn eos_token_id(&self) -> u32;
 
     /// All EOS/stop token IDs recognized by this tokenizer (primary EOS plus any
-    /// additional EOS IDs from `tokenizer_config.json`, `generation_config.json`, or chat template).
+    /// additional EOS IDs from `tokenizer_config.json` or `generation_config.json`).
     fn eos_token_ids(&self) -> Vec<u32> {
         vec![self.eos_token_id()]
     }
@@ -41,19 +42,33 @@ pub trait Tokenizer: Send + Sync {
         None
     }
 
+    /// Built-in Jinja2 chat template for synthetic mock tokenizers only. Real tokenizers
+    /// return `None` so missing templates always fail closed.
+    fn mock_chat_template(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Decode a single token to raw UTF-8/byte payload for incremental streaming.
     fn decode_token_bytes(&self, token: u32) -> Vec<u8> {
         self.decode(&[token]).into_bytes()
     }
+
+    /// Returns true when incremental streaming should decode via a stateful sliding token
+    /// window (`decode`) rather than independent per-token bytes (e.g., Metaspace/Strip,
+    /// WordPiece, ByteFallback/Fuse, or composite `Sequence` decoders).
+    fn prefers_stateful_streaming(&self) -> bool {
+        false
+    }
 }
 
-/// Errors produced when loading offline tokenizer definitions.
+/// Errors produced when loading offline tokenizer definitions or rendering chat templates.
 #[derive(Debug)]
 pub enum TokenizerError {
     Io(std::io::Error),
     Json(serde_json::Error),
     Parse(String),
     Unsupported(String),
+    ChatTemplate(String),
 }
 
 impl fmt::Display for TokenizerError {
@@ -63,6 +78,7 @@ impl fmt::Display for TokenizerError {
             Self::Json(err) => write!(f, "tokenizer JSON parse error: {err}"),
             Self::Parse(msg) => write!(f, "tokenizer parse error: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported tokenizer definition: {msg}"),
+            Self::ChatTemplate(msg) => write!(f, "chat template error: {msg}"),
         }
     }
 }
@@ -293,12 +309,6 @@ fn mock_word_lookup() -> &'static HashMap<&'static str, u32> {
 }
 
 /// Deterministic 32,768-vocab tokenizer aligned with `rk-mock-core`.
-///
-/// - IDs `0..256`: raw UTF-8 byte tokens (guaranteeing exact lossless round-trip for all text).
-/// - IDs `256..256+N`: common vocabulary words encoded on prefix-preserving word boundaries.
-/// - Remaining IDs `..32767`: deterministic clean word pieces so mock-core generated IDs
-///   always decode into readable, valid UTF-8 text with zero leaked control tokens.
-/// - ID `32767`: EOS token.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MockTokenizer;
 
@@ -344,21 +354,21 @@ impl Tokenizer for MockTokenizer {
         MOCK_EOS_TOKEN_ID
     }
 
+    fn mock_chat_template(&self) -> Option<&'static str> {
+        Some(DEFAULT_MOCK_CHAT_TEMPLATE)
+    }
+
     fn decode_token_bytes(&self, token: u32) -> Vec<u8> {
         if token == MOCK_EOS_TOKEN_ID {
             return Vec::new();
         }
         if token < MOCK_WORD_BASE {
-            // Map control bytes (except whitespace) from synthetic mock outputs into
-            // printable ASCII only if non-printable? Keep exact bytes for 0..256 so
-            // `decode(encode(s)) == s` is 100% lossless!
             return vec![token as u8];
         }
         let offset = (token - MOCK_WORD_BASE) as usize;
         if let Some(&word) = MOCK_WORDS.get(offset) {
             return word.as_bytes().to_vec();
         }
-        // Deterministic clean word with leading space for generated mock-core IDs.
         let word = MOCK_WORDS[offset % MOCK_WORDS.len()];
         let mut buf = Vec::with_capacity(word.len() + 1);
         buf.push(b' ');
@@ -378,7 +388,7 @@ pub fn load_from_dir(
     let config = if cfg_path.is_file() {
         TokenizerConfig::from_file(&cfg_path)?
     } else {
-        let mut cfg = TokenizerConfig::default();
+        let mut cfg = TokenizerConfig::without_template();
         cfg.load_siblings_from_dir(dir)?;
         cfg
     };

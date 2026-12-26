@@ -7,16 +7,16 @@ use crate::state::{
 };
 use core::mem::size_of;
 use rk_abi::{
-    LMF_ERR_BUFFER_TOO_SMALL, LMF_ERR_INVALID_ARG, LMF_ERR_INVALID_SLOT, LMF_OK, LMF_STEP_DECODE,
-    LMF_STEP_FLAG_ALL_ROW_LOGITS, LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_PREFILL_NO_LOGITS,
-    LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP, LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY,
-    LmfCore, LmfPhaseSample, LmfStatus, LmfStepInput, LmfStepOutput, LmfStepTelemetry,
-    LmfVisionSpan, write_fixed_c_str,
+    SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_OK, SF_STEP_DECODE,
+    SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_PREFILL_NO_LOGITS,
+    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, SfCore,
+    SfPhaseSample, SfStatus, SfStepInput, SfStepOutput, SfStepTelemetry, SfVisionSpan,
+    write_fixed_c_str,
 };
 use std::time::Instant;
 
 #[inline]
-fn vision_mix_for_pos(spans: &[*mut LmfVisionSpan], pos: u32) -> u64 {
+fn vision_mix_for_pos(spans: &[*mut SfVisionSpan], pos: u32) -> u64 {
     let mut mix = 0u64;
     for &sp in spans {
         if !sp.is_null() {
@@ -35,13 +35,13 @@ fn emit_topk_into(
     state: u64,
     row_idx: usize,
     top_k: u32,
-    out: &mut LmfStepOutput,
-) -> Result<(), LmfStatus> {
+    out: &mut SfStepOutput,
+) -> Result<(), SfStatus> {
     if row_idx >= out.out_topk_rows_cap as usize {
-        return Err(LMF_ERR_BUFFER_TOO_SMALL);
+        return Err(SF_ERR_BUFFER_TOO_SMALL);
     }
     if out.out_top_ids.is_null() || out.out_top_logits.is_null() || out.out_row_lse.is_null() {
-        return Err(LMF_ERR_INVALID_ARG);
+        return Err(SF_ERR_INVALID_ARG);
     }
     let k = top_k as usize;
     let base = row_idx * k;
@@ -54,31 +54,31 @@ fn emit_topk_into(
 }
 
 pub(crate) unsafe extern "C" fn mock_step(
-    core: *mut LmfCore,
-    input: *const LmfStepInput,
-    output: *mut LmfStepOutput,
-    opt_tel: *mut LmfStepTelemetry,
-) -> LmfStatus {
+    core: *mut SfCore,
+    input: *const SfStepInput,
+    output: *mut SfStepOutput,
+    opt_tel: *mut SfStepTelemetry,
+) -> SfStatus {
     let start = if opt_tel.is_null() {
         None
     } else {
         Some(Instant::now())
     };
     let Some(c) = (unsafe { core_mut(core) }) else {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     };
     c.last_err.clear();
     if input.is_null() || output.is_null() {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "step input or output is NULL");
+        return fail_core(c, SF_ERR_INVALID_ARG, "step input or output is NULL");
     }
     // SAFETY: Non-null `input` and `output` pointers.
     let inp = unsafe { &*input };
     let out = unsafe { &mut *output };
-    if let Err(code) = check_header(inp.struct_size, inp.abi_version, size_of::<LmfStepInput>()) {
-        return fail_core(c, code, "invalid LmfStepInput header");
+    if let Err(code) = check_header(inp.struct_size, inp.abi_version, size_of::<SfStepInput>()) {
+        return fail_core(c, code, "invalid SfStepInput header");
     }
-    if let Err(code) = check_header(out.struct_size, out.abi_version, size_of::<LmfStepOutput>()) {
-        return fail_core(c, code, "invalid LmfStepOutput header");
+    if let Err(code) = check_header(out.struct_size, out.abi_version, size_of::<SfStepOutput>()) {
+        return fail_core(c, code, "invalid SfStepOutput header");
     }
     if !opt_tel.is_null() {
         // SAFETY: `opt_tel` is non-null.
@@ -86,23 +86,23 @@ pub(crate) unsafe extern "C" fn mock_step(
         if let Err(code) = check_header(
             tel.struct_size,
             tel.abi_version,
-            size_of::<LmfStepTelemetry>(),
+            size_of::<SfStepTelemetry>(),
         ) {
-            return fail_core(c, code, "invalid LmfStepTelemetry header");
+            return fail_core(c, code, "invalid SfStepTelemetry header");
         }
     }
 
     let n = inp.num_slots as usize;
     let total = inp.total_tokens as usize;
     if n == 0 {
-        return LMF_OK;
+        return SF_OK;
     }
     if inp.slot_ids.is_null()
         || inp.pos_offsets.is_null()
         || inp.row_counts.is_null()
         || (total > 0 && inp.token_ids.is_null())
     {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "step input array pointer is NULL");
+        return fail_core(c, SF_ERR_INVALID_ARG, "step input array pointer is NULL");
     }
 
     // SAFETY: Caller guarantees arrays match `num_slots` / `total_tokens`.
@@ -117,12 +117,12 @@ pub(crate) unsafe extern "C" fn mock_step(
 
     let sum_rows: usize = row_counts.iter().map(|&r| r as usize).sum();
     if sum_rows != total {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "sum(row_counts) != total_tokens");
+        return fail_core(c, SF_ERR_INVALID_ARG, "sum(row_counts) != total_tokens");
     }
 
-    let return_topk = (inp.flags & LMF_STEP_FLAG_RETURN_TOPK) != 0;
+    let return_topk = (inp.flags & SF_STEP_FLAG_RETURN_TOPK) != 0;
     if return_topk && (inp.top_k == 0 || inp.top_k > MOCK_VOCAB_SIZE) {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "invalid top_k for RETURN_TOPK");
+        return fail_core(c, SF_ERR_INVALID_ARG, "invalid top_k for RETURN_TOPK");
     }
 
     let vision_counts = if !inp.vision_span_counts.is_null() && !inp.vision_spans.is_null() {
@@ -138,11 +138,11 @@ pub(crate) unsafe extern "C" fn mock_step(
     let mut topk_cursor = 0usize;
 
     match inp.mode {
-        LMF_STEP_PREFILL => {
-            let no_logits = (inp.flags & LMF_STEP_FLAG_PREFILL_NO_LOGITS) != 0;
-            let all_rows = (inp.flags & LMF_STEP_FLAG_ALL_ROW_LOGITS) != 0;
+        SF_STEP_PREFILL => {
+            let no_logits = (inp.flags & SF_STEP_FLAG_PREFILL_NO_LOGITS) != 0;
+            let all_rows = (inp.flags & SF_STEP_FLAG_ALL_ROW_LOGITS) != 0;
             if !no_logits && (out.out_tokens.is_null() || (out.out_tokens_cap as usize) < n) {
-                return fail_core(c, LMF_ERR_BUFFER_TOO_SMALL, "out_tokens buffer too small");
+                return fail_core(c, SF_ERR_BUFFER_TOO_SMALL, "out_tokens buffer too small");
             }
             if return_topk && !no_logits {
                 let needed_topk_rows = if all_rows { total } else { n };
@@ -150,12 +150,12 @@ pub(crate) unsafe extern "C" fn mock_step(
                     || out.out_top_logits.is_null()
                     || out.out_row_lse.is_null()
                 {
-                    return fail_core(c, LMF_ERR_INVALID_ARG, "prefill RETURN_TOPK buffer is NULL");
+                    return fail_core(c, SF_ERR_INVALID_ARG, "prefill RETURN_TOPK buffer is NULL");
                 }
                 if (out.out_topk_rows_cap as usize) < needed_topk_rows {
                     return fail_core(
                         c,
-                        LMF_ERR_BUFFER_TOO_SMALL,
+                        SF_ERR_BUFFER_TOO_SMALL,
                         "prefill topk rows buffer too small",
                     );
                 }
@@ -164,26 +164,22 @@ pub(crate) unsafe extern "C" fn mock_step(
                 let rc = row_counts[i] as usize;
                 let pos0 = pos_offsets[i] as usize;
                 if rc == 0 {
-                    return fail_core(
-                        c,
-                        LMF_ERR_INVALID_ARG,
-                        "prefill requires row_counts[i] >= 1",
-                    );
+                    return fail_core(c, SF_ERR_INVALID_ARG, "prefill requires row_counts[i] >= 1");
                 }
                 let Some(slot) = c.slots.get(slot_ids[i] as usize) else {
-                    return fail_core(c, LMF_ERR_INVALID_SLOT, "slot_id out of range");
+                    return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range");
                 };
                 if !slot.active || slot.spilled {
-                    return fail_core(c, LMF_ERR_INVALID_SLOT, "slot inactive or spilled");
+                    return fail_core(c, SF_ERR_INVALID_SLOT, "slot inactive or spilled");
                 }
                 if pos0 != slot.seq_len || pos0 + rc > c.max_seq_len {
-                    return fail_core(c, LMF_ERR_INVALID_ARG, "prefill pos_offset out of bounds");
+                    return fail_core(c, SF_ERR_INVALID_ARG, "prefill pos_offset out of bounds");
                 }
             }
             for i in 0..n {
                 let rc = row_counts[i] as usize;
                 let pos0 = pos_offsets[i] as usize;
-                let span_slice: &[*mut LmfVisionSpan] = if let Some(vc) = vision_counts {
+                let span_slice: &[*mut SfVisionSpan] = if let Some(vc) = vision_counts {
                     let sc = vc[i] as usize;
                     // SAFETY: Caller provided flattened `vision_spans`.
                     let s = unsafe {
@@ -227,29 +223,29 @@ pub(crate) unsafe extern "C" fn mock_step(
                 }
             }
         }
-        LMF_STEP_DECODE => {
-            let use_mtp = (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0;
+        SF_STEP_DECODE => {
+            let use_mtp = (inp.flags & SF_STEP_FLAG_USE_MTP) != 0;
             if use_mtp && out.out_accepted_counts.is_null() {
                 return fail_core(
                     c,
-                    LMF_ERR_INVALID_ARG,
+                    SF_ERR_INVALID_ARG,
                     "DECODE|USE_MTP requires out_accepted_counts",
                 );
             }
             if out.out_tokens.is_null() || (out.out_tokens_cap as usize) < n {
-                return fail_core(c, LMF_ERR_BUFFER_TOO_SMALL, "decode out_tokens too small");
+                return fail_core(c, SF_ERR_BUFFER_TOO_SMALL, "decode out_tokens too small");
             }
             if return_topk && !use_mtp {
                 if out.out_top_ids.is_null()
                     || out.out_top_logits.is_null()
                     || out.out_row_lse.is_null()
                 {
-                    return fail_core(c, LMF_ERR_INVALID_ARG, "decode RETURN_TOPK buffer is NULL");
+                    return fail_core(c, SF_ERR_INVALID_ARG, "decode RETURN_TOPK buffer is NULL");
                 }
                 if (out.out_topk_rows_cap as usize) < n {
                     return fail_core(
                         c,
-                        LMF_ERR_BUFFER_TOO_SMALL,
+                        SF_ERR_BUFFER_TOO_SMALL,
                         "decode topk rows buffer too small",
                     );
                 }
@@ -257,17 +253,17 @@ pub(crate) unsafe extern "C" fn mock_step(
             let mut total_planned_mtp = 0usize;
             for i in 0..n {
                 if row_counts[i] != 1 {
-                    return fail_core(c, LMF_ERR_INVALID_ARG, "decode requires row_counts[i] == 1");
+                    return fail_core(c, SF_ERR_INVALID_ARG, "decode requires row_counts[i] == 1");
                 }
                 let pos0 = pos_offsets[i] as usize;
                 let Some(slot) = c.slots.get(slot_ids[i] as usize) else {
-                    return fail_core(c, LMF_ERR_INVALID_SLOT, "slot_id out of range");
+                    return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range");
                 };
                 if !slot.active || slot.spilled {
-                    return fail_core(c, LMF_ERR_INVALID_SLOT, "slot inactive or spilled");
+                    return fail_core(c, SF_ERR_INVALID_SLOT, "slot inactive or spilled");
                 }
                 if pos0 != slot.seq_len || pos0 + 1 > c.max_seq_len {
-                    return fail_core(c, LMF_ERR_INVALID_ARG, "decode pos_offset out of bounds");
+                    return fail_core(c, SF_ERR_INVALID_ARG, "decode pos_offset out of bounds");
                 }
                 if use_mtp {
                     let remaining_seq = c.max_seq_len - pos0;
@@ -278,7 +274,7 @@ pub(crate) unsafe extern "C" fn mock_step(
             if use_mtp && (out.out_tokens_cap as usize) < total_planned_mtp {
                 return fail_core(
                     c,
-                    LMF_ERR_BUFFER_TOO_SMALL,
+                    SF_ERR_BUFFER_TOO_SMALL,
                     "MTP out_tokens_cap smaller than planned batch emission",
                 );
             }
@@ -331,11 +327,11 @@ pub(crate) unsafe extern "C" fn mock_step(
                 }
             }
         }
-        LMF_STEP_VERIFY_REPLAY => {
+        SF_STEP_VERIFY_REPLAY => {
             if out.out_tokens.is_null() || (out.out_tokens_cap as usize) < total {
                 return fail_core(
                     c,
-                    LMF_ERR_BUFFER_TOO_SMALL,
+                    SF_ERR_BUFFER_TOO_SMALL,
                     "VERIFY_REPLAY out_tokens_cap < total_tokens",
                 );
             }
@@ -344,12 +340,12 @@ pub(crate) unsafe extern "C" fn mock_step(
                     || out.out_top_logits.is_null()
                     || out.out_row_lse.is_null()
                 {
-                    return fail_core(c, LMF_ERR_INVALID_ARG, "verify RETURN_TOPK buffer is NULL");
+                    return fail_core(c, SF_ERR_INVALID_ARG, "verify RETURN_TOPK buffer is NULL");
                 }
                 if (out.out_topk_rows_cap as usize) < total {
                     return fail_core(
                         c,
-                        LMF_ERR_BUFFER_TOO_SMALL,
+                        SF_ERR_BUFFER_TOO_SMALL,
                         "verify topk rows buffer too small",
                     );
                 }
@@ -360,18 +356,18 @@ pub(crate) unsafe extern "C" fn mock_step(
                 if rc == 0 || rc > MAX_VERIFY_TOKENS {
                     return fail_core(
                         c,
-                        LMF_ERR_INVALID_ARG,
+                        SF_ERR_INVALID_ARG,
                         "VERIFY_REPLAY row_count outside 1..=max_draft_width+1",
                     );
                 }
                 let Some(slot) = c.slots.get(slot_ids[i] as usize) else {
-                    return fail_core(c, LMF_ERR_INVALID_SLOT, "slot_id out of range");
+                    return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range");
                 };
                 if !slot.active || slot.spilled {
-                    return fail_core(c, LMF_ERR_INVALID_SLOT, "slot inactive or spilled");
+                    return fail_core(c, SF_ERR_INVALID_SLOT, "slot inactive or spilled");
                 }
                 if pos0 != slot.seq_len || pos0 + rc > c.max_seq_len {
-                    return fail_core(c, LMF_ERR_INVALID_ARG, "verify pos_offset out of bounds");
+                    return fail_core(c, SF_ERR_INVALID_ARG, "verify pos_offset out of bounds");
                 }
             }
             for i in 0..n {
@@ -403,20 +399,20 @@ pub(crate) unsafe extern "C" fn mock_step(
                 tok_cursor += rc;
             }
         }
-        _ => return fail_core(c, LMF_ERR_INVALID_ARG, "unknown LmfStepMode"),
+        _ => return fail_core(c, SF_ERR_INVALID_ARG, "unknown SfStepMode"),
     }
 
     if !opt_tel.is_null() {
         // SAFETY: `opt_tel` is non-null and header was validated in preflight.
         let tel = unsafe { &mut *opt_tel };
         let elapsed_ns = start.map_or(0, |t| t.elapsed().as_nanos() as u64);
-        tel.graphs_replayed = u32::from(inp.mode != LMF_STEP_PREFILL);
+        tel.graphs_replayed = u32::from(inp.mode != SF_STEP_PREFILL);
         tel.total_launches = 1;
         tel.kv_pages_used = c.kv_pages_used();
         tel.core_host_ns = elapsed_ns;
         tel.gpu_step_ns = 0;
         tel.phases_written = 0;
-        if (inp.flags & LMF_STEP_FLAG_CAPTURE_PHASE) != 0
+        if (inp.flags & SF_STEP_FLAG_CAPTURE_PHASE) != 0
             && !tel.phases.is_null()
             && tel.phases_cap > 0
         {
@@ -425,7 +421,7 @@ pub(crate) unsafe extern "C" fn mock_step(
             // SAFETY: Caller sized `tel.phases` to `tel.phases_cap`.
             let dst = unsafe { core::slice::from_raw_parts_mut(tel.phases, count) };
             for (idx, sample) in dst.iter_mut().enumerate() {
-                *sample = LmfPhaseSample {
+                *sample = SfPhaseSample {
                     phase_id: idx as u32,
                     launches: u32::from(idx == 1),
                     duration_ns: elapsed_ns / (count as u64).max(1),
@@ -437,5 +433,5 @@ pub(crate) unsafe extern "C" fn mock_step(
         }
     }
 
-    LMF_OK
+    SF_OK
 }

@@ -2,50 +2,50 @@
  * qwen35b_cuda.cu — Native CUDA Qwen3.5-35B-A3B (`qwen4_moe`) reference core.
  *
  * Built on opt-in primitives:
- *   - primitives/cuda/lmf_cuda_loader.h      (driver capability probe)
- *   - primitives/cuda/lmf_cuda_graph_cache.h (full-model decode CUDA Graph cache)
- *   - primitives/common/lmf_arena.h          (zero-alloc steady-state GPU scratch)
- *   - primitives/common/lmf_phase_timer.h    (--profile flag-gated phase timer)
+ *   - primitives/cuda/sf_cuda_loader.h      (driver capability probe)
+ *   - primitives/cuda/sf_cuda_graph_cache.h (full-model decode CUDA Graph cache)
+ *   - primitives/common/sf_arena.h          (zero-alloc steady-state GPU scratch)
+ *   - primitives/common/sf_phase_timer.h    (--profile flag-gated phase timer)
  */
-#include "lmf_cuda_loader.h"
-#include "lmf_phase_timer.h"
+#include "sf_cuda_loader.h"
+#include "sf_phase_timer.h"
 #include "qwen35b_cuda_forward.cuh"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static inline LmfStatus qwen_wait_ple_host_buf(QwenBackend *be) {
+static inline SfStatus qwen_wait_ple_host_buf(QwenBackend *be) {
     if (be->ple_h2d_pending != 0u) {
-        if (cudaEventSynchronize(be->ple_h2d_ev) != cudaSuccess) return LMF_ERR_BACKEND;
+        if (cudaEventSynchronize(be->ple_h2d_ev) != cudaSuccess) return SF_ERR_BACKEND;
         be->ple_h2d_pending = 0u;
     }
-    return LMF_OK;
+    return SF_OK;
 }
 
 extern "C" {
 
-LmfStatus qwen_backend_probe_caps(
-    uint32_t device_index, LmfIsaCaps *out_isa, LmfDeviceCaps *out_dev, char *err, size_t err_cap
+SfStatus qwen_backend_probe_caps(
+    uint32_t device_index, SfIsaCaps *out_isa, SfDeviceCaps *out_dev, char *err, size_t err_cap
 ) {
-    LmfCudaDriver drv;
-    LmfStatus st = lmf_cuda_loader_open(&drv, err, err_cap);
-    if (st != LMF_OK) return st;
-    st = lmf_cuda_loader_probe_device(&drv, device_index, out_isa, out_dev, err, err_cap);
-    lmf_cuda_loader_close(&drv);
+    SfCudaDriver drv;
+    SfStatus st = sf_cuda_loader_open(&drv, err, err_cap);
+    if (st != SF_OK) return st;
+    st = sf_cuda_loader_probe_device(&drv, device_index, out_isa, out_dev, err, err_cap);
+    sf_cuda_loader_close(&drv);
     return st;
 }
 
-LmfStatus qwen_backend_create(
+SfStatus qwen_backend_create(
     uint32_t device_index, uint32_t max_slots, uint32_t max_seq_len,
     QwenBackend **out_be, char *err, size_t err_cap
 ) {
     if (cudaSetDevice((int)device_index) != cudaSuccess) {
         qwen_set_err(err, err_cap, "cudaSetDevice failed");
-        return LMF_ERR_BACKEND;
+        return SF_ERR_BACKEND;
     }
     QwenBackend *be = (QwenBackend *)calloc(1u, sizeof(QwenBackend));
-    if (be == NULL) return LMF_ERR_OUT_OF_MEMORY;
+    if (be == NULL) return SF_ERR_OUT_OF_MEMORY;
     be->device_index = (int)device_index;
     be->max_slots = max_slots;
     be->max_seq_len = max_seq_len;
@@ -57,7 +57,7 @@ LmfStatus qwen_backend_create(
         || cublasSetStream(be->cublas, be->stream) != CUBLAS_STATUS_SUCCESS) {
         qwen_backend_destroy(be);
         qwen_set_err(err, err_cap, "failed initializing CUDA stream or cuBLAS");
-        return LMF_ERR_BACKEND;
+        return SF_ERR_BACKEND;
     }
 
     if (cudaMalloc(&be->arena_dev, QWEN_ARENA_BYTES) != cudaSuccess
@@ -76,16 +76,16 @@ LmfStatus qwen_backend_create(
         || cudaMallocHost(&be->h_out_row_lse, QWEN_PREFILL_CHUNK * sizeof(float)) != cudaSuccess) {
         qwen_backend_destroy(be);
         qwen_set_err(err, err_cap, "OOM allocating CUDA scratch arena or staging buffers");
-        return LMF_ERR_OUT_OF_MEMORY;
+        return SF_ERR_OUT_OF_MEMORY;
     }
-    (void)lmf_arena_init(&be->arena, be->arena_dev, QWEN_ARENA_BYTES);
-    LmfCudaGraphOps gops = { cuda_graph_instantiate, cuda_graph_launch, cuda_graph_destroy, be };
-    (void)lmf_cuda_graph_cache_init(&be->graph_cache, 32u, &gops);
+    (void)sf_arena_init(&be->arena, be->arena_dev, QWEN_ARENA_BYTES);
+    SfCudaGraphOps gops = { cuda_graph_instantiate, cuda_graph_launch, cuda_graph_destroy, be };
+    (void)sf_cuda_graph_cache_init(&be->graph_cache, 32u, &gops);
     *out_be = be;
-    return LMF_OK;
+    return SF_OK;
 }
 
-LmfStatus qwen_backend_load_weights(
+SfStatus qwen_backend_load_weights(
     QwenBackend *be, const char *model_dir, const QwenConfig *cfg,
     const QwenStIndex *st, int has_real_weights, char *err, size_t err_cap
 ) {
@@ -103,17 +103,17 @@ LmfStatus qwen_backend_load_weights(
     }
     be->num_fa_layers = fa;
     be->num_gdn_layers = gdn;
-    if (!has_real_weights) return LMF_OK;
+    if (!has_real_weights) return SF_OK;
 
-    LmfStatus r = load_real_weights_cuda(be, cfg, st, err, err_cap);
-    if (r != LMF_OK) qwen_free_weights_and_pools(be);
+    SfStatus r = load_real_weights_cuda(be, cfg, st, err, err_cap);
+    if (r != SF_OK) qwen_free_weights_and_pools(be);
     return r;
 }
 
 void qwen_backend_destroy(QwenBackend *be) {
     if (be == NULL) return;
     qwen_free_weights_and_pools(be);
-    lmf_cuda_graph_cache_destroy(&be->graph_cache);
+    sf_cuda_graph_cache_destroy(&be->graph_cache);
     if (be->arena_dev) (void)cudaFree(be->arena_dev);
     if (be->d_meta) (void)cudaFree(be->d_meta);
     if (be->h_meta) (void)cudaFreeHost(be->h_meta);
@@ -134,7 +134,7 @@ void qwen_backend_destroy(QwenBackend *be) {
     free(be);
 }
 
-void qwen_backend_describe(const QwenBackend *be, LmfModelDesc *desc) {
+void qwen_backend_describe(const QwenBackend *be, SfModelDesc *desc) {
     desc->weights_bytes = be->weights_bytes;
     desc->kv_pool_bytes = be->kv_pool_bytes;
     desc->recurrent_pool_bytes = be->recurrent_pool_bytes;
@@ -153,7 +153,7 @@ size_t qwen_backend_caps_json(const QwenBackend *be, char *buf, size_t cap) {
     return (n > 0) ? (size_t)n : 0u;
 }
 
-LmfStatus qwen_backend_slot_alloc(QwenBackend *be, uint32_t *out_slot, char *err, size_t err_cap) {
+SfStatus qwen_backend_slot_alloc(QwenBackend *be, uint32_t *out_slot, char *err, size_t err_cap) {
     for (uint32_t i = 0u; i < be->max_slots; ++i) {
         if (be->slots[i].occupied == 0u) {
             memset(&be->slots[i], 0, sizeof(be->slots[i]));
@@ -162,21 +162,21 @@ LmfStatus qwen_backend_slot_alloc(QwenBackend *be, uint32_t *out_slot, char *err
             be->slots[i].ple_ctx[1] = (int64_t)be->cfg.eos_token_id;
             qwen_zero_slot_state(be, i);
             *out_slot = i;
-            return LMF_OK;
+            return SF_OK;
         }
     }
     qwen_set_err(err, err_cap, "no free slots");
-    return LMF_ERR_NO_FREE_SLOTS;
+    return SF_ERR_NO_FREE_SLOTS;
 }
 
-LmfStatus qwen_backend_slot_free(QwenBackend *be, uint32_t slot_id) {
-    if (slot_id >= be->max_slots) return LMF_ERR_INVALID_SLOT;
+SfStatus qwen_backend_slot_free(QwenBackend *be, uint32_t slot_id) {
+    if (slot_id >= be->max_slots) return SF_ERR_INVALID_SLOT;
     memset(&be->slots[slot_id], 0, sizeof(be->slots[slot_id]));
-    return LMF_OK;
+    return SF_OK;
 }
 
-LmfStatus qwen_backend_slot_reset(QwenBackend *be, uint32_t slot_id) {
-    if (slot_id >= be->max_slots || be->slots[slot_id].occupied == 0u) return LMF_ERR_INVALID_SLOT;
+SfStatus qwen_backend_slot_reset(QwenBackend *be, uint32_t slot_id) {
+    if (slot_id >= be->max_slots || be->slots[slot_id].occupied == 0u) return SF_ERR_INVALID_SLOT;
     be->slots[slot_id].seq_len = 0u;
     be->slots[slot_id].snap_len = 0u;
     be->slots[slot_id].has_snap = 0u;
@@ -184,23 +184,23 @@ LmfStatus qwen_backend_slot_reset(QwenBackend *be, uint32_t slot_id) {
     be->slots[slot_id].ple_ctx[0] = (int64_t)be->cfg.eos_token_id;
     be->slots[slot_id].ple_ctx[1] = (int64_t)be->cfg.eos_token_id;
     qwen_zero_slot_state(be, slot_id);
-    return LMF_OK;
+    return SF_OK;
 }
 
-LmfStatus qwen_backend_slot_clone_cow(
+SfStatus qwen_backend_slot_clone_cow(
     QwenBackend *be, uint32_t src, uint32_t prefix_tokens, uint32_t *out_dst, char *err, size_t err_cap
 ) {
     if (src >= be->max_slots || be->slots[src].occupied == 0u) {
         qwen_set_err(err, err_cap, "invalid source slot for slot_clone_cow");
-        return LMF_ERR_INVALID_SLOT;
+        return SF_ERR_INVALID_SLOT;
     }
     if (prefix_tokens != be->slots[src].seq_len) {
         qwen_set_err(err, err_cap, "hybrid SSM slot_clone_cow requires exact prefix length");
-        return LMF_ERR_STATE_NOT_REPLAYABLE;
+        return SF_ERR_STATE_NOT_REPLAYABLE;
     }
     uint32_t dst = 0u;
-    LmfStatus st = qwen_backend_slot_alloc(be, &dst, err, err_cap);
-    if (st != LMF_OK) return st;
+    SfStatus st = qwen_backend_slot_alloc(be, &dst, err, err_cap);
+    if (st != SF_OK) return st;
 
     if (be->has_real_weights != 0u) {
         size_t fa = be->num_fa_layers, gdn = be->num_gdn_layers, L = be->max_seq_len;
@@ -241,11 +241,11 @@ LmfStatus qwen_backend_slot_clone_cow(
     be->slots[dst].snap_len = 0u;
     be->slots[dst].verify_rc = 0u;
     *out_dst = dst;
-    return LMF_OK;
+    return SF_OK;
 }
 
-LmfStatus qwen_backend_slot_snapshot(QwenBackend *be, uint32_t slot_id) {
-    if (slot_id >= be->max_slots || be->slots[slot_id].occupied == 0u) return LMF_ERR_INVALID_SLOT;
+SfStatus qwen_backend_slot_snapshot(QwenBackend *be, uint32_t slot_id) {
+    if (slot_id >= be->max_slots || be->slots[slot_id].occupied == 0u) return SF_ERR_INVALID_SLOT;
     be->slots[slot_id].snap_len = be->slots[slot_id].seq_len;
     be->slots[slot_id].snap_ple_ctx[0] = be->slots[slot_id].ple_ctx[0];
     be->slots[slot_id].snap_ple_ctx[1] = be->slots[slot_id].ple_ctx[1];
@@ -259,11 +259,11 @@ LmfStatus qwen_backend_slot_snapshot(QwenBackend *be, uint32_t slot_id) {
         (void)cudaMemcpyAsync((uint8_t *)be->snap_gdn_conv + (size_t)slot_id * conv_b, (uint8_t *)be->gdn_conv_pool + (size_t)slot_id * conv_b, conv_b, cudaMemcpyDeviceToDevice, be->stream);
         (void)cudaMemcpyAsync((uint8_t *)be->snap_ple_conv + (size_t)slot_id * ple_b, (uint8_t *)be->ple_conv_pool + (size_t)slot_id * ple_b, ple_b, cudaMemcpyDeviceToDevice, be->stream);
     }
-    return LMF_OK;
+    return SF_OK;
 }
 
-LmfStatus qwen_backend_slot_rollback(QwenBackend *be, uint32_t slot_id) {
-    if (slot_id >= be->max_slots || be->slots[slot_id].occupied == 0u) return LMF_ERR_INVALID_SLOT;
+SfStatus qwen_backend_slot_rollback(QwenBackend *be, uint32_t slot_id) {
+    if (slot_id >= be->max_slots || be->slots[slot_id].occupied == 0u) return SF_ERR_INVALID_SLOT;
     be->slots[slot_id].seq_len = be->slots[slot_id].snap_len;
     be->slots[slot_id].ple_ctx[0] = be->slots[slot_id].snap_ple_ctx[0];
     be->slots[slot_id].ple_ctx[1] = be->slots[slot_id].snap_ple_ctx[1];
@@ -276,15 +276,15 @@ LmfStatus qwen_backend_slot_rollback(QwenBackend *be, uint32_t slot_id) {
         (void)cudaMemcpyAsync((uint8_t *)be->gdn_conv_pool + (size_t)slot_id * conv_b, (uint8_t *)be->snap_gdn_conv + (size_t)slot_id * conv_b, conv_b, cudaMemcpyDeviceToDevice, be->stream);
         (void)cudaMemcpyAsync((uint8_t *)be->ple_conv_pool + (size_t)slot_id * ple_b, (uint8_t *)be->snap_ple_conv + (size_t)slot_id * ple_b, ple_b, cudaMemcpyDeviceToDevice, be->stream);
     }
-    return LMF_OK;
+    return SF_OK;
 }
 
-LmfStatus qwen_backend_slot_commit_batch(
+SfStatus qwen_backend_slot_commit_batch(
     QwenBackend *be, const uint32_t *slot_ids, const uint32_t *accepted, uint32_t num_slots
 ) {
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t sid = slot_ids[i];
-        if (sid >= be->max_slots || be->slots[sid].occupied == 0u) return LMF_ERR_INVALID_SLOT;
+        if (sid >= be->max_slots || be->slots[sid].occupied == 0u) return SF_ERR_INVALID_SLOT;
     }
     int need_sync = 0;
     for (uint32_t i = 0u; i < num_slots; ++i) {
@@ -297,8 +297,8 @@ LmfStatus qwen_backend_slot_commit_batch(
         } else if (be->has_real_weights != 0u && sl->verify_rc > 1u && acc < sl->verify_rc) {
             (void)qwen_backend_slot_rollback(be, sid);
             uint32_t replay_n = (acc <= 64u) ? acc : 64u;
-            LmfStatus wst = qwen_wait_ple_host_buf(be);
-            if (wst != LMF_OK) return wst;
+            SfStatus wst = qwen_wait_ple_host_buf(be);
+            if (wst != SF_OK) return wst;
             qwen_ple_gather_host(
                 be->st, &be->cfg, sl->ple_ctx, sl->verify_tokens, replay_n,
                 sl->ple_ctx, be->h_ple_emb
@@ -307,11 +307,11 @@ LmfStatus qwen_backend_slot_commit_batch(
             (void)cudaMemcpyAsync(be->d_ple_emb, be->h_ple_emb, (size_t)replay_n * be->cfg.ple_embed_dim * 2u, cudaMemcpyHostToDevice, be->stream);
             (void)cudaEventRecord(be->ple_h2d_ev, be->stream);
             be->ple_h2d_pending = 1u;
-            LmfStatus fst = qwen_run_forward(
+            SfStatus fst = qwen_run_forward(
                 be, replay_n, 0, sid, sl->verify_pos0, 0, 0, 0u, 0,
                 NULL, NULL, NULL, NULL
             );
-            if (fst != LMF_OK) return fst;
+            if (fst != SF_OK) return fst;
             sl->seq_len = sl->verify_pos0 + replay_n;
             need_sync = 1;
         } else {
@@ -320,55 +320,55 @@ LmfStatus qwen_backend_slot_commit_batch(
         sl->verify_rc = 0u;
     }
     if (need_sync && be->has_real_weights != 0u) {
-        if (cudaStreamSynchronize(be->stream) != cudaSuccess) return LMF_ERR_BACKEND;
+        if (cudaStreamSynchronize(be->stream) != cudaSuccess) return SF_ERR_BACKEND;
         be->ple_h2d_pending = 0u;
     }
-    return LMF_OK;
+    return SF_OK;
 }
 
-LmfStatus qwen_backend_slot_stats(const QwenBackend *be, LmfSlotStats *out_stats) {
+SfStatus qwen_backend_slot_stats(const QwenBackend *be, SfSlotStats *out_stats) {
     uint32_t active = 0u;
     for (uint32_t i = 0u; i < be->max_slots; ++i) active += be->slots[i].occupied;
     out_stats->active_slots = active;
     out_stats->free_slots = be->max_slots - active;
-    return LMF_OK;
+    return SF_OK;
 }
 
-LmfStatus qwen_backend_step(
-    QwenBackend *be, const LmfStepInput *in, LmfStepOutput *out,
-    LmfStepTelemetry *opt_tel, char *err, size_t err_cap
+SfStatus qwen_backend_step(
+    QwenBackend *be, const SfStepInput *in, SfStepOutput *out,
+    SfStepTelemetry *opt_tel, char *err, size_t err_cap
 ) {
-    uint64_t t0 = lmf_phase_now_ns();
-    LmfPhaseTimer timer;
-    LMF_PHASE_TIMER_INIT(&timer, in->flags, opt_tel);
+    uint64_t t0 = sf_phase_now_ns();
+    SfPhaseTimer timer;
+    SF_PHASE_TIMER_INIT(&timer, in->flags, opt_tel);
 
-    int want_topk = (in->flags & LMF_STEP_FLAG_RETURN_TOPK) != 0u;
-    int all_rows = (in->flags & LMF_STEP_FLAG_ALL_ROW_LOGITS) != 0u;
-    int no_logits = (in->flags & LMF_STEP_FLAG_PREFILL_NO_LOGITS) != 0u;
+    int want_topk = (in->flags & SF_STEP_FLAG_RETURN_TOPK) != 0u;
+    int all_rows = (in->flags & SF_STEP_FLAG_ALL_ROW_LOGITS) != 0u;
+    int no_logits = (in->flags & SF_STEP_FLAG_PREFILL_NO_LOGITS) != 0u;
     if (want_topk && in->top_k > QWEN_TOPK_MAX) {
         qwen_set_err(err, err_cap, "RETURN_TOPK top_k exceeds QWEN_TOPK_MAX (64)");
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     uint32_t top_k = want_topk ? in->top_k : 0u;
-    int is_verify_mode = (in->mode == LMF_STEP_VERIFY_REPLAY);
+    int is_verify_mode = (in->mode == SF_STEP_VERIFY_REPLAY);
 
     for (uint32_t i = 0u; i < in->num_slots; ++i) {
         uint32_t sid = in->slot_ids[i], rc = in->row_counts[i], pos0 = in->pos_offsets[i];
         if (sid >= be->max_slots || be->slots[sid].occupied == 0u) {
             qwen_set_err(err, err_cap, "invalid slot_id in step");
-            return LMF_ERR_INVALID_SLOT;
+            return SF_ERR_INVALID_SLOT;
         }
         if (rc == 0u) {
             qwen_set_err(err, err_cap, "row_counts[i] must be > 0");
-            return LMF_ERR_INVALID_ARG;
+            return SF_ERR_INVALID_ARG;
         }
         if (pos0 >= be->max_seq_len || rc > be->max_seq_len - pos0) {
             qwen_set_err(err, err_cap, "step position exceeds max_seq_len");
-            return LMF_ERR_INVALID_ARG;
+            return SF_ERR_INVALID_ARG;
         }
         if (is_verify_mode && rc > 64u) {
             qwen_set_err(err, err_cap, "VERIFY_REPLAY row_count exceeds max verify width (64)");
-            return LMF_ERR_INVALID_ARG;
+            return SF_ERR_INVALID_ARG;
         }
     }
 
@@ -389,11 +389,11 @@ LmfStatus qwen_backend_step(
             be->slots[sid].seq_len = in->pos_offsets[i] + rc;
             cursor += rc;
         }
-        return LMF_OK;
+        return SF_OK;
     }
 
     uint32_t graphs_replayed = 0u, total_launches = 0u;
-    int all_single = ((in->mode == LMF_STEP_DECODE || is_verify_mode)
+    int all_single = ((in->mode == SF_STEP_DECODE || is_verify_mode)
                       && in->num_slots > 0u && in->num_slots <= QWEN_MAX_SLOTS);
     for (uint32_t i = 0u; all_single && i < in->num_slots; ++i) {
         if (in->row_counts[i] != 1u) all_single = 0;
@@ -401,16 +401,16 @@ LmfStatus qwen_backend_step(
 
     if (all_single) {
         uint32_t B = in->num_slots;
-        if (qwen_wait_ple_host_buf(be) != LMF_OK) {
+        if (qwen_wait_ple_host_buf(be) != SF_OK) {
             qwen_set_err(err, err_cap, "cudaEventSynchronize failed on PLE staging buffer");
-            return LMF_ERR_BACKEND;
+            return SF_ERR_BACKEND;
         }
         memset(be->h_meta, 0, sizeof(*be->h_meta));
         be->h_meta->num_slots = B;
         be->h_meta->top_k = top_k;
         be->h_meta->return_topk = (uint32_t)want_topk;
 
-        LMF_PHASE_BEGIN(&timer, 1u, "ple_host_gather");
+        SF_PHASE_BEGIN(&timer, 1u, "ple_host_gather");
         for (uint32_t b = 0u; b < B; ++b) {
             uint32_t sid = in->slot_ids[b];
             if (is_verify_mode) {
@@ -432,13 +432,13 @@ LmfStatus qwen_backend_step(
         (void)cudaMemcpyAsync(be->d_ple_emb, be->h_ple_emb, (size_t)B * be->cfg.ple_embed_dim * 2u, cudaMemcpyHostToDevice, be->stream);
         (void)cudaEventRecord(be->ple_h2d_ev, be->stream);
         be->ple_h2d_pending = 1u;
-        LMF_PHASE_END(&timer, 2u);
+        SF_PHASE_END(&timer, 2u);
 
-        LmfCudaGraphKey gkey = { LMF_STEP_DECODE, B, top_k, (uint32_t)want_topk };
+        SfCudaGraphKey gkey = { SF_STEP_DECODE, B, top_k, (uint32_t)want_topk };
         uint64_t hits_before = be->graph_cache.hits;
-        LMF_PHASE_BEGIN(&timer, 2u, "cuda_graph_decode");
-        LmfStatus gst = lmf_cuda_graph_cache_launch(&be->graph_cache, &gkey, be->stream);
-        if (gst != LMF_OK) {
+        SF_PHASE_BEGIN(&timer, 2u, "cuda_graph_decode");
+        SfStatus gst = sf_cuda_graph_cache_launch(&be->graph_cache, &gkey, be->stream);
+        if (gst != SF_OK) {
             qwen_set_err(err, err_cap, "CUDA graph capture/launch failed");
             return gst;
         }
@@ -450,10 +450,10 @@ LmfStatus qwen_backend_step(
         }
         if (cudaStreamSynchronize(be->stream) != cudaSuccess) {
             qwen_set_err(err, err_cap, "cudaStreamSynchronize failed during decode");
-            return LMF_ERR_BACKEND;
+            return SF_ERR_BACKEND;
         }
         be->ple_h2d_pending = 0u;
-        LMF_PHASE_END(&timer, 1u);
+        SF_PHASE_END(&timer, 1u);
         graphs_replayed = (be->graph_cache.hits > hits_before) ? 1u : 0u;
         total_launches = 1u;
 
@@ -484,9 +484,9 @@ LmfStatus qwen_backend_step(
                 int need_logits = (!no_logits) && (last_chunk || need_all);
                 uint32_t emit_n = need_all ? chunk : 1u;
 
-                if (qwen_wait_ple_host_buf(be) != LMF_OK) {
+                if (qwen_wait_ple_host_buf(be) != SF_OK) {
                     qwen_set_err(err, err_cap, "cudaEventSynchronize failed on PLE staging buffer");
-                    return LMF_ERR_BACKEND;
+                    return SF_ERR_BACKEND;
                 }
                 qwen_ple_gather_host(
                     be->st, &be->cfg, be->slots[sid].ple_ctx, in->token_ids + cursor + off, chunk,
@@ -497,14 +497,14 @@ LmfStatus qwen_backend_step(
                 (void)cudaEventRecord(be->ple_h2d_ev, be->stream);
                 be->ple_h2d_pending = 1u;
 
-                LmfStatus fst = qwen_run_forward(
+                SfStatus fst = qwen_run_forward(
                     be, chunk, 0, sid, pos0 + off, need_logits, need_all, top_k, want_topk,
                     be->d_out_tokens,
                     want_topk ? be->d_out_top_ids : NULL,
                     want_topk ? be->d_out_top_logits : NULL,
                     want_topk ? be->d_out_row_lse : NULL
                 );
-                if (fst != LMF_OK) {
+                if (fst != SF_OK) {
                     qwen_set_err(err, err_cap, "forward pass failed (scratch arena overflow)");
                     return fst;
                 }
@@ -519,7 +519,7 @@ LmfStatus qwen_backend_step(
                     }
                     if (cudaStreamSynchronize(be->stream) != cudaSuccess) {
                         qwen_set_err(err, err_cap, "cudaStreamSynchronize failed during prefill");
-                        return LMF_ERR_BACKEND;
+                        return SF_ERR_BACKEND;
                     }
                     be->ple_h2d_pending = 0u;
                     if (is_verify) {
@@ -553,20 +553,20 @@ LmfStatus qwen_backend_step(
         if (no_logits) {
             if (cudaStreamSynchronize(be->stream) != cudaSuccess) {
                 qwen_set_err(err, err_cap, "cudaStreamSynchronize failed after no-logits prefill");
-                return LMF_ERR_BACKEND;
+                return SF_ERR_BACKEND;
             }
             be->ple_h2d_pending = 0u;
         }
     }
 
     if (opt_tel != NULL) {
-        uint64_t t1 = lmf_phase_now_ns();
+        uint64_t t1 = sf_phase_now_ns();
         opt_tel->graphs_replayed = graphs_replayed;
         opt_tel->total_launches = total_launches;
         opt_tel->core_host_ns = (t1 >= t0) ? (t1 - t0) : 0u;
         opt_tel->gpu_step_ns = opt_tel->core_host_ns;
     }
-    return LMF_OK;
+    return SF_OK;
 }
 
 } /* extern "C" */

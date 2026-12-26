@@ -1,23 +1,23 @@
 //! Pre-allocated flat scratch buffers and explicit scheduling/sampling policy limits
 //! for zero-allocation steady-state decode/verify steps.
 
-use rk_abi::LmfPhaseSample;
+use rk_abi::SfPhaseSample;
 use rk_telemetry::MAX_PHASES_PER_STEP;
 
-/// Semantic speculation limits derived from the target `LmfModelDesc` and any attached drafter.
+/// Semantic speculation limits derived from the target `SfModelDesc` and any attached drafter.
 ///
 /// Kept strictly separate from `StepScratchBuffers::draft_stride` (storage stride floored to `1`):
 /// a width of `0` here disables that route and guarantees the scheduler falls back to plain decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpeculationLimits {
-    /// Target core's declared `LmfModelDesc::max_draft_width`.
+    /// Target core's declared `SfModelDesc::max_draft_width`.
     pub target_max_draft_width: u32,
-    /// Effective draft width for `LMF_STEP_VERIFY_REPLAY` (`min(target, drafter)` when an
+    /// Effective draft width for `SF_STEP_VERIFY_REPLAY` (`min(target, drafter)` when an
     /// external drafter is attached, or `target` for CopyIndex alone; `0` when replay is
     /// unsupported or either side declares `0`).
     pub verify_max_draft_width: u32,
     /// Effective draft width for native in-model MTP (`target_max_draft_width` when
-    /// `LMF_CORE_CAP_IN_MODEL_MTP` is active, else `0`). Independent of any external drafter.
+    /// `SF_CORE_CAP_IN_MODEL_MTP` is active, else `0`). Independent of any external drafter.
     pub mtp_max_draft_width: u32,
 }
 
@@ -65,7 +65,7 @@ impl SpeculationLimits {
 }
 
 /// Effective sampling policy derived once at scheduler initialization from `EngineConfig` and
-/// `LmfModelDesc::vocab_size`, separate from scratch buffer storage capacities.
+/// `SfModelDesc::vocab_size`, separate from scratch buffer storage capacities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SamplingPolicy {
     pub top_k: u32,
@@ -74,7 +74,7 @@ pub struct SamplingPolicy {
 /// Pre-allocated per-engine scratch buffers sized once at startup.
 ///
 /// Every vector keeps its initial capacity across all steady-state `tick()` calls so
-/// `LMF_STEP_DECODE` and `LMF_STEP_VERIFY_REPLAY` perform zero heap allocations.
+/// `SF_STEP_DECODE` and `SF_STEP_VERIFY_REPLAY` perform zero heap allocations.
 pub struct StepScratchBuffers {
     pub max_batch_slots: usize,
     pub max_step_tokens: usize,
@@ -96,7 +96,7 @@ pub struct StepScratchBuffers {
     pub out_top_ids: Vec<u32>,
     pub out_top_logits: Vec<f32>,
     pub out_row_lse: Vec<f32>,
-    pub phases: Vec<LmfPhaseSample>,
+    pub phases: Vec<SfPhaseSample>,
     pub probs_scratch: Vec<f64>,
 
     // External drafter & verify-replay scratch
@@ -160,7 +160,7 @@ impl StepScratchBuffers {
             out_top_ids: vec![0u32; topk_rows.saturating_mul(top_k)],
             out_top_logits: vec![0.0f32; topk_rows.saturating_mul(top_k)],
             out_row_lse: vec![0.0f32; topk_rows],
-            phases: vec![LmfPhaseSample::default(); MAX_PHASES_PER_STEP],
+            phases: vec![SfPhaseSample::default(); MAX_PHASES_PER_STEP],
             probs_scratch: vec![0.0f64; top_k],
             draft_slot_ids: Vec::with_capacity(slots),
             draft_pos_offsets: Vec::with_capacity(slots),

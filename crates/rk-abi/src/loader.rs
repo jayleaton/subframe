@@ -1,12 +1,12 @@
 //! Dynamic (`libloading`) and static core library loader with vtable validation.
 
 use crate::config::validate_descriptor_header;
-use crate::consts::{LMF_ABI_VERSION_MAJOR, LMF_OK};
+use crate::consts::{SF_ABI_VERSION_MAJOR, SF_OK};
 use crate::error::{AbiError, StatusCode};
-use crate::types::{LmfDeviceCaps, LmfIsaCaps};
+use crate::types::{SfDeviceCaps, SfIsaCaps};
 use crate::vtable::{
-    LMF_CORE_QUERY_EXTENSION_V1_SYMBOL, LMF_CORE_VTABLE_V1_0_MIN_SIZE, LmfCoreExportV1Fn,
-    LmfCoreQueryExtensionV1Fn, LmfCoreVtableV1, LmfExtensionHeader,
+    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SfCoreExportV1Fn,
+    SfCoreQueryExtensionV1Fn, SfCoreVtableV1, SfExtensionHeader,
 };
 use core::ffi::{CStr, c_char, c_void};
 use core::mem::size_of;
@@ -18,8 +18,8 @@ use std::sync::Arc;
 /// Loaded model core library (`dlopen` or statically linked) with a validated v1 vtable.
 pub struct CoreLibrary {
     _dynamic: Option<libloading::Library>,
-    vtable: *const LmfCoreVtableV1,
-    query_extension: Option<LmfCoreQueryExtensionV1Fn>,
+    vtable: *const SfCoreVtableV1,
+    query_extension: Option<SfCoreQueryExtensionV1Fn>,
 }
 
 // SAFETY: `CoreLibrary` only owns the immutable vtable pointer and OS shared-library
@@ -39,20 +39,20 @@ impl core::fmt::Debug for CoreLibrary {
 }
 
 impl CoreLibrary {
-    /// Dynamically open a shared library and resolve `lmf_core_export_v1`.
+    /// Dynamically open a shared library and resolve `sf_core_export_v1`.
     ///
     /// # Safety
     /// Loading a native shared library executes its platform initializers and trusts the
-    /// exported `lmf_core_export_v1` function pointer table to conform to `lmframe_core.h` v1.
+    /// exported `sf_core_export_v1` function pointer table to conform to `subframe_core.h` v1.
     pub unsafe fn load_dynamic(path: impl AsRef<Path>) -> Result<Arc<Self>, AbiError> {
         let load_path = normalize_dynamic_load_path(path.as_ref());
         // SAFETY: Caller upholds shared-library loading safety contract.
         let lib = unsafe { libloading::Library::new(&load_path) }
             .map_err(|err| AbiError::LibraryLoad(err.to_string()))?;
 
-        // SAFETY: `lmf_core_export_v1` has C signature `const LmfCoreVtableV1 *(*)(void)`.
-        let export_fn: libloading::Symbol<'_, LmfCoreExportV1Fn> = unsafe {
-            lib.get(b"lmf_core_export_v1\0")
+        // SAFETY: `sf_core_export_v1` has C signature `const SfCoreVtableV1 *(*)(void)`.
+        let export_fn: libloading::Symbol<'_, SfCoreExportV1Fn> = unsafe {
+            lib.get(b"sf_core_export_v1\0")
                 .map_err(|err| AbiError::SymbolNotFound(err.to_string()))?
         };
         // SAFETY: Invoking the resolved entrypoint returns a static vtable pointer or NULL.
@@ -62,7 +62,7 @@ impl CoreLibrary {
         // Optional v1.x extension query symbol; absence indicates baseline v1.0 only.
         // SAFETY: `_dynamic` keeps the shared library loaded for the lifetime of `CoreLibrary`.
         let query_extension = unsafe {
-            lib.get::<LmfCoreQueryExtensionV1Fn>(LMF_CORE_QUERY_EXTENSION_V1_SYMBOL)
+            lib.get::<SfCoreQueryExtensionV1Fn>(SF_CORE_QUERY_EXTENSION_V1_SYMBOL)
                 .ok()
                 .map(|sym| *sym)
         };
@@ -75,15 +75,15 @@ impl CoreLibrary {
     }
 
     /// Construct a `CoreLibrary` from a statically linked vtable reference.
-    pub fn from_static_vtable(vtable: &'static LmfCoreVtableV1) -> Result<Arc<Self>, AbiError> {
+    pub fn from_static_vtable(vtable: &'static SfCoreVtableV1) -> Result<Arc<Self>, AbiError> {
         Self::from_static_vtable_with_extensions(vtable, None)
     }
 
     /// Construct a `CoreLibrary` from a statically linked vtable and an optional v1.x extension
-    /// query function (`lmf_core_query_extension_v1` equivalent).
+    /// query function (`sf_core_query_extension_v1` equivalent).
     pub fn from_static_vtable_with_extensions(
-        vtable: &'static LmfCoreVtableV1,
-        query_extension: Option<LmfCoreQueryExtensionV1Fn>,
+        vtable: &'static SfCoreVtableV1,
+        query_extension: Option<SfCoreQueryExtensionV1Fn>,
     ) -> Result<Arc<Self>, AbiError> {
         let ptr = ptr::from_ref(vtable);
         validate_vtable_ptr(ptr)?;
@@ -99,11 +99,11 @@ impl CoreLibrary {
         self.query_extension.is_some()
     }
 
-    /// Query an opt-in v1.x named extension table via `lmf_core_query_extension_v1`.
+    /// Query an opt-in v1.x named extension table via `sf_core_query_extension_v1`.
     ///
-    /// Returns `Ok(None)` when the core does not export `lmf_core_query_extension_v1` or does
-    /// not implement `ext_id`. When non-null, validates the leading [`LmfExtensionHeader`]
-    /// (`struct_size >= min_size` and major version `== LMF_ABI_VERSION_MAJOR`).
+    /// Returns `Ok(None)` when the core does not export `sf_core_query_extension_v1` or does
+    /// not implement `ext_id`. When non-null, validates the leading [`SfExtensionHeader`]
+    /// (`struct_size >= min_size` and major version `== SF_ABI_VERSION_MAJOR`).
     pub fn query_extension_raw(
         &self,
         ext_id: &str,
@@ -118,12 +118,12 @@ impl CoreLibrary {
         if ptr.is_null() {
             return Ok(None);
         }
-        let header_min = (min_size as usize).max(size_of::<LmfExtensionHeader>());
-        // SAFETY: Every extension table returned by `lmf_core_query_extension_v1` begins with
-        // `LmfExtensionHeader { struct_size, abi_version }`.
-        let header = unsafe { ptr.cast::<LmfExtensionHeader>().read() };
+        let header_min = (min_size as usize).max(size_of::<SfExtensionHeader>());
+        // SAFETY: Every extension table returned by `sf_core_query_extension_v1` begins with
+        // `SfExtensionHeader { struct_size, abi_version }`.
+        let header = unsafe { ptr.cast::<SfExtensionHeader>().read() };
         validate_descriptor_header(
-            "LmfExtensionHeader",
+            "SfExtensionHeader",
             header.struct_size,
             header_min,
             header.abi_version,
@@ -132,7 +132,7 @@ impl CoreLibrary {
     }
 
     #[must_use]
-    pub fn vtable(&self) -> &LmfCoreVtableV1 {
+    pub fn vtable(&self) -> &SfCoreVtableV1 {
         // SAFETY: Validated non-null on construction and backed by `_dynamic` or `'static`.
         unsafe { &*self.vtable }
     }
@@ -158,31 +158,31 @@ impl CoreLibrary {
     }
 
     /// Probe ISA and runtime device capabilities for `device_index`.
-    pub fn probe_caps(&self, device_index: u32) -> Result<(LmfIsaCaps, LmfDeviceCaps), AbiError> {
+    pub fn probe_caps(&self, device_index: u32) -> Result<(SfIsaCaps, SfDeviceCaps), AbiError> {
         let probe = self
             .vtable()
             .probe_caps
             .ok_or(AbiError::MissingRequiredFn("probe_caps"))?;
-        let mut isa = LmfIsaCaps::default();
-        let mut dev = LmfDeviceCaps::default();
+        let mut isa = SfIsaCaps::default();
+        let mut dev = SfDeviceCaps::default();
         // SAFETY: `isa` and `dev` are valid initialized `#[repr(C)]` out structs.
         let status = unsafe { probe(device_index, &mut isa, &mut dev) };
-        if status != LMF_OK {
+        if status != SF_OK {
             return Err(AbiError::Status {
                 code: StatusCode::from_raw(status),
                 message: self.last_thread_error(),
             });
         }
         validate_descriptor_header(
-            "LmfIsaCaps",
+            "SfIsaCaps",
             isa.struct_size,
-            size_of::<LmfIsaCaps>(),
+            size_of::<SfIsaCaps>(),
             isa.abi_version,
         )?;
         validate_descriptor_header(
-            "LmfDeviceCaps",
+            "SfDeviceCaps",
             dev.struct_size,
-            size_of::<LmfDeviceCaps>(),
+            size_of::<SfDeviceCaps>(),
             dev.abi_version,
         )?;
         Ok((isa, dev))
@@ -199,28 +199,28 @@ pub(crate) fn c_error_ptr_to_string(ptr: *const c_char) -> String {
         .into_owned()
 }
 
-fn validate_vtable_ptr(ptr: *const LmfCoreVtableV1) -> Result<(), AbiError> {
+fn validate_vtable_ptr(ptr: *const SfCoreVtableV1) -> Result<(), AbiError> {
     if ptr.is_null() {
         return Err(AbiError::NullVtable);
     }
     // SAFETY: Reading leading `struct_size` before dereferencing full table.
     let header_size = unsafe { ptr::addr_of!((*ptr).struct_size).read() };
-    let expected = LMF_CORE_VTABLE_V1_0_MIN_SIZE;
+    let expected = SF_CORE_VTABLE_V1_0_MIN_SIZE;
     if header_size < expected {
         return Err(AbiError::VtableTooSmall {
             found: header_size,
             expected,
         });
     }
-    // SAFETY: `header_size >= size_of::<LmfCoreVtableV1>()`.
+    // SAFETY: `header_size >= size_of::<SfCoreVtableV1>()`.
     let vt = unsafe { &*ptr };
     let found_major = vt.abi_version >> 16;
     let found_minor = vt.abi_version & 0xffff;
-    if found_major != LMF_ABI_VERSION_MAJOR {
+    if found_major != SF_ABI_VERSION_MAJOR {
         return Err(AbiError::AbiVersionMismatch {
             found_major,
             found_minor,
-            expected_major: LMF_ABI_VERSION_MAJOR,
+            expected_major: SF_ABI_VERSION_MAJOR,
         });
     }
 
@@ -289,8 +289,8 @@ mod tests {
 
         // Non-existent bare names and paths with directories stay untouched.
         assert_eq!(
-            normalize_dynamic_load_path(Path::new("libmissing_lmf_test.so")),
-            PathBuf::from("libmissing_lmf_test.so")
+            normalize_dynamic_load_path(Path::new("libmissing_sf_test.so")),
+            PathBuf::from("libmissing_sf_test.so")
         );
         assert_eq!(
             normalize_dynamic_load_path(Path::new("./Cargo.toml")),

@@ -1,6 +1,6 @@
 # Verification & Benchmarking Guide
 
-LmFrame ships an end-to-end verification and measurement stack spanning the C11 ABI, in-process decode latency, float64 KL divergence, served OpenAI correctness gates with planted faults, ABBA benchmarks, soak testing, and measured hardware rooflines.
+SubFrame ships an end-to-end verification and measurement stack spanning the C11 ABI, in-process decode latency, float64 KL divergence, served OpenAI correctness gates with planted faults, ABBA benchmarks, soak testing, and measured hardware rooflines.
 
 ## 1. Local CI (`make check`)
 
@@ -10,7 +10,7 @@ Before committing any change to `recipe-kit`, run:
 make check
 ```
 
-This runs all 13 checks in one command: Rust formatting/clippy/tests, strict C11/C++17 ABI header compilation, primitive header + host unit tests, scaffolding + building + ABI-checking all 4 `lmf new` templates (`c`, `cpp`, `rust`, `zig`), CPU mock-mode smoke checks on example cores (`examples-check`), Python ruff lint/format, `pytest`, `recipe_testkit selftest`, `publish-check`, `shellcheck`, `real_names.py`, `max_lines.py 600`, and `git diff --check`.
+This runs all 13 checks in one command: Rust formatting/clippy/tests, strict C11/C++17 ABI header compilation, primitive header + host unit tests, scaffolding + building + ABI-checking all 4 `subframe new` templates (`c`, `cpp`, `rust`, `zig`), CPU mock-mode smoke checks on example cores (`examples-check`), Python ruff lint/format, `pytest`, `recipe_testkit selftest`, `publish-check`, `shellcheck`, `real_names.py`, `max_lines.py 600`, and `git diff --check`.
 
 Before opening a pull request, also scan full commit history:
 
@@ -18,37 +18,37 @@ Before opening a pull request, also scan full commit history:
 PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
 ```
 
-## 2. Validating a Model Core (`lmf check-abi`, `lmf bench-decode`, `lmf kl-eval`)
+## 2. Validating a Model Core (`subframe check-abi`, `subframe bench-decode`, `subframe kl-eval`)
 
 ### ABI Contract Check
 ```sh
-lmf check-abi --core ./libmy_core.so --model /path/to/weights --json
+subframe check-abi --core ./libmy_core.so --model /path/to/weights --json
 ```
-Verifies vtable layout, `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, valid JSON object from `core_capabilities_json`, slot lifecycle, `PREFILL`, `DECODE`, `VERIFY_REPLAY` + `slot_commit_batch`, positive-path `slot_clone_cow` (when `LMF_CORE_CAP_SLOT_COW` is advertised) and `RETURN_TOPK` / `ALL_ROW_LOGITS` invariants (when `LMF_CORE_CAP_LOGITS_TOPK` is advertised), explicit `LMF_ERR_UNSUPPORTED` on unadvertised optional flags, and zero slot leaks.
+Verifies vtable layout, `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, valid JSON object from `core_capabilities_json`, slot lifecycle, `PREFILL`, `DECODE`, `VERIFY_REPLAY` + `slot_commit_batch`, positive-path `slot_clone_cow` (when `SF_CORE_CAP_SLOT_COW` is advertised) and `RETURN_TOPK` / `ALL_ROW_LOGITS` invariants (when `SF_CORE_CAP_LOGITS_TOPK` is advertised), explicit `SF_ERR_UNSUPPORTED` on unadvertised optional flags, and zero slot leaks.
 
 ### In-Process Decode Microbenchmark & Phase Waterfall
 ```sh
-lmf bench-decode --core ./libmy_core.so --model /path/to/weights \
+subframe bench-decode --core ./libmy_core.so --model /path/to/weights \
   --batch-size 1 --prompt-tokens 64 --steps 64 --warmup 8 --profile --json
 ```
 Measures plain-decode throughput directly through `CoreHandle` with zero HTTP/tokenizer noise, reporting `mode: "plain_decode"`, `tokens_per_sec`, `ms_per_token`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, and per-phase `phase_mean_us`.
 
-### Teacher-Forced Float64 KL Divergence (`lmf kl-eval`)
-Once your core advertises `LMF_CORE_CAP_LOGITS_TOPK` and populates `out_top_ids`, raw FP32 `out_top_logits`, and full-vocab `out_row_lse`:
+### Teacher-Forced Float64 KL Divergence (`subframe kl-eval`)
+Once your core advertises `SF_CORE_CAP_LOGITS_TOPK` and populates `out_top_ids`, raw FP32 `out_top_logits`, and full-vocab `out_row_lse`:
 
 ```sh
 # In-process core vs reference core
-lmf kl-eval --core ./libmy_core.so --ref-core ./libref_core.so \
+subframe kl-eval --core ./libmy_core.so --ref-core ./libref_core.so \
   --model /path/to/weights --mode decode16 --tokens 256 --top-k 64 --out kl_decode16.json
 
 # Live HTTP servers (uses POST /v1/internal/teacher_force)
-lmf kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
+subframe kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
   --mode prefill --tokens 256 --top-k 64 --out kl_prefill.json
 ```
 
 `--mode` supports `decode`, `decode16`, and `prefill`. The output JSON reports `mean_kl`, `peak_kl`, `p95_kl`, `p99_kl`, and `top1_match_rate`.
 
-## 3. Served Correctness Gates (`lmf gate` & `recipe_testkit`)
+## 3. Served Correctness Gates (`subframe gate` & `recipe_testkit`)
 
 Every gate in `recipe_testkit` must prove both a green pass on a clean server and a red failure on its planted fault. Verify the harness itself with:
 
@@ -59,13 +59,13 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
 To gate your running server (11 gates: `hashes`, `cache_parity`, `long_context`, `nondeterminism`, `canary`, `mmlu`, `grounded`, `tools`, `readiness`, `coding_acceptance`, `kl_eval`):
 
 ```sh
-lmf gate --url http://127.0.0.1:8080 --model my-core \
+subframe gate --url http://127.0.0.1:8080 --model my-core \
   --hashes gates/hashes.json \
   --mmlu testkit:mmlu200 \
   --grounded testkit:office-grounded \
   --tool-chains testkit:office-tools \
-  --kl-cmd "lmf kl-eval --url {url} --ref-url http://127.0.0.1:8081 --out {out}" \
-  --head '{"kit":"lmframe-0.1","dev":"cpu","recipe":"my-core","machine":{"gpu_sku":"cpu","gpu_count":0,"card_topology":"none"}}' \
+  --kl-cmd "subframe kl-eval --url {url} --ref-url http://127.0.0.1:8081 --out {out}" \
+  --head '{"kit":"subframe-0.1","dev":"cpu","recipe":"my-core","machine":{"gpu_sku":"cpu","gpu_count":0,"card_topology":"none"}}' \
   --receipt receipts/gate.json
 ```
 

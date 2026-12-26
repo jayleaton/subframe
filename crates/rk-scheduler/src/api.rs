@@ -64,11 +64,11 @@ pub enum SpecMode {
     /// Prefer external drafter if loaded, else native in-model MTP, else CopyIndex verify-replay.
     #[default]
     Auto,
-    /// Disable all speculative decoding and run plain `LMF_STEP_DECODE`.
+    /// Disable all speculative decoding and run plain `SF_STEP_DECODE`.
     Off,
-    /// Force native in-model MTP (`LMF_STEP_DECODE | LMF_STEP_FLAG_USE_MTP`) when supported.
+    /// Force native in-model MTP (`SF_STEP_DECODE | SF_STEP_FLAG_USE_MTP`) when supported.
     Mtp,
-    /// Force draft-verify (`LMF_STEP_VERIFY_REPLAY`) via external drafter or CopyIndex.
+    /// Force draft-verify (`SF_STEP_VERIFY_REPLAY`) via external drafter or CopyIndex.
     Draft,
 }
 
@@ -341,7 +341,7 @@ pub enum TeacherForceMode {
     Prefill,
 }
 
-/// Teacher-forced top-K logit request for `lmf kl-eval` / `/v1/internal/teacher_force`.
+/// Teacher-forced top-K logit request for `subframe kl-eval` / `/v1/internal/teacher_force`.
 #[derive(Debug, Clone)]
 pub struct TeacherForceRequest {
     pub token_ids: Vec<u32>,

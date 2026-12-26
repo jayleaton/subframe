@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const c_abi = b.addTranslateC(.{
-        .root_source_file = b.path("include/lmframe_core.h"),
+        .root_source_file = b.path("include/subframe_core.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "lmframe_abi", .module = c_abi.createModule() },
+            .{ .name = "subframe_abi", .module = c_abi.createModule() },
         },
     });
 

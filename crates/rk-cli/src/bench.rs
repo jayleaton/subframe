@@ -1,10 +1,10 @@
-//! `lmf bench-decode` subcommand: direct in-process decode microbenchmark over `CoreHandle`.
+//! `subframe bench-decode` subcommand: direct in-process decode microbenchmark over `CoreHandle`.
 
 use crate::manifest::Manifest;
 use crate::{help, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize};
 use rk_abi::{
-    LMF_STEP_DECODE, LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_FLAG_DETERMINISTIC, LMF_STEP_PREFILL,
-    LmfPhaseSample, StepInputView, StepOutputView, StepTelemetryView,
+    SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_PREFILL,
+    SfPhaseSample, StepInputView, StepOutputView, StepTelemetryView,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -68,7 +68,7 @@ fn parse_args(args: &[String]) -> Result<Option<BenchArgs>, String> {
             }
             "--json" => cfg.json_out = true,
             "--help" | "-h" => return Ok(None),
-            other => return Err(format!("unknown `lmf bench-decode` option `{other}`")),
+            other => return Err(format!("unknown `subframe bench-decode` option `{other}`")),
         }
         i += 1;
     }
@@ -133,8 +133,8 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         let rows_arr = [prompt.len() as u32];
         let mut out = [0u32; 1];
         let step_in = StepInputView {
-            mode: LMF_STEP_PREFILL,
-            flags: LMF_STEP_FLAG_DETERMINISTIC,
+            mode: SF_STEP_PREFILL,
+            flags: SF_STEP_FLAG_DETERMINISTIC,
             top_k: 0,
             slot_ids: &slot_arr,
             pos_offsets: &pos_arr,
@@ -160,15 +160,15 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     let row_counts = vec![1u32; cfg.batch_size];
     let mut out_tokens = vec![0u32; cfg.batch_size];
     let flags = if cfg.profile {
-        LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_CAPTURE_PHASE
+        SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_CAPTURE_PHASE
     } else {
-        LMF_STEP_FLAG_DETERMINISTIC
+        SF_STEP_FLAG_DETERMINISTIC
     };
 
     // Warmup decode steps.
     for _ in 0..cfg.warmup {
         let step_in = StepInputView {
-            mode: LMF_STEP_DECODE,
+            mode: SF_STEP_DECODE,
             flags,
             top_k: 0,
             slot_ids: &slots,
@@ -199,13 +199,13 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     let mut gpu_ns_sum = 0u64;
     let mut graphs_replayed_total = 0u64;
     let mut total_launches_sum = 0u64;
-    let mut phase_buf = [LmfPhaseSample::default(); 64];
+    let mut phase_buf = [SfPhaseSample::default(); 64];
     let mut phase_totals_ns: BTreeMap<String, u64> = BTreeMap::new();
 
     let t0 = Instant::now();
     for _ in 0..cfg.steps {
         let step_in = StepInputView {
-            mode: LMF_STEP_DECODE,
+            mode: SF_STEP_DECODE,
             flags,
             top_k: 0,
             slot_ids: &slots,

@@ -1,10 +1,10 @@
 //! Integration tests for `rk-kv` against `rk-mock-core` (both static vtable and `dlopen` cdylib):
 //! prefix hit/miss, vision-hash disambiguation, hybrid-SSM `(cache_slot, first_greedy_token)`
-//! clone parity, tiered `KvBudget` spill/restore, and LRU eviction before `LMF_ERR_NO_FREE_SLOTS`.
+//! clone parity, tiered `KvBudget` spill/restore, and LRU eviction before `SF_ERR_NO_FREE_SLOTS`.
 
 use rk_abi::{
-    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, LMF_DTYPE_U8, LMF_STEP_DECODE,
-    LMF_STEP_PREFILL, StatusCode, StepInputView, StepOutputView, WeightLoadConfig,
+    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, SF_DTYPE_U8, SF_STEP_DECODE,
+    SF_STEP_PREFILL, StatusCode, StepInputView, StepOutputView, WeightLoadConfig,
 };
 use rk_kv::{KvBudget, KvTier, PrefixCache, PrefixCacheConfig, VisionHashSpan};
 use rk_telemetry::MetricsRegistry;
@@ -53,7 +53,7 @@ fn prefill_tokens(core: &mut CoreHandle, slot: u32, pos0: u32, tokens: &[u32]) -
     let mut first = [0u32; 1];
     core.step(
         &StepInputView {
-            mode: LMF_STEP_PREFILL,
+            mode: SF_STEP_PREFILL,
             flags: 0,
             top_k: 0,
             slot_ids: &[slot],
@@ -91,7 +91,7 @@ fn decode_n(
     for step in 0..total_tokens.saturating_sub(1) {
         core.step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
+                mode: SF_STEP_DECODE,
                 flags: 0,
                 top_k: 0,
                 slot_ids: &[slot],
@@ -256,9 +256,9 @@ fn run_prefix_cache_suite(lib: Arc<CoreLibrary>) {
     );
 
     // 2. Vision-hash & insert_token_pos disambiguation
-    let vis_a = VisionHashSpan::from_raw(LMF_DTYPE_U8, 16, 16, 3, 20, &[1u8; 64]);
-    let vis_b = VisionHashSpan::from_raw(LMF_DTYPE_U8, 16, 16, 3, 20, &[2u8; 64]);
-    let vis_a_moved = VisionHashSpan::from_raw(LMF_DTYPE_U8, 16, 16, 3, 24, &[1u8; 64]);
+    let vis_a = VisionHashSpan::from_raw(SF_DTYPE_U8, 16, 16, 3, 20, &[1u8; 64]);
+    let vis_b = VisionHashSpan::from_raw(SF_DTYPE_U8, 16, 16, 3, 20, &[2u8; 64]);
+    let vis_a_moved = VisionHashSpan::from_raw(SF_DTYPE_U8, 16, 16, 3, 24, &[1u8; 64]);
 
     let mm_prompt: Vec<u32> = (200..236).collect();
     let s_mm = core.slot_alloc().expect("alloc mm");
@@ -343,7 +343,7 @@ fn run_prefix_cache_suite(lib: Arc<CoreLibrary>) {
     drop(drafter);
     drop(core);
 
-    // 3. LRU eviction under slot pressure before `LMF_ERR_NO_FREE_SLOTS`
+    // 3. LRU eviction under slot pressure before `SF_ERR_NO_FREE_SLOTS`
     let mut small_core = create_mock_core(Arc::clone(&lib), 4);
     let small_desc = small_core.describe().expect("describe small");
     let mut lru_cfg = PrefixCacheConfig::from_model_desc(&small_desc, budget);

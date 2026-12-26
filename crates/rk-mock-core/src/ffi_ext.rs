@@ -1,4 +1,4 @@
-//! External drafter, multimodal vision hooks, and `lmf_core_export_v1` vtable export.
+//! External drafter, multimodal vision hooks, and `sf_core_export_v1` vtable export.
 
 use crate::ffi_core::{
     check_header, core_mut, fail_core, mock_core_capabilities_json, mock_core_create,
@@ -14,42 +14,38 @@ use crate::state::{
 };
 use core::mem::size_of;
 use rk_abi::{
-    LMF_ABI_VERSION, LMF_DRAFTER_FLAG_EMITS_CONFIDENCES, LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
-    LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LMF_DTYPE_FP32, LMF_ERR_BUFFER_TOO_SMALL,
-    LMF_ERR_INVALID_ARG, LMF_ERR_INVALID_SLOT, LMF_ERR_STATE_NOT_REPLAYABLE, LMF_OK, LmfCore,
-    LmfCoreVtableV1, LmfDraftLoadParams, LmfDraftProposeInput, LmfDraftProposeOutput, LmfDrafter,
-    LmfDrafterDesc, LmfStatus, LmfVisionInput, LmfVisionSpan,
+    SF_ABI_VERSION, SF_DRAFTER_FLAG_EMITS_CONFIDENCES, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
+    SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SF_DTYPE_FP32, SF_ERR_BUFFER_TOO_SMALL,
+    SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_ERR_STATE_NOT_REPLAYABLE, SF_OK, SfCore,
+    SfCoreVtableV1, SfDraftLoadParams, SfDraftProposeInput, SfDraftProposeOutput, SfDrafter,
+    SfDrafterDesc, SfStatus, SfVisionInput, SfVisionSpan,
 };
 
 unsafe extern "C" fn mock_draft_load(
-    core: *mut LmfCore,
-    params: *const LmfDraftLoadParams,
-    out_drafter: *mut *mut LmfDrafter,
-    out_desc: *mut LmfDrafterDesc,
-) -> LmfStatus {
+    core: *mut SfCore,
+    params: *const SfDraftLoadParams,
+    out_drafter: *mut *mut SfDrafter,
+    out_desc: *mut SfDrafterDesc,
+) -> SfStatus {
     let Some(c) = (unsafe { core_mut(core) }) else {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     };
     c.last_err.clear();
     if params.is_null() || out_drafter.is_null() || out_desc.is_null() {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "draft_load received NULL pointer");
+        return fail_core(c, SF_ERR_INVALID_ARG, "draft_load received NULL pointer");
     }
     // SAFETY: `params` and `out_desc` are non-null.
     let p = unsafe { &*params };
     let desc = unsafe { &mut *out_desc };
-    if let Err(code) = check_header(
-        p.struct_size,
-        p.abi_version,
-        size_of::<LmfDraftLoadParams>(),
-    ) {
-        return fail_core(c, code, "invalid LmfDraftLoadParams header");
+    if let Err(code) = check_header(p.struct_size, p.abi_version, size_of::<SfDraftLoadParams>()) {
+        return fail_core(c, code, "invalid SfDraftLoadParams header");
     }
     if let Err(code) = check_header(
         desc.struct_size,
         desc.abi_version,
-        size_of::<LmfDrafterDesc>(),
+        size_of::<SfDrafterDesc>(),
     ) {
-        return fail_core(c, code, "invalid LmfDrafterDesc header");
+        return fail_core(c, code, "invalid SfDrafterDesc header");
     }
     let width = if p.max_draft_width == 0 {
         MOCK_MAX_DRAFT_WIDTH
@@ -62,24 +58,24 @@ unsafe extern "C" fn mock_draft_load(
         step1_width: step1,
         slots: vec![DrafterSlot::default(); c.max_batch_slots],
     });
-    *desc = LmfDrafterDesc {
-        struct_size: size_of::<LmfDrafterDesc>() as u32,
-        abi_version: LMF_ABI_VERSION,
+    *desc = SfDrafterDesc {
+        struct_size: size_of::<SfDrafterDesc>() as u32,
+        abi_version: SF_ABI_VERSION,
         max_draft_width: width,
         step1_width: step1,
         est_draft_us: 25,
-        drafter_flags: LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
-            | LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
-            | LMF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+        drafter_flags: SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
+            | SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
+            | SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
     };
     // SAFETY: `out_drafter` is non-null.
     unsafe {
-        *out_drafter = Box::into_raw(drafter).cast::<LmfDrafter>();
+        *out_drafter = Box::into_raw(drafter).cast::<SfDrafter>();
     }
-    LMF_OK
+    SF_OK
 }
 
-unsafe extern "C" fn mock_draft_destroy(_core: *mut LmfCore, drafter: *mut LmfDrafter) {
+unsafe extern "C" fn mock_draft_destroy(_core: *mut SfCore, drafter: *mut SfDrafter) {
     if !drafter.is_null() {
         // SAFETY: Allocated via `Box::into_raw` in `mock_draft_load`.
         drop(unsafe { Box::from_raw(drafter.cast::<MockDrafterState>()) });
@@ -87,59 +83,55 @@ unsafe extern "C" fn mock_draft_destroy(_core: *mut LmfCore, drafter: *mut LmfDr
 }
 
 unsafe extern "C" fn mock_draft_reset_slot(
-    core: *mut LmfCore,
-    drafter: *mut LmfDrafter,
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
     slot_id: u32,
-) -> LmfStatus {
+) -> SfStatus {
     let Some(c) = (unsafe { core_mut(core) }) else {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     };
     c.last_err.clear();
     if drafter.is_null() {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "drafter is NULL");
+        return fail_core(c, SF_ERR_INVALID_ARG, "drafter is NULL");
     }
     // SAFETY: Non-null `drafter` created by `mock_draft_load`.
     let d = unsafe { &mut *drafter.cast::<MockDrafterState>() };
     let Some(slot) = d.slots.get_mut(slot_id as usize) else {
-        return fail_core(c, LMF_ERR_INVALID_SLOT, "drafter slot_id out of range");
+        return fail_core(c, SF_ERR_INVALID_SLOT, "drafter slot_id out of range");
     };
     *slot = DrafterSlot::default();
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn mock_draft_clone_slot(
-    core: *mut LmfCore,
-    drafter: *mut LmfDrafter,
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
     src_slot_id: u32,
     dst_slot_id: u32,
     prefix_tokens: u32,
-) -> LmfStatus {
+) -> SfStatus {
     let Some(c) = (unsafe { core_mut(core) }) else {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     };
     c.last_err.clear();
     if drafter.is_null() {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "drafter is NULL");
+        return fail_core(c, SF_ERR_INVALID_ARG, "drafter is NULL");
     }
     // SAFETY: Non-null `drafter` created by `mock_draft_load`.
     let d = unsafe { &mut *drafter.cast::<MockDrafterState>() };
     let src_i = src_slot_id as usize;
     let dst_i = dst_slot_id as usize;
     if src_i >= d.slots.len() || dst_i >= d.slots.len() {
-        return fail_core(
-            c,
-            LMF_ERR_INVALID_SLOT,
-            "drafter clone slot_id out of range",
-        );
+        return fail_core(c, SF_ERR_INVALID_SLOT, "drafter clone slot_id out of range");
     }
     let Some(core_src) = c.slots.get(src_i) else {
-        return fail_core(c, LMF_ERR_INVALID_SLOT, "core src_slot_id out of range");
+        return fail_core(c, SF_ERR_INVALID_SLOT, "core src_slot_id out of range");
     };
     let prefix = prefix_tokens as usize;
     if prefix > core_src.seq_len {
         return fail_core(
             c,
-            LMF_ERR_STATE_NOT_REPLAYABLE,
+            SF_ERR_STATE_NOT_REPLAYABLE,
             "draft_clone_slot prefix exceeds source length",
         );
     }
@@ -148,26 +140,26 @@ unsafe extern "C" fn mock_draft_clone_slot(
         absorbed_len: prefix,
         last_absorbed_count: prefix_tokens,
     };
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn mock_draft_absorb(
-    core: *mut LmfCore,
-    drafter: *mut LmfDrafter,
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
     slot_ids: *const u32,
     accepted_counts: *const u32,
     num_slots: u32,
-) -> LmfStatus {
+) -> SfStatus {
     let Some(c) = (unsafe { core_mut(core) }) else {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     };
     c.last_err.clear();
     let n = num_slots as usize;
     if n == 0 {
-        return LMF_OK;
+        return SF_OK;
     }
     if drafter.is_null() || slot_ids.is_null() || accepted_counts.is_null() {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "draft_absorb received NULL pointer");
+        return fail_core(c, SF_ERR_INVALID_ARG, "draft_absorb received NULL pointer");
     }
     // SAFETY: Non-null `drafter` and slices sized `n`.
     let d = unsafe { &mut *drafter.cast::<MockDrafterState>() };
@@ -176,10 +168,10 @@ unsafe extern "C" fn mock_draft_absorb(
     for i in 0..n {
         let idx = ids[i] as usize;
         let Some(c_slot) = c.slots.get(idx) else {
-            return fail_core(c, LMF_ERR_INVALID_SLOT, "draft_absorb slot_id out of range");
+            return fail_core(c, SF_ERR_INVALID_SLOT, "draft_absorb slot_id out of range");
         };
         if !c_slot.active || c_slot.spilled {
-            return fail_core(c, LMF_ERR_INVALID_SLOT, "draft_absorb slot inactive");
+            return fail_core(c, SF_ERR_INVALID_SLOT, "draft_absorb slot inactive");
         }
         d.slots[idx] = DrafterSlot {
             absorbed_state: c_slot.current_state(),
@@ -187,25 +179,21 @@ unsafe extern "C" fn mock_draft_absorb(
             last_absorbed_count: counts[i],
         };
     }
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn mock_draft_propose(
-    core: *mut LmfCore,
-    drafter: *mut LmfDrafter,
-    input: *const LmfDraftProposeInput,
-    output: *mut LmfDraftProposeOutput,
-) -> LmfStatus {
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
+    input: *const SfDraftProposeInput,
+    output: *mut SfDraftProposeOutput,
+) -> SfStatus {
     let Some(c) = (unsafe { core_mut(core) }) else {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     };
     c.last_err.clear();
     if drafter.is_null() || input.is_null() || output.is_null() {
-        return fail_core(
-            c,
-            LMF_ERR_INVALID_ARG,
-            "draft_propose received NULL pointer",
-        );
+        return fail_core(c, SF_ERR_INVALID_ARG, "draft_propose received NULL pointer");
     }
     // SAFETY: Non-null pointers validated above.
     let d = unsafe { &*drafter.cast::<MockDrafterState>() };
@@ -214,21 +202,21 @@ unsafe extern "C" fn mock_draft_propose(
     if let Err(code) = check_header(
         inp.struct_size,
         inp.abi_version,
-        size_of::<LmfDraftProposeInput>(),
+        size_of::<SfDraftProposeInput>(),
     ) {
-        return fail_core(c, code, "invalid LmfDraftProposeInput header");
+        return fail_core(c, code, "invalid SfDraftProposeInput header");
     }
     if let Err(code) = check_header(
         out.struct_size,
         out.abi_version,
-        size_of::<LmfDraftProposeOutput>(),
+        size_of::<SfDraftProposeOutput>(),
     ) {
-        return fail_core(c, code, "invalid LmfDraftProposeOutput header");
+        return fail_core(c, code, "invalid SfDraftProposeOutput header");
     }
 
     let n = inp.num_slots as usize;
     if n == 0 {
-        return LMF_OK;
+        return SF_OK;
     }
     if inp.slot_ids.is_null()
         || inp.pos_offsets.is_null()
@@ -237,11 +225,7 @@ unsafe extern "C" fn mock_draft_propose(
         || out.out_draft_tokens.is_null()
         || out.out_widths.is_null()
     {
-        return fail_core(
-            c,
-            LMF_ERR_INVALID_ARG,
-            "draft_propose array pointer is NULL",
-        );
+        return fail_core(c, SF_ERR_INVALID_ARG, "draft_propose array pointer is NULL");
     }
     // SAFETY: Slices have length `n`.
     let slot_ids = unsafe { core::slice::from_raw_parts(inp.slot_ids, n) };
@@ -254,19 +238,11 @@ unsafe extern "C" fn mock_draft_propose(
     for i in 0..n {
         let idx = slot_ids[i] as usize;
         let Some(d_slot) = d.slots.get(idx) else {
-            return fail_core(
-                c,
-                LMF_ERR_INVALID_SLOT,
-                "draft_propose slot_id out of range",
-            );
+            return fail_core(c, SF_ERR_INVALID_SLOT, "draft_propose slot_id out of range");
         };
         let k = widths[i].min(d.max_draft_width) as usize;
         if cursor + k > cap {
-            return fail_core(
-                c,
-                LMF_ERR_BUFFER_TOO_SMALL,
-                "out_draft_tokens cap too small",
-            );
+            return fail_core(c, SF_ERR_BUFFER_TOO_SMALL, "out_draft_tokens cap too small");
         }
         let pos0 = pos_offsets[i];
         let mut cur = advance_state(d_slot.absorbed_state, pos0, anchors[i], 0);
@@ -300,41 +276,33 @@ unsafe extern "C" fn mock_draft_propose(
         }
         cursor += k;
     }
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn mock_vision_encode(
-    core: *mut LmfCore,
-    input: *const LmfVisionInput,
-    out_span: *mut *mut LmfVisionSpan,
-) -> LmfStatus {
+    core: *mut SfCore,
+    input: *const SfVisionInput,
+    out_span: *mut *mut SfVisionSpan,
+) -> SfStatus {
     let Some(c) = (unsafe { core_mut(core) }) else {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     };
     c.last_err.clear();
     if input.is_null() || out_span.is_null() {
-        return fail_core(
-            c,
-            LMF_ERR_INVALID_ARG,
-            "vision_encode received NULL pointer",
-        );
+        return fail_core(c, SF_ERR_INVALID_ARG, "vision_encode received NULL pointer");
     }
     // SAFETY: Non-null `input` validated above.
     let inp = unsafe { &*input };
-    if let Err(code) = check_header(
-        inp.struct_size,
-        inp.abi_version,
-        size_of::<LmfVisionInput>(),
-    ) {
-        return fail_core(c, code, "invalid LmfVisionInput header");
+    if let Err(code) = check_header(inp.struct_size, inp.abi_version, size_of::<SfVisionInput>()) {
+        return fail_core(c, code, "invalid SfVisionInput header");
     }
-    if inp.dtype > LMF_DTYPE_FP32 {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "unknown LmfTensorDtype");
+    if inp.dtype > SF_DTYPE_FP32 {
+        return fail_core(c, SF_ERR_INVALID_ARG, "unknown SfTensorDtype");
     }
     if inp.data_bytes > 0 && inp.data.is_null() {
         return fail_core(
             c,
-            LMF_ERR_INVALID_ARG,
+            SF_ERR_INVALID_ARG,
             "vision data is NULL with data_bytes > 0",
         );
     }
@@ -360,12 +328,12 @@ unsafe extern "C" fn mock_vision_encode(
     });
     // SAFETY: `out_span` is non-null.
     unsafe {
-        *out_span = Box::into_raw(span).cast::<LmfVisionSpan>();
+        *out_span = Box::into_raw(span).cast::<SfVisionSpan>();
     }
-    LMF_OK
+    SF_OK
 }
 
-unsafe extern "C" fn mock_vision_span_free(_core: *mut LmfCore, span: *mut LmfVisionSpan) {
+unsafe extern "C" fn mock_vision_span_free(_core: *mut SfCore, span: *mut SfVisionSpan) {
     if !span.is_null() {
         // SAFETY: Allocated via `Box::into_raw` in `mock_vision_encode`.
         drop(unsafe { Box::from_raw(span.cast::<MockVisionSpanState>()) });
@@ -373,9 +341,9 @@ unsafe extern "C" fn mock_vision_span_free(_core: *mut LmfCore, span: *mut LmfVi
 }
 
 /// Static v1 vtable exported by `rk-mock-core`.
-pub static MOCK_VTABLE_V1: LmfCoreVtableV1 = LmfCoreVtableV1 {
-    struct_size: size_of::<LmfCoreVtableV1>() as u32,
-    abi_version: LMF_ABI_VERSION,
+pub static MOCK_VTABLE_V1: SfCoreVtableV1 = SfCoreVtableV1 {
+    struct_size: size_of::<SfCoreVtableV1>() as u32,
+    abi_version: SF_ABI_VERSION,
     probe_caps: Some(mock_probe_caps),
     core_create: Some(mock_core_create),
     core_load_weights: Some(mock_core_load_weights),
@@ -406,6 +374,6 @@ pub static MOCK_VTABLE_V1: LmfCoreVtableV1 = LmfCoreVtableV1 {
 
 /// Required C ABI dynamic/static symbol exported by `rk-mock-core`.
 #[unsafe(no_mangle)]
-pub extern "C" fn lmf_core_export_v1() -> *const LmfCoreVtableV1 {
+pub extern "C" fn sf_core_export_v1() -> *const SfCoreVtableV1 {
     &MOCK_VTABLE_V1
 }

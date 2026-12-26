@@ -3,14 +3,14 @@ name = "rk-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Unified LmFrame CLI (`lmf`) for scaffolding, verifying, benchmarking, and serving model cores"
+description = "Unified SubFrame CLI (`subframe`) for scaffolding, verifying, benchmarking, and serving model cores"
 
 [[bin]]
-name = "lmf"
+name = "subframe"
 path = "src/main.rs"
 
 [dependencies]
-lmframe = { path = "../lmframe" }
+subframe = { path = "../subframe" }
 rk-abi = { path = "../rk-abi" }
 rk-kv = { path = "../rk-kv" }
 rk-mock-core = { path = "../rk-mock-core" }

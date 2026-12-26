@@ -1,6 +1,6 @@
 /*
  * qwen35b_safetensors.c — Zero-dependency sharded safetensors mmap index
- * (via primitives/common/lmf_mmap_weights.h) and host PLE n-gram gather.
+ * (via primitives/common/sf_mmap_weights.h) and host PLE n-gram gather.
  */
 #if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE) && !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L
@@ -194,7 +194,7 @@ static int parse_tensor_obj(
 }
 
 static int parse_shard_header(
-    const LmfMmapFile *mf,
+    const SfMmapFile *mf,
     uint32_t shard_idx,
     QwenStTensor **arr,
     uint32_t *count,
@@ -371,7 +371,7 @@ static void bind_ple_table(QwenStIndex *idx, const QwenConfig *cfg) {
     idx->ple_ready = 1u;
 }
 
-LmfStatus qwen_st_open(
+SfStatus qwen_st_open(
     const char *model_dir,
     const QwenConfig *cfg,
     QwenStIndex *out_idx,
@@ -389,25 +389,25 @@ LmfStatus qwen_st_open(
         free(idx_text);
         if (!ok) {
             set_st_err(err, err_cap, "failed to parse model.safetensors.index.json");
-            return LMF_ERR_WEIGHTS;
+            return SF_ERR_WEIGHTS;
         }
     } else {
         shard_names = (char **)malloc(sizeof(char *));
-        if (shard_names == NULL) return LMF_ERR_OUT_OF_MEMORY;
+        if (shard_names == NULL) return SF_ERR_OUT_OF_MEMORY;
         shard_names[0] = (char *)malloc(20u);
         if (shard_names[0] == NULL) {
             free(shard_names);
-            return LMF_ERR_OUT_OF_MEMORY;
+            return SF_ERR_OUT_OF_MEMORY;
         }
         memcpy(shard_names[0], "model.safetensors", 18u);
         n_shards = 1u;
     }
 
-    out_idx->shards = (LmfMmapFile *)calloc(n_shards, sizeof(LmfMmapFile));
+    out_idx->shards = (SfMmapFile *)calloc(n_shards, sizeof(SfMmapFile));
     if (out_idx->shards == NULL) {
         for (uint32_t i = 0u; i < n_shards; ++i) free(shard_names[i]);
         free(shard_names);
-        return LMF_ERR_OUT_OF_MEMORY;
+        return SF_ERR_OUT_OF_MEMORY;
     }
     out_idx->num_shards = n_shards;
 
@@ -415,21 +415,21 @@ LmfStatus qwen_st_open(
     for (uint32_t i = 0u; i < n_shards; ++i) {
         char spath[1024];
         snprintf(spath, sizeof(spath), "%s/%s", model_dir, shard_names[i]);
-        LmfStatus st = lmf_mmap_open(spath, &out_idx->shards[i]);
+        SfStatus st = sf_mmap_open(spath, &out_idx->shards[i]);
         free(shard_names[i]);
-        if (st != LMF_OK) {
+        if (st != SF_OK) {
             for (uint32_t j = i + 1u; j < n_shards; ++j) free(shard_names[j]);
             free(shard_names);
             qwen_st_close(out_idx);
             set_st_err(err, err_cap, "failed to mmap safetensors shard");
-            return LMF_ERR_IO;
+            return SF_ERR_IO;
         }
         if (!parse_shard_header(&out_idx->shards[i], i, &out_idx->tensors, &out_idx->num_tensors, &tcap)) {
             for (uint32_t j = i + 1u; j < n_shards; ++j) free(shard_names[j]);
             free(shard_names);
             qwen_st_close(out_idx);
             set_st_err(err, err_cap, "failed to parse safetensors shard header");
-            return LMF_ERR_WEIGHTS;
+            return SF_ERR_WEIGHTS;
         }
     }
     free(shard_names);
@@ -439,7 +439,7 @@ LmfStatus qwen_st_open(
     out_idx->hash_slots = (uint32_t *)calloc(hcap, sizeof(uint32_t));
     if (out_idx->hash_slots == NULL) {
         qwen_st_close(out_idx);
-        return LMF_ERR_OUT_OF_MEMORY;
+        return SF_ERR_OUT_OF_MEMORY;
     }
     out_idx->hash_cap = hcap;
     uint32_t mask = hcap - 1u;
@@ -451,7 +451,7 @@ LmfStatus qwen_st_open(
     const QwenStTensor *fp8_probe = qwen_st_find(out_idx, "model.language_model.layers.0.mlp.experts.0.gate_proj.weight");
     out_idx->has_fp8_experts = (fp8_probe != NULL && fp8_probe->dtype == QWEN_DTYPE_F8_E4M3) ? 1u : 0u;
     bind_ple_table(out_idx, cfg);
-    return LMF_OK;
+    return SF_OK;
 }
 
 const QwenStTensor *qwen_st_find(const QwenStIndex *idx, const char *name) {
@@ -469,7 +469,7 @@ const QwenStTensor *qwen_st_find(const QwenStIndex *idx, const char *name) {
 const void *qwen_st_data(const QwenStIndex *idx, const QwenStTensor *t) {
     if (idx == NULL || t == NULL || t->shard_idx >= idx->num_shards) return NULL;
     const void *ptr = NULL;
-    return (lmf_mmap_slice(&idx->shards[t->shard_idx], t->data_offset, t->data_bytes, &ptr) == LMF_OK)
+    return (sf_mmap_slice(&idx->shards[t->shard_idx], t->data_offset, t->data_bytes, &ptr) == SF_OK)
         ? ptr : NULL;
 }
 
@@ -478,7 +478,7 @@ void qwen_st_close(QwenStIndex *idx) {
     for (uint32_t i = 0u; i < idx->num_tensors; ++i) free(idx->tensors[i].name);
     free(idx->tensors);
     free(idx->hash_slots);
-    for (uint32_t i = 0u; i < idx->num_shards; ++i) lmf_mmap_close(&idx->shards[i]);
+    for (uint32_t i = 0u; i < idx->num_shards; ++i) sf_mmap_close(&idx->shards[i]);
     free(idx->shards);
     memset(idx, 0, sizeof(*idx));
 }

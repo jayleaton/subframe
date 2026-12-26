@@ -1,22 +1,22 @@
 //! High-level configuration, startup metadata snapshot, and zero-alloc step slice views.
 
 use crate::consts::{
-    LMF_ABI_VERSION_MAJOR, LMF_COMM_NONE, LMF_COMM_ROCE, LMF_COMM_ROCE_MULTI, LMF_COMM_ROCE_RELAY,
-    LMF_CORE_CAP_BATCHED_PREFILL, LMF_CORE_CAP_DETERMINISTIC, LMF_CORE_CAP_EXT_DRAFTER,
-    LMF_CORE_CAP_IN_MODEL_MTP, LMF_CORE_CAP_LOGITS_TOPK, LMF_CORE_CAP_SLOT_COW,
-    LMF_CORE_CAP_SLOT_SPILL, LMF_CORE_CAP_VISION_ENCODE, LMF_KV_GROUP_UNEVEN_SPLIT,
-    LMF_STATE_RECURRENT_REPLAY, LMF_STATE_RECURRENT_SSM, backend_kind_str, fixed_c_str,
+    SF_ABI_VERSION_MAJOR, SF_COMM_NONE, SF_COMM_ROCE, SF_COMM_ROCE_MULTI, SF_COMM_ROCE_RELAY,
+    SF_CORE_CAP_BATCHED_PREFILL, SF_CORE_CAP_DETERMINISTIC, SF_CORE_CAP_EXT_DRAFTER,
+    SF_CORE_CAP_IN_MODEL_MTP, SF_CORE_CAP_LOGITS_TOPK, SF_CORE_CAP_SLOT_COW,
+    SF_CORE_CAP_SLOT_SPILL, SF_CORE_CAP_VISION_ENCODE, SF_KV_GROUP_UNEVEN_SPLIT,
+    SF_STATE_RECURRENT_REPLAY, SF_STATE_RECURRENT_SSM, backend_kind_str, fixed_c_str,
 };
 use crate::error::AbiError;
 use crate::ext_handles::VisionSpanHandle;
 use crate::loader::CoreLibrary;
-use crate::types::{LmfDeviceCaps, LmfIsaCaps, LmfModelDesc, LmfPhaseSample};
+use crate::types::{SfDeviceCaps, SfIsaCaps, SfModelDesc, SfPhaseSample};
 use core::mem::size_of;
 
 /// Validated, shell-authoritative feature flags computed once during `CoreHandle::snapshot_metadata()`.
 ///
 /// Optional hook groups (`draft_*`, `vision_*`) may be populated in the vtable even when the
-/// corresponding `LMF_CORE_CAP_*` bit is clear (present-but-disabled); the shell honors these
+/// corresponding `SF_CORE_CAP_*` bit is clear (present-but-disabled); the shell honors these
 /// validated booleans and never invokes disabled optional hook groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ValidatedCoreFeatures {
@@ -47,107 +47,107 @@ pub(crate) fn validate_descriptor_header(
     }
     let found_major = abi_version >> 16;
     let found_minor = abi_version & 0xffff;
-    if found_major != LMF_ABI_VERSION_MAJOR {
+    if found_major != SF_ABI_VERSION_MAJOR {
         return Err(AbiError::AbiVersionMismatch {
             found_major,
             found_minor,
-            expected_major: LMF_ABI_VERSION_MAJOR,
+            expected_major: SF_ABI_VERSION_MAJOR,
         });
     }
     Ok(())
 }
 
-/// Validate `LmfIsaCaps`, `LmfDeviceCaps`, and `LmfModelDesc` against the loaded vtable
+/// Validate `SfIsaCaps`, `SfDeviceCaps`, and `SfModelDesc` against the loaded vtable
 /// and compute shell-authoritative [`ValidatedCoreFeatures`].
 pub fn validate_core_metadata(
     library: &CoreLibrary,
-    isa: &LmfIsaCaps,
-    device: &LmfDeviceCaps,
-    model: &LmfModelDesc,
+    isa: &SfIsaCaps,
+    device: &SfDeviceCaps,
+    model: &SfModelDesc,
 ) -> Result<ValidatedCoreFeatures, AbiError> {
     validate_descriptor_header(
-        "LmfIsaCaps",
+        "SfIsaCaps",
         isa.struct_size,
-        size_of::<LmfIsaCaps>(),
+        size_of::<SfIsaCaps>(),
         isa.abi_version,
     )?;
     validate_descriptor_header(
-        "LmfDeviceCaps",
+        "SfDeviceCaps",
         device.struct_size,
-        size_of::<LmfDeviceCaps>(),
+        size_of::<SfDeviceCaps>(),
         device.abi_version,
     )?;
     validate_descriptor_header(
-        "LmfModelDesc",
+        "SfModelDesc",
         model.struct_size,
-        size_of::<LmfModelDesc>(),
+        size_of::<SfModelDesc>(),
         model.abi_version,
     )?;
 
     if model.vocab_size == 0 {
         return Err(AbiError::InvalidDescriptor {
-            descriptor: "LmfModelDesc",
+            descriptor: "SfModelDesc",
             reason: "vocab_size must be > 0".to_string(),
         });
     }
     if model.max_batch_slots == 0 {
         return Err(AbiError::InvalidDescriptor {
-            descriptor: "LmfModelDesc",
+            descriptor: "SfModelDesc",
             reason: "max_batch_slots must be > 0".to_string(),
         });
     }
     if model.max_seq_len == 0 {
         return Err(AbiError::InvalidDescriptor {
-            descriptor: "LmfModelDesc",
+            descriptor: "SfModelDesc",
             reason: "max_seq_len must be > 0".to_string(),
         });
     }
 
     let caps = model.core_cap_flags;
-    let ext_drafter = (caps & LMF_CORE_CAP_EXT_DRAFTER) != 0;
+    let ext_drafter = (caps & SF_CORE_CAP_EXT_DRAFTER) != 0;
     if ext_drafter && !library.has_drafter_hooks() {
         return Err(AbiError::CapabilityMismatch {
-            capability: "LMF_CORE_CAP_EXT_DRAFTER",
+            capability: "SF_CORE_CAP_EXT_DRAFTER",
             detail: "flag advertised without draft_* vtable hooks",
         });
     }
 
-    let vision_encode = (caps & LMF_CORE_CAP_VISION_ENCODE) != 0;
+    let vision_encode = (caps & SF_CORE_CAP_VISION_ENCODE) != 0;
     if vision_encode && !library.has_vision_hooks() {
         return Err(AbiError::CapabilityMismatch {
-            capability: "LMF_CORE_CAP_VISION_ENCODE",
+            capability: "SF_CORE_CAP_VISION_ENCODE",
             detail: "flag advertised without vision_* vtable hooks",
         });
     }
 
-    let in_model_mtp = (caps & LMF_CORE_CAP_IN_MODEL_MTP) != 0;
+    let in_model_mtp = (caps & SF_CORE_CAP_IN_MODEL_MTP) != 0;
     if in_model_mtp && model.max_draft_width == 0 {
         return Err(AbiError::CapabilityMismatch {
-            capability: "LMF_CORE_CAP_IN_MODEL_MTP",
+            capability: "SF_CORE_CAP_IN_MODEL_MTP",
             detail: "flag advertised with max_draft_width == 0",
         });
     }
 
     Ok(ValidatedCoreFeatures {
-        slot_cow: (caps & LMF_CORE_CAP_SLOT_COW) != 0,
-        slot_spill: (caps & LMF_CORE_CAP_SLOT_SPILL) != 0,
+        slot_cow: (caps & SF_CORE_CAP_SLOT_COW) != 0,
+        slot_spill: (caps & SF_CORE_CAP_SLOT_SPILL) != 0,
         in_model_mtp,
         ext_drafter,
         vision_encode,
-        logits_topk: (caps & LMF_CORE_CAP_LOGITS_TOPK) != 0,
-        batched_prefill: (caps & LMF_CORE_CAP_BATCHED_PREFILL) != 0,
-        deterministic: (caps & LMF_CORE_CAP_DETERMINISTIC) != 0,
-        recurrent_ssm: (model.state_flags & LMF_STATE_RECURRENT_SSM) != 0,
-        recurrent_replay: (model.state_flags & LMF_STATE_RECURRENT_REPLAY) != 0,
+        logits_topk: (caps & SF_CORE_CAP_LOGITS_TOPK) != 0,
+        batched_prefill: (caps & SF_CORE_CAP_BATCHED_PREFILL) != 0,
+        deterministic: (caps & SF_CORE_CAP_DETERMINISTIC) != 0,
+        recurrent_ssm: (model.state_flags & SF_STATE_RECURRENT_SSM) != 0,
+        recurrent_replay: (model.state_flags & SF_STATE_RECURRENT_REPLAY) != 0,
     })
 }
 
 /// Immutable startup metadata snapshot safe to share across HTTP/telemetry threads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreMetadata {
-    pub isa: LmfIsaCaps,
-    pub device: LmfDeviceCaps,
-    pub model: LmfModelDesc,
+    pub isa: SfIsaCaps,
+    pub device: SfDeviceCaps,
+    pub model: SfModelDesc,
     pub capabilities_json: String,
     pub features: ValidatedCoreFeatures,
 }
@@ -170,7 +170,7 @@ impl CoreMetadata {
 
     #[must_use]
     pub const fn is_compatible(&self) -> bool {
-        (self.model.abi_version >> 16) == LMF_ABI_VERSION_MAJOR
+        (self.model.abi_version >> 16) == SF_ABI_VERSION_MAJOR
     }
 
     #[must_use]
@@ -300,13 +300,13 @@ impl TopologyConfig {
                 ),
             });
         }
-        if self.comm_transport > LMF_COMM_ROCE_RELAY {
+        if self.comm_transport > SF_COMM_ROCE_RELAY {
             return Err(AbiError::InvalidConfig {
                 field: "topology.comm_transport",
                 reason: format!("unknown comm_transport {}", self.comm_transport),
             });
         }
-        if self.world_size > 1 && self.comm_transport == LMF_COMM_NONE {
+        if self.world_size > 1 && self.comm_transport == SF_COMM_NONE {
             return Err(AbiError::InvalidConfig {
                 field: "topology.comm_transport",
                 reason: "world_size > 1 requires a non-none comm_transport".to_string(),
@@ -319,7 +319,7 @@ impl TopologyConfig {
         }
         if matches!(
             self.comm_transport,
-            LMF_COMM_ROCE | LMF_COMM_ROCE_MULTI | LMF_COMM_ROCE_RELAY
+            SF_COMM_ROCE | SF_COMM_ROCE_MULTI | SF_COMM_ROCE_RELAY
         ) {
             let has_addr = self
                 .rendezvous_addr
@@ -334,16 +334,16 @@ impl TopologyConfig {
                 });
             }
         }
-        if self.kv_group_mode > LMF_KV_GROUP_UNEVEN_SPLIT {
+        if self.kv_group_mode > SF_KV_GROUP_UNEVEN_SPLIT {
             return Err(AbiError::InvalidConfig {
                 field: "topology.kv_group_mode",
                 reason: format!("unknown kv_group_mode {}", self.kv_group_mode),
             });
         }
-        if self.kv_group_mode == LMF_KV_GROUP_UNEVEN_SPLIT && self.kv_group_count == 0 {
+        if self.kv_group_mode == SF_KV_GROUP_UNEVEN_SPLIT && self.kv_group_count == 0 {
             return Err(AbiError::InvalidConfig {
                 field: "topology.kv_group_count",
-                reason: "LMF_KV_GROUP_UNEVEN_SPLIT requires kv_group_count >= 1".to_string(),
+                reason: "SF_KV_GROUP_UNEVEN_SPLIT requires kv_group_count >= 1".to_string(),
             });
         }
         Ok(())
@@ -412,7 +412,7 @@ impl WeightLoadConfig {
     }
 }
 
-/// Unified core launch configuration shared across `rk-abi`, `lmframe`, `rk-scheduler`, and `rk-cli`.
+/// Unified core launch configuration shared across `rk-abi`, `subframe`, `rk-scheduler`, and `rk-cli`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoreLaunchConfig {
     pub create: CoreCreateConfig,
@@ -460,13 +460,13 @@ pub struct StepTelemetryView<'a> {
     pub core_host_ns: u64,
     pub gpu_step_ns: u64,
     pub phases_written: u32,
-    pub phases: Option<&'a mut [LmfPhaseSample]>,
+    pub phases: Option<&'a mut [SfPhaseSample]>,
 }
 
 impl<'a> StepTelemetryView<'a> {
     /// Create a zeroed telemetry view optionally backed by a caller-owned phase slice.
     #[must_use]
-    pub fn new(phases: Option<&'a mut [LmfPhaseSample]>) -> Self {
+    pub fn new(phases: Option<&'a mut [SfPhaseSample]>) -> Self {
         Self {
             phases,
             ..Self::default()
@@ -475,7 +475,7 @@ impl<'a> StepTelemetryView<'a> {
 
     /// Slice of phase samples actually written by the core in the most recent `step`.
     #[must_use]
-    pub fn written_phases(&self) -> &[LmfPhaseSample] {
+    pub fn written_phases(&self) -> &[SfPhaseSample] {
         match self.phases.as_deref() {
             Some(buf) => {
                 let len = (self.phases_written as usize).min(buf.len());

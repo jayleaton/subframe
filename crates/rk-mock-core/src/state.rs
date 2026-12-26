@@ -188,7 +188,7 @@ impl MockSlot {
     }
 }
 
-/// Internal state behind opaque `LmfCore*`.
+/// Internal state behind opaque `SfCore*`.
 pub struct MockCoreState {
     pub device_index: u32,
     pub max_batch_slots: usize,
@@ -264,14 +264,14 @@ impl Default for DrafterSlot {
     }
 }
 
-/// Internal state behind opaque `LmfDrafter*`.
+/// Internal state behind opaque `SfDrafter*`.
 pub struct MockDrafterState {
     pub max_draft_width: u32,
     pub step1_width: u32,
     pub slots: Vec<DrafterSlot>,
 }
 
-/// Internal state behind opaque `LmfVisionSpan*`.
+/// Internal state behind opaque `SfVisionSpan*`.
 pub struct MockVisionSpanState {
     pub insert_token_pos: u32,
     pub digest: u64,

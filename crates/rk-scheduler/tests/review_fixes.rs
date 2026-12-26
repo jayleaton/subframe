@@ -1,11 +1,11 @@
 //! Regression tests for `rk-scheduler` review findings B1, B3, B5, B6, S1, S3, S6, and S8.
 
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, LMF_DRAFTER_FLAG_EMITS_CONFIDENCES,
-    LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LMF_OK, LMF_STEP_DECODE, LMF_STEP_PREFILL, LmfCore,
-    LmfCoreCreateParams, LmfCoreVtableV1, LmfDraftLoadParams, LmfDraftProposeInput,
-    LmfDraftProposeOutput, LmfDrafter, LmfDrafterDesc, LmfStatus, LmfStepInput, LmfStepOutput,
-    LmfStepTelemetry, WeightLoadConfig,
+    CoreCreateConfig, CoreHandle, CoreLibrary, SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+    SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SF_OK, SF_STEP_DECODE, SF_STEP_PREFILL, SfCore,
+    SfCoreCreateParams, SfCoreVtableV1, SfDraftLoadParams, SfDraftProposeInput,
+    SfDraftProposeOutput, SfDrafter, SfDrafterDesc, SfStatus, SfStepInput, SfStepOutput,
+    SfStepTelemetry, WeightLoadConfig,
 };
 use rk_kv::KvBudget;
 use rk_scheduler::{
@@ -226,21 +226,21 @@ static STRIP_CLONE_FLAG: AtomicBool = AtomicBool::new(false);
 static RECORDED_MODES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn spy_core_create(
-    cfg: *const LmfCoreCreateParams,
-    out_core: *mut *mut LmfCore,
-) -> LmfStatus {
+    cfg: *const SfCoreCreateParams,
+    out_core: *mut *mut SfCore,
+) -> SfStatus {
     let base = rk_mock_core::vtable()
         .core_create
         .expect("base core_create");
     let st = unsafe { base(cfg, out_core) };
-    if st == LMF_OK {
+    if st == SF_OK {
         let now = LIVE_CORES.fetch_add(1, Ordering::AcqRel) + 1;
         MAX_CONCURRENT_CORES.fetch_max(now, Ordering::AcqRel);
     }
     st
 }
 
-unsafe extern "C" fn spy_core_destroy(core: *mut LmfCore) {
+unsafe extern "C" fn spy_core_destroy(core: *mut SfCore) {
     let base = rk_mock_core::vtable()
         .core_destroy
         .expect("base core_destroy");
@@ -249,11 +249,11 @@ unsafe extern "C" fn spy_core_destroy(core: *mut LmfCore) {
 }
 
 unsafe extern "C" fn spy_step(
-    core: *mut LmfCore,
-    step_in: *const LmfStepInput,
-    step_out: *mut LmfStepOutput,
-    telemetry: *mut LmfStepTelemetry,
-) -> LmfStatus {
+    core: *mut SfCore,
+    step_in: *const SfStepInput,
+    step_out: *mut SfStepOutput,
+    telemetry: *mut SfStepTelemetry,
+) -> SfStatus {
     if !step_in.is_null() {
         let sin = unsafe { &*step_in };
         MAX_STEP_TOKENS_SEEN.fetch_max(sin.total_tokens as usize, Ordering::AcqRel);
@@ -266,28 +266,28 @@ unsafe extern "C" fn spy_step(
 }
 
 unsafe extern "C" fn spy_draft_load(
-    core: *mut LmfCore,
-    params: *const LmfDraftLoadParams,
-    out_drafter: *mut *mut LmfDrafter,
-    out_desc: *mut LmfDrafterDesc,
-) -> LmfStatus {
+    core: *mut SfCore,
+    params: *const SfDraftLoadParams,
+    out_drafter: *mut *mut SfDrafter,
+    out_desc: *mut SfDrafterDesc,
+) -> SfStatus {
     let base = rk_mock_core::vtable().draft_load.expect("base draft_load");
     let st = unsafe { base(core, params, out_drafter, out_desc) };
-    if st == LMF_OK && !out_desc.is_null() && STRIP_CLONE_FLAG.load(Ordering::Acquire) {
+    if st == SF_OK && !out_desc.is_null() && STRIP_CLONE_FLAG.load(Ordering::Acquire) {
         unsafe {
-            (*out_desc).drafter_flags = LMF_DRAFTER_FLAG_EMITS_CONFIDENCES;
+            (*out_desc).drafter_flags = SF_DRAFTER_FLAG_EMITS_CONFIDENCES;
         }
     }
     st
 }
 
 unsafe extern "C" fn spy_draft_absorb(
-    core: *mut LmfCore,
-    drafter: *mut LmfDrafter,
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
     slot_ids: *const u32,
     accepted_counts: *const u32,
     num_slots: u32,
-) -> LmfStatus {
+) -> SfStatus {
     if !accepted_counts.is_null() {
         let slice = unsafe { std::slice::from_raw_parts(accepted_counts, num_slots as usize) };
         let sum: usize = slice.iter().map(|&c| c as usize).sum();
@@ -300,11 +300,11 @@ unsafe extern "C" fn spy_draft_absorb(
 }
 
 unsafe extern "C" fn spy_draft_propose(
-    core: *mut LmfCore,
-    drafter: *mut LmfDrafter,
-    input: *const LmfDraftProposeInput,
-    output: *mut LmfDraftProposeOutput,
-) -> LmfStatus {
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
+    input: *const SfDraftProposeInput,
+    output: *mut SfDraftProposeOutput,
+) -> SfStatus {
     PROPOSE_CALLS.fetch_add(1, Ordering::AcqRel);
     let base = rk_mock_core::vtable()
         .draft_propose
@@ -313,10 +313,10 @@ unsafe extern "C" fn spy_draft_propose(
 }
 
 unsafe extern "C" fn spy_draft_reset_slot(
-    core: *mut LmfCore,
-    drafter: *mut LmfDrafter,
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
     slot_id: u32,
-) -> LmfStatus {
+) -> SfStatus {
     RESET_CALLS.fetch_add(1, Ordering::AcqRel);
     let base = rk_mock_core::vtable()
         .draft_reset_slot
@@ -324,8 +324,8 @@ unsafe extern "C" fn spy_draft_reset_slot(
     unsafe { base(core, drafter, slot_id) }
 }
 
-fn spy_vtable() -> &'static LmfCoreVtableV1 {
-    static VTABLE: std::sync::OnceLock<LmfCoreVtableV1> = std::sync::OnceLock::new();
+fn spy_vtable() -> &'static SfCoreVtableV1 {
+    static VTABLE: std::sync::OnceLock<SfCoreVtableV1> = std::sync::OnceLock::new();
     VTABLE.get_or_init(|| {
         let mut vt = *rk_mock_core::vtable();
         vt.core_create = Some(spy_core_create);
@@ -422,7 +422,7 @@ fn b6_scheduler_disables_speculation_on_prefix_hit_when_drafter_lacks_clone_slot
     cfg.enable_speculation = true;
     let (core, drafter) = make_spy_core(4);
     assert_eq!(
-        drafter.desc().drafter_flags & LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
+        drafter.desc().drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
         0
     );
     let mut sched = Scheduler::new(core, Some(drafter), cfg, None).expect("sched");
@@ -555,7 +555,7 @@ fn s6_reload_drops_old_core_before_loading_replacement_and_s8_teacher_force_pos0
     )
     .expect("spawn");
 
-    // S8: teacher_force in Decode mode must use LMF_STEP_PREFILL at pos == 0 and LMF_STEP_DECODE after.
+    // S8: teacher_force in Decode mode must use SF_STEP_PREFILL at pos == 0 and SF_STEP_DECODE after.
     if let Ok(mut g) = RECORDED_MODES.lock() {
         g.clear();
     }
@@ -571,12 +571,12 @@ fn s6_reload_drops_old_core_before_loading_replacement_and_s8_teacher_force_pos0
     assert_eq!(
         modes,
         vec![
-            LMF_STEP_PREFILL,
-            LMF_STEP_DECODE,
-            LMF_STEP_DECODE,
-            LMF_STEP_DECODE
+            SF_STEP_PREFILL,
+            SF_STEP_DECODE,
+            SF_STEP_DECODE,
+            SF_STEP_DECODE
         ],
-        "teacher_force(Decode) must use LMF_STEP_PREFILL at pos 0 and LMF_STEP_DECODE for pos > 0"
+        "teacher_force(Decode) must use SF_STEP_PREFILL at pos 0 and SF_STEP_DECODE for pos > 0"
     );
 
     // S6: hot-reload must drop old CoreHandle BEFORE creating replacement (peak live cores == 1).

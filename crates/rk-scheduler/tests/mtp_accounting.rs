@@ -2,9 +2,9 @@
 //! and honest speculative draft-token accounting (`max_draft_width` upper bound).
 
 use rk_abi::{
-    CoreCreateConfig, CoreLibrary, LMF_OK, LMF_STEP_DECODE, LMF_STEP_FLAG_USE_MTP,
-    LMF_STEP_PREFILL, LmfCore, LmfCoreVtableV1, LmfModelDesc, LmfStatus, LmfStepInput,
-    LmfStepOutput, LmfStepTelemetry, WeightLoadConfig,
+    CoreCreateConfig, CoreLibrary, SF_OK, SF_STEP_DECODE, SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL,
+    SfCore, SfCoreVtableV1, SfModelDesc, SfStatus, SfStepInput, SfStepOutput, SfStepTelemetry,
+    WeightLoadConfig,
 };
 use rk_kv::KvBudget;
 use rk_scheduler::{
@@ -27,8 +27,8 @@ fn greedy_params(max_tokens: u32, ignore_eos: bool) -> SamplingParams {
     }
 }
 
-fn leak_vtable(vt: LmfCoreVtableV1) -> Arc<CoreLibrary> {
-    let static_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
+fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
+    let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
     CoreLibrary::from_static_vtable(static_ref).expect("valid vtable")
 }
 
@@ -75,27 +75,27 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
     static EXPECTED_POS: AtomicU64 = AtomicU64::new(0);
 
     unsafe extern "C" fn tracking_step(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let base_step = rk_mock_core::vtable().step.unwrap();
         let inp = unsafe { &*input };
         let st = unsafe { base_step(core, input, output, opt_tel) };
-        if st != LMF_OK || inp.num_slots == 0 {
+        if st != SF_OK || inp.num_slots == 0 {
             return st;
         }
         let pos = u64::from(unsafe { *inp.pos_offsets });
         let rc = u64::from(unsafe { *inp.row_counts });
-        if inp.mode == LMF_STEP_PREFILL {
+        if inp.mode == SF_STEP_PREFILL {
             EXPECTED_POS.store(pos + rc, Ordering::Relaxed);
-        } else if inp.mode == LMF_STEP_DECODE {
+        } else if inp.mode == SF_STEP_DECODE {
             let expected = EXPECTED_POS.load(Ordering::Relaxed);
             if pos != expected {
                 TAIL_DESYNC_COUNT.fetch_add(1, Ordering::Relaxed);
             }
-            if (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 {
+            if (inp.flags & SF_STEP_FLAG_USE_MTP) != 0 {
                 TAIL_MTP_STEPS.fetch_add(1, Ordering::Relaxed);
                 let out = unsafe { &*output };
                 let accepted = if !out.out_accepted_counts.is_null() {
@@ -214,15 +214,15 @@ fn native_mtp_records_honest_proposed_upper_bound_not_fake_100_percent() {
     static STANDARD_MTP_STEPS: AtomicU64 = AtomicU64::new(0);
     static STANDARD_MTP_BONUS: AtomicU64 = AtomicU64::new(0);
     unsafe extern "C" fn count_mtp_step(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let base_step = rk_mock_core::vtable().step.unwrap();
         let inp = unsafe { &*input };
         let st = unsafe { base_step(core, input, output, opt_tel) };
-        if st == LMF_OK && inp.mode == LMF_STEP_DECODE && (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 {
+        if st == SF_OK && inp.mode == SF_STEP_DECODE && (inp.flags & SF_STEP_FLAG_USE_MTP) != 0 {
             STANDARD_MTP_STEPS.fetch_add(1, Ordering::Relaxed);
             let out = unsafe { &*output };
             if !out.out_accepted_counts.is_null() {
@@ -299,20 +299,20 @@ fn native_mtp_records_honest_proposed_upper_bound_not_fake_100_percent() {
     // while measured VERIFY_REPLAY draft counters remain 0.
     static ZERO_BONUS_MTP_STEPS: AtomicU64 = AtomicU64::new(0);
     unsafe extern "C" fn zero_bonus_mtp_step(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let base_step = rk_mock_core::vtable().step.unwrap();
         let inp = unsafe { &*input };
-        if inp.mode == LMF_STEP_DECODE && (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 {
+        if inp.mode == SF_STEP_DECODE && (inp.flags & SF_STEP_FLAG_USE_MTP) != 0 {
             ZERO_BONUS_MTP_STEPS.fetch_add(1, Ordering::Relaxed);
             // Strip USE_MTP so core advances by 1 token (0 bonus), then report accepted_counts[0]=1.
             let mut plain_in = *inp;
-            plain_in.flags &= !LMF_STEP_FLAG_USE_MTP;
+            plain_in.flags &= !SF_STEP_FLAG_USE_MTP;
             let st = unsafe { base_step(core, &plain_in, output, opt_tel) };
-            if st == LMF_OK {
+            if st == SF_OK {
                 let out = unsafe { &mut *output };
                 if !out.out_accepted_counts.is_null() {
                     unsafe {
@@ -364,20 +364,20 @@ fn native_mtp_records_honest_proposed_upper_bound_not_fake_100_percent() {
 
 #[test]
 fn native_mtp_two_widths_with_identical_bonus_emit_distinct_capacity_and_no_fake_rate() {
-    unsafe extern "C" fn desc_width_4(core: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
+    unsafe extern "C" fn desc_width_4(core: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
         let base = rk_mock_core::vtable().core_describe.unwrap();
         let st = unsafe { base(core, out) };
-        if st == LMF_OK {
+        if st == SF_OK {
             unsafe {
                 (*out).max_draft_width = 4;
             }
         }
         st
     }
-    unsafe extern "C" fn desc_width_12(core: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
+    unsafe extern "C" fn desc_width_12(core: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
         let base = rk_mock_core::vtable().core_describe.unwrap();
         let st = unsafe { base(core, out) };
-        if st == LMF_OK {
+        if st == SF_OK {
             unsafe {
                 (*out).max_draft_width = 12;
             }

@@ -1,4 +1,4 @@
-//! `lmf gate` subcommand: thin wrapper invoking `python3 -m recipe_testkit gate`.
+//! `subframe gate` subcommand: thin wrapper invoking `python3 -m recipe_testkit gate`.
 
 use crate::{help, next_arg};
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ fn locate_testkit_src(explicit: Option<&str>) -> Option<PathBuf> {
         }
     }
 
-    // 2. Check ancestors of the `lmf` binary (e.g. `<repo>/target/debug/lmf`).
+    // 2. Check ancestors of the `subframe` binary (e.g. `<repo>/target/debug/subframe`).
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors() {
             let candidate = ancestor.join("testkit/src");
@@ -146,7 +146,7 @@ mod tests {
         assert!(found.join("recipe_testkit").is_dir());
 
         let out = cmd_gate(&["--mock".to_string(), "--quick".to_string()]);
-        assert!(out.is_ok(), "lmf gate --mock --quick failed: {out:?}");
+        assert!(out.is_ok(), "subframe gate --mock --quick failed: {out:?}");
     }
 
     #[test]

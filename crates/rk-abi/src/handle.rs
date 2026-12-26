@@ -5,15 +5,15 @@ use crate::config::{
     validate_descriptor_header,
 };
 use crate::consts::{
-    LMF_ABI_VERSION, LMF_ERR_BUFFER_TOO_SMALL, LMF_INVALID_SLOT_ID, LMF_OK, LmfCore, LmfDrafter,
-    LmfStatus, LmfVisionSpan,
+    SF_ABI_VERSION, SF_ERR_BUFFER_TOO_SMALL, SF_INVALID_SLOT_ID, SF_OK, SfCore, SfDrafter,
+    SfStatus, SfVisionSpan,
 };
 use crate::error::{AbiError, StatusCode};
 use crate::ext_handles::{DrafterHandle, VisionSpanHandle};
 use crate::loader::{CoreLibrary, c_error_ptr_to_string};
 use crate::types::{
-    LmfCoreCreateParams, LmfDraftLoadParams, LmfDrafterDesc, LmfModelDesc, LmfSlotStats,
-    LmfTopologyConfig, LmfVisionInput, LmfWeightLoadParams,
+    SfCoreCreateParams, SfDraftLoadParams, SfDrafterDesc, SfModelDesc, SfSlotStats,
+    SfTopologyConfig, SfVisionInput, SfWeightLoadParams,
 };
 use core::ffi::{c_char, c_void};
 use core::mem::size_of;
@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) struct CoreInner {
-    pub(crate) raw: NonNull<LmfCore>,
+    pub(crate) raw: NonNull<SfCore>,
     pub(crate) library: Arc<CoreLibrary>,
 }
 
@@ -32,7 +32,7 @@ impl CoreInner {
         let Some(f) = self.library.vtable().core_last_error else {
             return String::new();
         };
-        // SAFETY: `self.raw` is a live `LmfCore*` owned by `CoreInner`.
+        // SAFETY: `self.raw` is a live `SfCore*` owned by `CoreInner`.
         let msg = c_error_ptr_to_string(unsafe { f(self.raw.as_ptr()) });
         if msg.is_empty() {
             // SAFETY: ABI defines `core_last_error(NULL)` as thread-local error fallback.
@@ -42,8 +42,8 @@ impl CoreInner {
     }
 
     #[inline]
-    pub(crate) fn check(&self, status: LmfStatus) -> Result<(), AbiError> {
-        if status == LMF_OK {
+    pub(crate) fn check(&self, status: SfStatus) -> Result<(), AbiError> {
+        if status == SF_OK {
             return Ok(());
         }
         Err(AbiError::Status {
@@ -85,9 +85,9 @@ impl CoreHandle {
             .map(|s| CString::new(s).map_err(|_| AbiError::InteriorNul("rendezvous_addr")))
             .transpose()?;
 
-        let raw_topo = cfg.topology.as_ref().map(|t| LmfTopologyConfig {
-            struct_size: size_of::<LmfTopologyConfig>() as u32,
-            abi_version: LMF_ABI_VERSION,
+        let raw_topo = cfg.topology.as_ref().map(|t| SfTopologyConfig {
+            struct_size: size_of::<SfTopologyConfig>() as u32,
+            abi_version: SF_ABI_VERSION,
             tp_size: t.tp_size,
             pp_size: t.pp_size,
             ep_size: t.ep_size,
@@ -106,9 +106,9 @@ impl CoreHandle {
             comm_ext: ptr::null(),
         });
 
-        let params = LmfCoreCreateParams {
-            struct_size: size_of::<LmfCoreCreateParams>() as u32,
-            abi_version: LMF_ABI_VERSION,
+        let params = SfCoreCreateParams {
+            struct_size: size_of::<SfCoreCreateParams>() as u32,
+            abi_version: SF_ABI_VERSION,
             device_index: cfg.device_index,
             max_batch_slots: cfg.max_batch_slots,
             max_seq_len: cfg.max_seq_len,
@@ -117,10 +117,10 @@ impl CoreHandle {
             core_options_json: c_opts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
         };
 
-        let mut raw_core: *mut LmfCore = ptr::null_mut();
+        let mut raw_core: *mut SfCore = ptr::null_mut();
         // SAFETY: All pointers in `params` stay valid for the duration of `core_create`.
         let status = unsafe { create_fn(&params, &mut raw_core) };
-        if status != LMF_OK {
+        if status != SF_OK {
             return Err(AbiError::Status {
                 code: StatusCode::from_raw(status),
                 message: library.last_thread_error(),
@@ -155,9 +155,9 @@ impl CoreHandle {
             CString::new(cfg.model_dir.as_str()).map_err(|_| AbiError::InteriorNul("model_dir"))?;
         let c_aux = opt_cstring(cfg.aux_dir.as_deref(), "aux_dir")?;
         let c_spill = opt_cstring(cfg.spill_dir.as_deref(), "spill_dir")?;
-        let params = LmfWeightLoadParams {
-            struct_size: size_of::<LmfWeightLoadParams>() as u32,
-            abi_version: LMF_ABI_VERSION,
+        let params = SfWeightLoadParams {
+            struct_size: size_of::<SfWeightLoadParams>() as u32,
+            abi_version: SF_ABI_VERSION,
             flags: cfg.flags,
             _pad0: 0,
             model_dir: c_model.as_ptr(),
@@ -169,21 +169,21 @@ impl CoreHandle {
         self.inner.check(status)
     }
 
-    pub fn describe(&self) -> Result<LmfModelDesc, AbiError> {
+    pub fn describe(&self) -> Result<SfModelDesc, AbiError> {
         let f = self
             .inner
             .library
             .vtable()
             .core_describe
             .ok_or(AbiError::MissingRequiredFn("core_describe"))?;
-        let mut desc = LmfModelDesc::default();
+        let mut desc = SfModelDesc::default();
         // SAFETY: `desc` is initialized with `struct_size` and `abi_version`.
         let status = unsafe { f(self.inner.raw.as_ptr(), &mut desc) };
         self.inner.check(status)?;
         validate_descriptor_header(
-            "LmfModelDesc",
+            "SfModelDesc",
             desc.struct_size,
-            size_of::<LmfModelDesc>(),
+            size_of::<SfModelDesc>(),
             desc.abi_version,
         )?;
         Ok(desc)
@@ -207,7 +207,7 @@ impl CoreHandle {
                 &mut out_len,
             )
         };
-        if status == LMF_ERR_BUFFER_TOO_SMALL {
+        if status == SF_ERR_BUFFER_TOO_SMALL {
             let required = out_len.checked_add(1).ok_or(AbiError::InvalidDescriptor {
                 descriptor: "core_capabilities_json",
                 reason: "reported length overflowed usize".to_string(),
@@ -243,8 +243,8 @@ impl CoreHandle {
         Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
     }
 
-    /// Snapshot and validate immutable startup metadata (`LmfIsaCaps`, `LmfDeviceCaps`,
-    /// `LmfModelDesc`, capabilities JSON, and shell-authoritative `ValidatedCoreFeatures`).
+    /// Snapshot and validate immutable startup metadata (`SfIsaCaps`, `SfDeviceCaps`,
+    /// `SfModelDesc`, capabilities JSON, and shell-authoritative `ValidatedCoreFeatures`).
     pub fn snapshot_metadata(&self) -> Result<CoreMetadata, AbiError> {
         let (isa, device) = self.inner.library.probe_caps(self.device_index)?;
         let model = self.describe()?;
@@ -267,7 +267,7 @@ impl CoreHandle {
             .vtable()
             .slot_alloc
             .ok_or(AbiError::MissingRequiredFn("slot_alloc"))?;
-        let mut slot_id = LMF_INVALID_SLOT_ID;
+        let mut slot_id = SF_INVALID_SLOT_ID;
         // SAFETY: `self.inner.raw` and `slot_id` are valid.
         let status = unsafe { f(self.inner.raw.as_ptr(), &mut slot_id) };
         self.inner.check(status)?;
@@ -312,7 +312,7 @@ impl CoreHandle {
             .vtable()
             .slot_clone_cow
             .ok_or(AbiError::MissingRequiredFn("slot_clone_cow"))?;
-        let mut dst = LMF_INVALID_SLOT_ID;
+        let mut dst = SF_INVALID_SLOT_ID;
         // SAFETY: `self.inner.raw` and `dst` are valid.
         let status = unsafe {
             f(
@@ -410,14 +410,14 @@ impl CoreHandle {
     }
 
     #[inline]
-    pub fn slot_stats(&self) -> Result<LmfSlotStats, AbiError> {
+    pub fn slot_stats(&self) -> Result<SfSlotStats, AbiError> {
         let f = self
             .inner
             .library
             .vtable()
             .slot_stats
             .ok_or(AbiError::MissingRequiredFn("slot_stats"))?;
-        let mut stats = LmfSlotStats::default();
+        let mut stats = SfSlotStats::default();
         // SAFETY: `stats` is initialized with `struct_size` and `abi_version`.
         let status = unsafe { f(self.inner.raw.as_ptr(), &mut stats) };
         self.inner.check(status)?;
@@ -438,15 +438,15 @@ impl CoreHandle {
             .draft_load
             .ok_or(AbiError::Unsupported("draft_load"))?;
         let c_dir = CString::new(drafter_dir).map_err(|_| AbiError::InteriorNul("drafter_dir"))?;
-        let params = LmfDraftLoadParams {
-            struct_size: size_of::<LmfDraftLoadParams>() as u32,
-            abi_version: LMF_ABI_VERSION,
+        let params = SfDraftLoadParams {
+            struct_size: size_of::<SfDraftLoadParams>() as u32,
+            abi_version: SF_ABI_VERSION,
             max_draft_width,
             flags,
             drafter_dir: c_dir.as_ptr(),
         };
-        let mut raw_drafter: *mut LmfDrafter = ptr::null_mut();
-        let mut desc = LmfDrafterDesc::default();
+        let mut raw_drafter: *mut SfDrafter = ptr::null_mut();
+        let mut desc = SfDrafterDesc::default();
         // SAFETY: All pointers remain valid for `draft_load`.
         let status = unsafe {
             f(
@@ -481,9 +481,9 @@ impl CoreHandle {
             .vtable()
             .vision_encode
             .ok_or(AbiError::Unsupported("vision_encode"))?;
-        let input = LmfVisionInput {
-            struct_size: size_of::<LmfVisionInput>() as u32,
-            abi_version: LMF_ABI_VERSION,
+        let input = SfVisionInput {
+            struct_size: size_of::<SfVisionInput>() as u32,
+            abi_version: SF_ABI_VERSION,
             dtype,
             width,
             height,
@@ -493,7 +493,7 @@ impl CoreHandle {
             data_bytes: data.len() as u64,
             data: data.as_ptr().cast::<c_void>(),
         };
-        let mut raw_span: *mut LmfVisionSpan = ptr::null_mut();
+        let mut raw_span: *mut SfVisionSpan = ptr::null_mut();
         // SAFETY: `input.data` points to `data` for `data.len()` bytes.
         let status = unsafe { f(self.inner.raw.as_ptr(), &input, &mut raw_span) };
         self.inner.check(status)?;

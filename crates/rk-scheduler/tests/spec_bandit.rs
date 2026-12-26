@@ -2,10 +2,10 @@
 //! and full `Scheduler` (`PairState` + `Vl3Calibrator` + `VERIFY_REPLAY`) width escalation.
 
 use rk_abi::{
-    CoreCreateConfig, CoreHandle, CoreLibrary, LMF_DRAFTER_FLAG_EMITS_CONFIDENCES,
-    LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LMF_OK,
-    LmfCore, LmfCoreVtableV1, LmfDraftLoadParams, LmfDraftProposeInput, LmfDraftProposeOutput,
-    LmfDrafter, LmfDrafterDesc, LmfStatus, WeightLoadConfig,
+    CoreCreateConfig, CoreHandle, CoreLibrary, SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+    SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SF_OK, SfCore,
+    SfCoreVtableV1, SfDraftLoadParams, SfDraftProposeInput, SfDraftProposeOutput, SfDrafter,
+    SfDrafterDesc, SfStatus, WeightLoadConfig,
 };
 use rk_kv::KvBudget;
 use rk_mock_core::state::{advance_state, argmax_token};
@@ -335,11 +335,11 @@ struct PerfectDrafter {
 }
 
 unsafe extern "C" fn perfect_draft_load(
-    _core: *mut LmfCore,
-    params: *const LmfDraftLoadParams,
-    out_drafter: *mut *mut LmfDrafter,
-    out_desc: *mut LmfDrafterDesc,
-) -> LmfStatus {
+    _core: *mut SfCore,
+    params: *const SfDraftLoadParams,
+    out_drafter: *mut *mut SfDrafter,
+    out_desc: *mut SfDrafterDesc,
+) -> SfStatus {
     let p = unsafe { &*params };
     let width = if p.max_draft_width == 0 {
         14
@@ -348,49 +348,49 @@ unsafe extern "C" fn perfect_draft_load(
     };
     let d = Box::new(PerfectDrafter { max_width: width });
     unsafe {
-        *out_drafter = Box::into_raw(d).cast::<LmfDrafter>();
+        *out_drafter = Box::into_raw(d).cast::<SfDrafter>();
         (*out_desc).max_draft_width = width;
         (*out_desc).step1_width = 3;
         (*out_desc).est_draft_us = 25;
-        (*out_desc).drafter_flags = LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
-            | LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
-            | LMF_DRAFTER_FLAG_EMITS_CONFIDENCES;
+        (*out_desc).drafter_flags = SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
+            | SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
+            | SF_DRAFTER_FLAG_EMITS_CONFIDENCES;
     }
-    LMF_OK
+    SF_OK
 }
 
-unsafe extern "C" fn perfect_draft_destroy(_core: *mut LmfCore, drafter: *mut LmfDrafter) {
+unsafe extern "C" fn perfect_draft_destroy(_core: *mut SfCore, drafter: *mut SfDrafter) {
     if !drafter.is_null() {
         drop(unsafe { Box::from_raw(drafter.cast::<PerfectDrafter>()) });
     }
 }
 
 unsafe extern "C" fn perfect_draft_reset(
-    _core: *mut LmfCore,
-    _drafter: *mut LmfDrafter,
+    _core: *mut SfCore,
+    _drafter: *mut SfDrafter,
     _slot_id: u32,
-) -> LmfStatus {
-    LMF_OK
+) -> SfStatus {
+    SF_OK
 }
 
 unsafe extern "C" fn perfect_draft_absorb(
-    _core: *mut LmfCore,
-    _drafter: *mut LmfDrafter,
+    _core: *mut SfCore,
+    _drafter: *mut SfDrafter,
     _slot_ids: *const u32,
     _accepted_counts: *const u32,
     num_slots: u32,
-) -> LmfStatus {
+) -> SfStatus {
     ABSORB_CALLS.fetch_add(1, Ordering::AcqRel);
     MAX_ABSORB_SLOTS_ON_PREFILL.fetch_max(num_slots, Ordering::AcqRel);
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn perfect_draft_propose(
-    _core: *mut LmfCore,
-    drafter: *mut LmfDrafter,
-    input: *const LmfDraftProposeInput,
-    output: *mut LmfDraftProposeOutput,
-) -> LmfStatus {
+    _core: *mut SfCore,
+    drafter: *mut SfDrafter,
+    input: *const SfDraftProposeInput,
+    output: *mut SfDraftProposeOutput,
+) -> SfStatus {
     let d = unsafe { &*drafter.cast::<PerfectDrafter>() };
     let inp = unsafe { &*input };
     let out = unsafe { &mut *output };
@@ -425,11 +425,11 @@ unsafe extern "C" fn perfect_draft_propose(
         }
         cursor += k;
     }
-    LMF_OK
+    SF_OK
 }
 
-fn perfect_vtable() -> &'static LmfCoreVtableV1 {
-    static VT: std::sync::OnceLock<LmfCoreVtableV1> = std::sync::OnceLock::new();
+fn perfect_vtable() -> &'static SfCoreVtableV1 {
+    static VT: std::sync::OnceLock<SfCoreVtableV1> = std::sync::OnceLock::new();
     VT.get_or_init(|| {
         let mut vt = *rk_mock_core::vtable();
         vt.draft_load = Some(perfect_draft_load);
@@ -589,6 +589,6 @@ fn prefill_absorb_drafter_absorbs_each_concurrent_slot_immediately() {
     assert_eq!(
         MAX_ABSORB_SLOTS_ON_PREFILL.load(Ordering::Acquire),
         1,
-        "prefill with LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB must never overwrite shared taps across slots"
+        "prefill with SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB must never overwrite shared taps across slots"
     );
 }

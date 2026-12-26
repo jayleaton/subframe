@@ -1,8 +1,8 @@
 //! Soundness tests for safe `CoreHandle::step` validation, telemetry, vision spans, and error fallback.
 
 use rk_abi::{
-    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, LMF_DTYPE_U8, LMF_STEP_DECODE,
-    LMF_STEP_FLAG_CAPTURE_PHASE, LMF_STEP_PREFILL, LmfPhaseSample, StepInputView, StepOutputView,
+    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, SF_DTYPE_U8, SF_STEP_DECODE,
+    SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_PREFILL, SfPhaseSample, StepInputView, StepOutputView,
     StepTelemetryView, WeightLoadConfig,
 };
 
@@ -37,7 +37,7 @@ fn step_rejects_mismatched_row_counts_sum_and_short_accepted_counts() {
     let err = core
         .step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
+                mode: SF_STEP_PREFILL,
                 flags: 0,
                 top_k: 0,
                 slot_ids: &[s0, s1],
@@ -65,7 +65,7 @@ fn step_rejects_mismatched_row_counts_sum_and_short_accepted_counts() {
     let err_acc = core
         .step(
             &StepInputView {
-                mode: LMF_STEP_DECODE,
+                mode: SF_STEP_DECODE,
                 flags: 0,
                 top_k: 0,
                 slot_ids: &[s0, s1],
@@ -98,14 +98,14 @@ fn step_rejects_foreign_vision_span_and_captures_safe_telemetry() {
     let mut core_b = make_core();
     let slot_a = core_a.slot_alloc().expect("slot_a");
     let foreign_span = core_b
-        .vision_encode(LMF_DTYPE_U8, 8, 8, 3, 1, &[3u8; 32])
+        .vision_encode(SF_DTYPE_U8, 8, 8, 3, 1, &[3u8; 32])
         .expect("foreign vision span");
 
     let mut out = [0u32; 1];
     let err = core_a
         .step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
+                mode: SF_STEP_PREFILL,
                 flags: 0,
                 top_k: 0,
                 slot_ids: &[slot_a],
@@ -129,15 +129,15 @@ fn step_rejects_foreign_vision_span_and_captures_safe_telemetry() {
     assert!(matches!(err, AbiError::InvalidArgument(_)));
 
     let own_span = core_a
-        .vision_encode(LMF_DTYPE_U8, 8, 8, 3, 1, &[5u8; 32])
+        .vision_encode(SF_DTYPE_U8, 8, 8, 3, 1, &[5u8; 32])
         .expect("own vision span");
-    let mut phases = [LmfPhaseSample::default(); 4];
+    let mut phases = [SfPhaseSample::default(); 4];
     let mut tel = StepTelemetryView::new(Some(&mut phases));
     core_a
         .step(
             &StepInputView {
-                mode: LMF_STEP_PREFILL,
-                flags: LMF_STEP_FLAG_CAPTURE_PHASE,
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_CAPTURE_PHASE,
                 top_k: 0,
                 slot_ids: &[slot_a],
                 pos_offsets: &[0],

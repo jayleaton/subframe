@@ -5,8 +5,8 @@
 #ifndef QWEN35B_TYPES_H
 #define QWEN35B_TYPES_H
 
-#include "lmframe_core.h"
-#include "lmf_mmap_weights.h"
+#include "subframe_core.h"
+#include "sf_mmap_weights.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -83,7 +83,7 @@ typedef struct QwenStTensor {
 } QwenStTensor;
 
 typedef struct QwenStIndex {
-    LmfMmapFile  *shards;
+    SfMmapFile  *shards;
     uint32_t      num_shards;
     uint32_t      num_tensors;
     uint32_t      hash_cap;
@@ -91,7 +91,7 @@ typedef struct QwenStIndex {
     QwenStTensor *tensors;
     uint32_t     *hash_slots; /* index + 1, 0 = empty */
 
-    /* Direct host-mapped PLE n-gram table (via lmf_mmap_weights.h) */
+    /* Direct host-mapped PLE n-gram table (via sf_mmap_weights.h) */
     uint32_t       ple_ready;
     uint32_t       ple_is_fp8;
     uint64_t       ple_shard_rows;
@@ -109,15 +109,15 @@ typedef struct QwenStIndex {
 typedef struct QwenBackend QwenBackend;
 
 /* Backend lifecycle & execution hooks implemented by CUDA or CPU smoke backend. */
-LmfStatus qwen_backend_probe_caps(
+SfStatus qwen_backend_probe_caps(
     uint32_t device_index,
-    LmfIsaCaps *out_isa,
-    LmfDeviceCaps *out_dev,
+    SfIsaCaps *out_isa,
+    SfDeviceCaps *out_dev,
     char *err,
     size_t err_cap
 );
 
-LmfStatus qwen_backend_create(
+SfStatus qwen_backend_create(
     uint32_t device_index,
     uint32_t max_slots,
     uint32_t max_seq_len,
@@ -126,7 +126,7 @@ LmfStatus qwen_backend_create(
     size_t err_cap
 );
 
-LmfStatus qwen_backend_load_weights(
+SfStatus qwen_backend_load_weights(
     QwenBackend *be,
     const char *model_dir,
     const QwenConfig *cfg,
@@ -138,21 +138,21 @@ LmfStatus qwen_backend_load_weights(
 
 void qwen_backend_destroy(QwenBackend *be);
 
-void qwen_backend_describe(const QwenBackend *be, LmfModelDesc *desc);
+void qwen_backend_describe(const QwenBackend *be, SfModelDesc *desc);
 
 size_t qwen_backend_caps_json(const QwenBackend *be, char *buf, size_t cap);
 
-LmfStatus qwen_backend_slot_alloc(
+SfStatus qwen_backend_slot_alloc(
     QwenBackend *be,
     uint32_t *out_slot,
     char *err,
     size_t err_cap
 );
 
-LmfStatus qwen_backend_slot_free(QwenBackend *be, uint32_t slot_id);
-LmfStatus qwen_backend_slot_reset(QwenBackend *be, uint32_t slot_id);
+SfStatus qwen_backend_slot_free(QwenBackend *be, uint32_t slot_id);
+SfStatus qwen_backend_slot_reset(QwenBackend *be, uint32_t slot_id);
 
-LmfStatus qwen_backend_slot_clone_cow(
+SfStatus qwen_backend_slot_clone_cow(
     QwenBackend *be,
     uint32_t src_slot,
     uint32_t prefix_tokens,
@@ -161,23 +161,23 @@ LmfStatus qwen_backend_slot_clone_cow(
     size_t err_cap
 );
 
-LmfStatus qwen_backend_slot_snapshot(QwenBackend *be, uint32_t slot_id);
+SfStatus qwen_backend_slot_snapshot(QwenBackend *be, uint32_t slot_id);
 
-LmfStatus qwen_backend_slot_commit_batch(
+SfStatus qwen_backend_slot_commit_batch(
     QwenBackend *be,
     const uint32_t *slot_ids,
     const uint32_t *accepted,
     uint32_t num_slots
 );
 
-LmfStatus qwen_backend_slot_rollback(QwenBackend *be, uint32_t slot_id);
-LmfStatus qwen_backend_slot_stats(const QwenBackend *be, LmfSlotStats *out_stats);
+SfStatus qwen_backend_slot_rollback(QwenBackend *be, uint32_t slot_id);
+SfStatus qwen_backend_slot_stats(const QwenBackend *be, SfSlotStats *out_stats);
 
-LmfStatus qwen_backend_step(
+SfStatus qwen_backend_step(
     QwenBackend *be,
-    const LmfStepInput *in,
-    LmfStepOutput *out,
-    LmfStepTelemetry *opt_tel,
+    const SfStepInput *in,
+    SfStepOutput *out,
+    SfStepTelemetry *opt_tel,
     char *err,
     size_t err_cap
 );

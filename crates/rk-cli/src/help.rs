@@ -1,15 +1,15 @@
-//! Help text for `lmf` and all 9 subcommands.
+//! Help text for `subframe` and all 9 subcommands.
 
 pub(crate) fn usage() -> String {
     [
-        "LmFrame CLI (`lmf`)",
+        "SubFrame CLI (`subframe`)",
         "",
-        "Usage: lmf <subcommand> [options]",
+        "Usage: subframe <subcommand> [options]",
         "",
         "Subcommands:",
-        "  new            Scaffold a new C, C++, Rust, or Zig model core with lmframe.toml",
-        "  check-abi      Validate a model core against include/lmframe_core.h v1",
-        "  serve          Boot OpenAI-compatible HTTP/SSE server (reads ./lmframe.toml if present)",
+        "  new            Scaffold a new C, C++, Rust, or Zig model core with subframe.toml",
+        "  check-abi      Validate a model core against include/subframe_core.h v1",
+        "  serve          Boot OpenAI-compatible HTTP/SSE server (reads ./subframe.toml if present)",
         "  bench-decode   Run in-process decode microbenchmark directly over CoreHandle",
         "  kl-eval        Run Top-and-KLD teacher-forced KL evaluation",
         "  capabilities   Print merged ISA, device, model, and core capabilities JSON",
@@ -17,7 +17,7 @@ pub(crate) fn usage() -> String {
         "  gate           Run verification gates via `recipe_testkit gate`",
         "  info           Print CLI version, ABI version, mock backend, and endpoints",
         "",
-        "Run `lmf <subcommand> --help` for subcommand options.",
+        "Run `subframe <subcommand> --help` for subcommand options.",
     ]
     .join("\n")
 }
@@ -33,10 +33,10 @@ pub(crate) fn new_help() -> String {
     let backends_csv = crate::new_cmd::ALL_BACKENDS.join(", ");
     [
         format!(
-            "Usage: lmf new <name> [--lang <{langs}>] [--backend <{backends}>] [--dir <path>] [--force]"
+            "Usage: subframe new <name> [--lang <{langs}>] [--backend <{backends}>] [--dir <path>] [--force]"
         ),
         String::new(),
-        "Scaffold a new LmFrame model core with vendored include/lmframe_core.h and lmframe.toml."
+        "Scaffold a new SubFrame model core with vendored include/subframe_core.h and subframe.toml."
             .to_string(),
         String::new(),
         "Options:".to_string(),
@@ -57,15 +57,15 @@ pub(crate) fn new_help() -> String {
 
 pub(crate) fn check_abi_help() -> String {
     [
-        "Usage: lmf check-abi [--core <path|mock>] [--model <dir>] [--device <idx>] [--manifest <lmframe.toml>] [--json]",
+        "Usage: subframe check-abi [--core <path|mock>] [--model <dir>] [--device <idx>] [--manifest <subframe.toml>] [--json]",
         "",
-        "Validate a static or dynamic core against include/lmframe_core.h v1.0 (4-slot probe instance).",
+        "Validate a static or dynamic core against include/subframe_core.h v1.0 (4-slot probe instance).",
         "",
         "Options:",
         "  --core <path|mock>       Core shared library path or `mock` (default: manifest or mock)",
         "  --model <dir>            Model weights directory (default: manifest or mock/weights)",
         "  --device <idx>           Device index (default: manifest or 0)",
-        "  --manifest <path>        Explicit lmframe.toml path (auto-discovers ./lmframe.toml)",
+        "  --manifest <path>        Explicit subframe.toml path (auto-discovers ./subframe.toml)",
         "  --json                   Emit structured JSON report",
         "  -h, --help               Print this help and exit 0",
     ]
@@ -74,16 +74,16 @@ pub(crate) fn check_abi_help() -> String {
 
 pub(crate) fn serve_help() -> String {
     [
-        "Usage: lmf serve [--manifest <lmframe.toml>] [--core <path|mock>] [--model <dir>]",
-        "                 [--model-name <name>] [--profile <hardware.toml>]",
-        "                 [--drafter <path|mock|none>] [--spec-mode <auto|off|mtp|draft>]",
-        "                 [--host <addr>] [--port <port>] [--allow-reload]",
-        "                 [--max-batch-size <n>] [--max-context-tokens <n>] [--device <idx>]",
+        "Usage: subframe serve [--manifest <subframe.toml>] [--core <path|mock>] [--model <dir>]",
+        "                      [--model-name <name>] [--profile <hardware.toml>]",
+        "                      [--drafter <path|mock|none>] [--spec-mode <auto|off|mtp|draft>]",
+        "                      [--host <addr>] [--port <port>] [--allow-reload]",
+        "                      [--max-batch-size <n>] [--max-context-tokens <n>] [--device <idx>]",
         "",
         "Boot the OpenAI-compatible HTTP/SSE serving shell.",
         "",
         "Options:",
-        "  --manifest <path>        Explicit lmframe.toml path (auto-discovers ./lmframe.toml)",
+        "  --manifest <path>        Explicit subframe.toml path (auto-discovers ./subframe.toml)",
         "  --core <path|mock>       Core shared library path or `mock`",
         "  --model <dir>            Model weights directory",
         "  --aux-dir <dir>          Optional auxiliary weights/assets directory",
@@ -106,21 +106,21 @@ pub(crate) fn serve_help() -> String {
 
 pub(crate) fn bench_decode_help() -> String {
     [
-        "Usage: lmf bench-decode [--manifest <lmframe.toml>] [--core <path|mock>] [--model <dir>]",
-        "                        [--batch-size <n>] [--prompt-tokens <n>] [--steps <n>]",
-        "                        [--warmup <n>] [--profile] [--device <idx>] [--json]",
+        "Usage: subframe bench-decode [--manifest <subframe.toml>] [--core <path|mock>] [--model <dir>]",
+        "                             [--batch-size <n>] [--prompt-tokens <n>] [--steps <n>]",
+        "                             [--warmup <n>] [--profile] [--device <idx>] [--json]",
         "",
         "Run an in-process decode microbenchmark directly over CoreHandle.",
         "",
         "Options:",
-        "  --manifest <path>        Explicit lmframe.toml path",
+        "  --manifest <path>        Explicit subframe.toml path",
         "  --core <path|mock>       Core shared library path or `mock`",
         "  --model <dir>            Model weights directory",
         "  --batch-size <n>         Batch size (default: 1)",
         "  --prompt-tokens <n>      Prompt length before decode (default: 64)",
         "  --steps <n>              Measured decode steps (default: 64)",
         "  --warmup <n>             Warmup decode steps (default: 8)",
-        "  --profile                Capture per-phase timings (LMF_STEP_FLAG_CAPTURE_PHASE)",
+        "  --profile                Capture per-phase timings (SF_STEP_FLAG_CAPTURE_PHASE)",
         "  --device <idx>           Device index (default: 0)",
         "  --json                   Emit JSON report",
         "  -h, --help               Print this help and exit 0",
@@ -130,15 +130,15 @@ pub(crate) fn bench_decode_help() -> String {
 
 pub(crate) fn kl_eval_help() -> String {
     [
-        "Usage: lmf kl-eval [--manifest <lmframe.toml>] [--core <path|mock>] [--ref-core <path|mock>]",
-        "                   [--url <http://host:port>] [--ref-url <http://host:port>]",
-        "                   [--mode <decode|decode16|prefill>] [--tokens <n>] [--top-k <k>]",
-        "                   [--device <idx>] [--model <dir>] [--out <path>]",
+        "Usage: subframe kl-eval [--manifest <subframe.toml>] [--core <path|mock>] [--ref-core <path|mock>]",
+        "                        [--url <http://host:port>] [--ref-url <http://host:port>]",
+        "                        [--mode <decode|decode16|prefill>] [--tokens <n>] [--top-k <k>]",
+        "                        [--device <idx>] [--model <dir>] [--out <path>]",
         "",
-        "Run exact float64 Top-and-KLD teacher-forced KL evaluation (requires LMF_CORE_CAP_LOGITS_TOPK).",
+        "Run exact float64 Top-and-KLD teacher-forced KL evaluation (requires SF_CORE_CAP_LOGITS_TOPK).",
         "",
         "Options:",
-        "  --manifest <path>        Explicit lmframe.toml path",
+        "  --manifest <path>        Explicit subframe.toml path",
         "  --core <path|mock>       Candidate core library path or `mock`",
         "  --ref-core <path|mock>   Reference core library path or `mock` (default: mock)",
         "  --url <http://...>       Evaluate a live candidate server via /v1/internal/teacher_force",
@@ -156,12 +156,12 @@ pub(crate) fn kl_eval_help() -> String {
 
 pub(crate) fn capabilities_help() -> String {
     [
-        "Usage: lmf capabilities [--manifest <lmframe.toml>] [--core <path|mock>] [--model <dir>] [--device <idx>]",
+        "Usage: subframe capabilities [--manifest <subframe.toml>] [--core <path|mock>] [--model <dir>] [--device <idx>]",
         "",
         "Print merged ISA, device, model, and core capabilities JSON.",
         "",
         "Options:",
-        "  --manifest <path>        Explicit lmframe.toml path",
+        "  --manifest <path>        Explicit subframe.toml path",
         "  --core <path|mock>       Core shared library path or `mock`",
         "  --model <dir>            Model weights directory",
         "  --device <idx>           Device index (default: 0)",
@@ -172,7 +172,7 @@ pub(crate) fn capabilities_help() -> String {
 
 pub(crate) fn inspect_help() -> String {
     [
-        "Usage: lmf inspect <model-dir|file.safetensors> [--tensors] [--json]",
+        "Usage: subframe inspect <model-dir|file.safetensors> [--tensors] [--json]",
         "",
         "Inspect a safetensors model directory or shard file.",
         "",
@@ -186,9 +186,9 @@ pub(crate) fn inspect_help() -> String {
 
 pub(crate) fn gate_wrapper_header() -> String {
     [
-        "Usage: lmf gate [--testkit-dir <path/to/testkit/src>] [recipe_testkit gate options...]",
+        "Usage: subframe gate [--testkit-dir <path/to/testkit/src>] [recipe_testkit gate options...]",
         "",
-        "LmFrame wrapper around `python3 -m recipe_testkit gate` (auto-discovers testkit/src).",
+        "SubFrame wrapper around `python3 -m recipe_testkit gate` (auto-discovers testkit/src).",
         "Wrapper options:",
         "  --testkit-dir <path>     Explicit path to testkit/src containing recipe_testkit",
     ]
@@ -197,9 +197,9 @@ pub(crate) fn gate_wrapper_header() -> String {
 
 pub(crate) fn info_help() -> String {
     [
-        "Usage: lmf info",
+        "Usage: subframe info",
         "",
-        "Print LmFrame CLI version, ABI version, default mock backend, and canonical HTTP endpoints.",
+        "Print SubFrame CLI version, ABI version, default mock backend, and canonical HTTP endpoints.",
         "",
         "Options:",
         "  -h, --help               Print this help and exit 0",

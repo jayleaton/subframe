@@ -2,10 +2,10 @@
 //! speculation) from scratch storage stride, and route-specific width caps (target vs drafter).
 
 use rk_abi::{
-    CoreCreateConfig, CoreLibrary, LMF_CORE_CAP_IN_MODEL_MTP, LMF_OK, LMF_STEP_DECODE,
-    LMF_STEP_FLAG_USE_MTP, LMF_STEP_VERIFY_REPLAY, LmfCore, LmfCoreVtableV1, LmfDraftLoadParams,
-    LmfDraftProposeInput, LmfDraftProposeOutput, LmfDrafter, LmfDrafterDesc, LmfModelDesc,
-    LmfStatus, LmfStepInput, LmfStepOutput, LmfStepTelemetry, WeightLoadConfig,
+    CoreCreateConfig, CoreLibrary, SF_CORE_CAP_IN_MODEL_MTP, SF_OK, SF_STEP_DECODE,
+    SF_STEP_FLAG_USE_MTP, SF_STEP_VERIFY_REPLAY, SfCore, SfCoreVtableV1, SfDraftLoadParams,
+    SfDraftProposeInput, SfDraftProposeOutput, SfDrafter, SfDrafterDesc, SfModelDesc, SfStatus,
+    SfStepInput, SfStepOutput, SfStepTelemetry, WeightLoadConfig,
 };
 use rk_kv::KvBudget;
 use rk_scheduler::{
@@ -16,8 +16,8 @@ use rk_telemetry::MetricsRegistry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-fn leak_vtable(vt: LmfCoreVtableV1) -> Arc<CoreLibrary> {
-    let static_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
+fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
+    let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
     CoreLibrary::from_static_vtable(static_ref).expect("valid vtable")
 }
 
@@ -78,31 +78,28 @@ fn zero_target_max_draft_width_disables_all_speculation_including_copy_draft() {
     static VERIFY_CALLS: AtomicU64 = AtomicU64::new(0);
     static MTP_CALLS: AtomicU64 = AtomicU64::new(0);
 
-    unsafe extern "C" fn desc_width_zero(
-        core: *const LmfCore,
-        out: *mut LmfModelDesc,
-    ) -> LmfStatus {
+    unsafe extern "C" fn desc_width_zero(core: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
         let base = rk_mock_core::vtable().core_describe.unwrap();
         let st = unsafe { base(core, out) };
-        if st == LMF_OK {
+        if st == SF_OK {
             unsafe {
                 (*out).max_draft_width = 0;
-                (*out).core_cap_flags &= !LMF_CORE_CAP_IN_MODEL_MTP;
+                (*out).core_cap_flags &= !SF_CORE_CAP_IN_MODEL_MTP;
             }
         }
         st
     }
 
     unsafe extern "C" fn counting_step(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let inp = unsafe { &*input };
-        if inp.mode == LMF_STEP_VERIFY_REPLAY {
+        if inp.mode == SF_STEP_VERIFY_REPLAY {
             VERIFY_CALLS.fetch_add(1, Ordering::Relaxed);
-        } else if inp.mode == LMF_STEP_DECODE && (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 {
+        } else if inp.mode == SF_STEP_DECODE && (inp.flags & SF_STEP_FLAG_USE_MTP) != 0 {
             MTP_CALLS.fetch_add(1, Ordering::Relaxed);
         }
         let base = rk_mock_core::vtable().step.unwrap();
@@ -160,10 +157,10 @@ fn zero_target_max_draft_width_disables_all_speculation_including_copy_draft() {
 fn target_width_one_never_exceeds_two_verify_rows() {
     static MAX_VERIFY_ROW_COUNT: AtomicU32 = AtomicU32::new(0);
 
-    unsafe extern "C" fn desc_width_one(core: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
+    unsafe extern "C" fn desc_width_one(core: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
         let base = rk_mock_core::vtable().core_describe.unwrap();
         let st = unsafe { base(core, out) };
-        if st == LMF_OK {
+        if st == SF_OK {
             unsafe {
                 (*out).max_draft_width = 1;
             }
@@ -172,13 +169,13 @@ fn target_width_one_never_exceeds_two_verify_rows() {
     }
 
     unsafe extern "C" fn tracking_step(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let inp = unsafe { &*input };
-        if inp.mode == LMF_STEP_VERIFY_REPLAY && inp.num_slots > 0 {
+        if inp.mode == SF_STEP_VERIFY_REPLAY && inp.num_slots > 0 {
             let rcs = unsafe { std::slice::from_raw_parts(inp.row_counts, inp.num_slots as usize) };
             for &rc in rcs {
                 MAX_VERIFY_ROW_COUNT.fetch_max(rc, Ordering::Relaxed);
@@ -239,27 +236,27 @@ fn explicit_mtp_uses_target_width_even_with_narrower_or_zero_width_external_draf
     static DRAFTER_PROPOSE_CALLS: AtomicU64 = AtomicU64::new(0);
     static DRAFTER_OVERRIDE_WIDTH: AtomicU32 = AtomicU32::new(1);
 
-    unsafe extern "C" fn target_desc_w4(core: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
+    unsafe extern "C" fn target_desc_w4(core: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
         let base = rk_mock_core::vtable().core_describe.unwrap();
         let st = unsafe { base(core, out) };
-        if st == LMF_OK {
+        if st == SF_OK {
             unsafe {
                 (*out).max_draft_width = 4;
-                (*out).core_cap_flags |= LMF_CORE_CAP_IN_MODEL_MTP;
+                (*out).core_cap_flags |= SF_CORE_CAP_IN_MODEL_MTP;
             }
         }
         st
     }
 
     unsafe extern "C" fn drafter_load_override(
-        core: *mut LmfCore,
-        params: *const LmfDraftLoadParams,
-        out_drafter: *mut *mut LmfDrafter,
-        out_desc: *mut LmfDrafterDesc,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        params: *const SfDraftLoadParams,
+        out_drafter: *mut *mut SfDrafter,
+        out_desc: *mut SfDrafterDesc,
+    ) -> SfStatus {
         let base = rk_mock_core::vtable().draft_load.unwrap();
         let st = unsafe { base(core, params, out_drafter, out_desc) };
-        if st == LMF_OK && !out_desc.is_null() {
+        if st == SF_OK && !out_desc.is_null() {
             let w = DRAFTER_OVERRIDE_WIDTH.load(Ordering::Relaxed);
             unsafe {
                 (*out_desc).max_draft_width = w;
@@ -270,29 +267,29 @@ fn explicit_mtp_uses_target_width_even_with_narrower_or_zero_width_external_draf
     }
 
     unsafe extern "C" fn tracking_propose(
-        core: *mut LmfCore,
-        drafter: *mut LmfDrafter,
-        input: *const LmfDraftProposeInput,
-        output: *mut LmfDraftProposeOutput,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        drafter: *mut SfDrafter,
+        input: *const SfDraftProposeInput,
+        output: *mut SfDraftProposeOutput,
+    ) -> SfStatus {
         DRAFTER_PROPOSE_CALLS.fetch_add(1, Ordering::Relaxed);
         let base = rk_mock_core::vtable().draft_propose.unwrap();
         unsafe { base(core, drafter, input, output) }
     }
 
     unsafe extern "C" fn tracking_step(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let inp = unsafe { &*input };
         let base = rk_mock_core::vtable().step.unwrap();
         let st = unsafe { base(core, input, output, opt_tel) };
-        if st == LMF_OK {
-            if inp.mode == LMF_STEP_VERIFY_REPLAY {
+        if st == SF_OK {
+            if inp.mode == SF_STEP_VERIFY_REPLAY {
                 VERIFY_STEPS.fetch_add(1, Ordering::Relaxed);
-            } else if inp.mode == LMF_STEP_DECODE && (inp.flags & LMF_STEP_FLAG_USE_MTP) != 0 {
+            } else if inp.mode == SF_STEP_DECODE && (inp.flags & SF_STEP_FLAG_USE_MTP) != 0 {
                 MTP_STEPS.fetch_add(1, Ordering::Relaxed);
                 let out = unsafe { &*output };
                 if !out.out_accepted_counts.is_null() {

@@ -11,8 +11,8 @@ use crate::scratch::{SamplingPolicy, SpeculationLimits, StepScratchBuffers};
 pub(crate) use crate::slot::{ActiveSlot, SlotPhase, WaitingRequest};
 use crate::spec::{CopyIndex, PairState, VerifyLatencyCurve, Vl3Calibrator};
 use rk_abi::{
-    AbiError, CoreHandle, CoreMetadata, DrafterHandle, LMF_DRAFTER_FLAG_EMITS_CONFIDENCES,
-    LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, LmfModelDesc,
+    AbiError, CoreHandle, CoreMetadata, DrafterHandle, SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+    SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SfModelDesc,
     StatusCode,
 };
 use rk_kv::{PrefixCache, PrefixCacheConfig, VisionHashSpan};
@@ -26,7 +26,7 @@ use std::time::Instant;
 pub struct Scheduler {
     pub(crate) core: CoreHandle,
     pub(crate) drafter: Option<DrafterHandle>,
-    pub(crate) model_desc: LmfModelDesc,
+    pub(crate) model_desc: SfModelDesc,
     pub(crate) metadata: Arc<CoreMetadata>,
     pub(crate) config: EngineConfig,
     pub(crate) prefix_cache: PrefixCache,
@@ -80,9 +80,9 @@ impl Scheduler {
         let est_draft_us = drafter.as_ref().map_or(25, |d| d.desc().est_draft_us);
         let drafter_emits_confidences = drafter
             .as_ref()
-            .is_some_and(|d| (d.desc().drafter_flags & LMF_DRAFTER_FLAG_EMITS_CONFIDENCES) != 0);
+            .is_some_and(|d| (d.desc().drafter_flags & SF_DRAFTER_FLAG_EMITS_CONFIDENCES) != 0);
         let drafter_requires_prefill_absorb = drafter.as_ref().is_some_and(|d| {
-            (d.desc().drafter_flags & LMF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0
+            (d.desc().drafter_flags & SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0
         });
 
         let kv_cfg = config.prefix_cache_override.unwrap_or_else(|| {
@@ -187,7 +187,7 @@ impl Scheduler {
         self.waiting.len()
     }
 
-    pub fn core_slot_stats(&self) -> Result<rk_abi::LmfSlotStats, AbiError> {
+    pub fn core_slot_stats(&self) -> Result<rk_abi::SfSlotStats, AbiError> {
         self.core.slot_stats()
     }
 
@@ -217,12 +217,12 @@ impl Scheduler {
         }
         if req.sampling.temperature > 0.0 && !self.core_supports_logits_topk {
             return Err(EngineError::InvalidRequest(
-                "stochastic sampling requires LMF_CORE_CAP_LOGITS_TOPK".to_string(),
+                "stochastic sampling requires SF_CORE_CAP_LOGITS_TOPK".to_string(),
             ));
         }
         if !req.vision_inputs.is_empty() && !self.core_supports_vision {
             return Err(EngineError::InvalidRequest(
-                "vision inputs require LMF_CORE_CAP_VISION_ENCODE".to_string(),
+                "vision inputs require SF_CORE_CAP_VISION_ENCODE".to_string(),
             ));
         }
 
@@ -493,7 +493,7 @@ impl Scheduler {
             };
 
             let drafter_lacks_clone = self.drafter.as_ref().is_some_and(|d| {
-                (d.desc().drafter_flags & LMF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) == 0
+                (d.desc().drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) == 0
             });
             let allow_speculation =
                 waiting.req.allow_speculation && !(had_prefix_hit && drafter_lacks_clone);

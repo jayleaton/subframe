@@ -2,8 +2,8 @@
 //! sampled requests, mixed batches, and hybrid-SSM whole-state cloning.
 
 use rk_abi::{
-    CoreCreateConfig, CoreLibrary, LMF_STEP_PREFILL, LmfCore, LmfCoreVtableV1, LmfStatus,
-    LmfStepInput, LmfStepOutput, LmfStepTelemetry, WeightLoadConfig,
+    CoreCreateConfig, CoreLibrary, SF_STEP_PREFILL, SfCore, SfCoreVtableV1, SfStatus, SfStepInput,
+    SfStepOutput, SfStepTelemetry, WeightLoadConfig,
 };
 use rk_kv::{KvBudget, PrefixCacheConfig};
 use rk_scheduler::{
@@ -13,8 +13,8 @@ use rk_telemetry::MetricsRegistry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn leak_vtable(vt: LmfCoreVtableV1) -> Arc<CoreLibrary> {
-    let static_ref: &'static LmfCoreVtableV1 = Box::leak(Box::new(vt));
+fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
+    let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
     CoreLibrary::from_static_vtable(static_ref).expect("valid vtable")
 }
 
@@ -102,13 +102,13 @@ fn paged_prefix_cache_never_dispatches_zero_prefill_rows_and_matches_uncached() 
     static ZERO_ROW_PREFILLS: AtomicU64 = AtomicU64::new(0);
 
     unsafe extern "C" fn checking_step(
-        core: *mut LmfCore,
-        input: *const LmfStepInput,
-        output: *mut LmfStepOutput,
-        opt_tel: *mut LmfStepTelemetry,
-    ) -> LmfStatus {
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
         let inp = unsafe { &*input };
-        if inp.mode == LMF_STEP_PREFILL {
+        if inp.mode == SF_STEP_PREFILL {
             PREFILL_CALLS.fetch_add(1, Ordering::Relaxed);
             if inp.total_tokens == 0 || inp.num_slots == 0 {
                 ZERO_ROW_PREFILLS.fetch_add(1, Ordering::Relaxed);

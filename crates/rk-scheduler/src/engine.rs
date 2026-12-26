@@ -6,7 +6,7 @@ use crate::api::{
 };
 use crate::scheduler::Scheduler;
 use rk_abi::{
-    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, LmfSlotStats,
+    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, SfSlotStats,
     WeightLoadConfig,
 };
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
@@ -25,7 +25,7 @@ enum EngineCommand {
         reply: SyncSender<Result<TeacherForceResponse, EngineError>>,
     },
     SlotStats {
-        reply: SyncSender<Result<LmfSlotStats, EngineError>>,
+        reply: SyncSender<Result<SfSlotStats, EngineError>>,
     },
     Reload {
         cfg: ReloadConfig,
@@ -167,7 +167,7 @@ impl EngineHandle {
     }
 
     /// Query live core slot pool statistics on the engine thread.
-    pub fn slot_stats(&self) -> Result<LmfSlotStats, EngineError> {
+    pub fn slot_stats(&self) -> Result<SfSlotStats, EngineError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.cmd_tx
             .send(EngineCommand::SlotStats { reply: reply_tx })
@@ -230,8 +230,8 @@ fn build_scheduler(
             let meta = core.snapshot_metadata()?;
             if !meta.features.ext_drafter {
                 return Err(AbiError::CapabilityMismatch {
-                    capability: "LMF_CORE_CAP_EXT_DRAFTER",
-                    detail: "external drafter requested for core without LMF_CORE_CAP_EXT_DRAFTER",
+                    capability: "SF_CORE_CAP_EXT_DRAFTER",
+                    detail: "external drafter requested for core without SF_CORE_CAP_EXT_DRAFTER",
                 }
                 .into());
             }

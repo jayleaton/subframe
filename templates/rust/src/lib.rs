@@ -1,16 +1,16 @@
-//! {{NAME}} — standalone Rust `cdylib` model core implementing `include/lmframe_core.h` v1.0.
+//! {{NAME}} — standalone Rust `cdylib` model core implementing `include/subframe_core.h` v1.0.
 
 mod abi;
 
 use abi::{
-    LMF_ABI_VERSION, LMF_ABI_VERSION_MAJOR, LMF_BACKEND_CPU_MOCK, LMF_BACKEND_CUDA,
-    LMF_BACKEND_HIP, LMF_BACKEND_METAL, LMF_CORE_CAP_DETERMINISTIC, LMF_ERR_ABI_MISMATCH,
-    LMF_ERR_BUFFER_TOO_SMALL, LMF_ERR_INVALID_ARG, LMF_ERR_INVALID_SLOT, LMF_ERR_NO_FREE_SLOTS,
-    LMF_ERR_UNSUPPORTED, LMF_EXEC_CAUSAL_LM, LMF_FMT_CUSTOM, LMF_OK, LMF_STEP_DECODE,
-    LMF_STEP_FLAG_PREFILL_NO_LOGITS, LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_FLAG_USE_MTP,
-    LMF_STEP_PREFILL, LMF_STEP_VERIFY_REPLAY, LmfCoreCreateParams, LmfCoreVtableV1, LmfDeviceCaps,
-    LmfIsaCaps, LmfModelDesc, LmfSlotStats, LmfStepInput, LmfStepOutput, LmfStepTelemetry,
-    LmfWeightLoadParams,
+    SF_ABI_VERSION, SF_ABI_VERSION_MAJOR, SF_BACKEND_CPU_MOCK, SF_BACKEND_CUDA,
+    SF_BACKEND_HIP, SF_BACKEND_METAL, SF_CORE_CAP_DETERMINISTIC, SF_ERR_ABI_MISMATCH,
+    SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_ERR_NO_FREE_SLOTS,
+    SF_ERR_UNSUPPORTED, SF_EXEC_CAUSAL_LM, SF_FMT_CUSTOM, SF_OK, SF_STEP_DECODE,
+    SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP,
+    SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, SfCoreCreateParams, SfCoreVtableV1, SfDeviceCaps,
+    SfIsaCaps, SfModelDesc, SfSlotStats, SfStepInput, SfStepOutput, SfStepTelemetry,
+    SfWeightLoadParams,
 };
 use core::cell::RefCell;
 use core::ffi::c_char;
@@ -24,10 +24,10 @@ const SELECTED_BACKEND: &str = "{{BACKEND}}";
 
 const fn selected_backend_kind() -> u32 {
     match SELECTED_BACKEND.as_bytes() {
-        b"cuda" => LMF_BACKEND_CUDA,
-        b"hip" => LMF_BACKEND_HIP,
-        b"metal" => LMF_BACKEND_METAL,
-        _ => LMF_BACKEND_CPU_MOCK,
+        b"cuda" => SF_BACKEND_CUDA,
+        b"hip" => SF_BACKEND_HIP,
+        b"metal" => SF_BACKEND_METAL,
+        _ => SF_BACKEND_CPU_MOCK,
     }
 }
 
@@ -55,7 +55,7 @@ const CAPABILITIES_JSON: &[u8] = match SELECTED_BACKEND.as_bytes() {
 };
 
 #[repr(C)]
-pub struct LmfCore {
+pub struct SfCore {
     max_slots: u32,
     active_mask: u32,
     seq_lens: [u32; MAX_SLOTS],
@@ -79,38 +79,38 @@ fn set_thread_err(msg: &str) {
     THREAD_ERR.with(|buf| write_c_str(&mut buf.borrow_mut()[..], msg));
 }
 
-fn fail_core(core: &mut LmfCore, code: i32, msg: &str) -> i32 {
+fn fail_core(core: &mut SfCore, code: i32, msg: &str) -> i32 {
     write_c_str(&mut core.last_error, msg);
     code
 }
 
 unsafe extern "C" fn probe_caps(
     device_index: u32,
-    out_isa: *mut LmfIsaCaps,
-    out_dev: *mut LmfDeviceCaps,
+    out_isa: *mut SfIsaCaps,
+    out_dev: *mut SfDeviceCaps,
 ) -> i32 {
     set_thread_err("");
     if out_isa.is_null() || out_dev.is_null() {
         set_thread_err("probe_caps received NULL output pointer");
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     if device_index != 0 {
         set_thread_err("template core only exposes device 0");
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     unsafe {
-        *out_isa = LmfIsaCaps {
-            struct_size: size_of::<LmfIsaCaps>() as u32,
-            abi_version: LMF_ABI_VERSION,
+        *out_isa = SfIsaCaps {
+            struct_size: size_of::<SfIsaCaps>() as u32,
+            abi_version: SF_ABI_VERSION,
             backend_kind: selected_backend_kind(),
             arch_id: 0,
             arch_variant: 0,
             wave_size: selected_wave_size(),
             feature_flags: 0,
         };
-        let mut dev = LmfDeviceCaps {
-            struct_size: size_of::<LmfDeviceCaps>() as u32,
-            abi_version: LMF_ABI_VERSION,
+        let mut dev = SfDeviceCaps {
+            struct_size: size_of::<SfDeviceCaps>() as u32,
+            abi_version: SF_ABI_VERSION,
             device_index: 0,
             sm_or_cu_count: 1,
             os_major: 0,
@@ -125,33 +125,33 @@ unsafe extern "C" fn probe_caps(
         write_c_str(&mut dev.device_name, selected_device_name());
         *out_dev = dev;
     }
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn core_create(
-    params: *const LmfCoreCreateParams,
-    out_core: *mut *mut LmfCore,
+    params: *const SfCoreCreateParams,
+    out_core: *mut *mut SfCore,
 ) -> i32 {
     set_thread_err("");
     if params.is_null() || out_core.is_null() {
         set_thread_err("core_create received NULL pointer");
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let p = unsafe { &*params };
-    if p.struct_size < size_of::<LmfCoreCreateParams>() as u32 {
-        set_thread_err("LmfCoreCreateParams.struct_size too small");
-        return LMF_ERR_INVALID_ARG;
+    if p.struct_size < size_of::<SfCoreCreateParams>() as u32 {
+        set_thread_err("SfCoreCreateParams.struct_size too small");
+        return SF_ERR_INVALID_ARG;
     }
-    if (p.abi_version >> 16) != LMF_ABI_VERSION_MAJOR {
+    if (p.abi_version >> 16) != SF_ABI_VERSION_MAJOR {
         set_thread_err("ABI major version mismatch");
-        return LMF_ERR_ABI_MISMATCH;
+        return SF_ERR_ABI_MISMATCH;
     }
     let max_slots = if p.max_batch_slots == 0 || p.max_batch_slots > MAX_SLOTS as u32 {
         MAX_SLOTS as u32
     } else {
         p.max_batch_slots
     };
-    let core = Box::new(LmfCore {
+    let core = Box::new(SfCore {
         max_slots,
         active_mask: 0,
         seq_lens: [0; MAX_SLOTS],
@@ -159,38 +159,38 @@ unsafe extern "C" fn core_create(
         last_error: [0; 128],
     });
     unsafe { *out_core = Box::into_raw(core) };
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn core_load_weights(
-    core: *mut LmfCore,
-    params: *const LmfWeightLoadParams,
+    core: *mut SfCore,
+    params: *const SfWeightLoadParams,
 ) -> i32 {
     if core.is_null() || params.is_null() || unsafe { (*params).model_dir.is_null() } {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &mut *core };
     let p = unsafe { &*params };
-    if p.struct_size < size_of::<LmfWeightLoadParams>() as u32 {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "LmfWeightLoadParams.struct_size too small");
+    if p.struct_size < size_of::<SfWeightLoadParams>() as u32 {
+        return fail_core(c, SF_ERR_INVALID_ARG, "SfWeightLoadParams.struct_size too small");
     }
-    if (p.abi_version >> 16) != LMF_ABI_VERSION_MAJOR {
-        return fail_core(c, LMF_ERR_ABI_MISMATCH, "LmfWeightLoadParams ABI major mismatch");
+    if (p.abi_version >> 16) != SF_ABI_VERSION_MAJOR {
+        return fail_core(c, SF_ERR_ABI_MISMATCH, "SfWeightLoadParams ABI major mismatch");
     }
     c.last_error[0] = 0;
-    LMF_OK
+    SF_OK
 }
 
-unsafe extern "C" fn core_describe(core: *const LmfCore, out_desc: *mut LmfModelDesc) -> i32 {
+unsafe extern "C" fn core_describe(core: *const SfCore, out_desc: *mut SfModelDesc) -> i32 {
     if core.is_null() || out_desc.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &*core };
-    let mut desc = LmfModelDesc {
-        struct_size: size_of::<LmfModelDesc>() as u32,
-        abi_version: LMF_ABI_VERSION,
-        execution_kind: LMF_EXEC_CAUSAL_LM,
-        weight_format: LMF_FMT_CUSTOM,
+    let mut desc = SfModelDesc {
+        struct_size: size_of::<SfModelDesc>() as u32,
+        abi_version: SF_ABI_VERSION,
+        execution_kind: SF_EXEC_CAUSAL_LM,
+        weight_format: SF_FMT_CUSTOM,
         physical_layers: 1,
         execution_steps: 1,
         vocab_size: VOCAB_SIZE,
@@ -200,7 +200,7 @@ unsafe extern "C" fn core_describe(core: *const LmfCore, out_desc: *mut LmfModel
         max_draft_width: 0,
         vision_placement: 0,
         state_flags: 0,
-        core_cap_flags: LMF_CORE_CAP_DETERMINISTIC,
+        core_cap_flags: SF_CORE_CAP_DETERMINISTIC,
         weights_bytes: 0,
         kv_pool_bytes: 0,
         recurrent_pool_bytes: 0,
@@ -209,21 +209,21 @@ unsafe extern "C" fn core_describe(core: *const LmfCore, out_desc: *mut LmfModel
     };
     write_c_str(&mut desc.model_id, "{{NAME}}");
     unsafe { *out_desc = desc };
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn core_capabilities_json(
-    core: *const LmfCore,
+    core: *const SfCore,
     buf: *mut c_char,
     buf_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
     if core.is_null() || out_len.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     unsafe { *out_len = CAPABILITIES_JSON.len() };
     if buf.is_null() || buf_cap < CAPABILITIES_JSON.len() + 1 {
-        return LMF_ERR_BUFFER_TOO_SMALL;
+        return SF_ERR_BUFFER_TOO_SMALL;
     }
     unsafe {
         ptr::copy_nonoverlapping(
@@ -233,16 +233,16 @@ unsafe extern "C" fn core_capabilities_json(
         );
         *buf.add(CAPABILITIES_JSON.len()) = 0;
     }
-    LMF_OK
+    SF_OK
 }
 
-unsafe extern "C" fn core_destroy(core: *mut LmfCore) {
+unsafe extern "C" fn core_destroy(core: *mut SfCore) {
     if !core.is_null() {
         drop(unsafe { Box::from_raw(core) });
     }
 }
 
-unsafe extern "C" fn core_last_error(core: *const LmfCore) -> *const c_char {
+unsafe extern "C" fn core_last_error(core: *const SfCore) -> *const c_char {
     if core.is_null() {
         THREAD_ERR.with(|buf| buf.borrow().as_ptr())
     } else {
@@ -250,9 +250,9 @@ unsafe extern "C" fn core_last_error(core: *const LmfCore) -> *const c_char {
     }
 }
 
-unsafe extern "C" fn slot_alloc(core: *mut LmfCore, out_slot_id: *mut u32) -> i32 {
+unsafe extern "C" fn slot_alloc(core: *mut SfCore, out_slot_id: *mut u32) -> i32 {
     if core.is_null() || out_slot_id.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &mut *core };
     for i in 0..c.max_slots {
@@ -261,132 +261,132 @@ unsafe extern "C" fn slot_alloc(core: *mut LmfCore, out_slot_id: *mut u32) -> i3
             c.seq_lens[i as usize] = 0;
             c.snap_lens[i as usize] = 0;
             unsafe { *out_slot_id = i };
-            return LMF_OK;
+            return SF_OK;
         }
     }
-    fail_core(c, LMF_ERR_NO_FREE_SLOTS, "no free slots")
+    fail_core(c, SF_ERR_NO_FREE_SLOTS, "no free slots")
 }
 
-unsafe extern "C" fn slot_free(core: *mut LmfCore, slot_id: u32) -> i32 {
+unsafe extern "C" fn slot_free(core: *mut SfCore, slot_id: u32) -> i32 {
     if core.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &mut *core };
     if slot_id >= c.max_slots {
-        return LMF_ERR_INVALID_SLOT;
+        return SF_ERR_INVALID_SLOT;
     }
     c.active_mask &= !(1u32 << slot_id);
     c.seq_lens[slot_id as usize] = 0;
     c.snap_lens[slot_id as usize] = 0;
-    LMF_OK
+    SF_OK
 }
 
-unsafe extern "C" fn slot_reset(core: *mut LmfCore, slot_id: u32) -> i32 {
+unsafe extern "C" fn slot_reset(core: *mut SfCore, slot_id: u32) -> i32 {
     if core.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &mut *core };
     if slot_id >= c.max_slots {
-        return LMF_ERR_INVALID_SLOT;
+        return SF_ERR_INVALID_SLOT;
     }
     c.seq_lens[slot_id as usize] = 0;
     c.snap_lens[slot_id as usize] = 0;
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn slot_clone_cow(
-    core: *mut LmfCore,
+    core: *mut SfCore,
     _src: u32,
     _prefix: u32,
     _dst: *mut u32,
 ) -> i32 {
     if core.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     fail_core(
         unsafe { &mut *core },
-        LMF_ERR_UNSUPPORTED,
+        SF_ERR_UNSUPPORTED,
         "slot_clone_cow not implemented in starter core",
     )
 }
 
-unsafe extern "C" fn slot_snapshot(core: *mut LmfCore, slot_id: u32) -> i32 {
+unsafe extern "C" fn slot_snapshot(core: *mut SfCore, slot_id: u32) -> i32 {
     if core.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &mut *core };
     if slot_id >= c.max_slots {
-        return LMF_ERR_INVALID_SLOT;
+        return SF_ERR_INVALID_SLOT;
     }
     c.snap_lens[slot_id as usize] = c.seq_lens[slot_id as usize];
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn slot_commit_batch(
-    core: *mut LmfCore,
+    core: *mut SfCore,
     slot_ids: *const u32,
     accepted: *const u32,
     num_slots: u32,
 ) -> i32 {
     if core.is_null() || (num_slots > 0 && (slot_ids.is_null() || accepted.is_null())) {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &mut *core };
     for i in 0..num_slots as usize {
         let id = unsafe { *slot_ids.add(i) };
         if id >= c.max_slots {
-            return LMF_ERR_INVALID_SLOT;
+            return SF_ERR_INVALID_SLOT;
         }
         c.seq_lens[id as usize] =
             c.snap_lens[id as usize].saturating_add(unsafe { *accepted.add(i) });
     }
-    LMF_OK
+    SF_OK
 }
 
-unsafe extern "C" fn slot_rollback(core: *mut LmfCore, slot_id: u32) -> i32 {
+unsafe extern "C" fn slot_rollback(core: *mut SfCore, slot_id: u32) -> i32 {
     if core.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &mut *core };
     if slot_id >= c.max_slots {
-        return LMF_ERR_INVALID_SLOT;
+        return SF_ERR_INVALID_SLOT;
     }
     c.seq_lens[slot_id as usize] = c.snap_lens[slot_id as usize];
-    LMF_OK
+    SF_OK
 }
 
-unsafe extern "C" fn slot_spill(core: *mut LmfCore, _slot_id: u32) -> i32 {
+unsafe extern "C" fn slot_spill(core: *mut SfCore, _slot_id: u32) -> i32 {
     if core.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     fail_core(
         unsafe { &mut *core },
-        LMF_ERR_UNSUPPORTED,
+        SF_ERR_UNSUPPORTED,
         "slot_spill not implemented in starter core",
     )
 }
 
-unsafe extern "C" fn slot_restore(core: *mut LmfCore, _slot_id: u32) -> i32 {
+unsafe extern "C" fn slot_restore(core: *mut SfCore, _slot_id: u32) -> i32 {
     if core.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     fail_core(
         unsafe { &mut *core },
-        LMF_ERR_UNSUPPORTED,
+        SF_ERR_UNSUPPORTED,
         "slot_restore not implemented in starter core",
     )
 }
 
-unsafe extern "C" fn slot_stats(core: *const LmfCore, out_stats: *mut LmfSlotStats) -> i32 {
+unsafe extern "C" fn slot_stats(core: *const SfCore, out_stats: *mut SfSlotStats) -> i32 {
     if core.is_null() || out_stats.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &*core };
     let active = c.active_mask.count_ones();
     unsafe {
-        *out_stats = LmfSlotStats {
-            struct_size: size_of::<LmfSlotStats>() as u32,
-            abi_version: LMF_ABI_VERSION,
+        *out_stats = SfSlotStats {
+            struct_size: size_of::<SfSlotStats>() as u32,
+            abi_version: SF_ABI_VERSION,
             active_slots: active,
             free_slots: c.max_slots.saturating_sub(active),
             kv_pages_used: 0,
@@ -395,57 +395,57 @@ unsafe extern "C" fn slot_stats(core: *const LmfCore, out_stats: *mut LmfSlotSta
             _pad0: 0,
         };
     }
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn step(
-    core: *mut LmfCore,
-    input: *const LmfStepInput,
-    output: *mut LmfStepOutput,
-    opt_tel: *mut LmfStepTelemetry,
+    core: *mut SfCore,
+    input: *const SfStepInput,
+    output: *mut SfStepOutput,
+    opt_tel: *mut SfStepTelemetry,
 ) -> i32 {
     if core.is_null() || input.is_null() || output.is_null() {
-        return LMF_ERR_INVALID_ARG;
+        return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &mut *core };
     let inp = unsafe { &*input };
     let out = unsafe { &mut *output };
-    if inp.struct_size < size_of::<LmfStepInput>() as u32
-        || out.struct_size < size_of::<LmfStepOutput>() as u32
+    if inp.struct_size < size_of::<SfStepInput>() as u32
+        || out.struct_size < size_of::<SfStepOutput>() as u32
     {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "step input/output struct_size too small");
+        return fail_core(c, SF_ERR_INVALID_ARG, "step input/output struct_size too small");
     }
-    if (inp.abi_version >> 16) != LMF_ABI_VERSION_MAJOR
-        || (out.abi_version >> 16) != LMF_ABI_VERSION_MAJOR
+    if (inp.abi_version >> 16) != SF_ABI_VERSION_MAJOR
+        || (out.abi_version >> 16) != SF_ABI_VERSION_MAJOR
     {
-        return fail_core(c, LMF_ERR_ABI_MISMATCH, "step input/output ABI major mismatch");
+        return fail_core(c, SF_ERR_ABI_MISMATCH, "step input/output ABI major mismatch");
     }
     if !opt_tel.is_null() {
         let tel = unsafe { &*opt_tel };
-        if tel.struct_size < size_of::<LmfStepTelemetry>() as u32 {
-            return fail_core(c, LMF_ERR_INVALID_ARG, "LmfStepTelemetry.struct_size too small");
+        if tel.struct_size < size_of::<SfStepTelemetry>() as u32 {
+            return fail_core(c, SF_ERR_INVALID_ARG, "SfStepTelemetry.struct_size too small");
         }
-        if (tel.abi_version >> 16) != LMF_ABI_VERSION_MAJOR {
-            return fail_core(c, LMF_ERR_ABI_MISMATCH, "LmfStepTelemetry ABI major mismatch");
+        if (tel.abi_version >> 16) != SF_ABI_VERSION_MAJOR {
+            return fail_core(c, SF_ERR_ABI_MISMATCH, "SfStepTelemetry ABI major mismatch");
         }
     }
-    if (inp.flags & (LMF_STEP_FLAG_RETURN_TOPK | LMF_STEP_FLAG_USE_MTP)) != 0 {
+    if (inp.flags & (SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_USE_MTP)) != 0 {
         return fail_core(
             c,
-            LMF_ERR_UNSUPPORTED,
-            "LMF_STEP_FLAG_RETURN_TOPK and LMF_STEP_FLAG_USE_MTP are not implemented in starter core",
+            SF_ERR_UNSUPPORTED,
+            "SF_STEP_FLAG_RETURN_TOPK and SF_STEP_FLAG_USE_MTP are not implemented in starter core",
         );
     }
-    if inp.mode != LMF_STEP_PREFILL
-        && inp.mode != LMF_STEP_DECODE
-        && inp.mode != LMF_STEP_VERIFY_REPLAY
+    if inp.mode != SF_STEP_PREFILL
+        && inp.mode != SF_STEP_DECODE
+        && inp.mode != SF_STEP_VERIFY_REPLAY
     {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "unknown LmfStepMode");
+        return fail_core(c, SF_ERR_INVALID_ARG, "unknown SfStepMode");
     }
     let n = inp.num_slots as usize;
     if n == 0 {
         if inp.total_tokens != 0 {
-            return fail_core(c, LMF_ERR_INVALID_ARG, "total_tokens must be 0 when num_slots == 0");
+            return fail_core(c, SF_ERR_INVALID_ARG, "total_tokens must be 0 when num_slots == 0");
         }
         if !opt_tel.is_null() {
             let tel = unsafe { &mut *opt_tel };
@@ -453,10 +453,10 @@ unsafe extern "C" fn step(
             tel.total_launches = 0;
             tel.phases_written = 0;
         }
-        return LMF_OK;
+        return SF_OK;
     }
     if inp.slot_ids.is_null() || inp.pos_offsets.is_null() || inp.row_counts.is_null() {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");
+        return fail_core(c, SF_ERR_INVALID_ARG, "NULL input slice with num_slots > 0");
     }
 
     // Preflight all slots, row counts, bounds, and output capacities before mutating state.
@@ -466,44 +466,44 @@ unsafe extern "C" fn step(
         let rc = unsafe { *inp.row_counts.add(i) };
         let pos = unsafe { *inp.pos_offsets.add(i) };
         if id >= c.max_slots || (c.active_mask & (1u32 << id)) == 0 {
-            return fail_core(c, LMF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
+            return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
         }
-        if inp.mode == LMF_STEP_DECODE {
+        if inp.mode == SF_STEP_DECODE {
             if rc != 1 {
-                return fail_core(c, LMF_ERR_INVALID_ARG, "LMF_STEP_DECODE requires row_counts[i] == 1");
+                return fail_core(c, SF_ERR_INVALID_ARG, "SF_STEP_DECODE requires row_counts[i] == 1");
             }
         } else if rc == 0 {
-            return fail_core(c, LMF_ERR_INVALID_ARG, "row_counts[i] must be >= 1");
+            return fail_core(c, SF_ERR_INVALID_ARG, "row_counts[i] must be >= 1");
         }
         if pos > MAX_SEQ_LEN || rc > MAX_SEQ_LEN - pos {
-            return fail_core(c, LMF_ERR_INVALID_ARG, "pos_offset + row_count exceeds max_seq_len");
+            return fail_core(c, SF_ERR_INVALID_ARG, "pos_offset + row_count exceeds max_seq_len");
         }
         total_rows = total_rows.saturating_add(u64::from(rc));
     }
     if total_rows != u64::from(inp.total_tokens) {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "sum of row_counts must equal total_tokens");
+        return fail_core(c, SF_ERR_INVALID_ARG, "sum of row_counts must equal total_tokens");
     }
     if total_rows > 0 && inp.token_ids.is_null() {
-        return fail_core(c, LMF_ERR_INVALID_ARG, "token_ids is NULL with nonzero row_counts");
+        return fail_core(c, SF_ERR_INVALID_ARG, "token_ids is NULL with nonzero row_counts");
     }
 
-    let required_out: u64 = if inp.mode == LMF_STEP_VERIFY_REPLAY {
+    let required_out: u64 = if inp.mode == SF_STEP_VERIFY_REPLAY {
         total_rows
-    } else if inp.mode == LMF_STEP_DECODE || (inp.flags & LMF_STEP_FLAG_PREFILL_NO_LOGITS) == 0 {
+    } else if inp.mode == SF_STEP_DECODE || (inp.flags & SF_STEP_FLAG_PREFILL_NO_LOGITS) == 0 {
         n as u64
     } else {
         0
     };
     if required_out > 0 && (out.out_tokens.is_null() || u64::from(out.out_tokens_cap) < required_out)
     {
-        return fail_core(c, LMF_ERR_BUFFER_TOO_SMALL, "out_tokens buffer too small");
+        return fail_core(c, SF_ERR_BUFFER_TOO_SMALL, "out_tokens buffer too small");
     }
 
     let mut cursor: usize = 0;
     for i in 0..n {
         let id = unsafe { *inp.slot_ids.add(i) };
         let rc = unsafe { *inp.row_counts.add(i) } as usize;
-        if inp.mode == LMF_STEP_VERIFY_REPLAY {
+        if inp.mode == SF_STEP_VERIFY_REPLAY {
             c.snap_lens[id as usize] = c.seq_lens[id as usize];
             for r in 0..rc {
                 let idx = cursor.wrapping_add(r);
@@ -524,12 +524,12 @@ unsafe extern "C" fn step(
         tel.total_launches = 1;
         tel.phases_written = 0;
     }
-    LMF_OK
+    SF_OK
 }
 
-static CORE_VTABLE_V1: LmfCoreVtableV1 = LmfCoreVtableV1 {
-    struct_size: size_of::<LmfCoreVtableV1>() as u32,
-    abi_version: LMF_ABI_VERSION,
+static CORE_VTABLE_V1: SfCoreVtableV1 = SfCoreVtableV1 {
+    struct_size: size_of::<SfCoreVtableV1>() as u32,
+    abi_version: SF_ABI_VERSION,
     probe_caps: Some(probe_caps),
     core_create: Some(core_create),
     core_load_weights: Some(core_load_weights),
@@ -559,6 +559,6 @@ static CORE_VTABLE_V1: LmfCoreVtableV1 = LmfCoreVtableV1 {
 };
 
 #[unsafe(no_mangle)]
-pub extern "C" fn lmf_core_export_v1() -> *const LmfCoreVtableV1 {
+pub extern "C" fn sf_core_export_v1() -> *const SfCoreVtableV1 {
     &CORE_VTABLE_V1
 }

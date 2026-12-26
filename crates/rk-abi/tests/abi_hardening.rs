@@ -5,63 +5,62 @@
 use core::ffi::{CStr, c_char, c_void};
 use core::mem::size_of;
 use rk_abi::{
-    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, LMF_ABI_VERSION, LMF_CORE_CAP_EXT_DRAFTER,
-    LMF_CORE_CAP_IN_MODEL_MTP, LMF_CORE_CAP_VISION_ENCODE, LMF_CORE_VTABLE_V1_0_MIN_SIZE,
-    LMF_ERR_BUFFER_TOO_SMALL, LMF_ERR_UNSUPPORTED, LMF_OK, LmfCore, LmfCoreCreateParams,
-    LmfCoreVtableV1, LmfDeviceCaps, LmfDraftLoadParams, LmfDraftProposeInput,
-    LmfDraftProposeOutput, LmfDrafter, LmfDrafterDesc, LmfExtensionHeader, LmfIsaCaps,
-    LmfModelDesc, LmfSlotStats, LmfStatus, LmfStepInput, LmfStepOutput, LmfStepTelemetry,
-    LmfVisionInput, LmfVisionSpan, LmfWeightLoadParams, StatusCode,
+    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, SF_ABI_VERSION, SF_CORE_CAP_EXT_DRAFTER,
+    SF_CORE_CAP_IN_MODEL_MTP, SF_CORE_CAP_VISION_ENCODE, SF_CORE_VTABLE_V1_0_MIN_SIZE,
+    SF_ERR_BUFFER_TOO_SMALL, SF_ERR_UNSUPPORTED, SF_OK, SfCore, SfCoreCreateParams, SfCoreVtableV1,
+    SfDeviceCaps, SfDraftLoadParams, SfDraftProposeInput, SfDraftProposeOutput, SfDrafter,
+    SfDrafterDesc, SfExtensionHeader, SfIsaCaps, SfModelDesc, SfSlotStats, SfStatus, SfStepInput,
+    SfStepOutput, SfStepTelemetry, SfVisionInput, SfVisionSpan, SfWeightLoadParams, StatusCode,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct StubCore {
     json_len: usize,
-    model_desc_override: Option<LmfModelDesc>,
+    model_desc_override: Option<SfModelDesc>,
 }
 
 static NEXT_JSON_LEN: AtomicUsize = AtomicUsize::new(16);
 
 unsafe extern "C" fn stub_probe_caps(
     _dev: u32,
-    out_isa: *mut LmfIsaCaps,
-    out_dev: *mut LmfDeviceCaps,
-) -> LmfStatus {
+    out_isa: *mut SfIsaCaps,
+    out_dev: *mut SfDeviceCaps,
+) -> SfStatus {
     unsafe {
-        *out_isa = LmfIsaCaps::default();
-        *out_dev = LmfDeviceCaps::default();
+        *out_isa = SfIsaCaps::default();
+        *out_dev = SfDeviceCaps::default();
     }
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn stub_create(
-    _params: *const LmfCoreCreateParams,
-    out_core: *mut *mut LmfCore,
-) -> LmfStatus {
+    _params: *const SfCoreCreateParams,
+    out_core: *mut *mut SfCore,
+) -> SfStatus {
     let boxed = Box::new(StubCore {
         json_len: NEXT_JSON_LEN.load(Ordering::SeqCst),
         model_desc_override: None,
     });
     unsafe {
-        *out_core = Box::into_raw(boxed).cast::<LmfCore>();
+        *out_core = Box::into_raw(boxed).cast::<SfCore>();
     }
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn stub_load_weights(
-    _core: *mut LmfCore,
-    _params: *const LmfWeightLoadParams,
-) -> LmfStatus {
-    LMF_OK
+    _core: *mut SfCore,
+    _params: *const SfWeightLoadParams,
+) -> SfStatus {
+    SF_OK
 }
 
-unsafe extern "C" fn stub_describe(core: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
+unsafe extern "C" fn stub_describe(core: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
     let st = unsafe { &*core.cast::<StubCore>() };
     if let Some(ov) = st.model_desc_override {
         unsafe { *out = ov };
-        return LMF_OK;
+        return SF_OK;
     }
-    let desc = LmfModelDesc {
+    let desc = SfModelDesc {
         vocab_size: 32000,
         max_batch_slots: 8,
         max_seq_len: 2048,
@@ -69,20 +68,20 @@ unsafe extern "C" fn stub_describe(core: *const LmfCore, out: *mut LmfModelDesc)
         ..Default::default()
     };
     unsafe { *out = desc };
-    LMF_OK
+    SF_OK
 }
 
 unsafe extern "C" fn stub_capabilities_json(
-    core: *const LmfCore,
+    core: *const SfCore,
     buf: *mut c_char,
     cap: usize,
     out_len: *mut usize,
-) -> LmfStatus {
+) -> SfStatus {
     let st = unsafe { &*core.cast::<StubCore>() };
     let target_len = st.json_len;
     unsafe { *out_len = target_len };
     if cap <= target_len {
-        return LMF_ERR_BUFFER_TOO_SMALL;
+        return SF_ERR_BUFFER_TOO_SMALL;
     }
     // Build valid JSON of exact length `target_len`: `{"p":"aaaa..."}` (8 wrapper bytes)
     assert!(target_len >= 8);
@@ -93,109 +92,109 @@ unsafe extern "C" fn stub_capabilities_json(
         core::ptr::copy_nonoverlapping(payload.as_ptr(), buf.cast::<u8>(), target_len);
         *buf.add(target_len) = 0;
     }
-    LMF_OK
+    SF_OK
 }
 
-unsafe extern "C" fn stub_destroy(core: *mut LmfCore) {
+unsafe extern "C" fn stub_destroy(core: *mut SfCore) {
     if !core.is_null() {
         drop(unsafe { Box::from_raw(core.cast::<StubCore>()) });
     }
 }
 
-unsafe extern "C" fn stub_last_error(_core: *const LmfCore) -> *const c_char {
+unsafe extern "C" fn stub_last_error(_core: *const SfCore) -> *const c_char {
     c"stub error".as_ptr()
 }
 
-unsafe extern "C" fn stub_slot_alloc(_core: *mut LmfCore, out: *mut u32) -> LmfStatus {
+unsafe extern "C" fn stub_slot_alloc(_core: *mut SfCore, out: *mut u32) -> SfStatus {
     unsafe { *out = 0 };
-    LMF_OK
+    SF_OK
 }
-unsafe extern "C" fn stub_slot_u32(_core: *mut LmfCore, _s: u32) -> LmfStatus {
-    LMF_OK
+unsafe extern "C" fn stub_slot_u32(_core: *mut SfCore, _s: u32) -> SfStatus {
+    SF_OK
 }
-unsafe extern "C" fn stub_slot_unsup(_core: *mut LmfCore, _s: u32) -> LmfStatus {
-    LMF_ERR_UNSUPPORTED
+unsafe extern "C" fn stub_slot_unsup(_core: *mut SfCore, _s: u32) -> SfStatus {
+    SF_ERR_UNSUPPORTED
 }
 unsafe extern "C" fn stub_slot_clone(
-    _core: *mut LmfCore,
+    _core: *mut SfCore,
     _s: u32,
     _p: u32,
     _d: *mut u32,
-) -> LmfStatus {
-    LMF_ERR_UNSUPPORTED
+) -> SfStatus {
+    SF_ERR_UNSUPPORTED
 }
 unsafe extern "C" fn stub_slot_commit(
-    _core: *mut LmfCore,
+    _core: *mut SfCore,
     _s: *const u32,
     _a: *const u32,
     _n: u32,
-) -> LmfStatus {
-    LMF_OK
+) -> SfStatus {
+    SF_OK
 }
-unsafe extern "C" fn stub_slot_stats(_core: *const LmfCore, out: *mut LmfSlotStats) -> LmfStatus {
-    unsafe { *out = LmfSlotStats::default() };
-    LMF_OK
+unsafe extern "C" fn stub_slot_stats(_core: *const SfCore, out: *mut SfSlotStats) -> SfStatus {
+    unsafe { *out = SfSlotStats::default() };
+    SF_OK
 }
 unsafe extern "C" fn stub_step(
-    _core: *mut LmfCore,
-    _i: *const LmfStepInput,
-    _o: *mut LmfStepOutput,
-    _t: *mut LmfStepTelemetry,
-) -> LmfStatus {
-    LMF_OK
+    _core: *mut SfCore,
+    _i: *const SfStepInput,
+    _o: *mut SfStepOutput,
+    _t: *mut SfStepTelemetry,
+) -> SfStatus {
+    SF_OK
 }
 
 unsafe extern "C" fn stub_draft_load(
-    _c: *mut LmfCore,
-    _p: *const LmfDraftLoadParams,
-    _o: *mut *mut LmfDrafter,
-    _d: *mut LmfDrafterDesc,
-) -> LmfStatus {
-    LMF_ERR_UNSUPPORTED
+    _c: *mut SfCore,
+    _p: *const SfDraftLoadParams,
+    _o: *mut *mut SfDrafter,
+    _d: *mut SfDrafterDesc,
+) -> SfStatus {
+    SF_ERR_UNSUPPORTED
 }
-unsafe extern "C" fn stub_draft_destroy(_c: *mut LmfCore, _d: *mut LmfDrafter) {}
-unsafe extern "C" fn stub_draft_reset(_c: *mut LmfCore, _d: *mut LmfDrafter, _s: u32) -> LmfStatus {
-    LMF_ERR_UNSUPPORTED
+unsafe extern "C" fn stub_draft_destroy(_c: *mut SfCore, _d: *mut SfDrafter) {}
+unsafe extern "C" fn stub_draft_reset(_c: *mut SfCore, _d: *mut SfDrafter, _s: u32) -> SfStatus {
+    SF_ERR_UNSUPPORTED
 }
 unsafe extern "C" fn stub_draft_clone(
-    _c: *mut LmfCore,
-    _d: *mut LmfDrafter,
+    _c: *mut SfCore,
+    _d: *mut SfDrafter,
     _s: u32,
     _dst: u32,
     _p: u32,
-) -> LmfStatus {
-    LMF_ERR_UNSUPPORTED
+) -> SfStatus {
+    SF_ERR_UNSUPPORTED
 }
 unsafe extern "C" fn stub_draft_absorb(
-    _c: *mut LmfCore,
-    _d: *mut LmfDrafter,
+    _c: *mut SfCore,
+    _d: *mut SfDrafter,
     _s: *const u32,
     _n: *const u32,
     _c2: u32,
-) -> LmfStatus {
-    LMF_ERR_UNSUPPORTED
+) -> SfStatus {
+    SF_ERR_UNSUPPORTED
 }
 unsafe extern "C" fn stub_draft_propose(
-    _c: *mut LmfCore,
-    _d: *mut LmfDrafter,
-    _i: *const LmfDraftProposeInput,
-    _o: *mut LmfDraftProposeOutput,
-) -> LmfStatus {
-    LMF_ERR_UNSUPPORTED
+    _c: *mut SfCore,
+    _d: *mut SfDrafter,
+    _i: *const SfDraftProposeInput,
+    _o: *mut SfDraftProposeOutput,
+) -> SfStatus {
+    SF_ERR_UNSUPPORTED
 }
 unsafe extern "C" fn stub_vision_encode(
-    _c: *mut LmfCore,
-    _i: *const LmfVisionInput,
-    _o: *mut *mut LmfVisionSpan,
-) -> LmfStatus {
-    LMF_ERR_UNSUPPORTED
+    _c: *mut SfCore,
+    _i: *const SfVisionInput,
+    _o: *mut *mut SfVisionSpan,
+) -> SfStatus {
+    SF_ERR_UNSUPPORTED
 }
-unsafe extern "C" fn stub_vision_free(_c: *mut LmfCore, _s: *mut LmfVisionSpan) {}
+unsafe extern "C" fn stub_vision_free(_c: *mut SfCore, _s: *mut SfVisionSpan) {}
 
-fn base_vtable() -> LmfCoreVtableV1 {
-    LmfCoreVtableV1 {
-        struct_size: LMF_CORE_VTABLE_V1_0_MIN_SIZE,
-        abi_version: LMF_ABI_VERSION,
+fn base_vtable() -> SfCoreVtableV1 {
+    SfCoreVtableV1 {
+        struct_size: SF_CORE_VTABLE_V1_0_MIN_SIZE,
+        abi_version: SF_ABI_VERSION,
         probe_caps: Some(stub_probe_caps),
         core_create: Some(stub_create),
         core_load_weights: Some(stub_load_weights),
@@ -225,31 +224,31 @@ fn base_vtable() -> LmfCoreVtableV1 {
     }
 }
 
-fn leak_vt(vt: LmfCoreVtableV1) -> &'static LmfCoreVtableV1 {
+fn leak_vt(vt: SfCoreVtableV1) -> &'static SfCoreVtableV1 {
     Box::leak(Box::new(vt))
 }
 
 #[repr(C)]
 struct DummyExtV1 {
-    header: LmfExtensionHeader,
+    header: SfExtensionHeader,
     magic: u64,
 }
 
 static GOOD_EXT: DummyExtV1 = DummyExtV1 {
-    header: LmfExtensionHeader {
+    header: SfExtensionHeader {
         struct_size: size_of::<DummyExtV1>() as u32,
         abi_version: (1u32 << 16) | 1,
     },
     magic: 0xDEAD_BEEF_CAFE_0001,
 };
 
-static SHORT_EXT: LmfExtensionHeader = LmfExtensionHeader {
+static SHORT_EXT: SfExtensionHeader = SfExtensionHeader {
     struct_size: 8,
-    abi_version: LMF_ABI_VERSION,
+    abi_version: SF_ABI_VERSION,
 };
 
 static BAD_MAJOR_EXT: DummyExtV1 = DummyExtV1 {
-    header: LmfExtensionHeader {
+    header: SfExtensionHeader {
         struct_size: size_of::<DummyExtV1>() as u32,
         abi_version: 2u32 << 16,
     },
@@ -259,9 +258,9 @@ static BAD_MAJOR_EXT: DummyExtV1 = DummyExtV1 {
 unsafe extern "C" fn stub_query_ext(ext_id: *const c_char) -> *const c_void {
     let name = unsafe { CStr::from_ptr(ext_id) }.to_str().unwrap_or("");
     match name {
-        "lmf.test.good.v1" => core::ptr::from_ref(&GOOD_EXT).cast::<c_void>(),
-        "lmf.test.short.v1" => core::ptr::from_ref(&SHORT_EXT).cast::<c_void>(),
-        "lmf.test.bad_major.v1" => core::ptr::from_ref(&BAD_MAJOR_EXT).cast::<c_void>(),
+        "sf.test.good.v1" => core::ptr::from_ref(&GOOD_EXT).cast::<c_void>(),
+        "sf.test.short.v1" => core::ptr::from_ref(&SHORT_EXT).cast::<c_void>(),
+        "sf.test.bad_major.v1" => core::ptr::from_ref(&BAD_MAJOR_EXT).cast::<c_void>(),
         _ => core::ptr::null(),
     }
 }
@@ -272,13 +271,13 @@ fn p1_1_vtable_size_floor_and_extension_query_contract() {
     let lib_v10 = CoreLibrary::from_static_vtable(leak_vt(base_vtable())).expect("v1.0 ok");
     assert!(!lib_v10.has_extension_query());
     assert_eq!(
-        lib_v10.query_extension_raw("lmf.test.good.v1", 16).unwrap(),
+        lib_v10.query_extension_raw("sf.test.good.v1", 16).unwrap(),
         None
     );
 
     // Larger minor v1.1 table accepted via baseline floor.
     let mut vt_v11 = base_vtable();
-    vt_v11.struct_size = LMF_CORE_VTABLE_V1_0_MIN_SIZE + 16;
+    vt_v11.struct_size = SF_CORE_VTABLE_V1_0_MIN_SIZE + 16;
     vt_v11.abi_version = (1u32 << 16) | 1;
     let lib_v11 =
         CoreLibrary::from_static_vtable_with_extensions(leak_vt(vt_v11), Some(stub_query_ext))
@@ -287,13 +286,13 @@ fn p1_1_vtable_size_floor_and_extension_query_contract() {
 
     // Unknown extension -> Ok(None).
     assert_eq!(
-        lib_v11.query_extension_raw("lmf.unknown.v1", 16).unwrap(),
+        lib_v11.query_extension_raw("sf.unknown.v1", 16).unwrap(),
         None
     );
 
     // Valid extension -> Ok(Some(ptr)) with intact payload.
     let ptr = lib_v11
-        .query_extension_raw("lmf.test.good.v1", size_of::<DummyExtV1>() as u32)
+        .query_extension_raw("sf.test.good.v1", size_of::<DummyExtV1>() as u32)
         .unwrap()
         .expect("good extension present");
     let ext = unsafe { &*ptr.cast::<DummyExtV1>() };
@@ -301,13 +300,13 @@ fn p1_1_vtable_size_floor_and_extension_query_contract() {
 
     // Short extension table -> InvalidDescriptor.
     assert!(matches!(
-        lib_v11.query_extension_raw("lmf.test.short.v1", size_of::<DummyExtV1>() as u32),
+        lib_v11.query_extension_raw("sf.test.short.v1", size_of::<DummyExtV1>() as u32),
         Err(AbiError::InvalidDescriptor { .. })
     ));
 
     // Wrong major version extension -> AbiVersionMismatch.
     assert!(matches!(
-        lib_v11.query_extension_raw("lmf.test.bad_major.v1", size_of::<DummyExtV1>() as u32),
+        lib_v11.query_extension_raw("sf.test.bad_major.v1", size_of::<DummyExtV1>() as u32),
         Err(AbiError::AbiVersionMismatch { found_major: 2, .. })
     ));
 }
@@ -333,16 +332,16 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     assert!(!meta.features.vision_encode);
 
     // 2. Advertising EXT_DRAFTER without draft_* hooks fails with CapabilityMismatch.
-    unsafe extern "C" fn desc_ext_drafter(_c: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
-        let d = LmfModelDesc {
+    unsafe extern "C" fn desc_ext_drafter(_c: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
+        let d = SfModelDesc {
             vocab_size: 32000,
             max_batch_slots: 4,
             max_seq_len: 512,
-            core_cap_flags: LMF_CORE_CAP_EXT_DRAFTER,
+            core_cap_flags: SF_CORE_CAP_EXT_DRAFTER,
             ..Default::default()
         };
         unsafe { *out = d };
-        LMF_OK
+        SF_OK
     }
     let mut vt_bad_draft = base_vtable();
     vt_bad_draft.core_describe = Some(desc_ext_drafter);
@@ -354,22 +353,22 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     assert!(matches!(
         h.snapshot_metadata(),
         Err(AbiError::CapabilityMismatch {
-            capability: "LMF_CORE_CAP_EXT_DRAFTER",
+            capability: "SF_CORE_CAP_EXT_DRAFTER",
             ..
         })
     ));
 
     // 3. Advertising VISION_ENCODE without vision_* hooks fails with CapabilityMismatch.
-    unsafe extern "C" fn desc_vision(_c: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
-        let d = LmfModelDesc {
+    unsafe extern "C" fn desc_vision(_c: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
+        let d = SfModelDesc {
             vocab_size: 32000,
             max_batch_slots: 4,
             max_seq_len: 512,
-            core_cap_flags: LMF_CORE_CAP_VISION_ENCODE,
+            core_cap_flags: SF_CORE_CAP_VISION_ENCODE,
             ..Default::default()
         };
         unsafe { *out = d };
-        LMF_OK
+        SF_OK
     }
     let mut vt_bad_vis = base_vtable();
     vt_bad_vis.core_describe = Some(desc_vision);
@@ -381,23 +380,23 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     assert!(matches!(
         h.snapshot_metadata(),
         Err(AbiError::CapabilityMismatch {
-            capability: "LMF_CORE_CAP_VISION_ENCODE",
+            capability: "SF_CORE_CAP_VISION_ENCODE",
             ..
         })
     ));
 
     // 4. Advertising IN_MODEL_MTP with max_draft_width == 0 fails with CapabilityMismatch.
-    unsafe extern "C" fn desc_mtp_zero(_c: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
-        let d = LmfModelDesc {
+    unsafe extern "C" fn desc_mtp_zero(_c: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
+        let d = SfModelDesc {
             vocab_size: 32000,
             max_batch_slots: 4,
             max_seq_len: 512,
             max_draft_width: 0,
-            core_cap_flags: LMF_CORE_CAP_IN_MODEL_MTP,
+            core_cap_flags: SF_CORE_CAP_IN_MODEL_MTP,
             ..Default::default()
         };
         unsafe { *out = d };
-        LMF_OK
+        SF_OK
     }
     let mut vt_bad_mtp = base_vtable();
     vt_bad_mtp.core_describe = Some(desc_mtp_zero);
@@ -409,14 +408,14 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     assert!(matches!(
         h.snapshot_metadata(),
         Err(AbiError::CapabilityMismatch {
-            capability: "LMF_CORE_CAP_IN_MODEL_MTP",
+            capability: "SF_CORE_CAP_IN_MODEL_MTP",
             ..
         })
     ));
 
-    // 5. Wrong major on LmfModelDesc fails with AbiVersionMismatch; zero vocab fails with InvalidDescriptor.
-    unsafe extern "C" fn desc_bad_major(_c: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
-        let d = LmfModelDesc {
+    // 5. Wrong major on SfModelDesc fails with AbiVersionMismatch; zero vocab fails with InvalidDescriptor.
+    unsafe extern "C" fn desc_bad_major(_c: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
+        let d = SfModelDesc {
             abi_version: 2u32 << 16,
             vocab_size: 32000,
             max_batch_slots: 4,
@@ -424,7 +423,7 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
             ..Default::default()
         };
         unsafe { *out = d };
-        LMF_OK
+        SF_OK
     }
     let mut vt_major = base_vtable();
     vt_major.core_describe = Some(desc_bad_major);
@@ -438,15 +437,15 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
         Err(AbiError::AbiVersionMismatch { found_major: 2, .. })
     ));
 
-    unsafe extern "C" fn desc_zero_vocab(_c: *const LmfCore, out: *mut LmfModelDesc) -> LmfStatus {
-        let d = LmfModelDesc {
+    unsafe extern "C" fn desc_zero_vocab(_c: *const SfCore, out: *mut SfModelDesc) -> SfStatus {
+        let d = SfModelDesc {
             vocab_size: 0,
             max_batch_slots: 4,
             max_seq_len: 512,
             ..Default::default()
         };
         unsafe { *out = d };
-        LMF_OK
+        SF_OK
     }
     let mut vt_vocab = base_vtable();
     vt_vocab.core_describe = Some(desc_zero_vocab);
@@ -458,7 +457,7 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     assert!(matches!(
         h.snapshot_metadata(),
         Err(AbiError::InvalidDescriptor {
-            descriptor: "LmfModelDesc",
+            descriptor: "SfModelDesc",
             ..
         })
     ));
@@ -478,15 +477,15 @@ fn p1_3_capabilities_json_handles_4095_4096_and_4097_byte_payloads() {
         assert!(json.ends_with("\"}"));
     }
 
-    // Buggy core returning LMF_ERR_BUFFER_TOO_SMALL with out_len=0 must surface BufferTooSmall.
+    // Buggy core returning SF_ERR_BUFFER_TOO_SMALL with out_len=0 must surface BufferTooSmall.
     unsafe extern "C" fn buggy_json(
-        _c: *const LmfCore,
+        _c: *const SfCore,
         _b: *mut c_char,
         _cap: usize,
         out_len: *mut usize,
-    ) -> LmfStatus {
+    ) -> SfStatus {
         unsafe { *out_len = 0 };
-        LMF_ERR_BUFFER_TOO_SMALL
+        SF_ERR_BUFFER_TOO_SMALL
     }
     let mut vt_buggy = base_vtable();
     vt_buggy.core_capabilities_json = Some(buggy_json);

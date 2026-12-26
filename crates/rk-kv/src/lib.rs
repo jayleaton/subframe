@@ -10,8 +10,8 @@ pub use prefix_key::{
 
 use rk_telemetry::Sha256;
 
-/// Alias for `rk_abi::LMF_CORE_CAP_SLOT_COW` (prefix slot cloning capability bit).
-pub const LMF_CORE_CAP_SLOT_CLONE: u64 = rk_abi::LMF_CORE_CAP_SLOT_COW;
+/// Alias for `rk_abi::SF_CORE_CAP_SLOT_COW` (prefix slot cloning capability bit).
+pub const SF_CORE_CAP_SLOT_CLONE: u64 = rk_abi::SF_CORE_CAP_SLOT_COW;
 
 /// Storage tier for a KV cache block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

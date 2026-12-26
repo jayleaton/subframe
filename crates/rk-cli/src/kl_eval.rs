@@ -1,10 +1,10 @@
-//! `lmf kl-eval` subcommand: exact float64 Top-and-KLD teacher-forced KL evaluation.
+//! `subframe kl-eval` subcommand: exact float64 Top-and-KLD teacher-forced KL evaluation.
 
 use crate::manifest::Manifest;
 use crate::{help, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize};
 use rk_abi::{
-    LMF_STEP_DECODE, LMF_STEP_FLAG_ALL_ROW_LOGITS, LMF_STEP_FLAG_DETERMINISTIC,
-    LMF_STEP_FLAG_RETURN_TOPK, LMF_STEP_PREFILL, StepInputView, StepOutputView,
+    SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_DETERMINISTIC,
+    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_PREFILL, StepInputView, StepOutputView,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -78,7 +78,7 @@ fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
             "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
             "--out" => cfg.out = Some(next_arg(args, &mut i, "--out")?.to_string()),
             "--help" | "-h" => return Ok(None),
-            other => return Err(format!("unknown `lmf kl-eval` option `{other}`")),
+            other => return Err(format!("unknown `subframe kl-eval` option `{other}`")),
         }
         i += 1;
     }
@@ -130,7 +130,7 @@ fn trace_in_process(
     if !meta.supports_logits_topk() {
         return Err(format!(
             "core `{core_spec}` (model `{}`, backend `{}`) does not advertise \
-             LMF_CORE_CAP_LOGITS_TOPK required by `lmf kl-eval`",
+             SF_CORE_CAP_LOGITS_TOPK required by `subframe kl-eval`",
             meta.model_id(),
             meta.backend_name()
         ));
@@ -146,10 +146,10 @@ fn trace_in_process(
         let mut out_logits = vec![0.0f32; n * k];
         let mut out_lse = vec![0.0f32; n];
         let step_in = StepInputView {
-            mode: LMF_STEP_PREFILL,
-            flags: LMF_STEP_FLAG_DETERMINISTIC
-                | LMF_STEP_FLAG_RETURN_TOPK
-                | LMF_STEP_FLAG_ALL_ROW_LOGITS,
+            mode: SF_STEP_PREFILL,
+            flags: SF_STEP_FLAG_DETERMINISTIC
+                | SF_STEP_FLAG_RETURN_TOPK
+                | SF_STEP_FLAG_ALL_ROW_LOGITS,
             top_k: k as u32,
             slot_ids: &[slot_id],
             pos_offsets: &[0],
@@ -183,13 +183,13 @@ fn trace_in_process(
         let mut out_lse = [0.0f32; 1];
         for (pos, &tok) in token_ids.iter().enumerate() {
             let step_mode = if pos == 0 {
-                LMF_STEP_PREFILL
+                SF_STEP_PREFILL
             } else {
-                LMF_STEP_DECODE
+                SF_STEP_DECODE
             };
             let step_in = StepInputView {
                 mode: step_mode,
-                flags: LMF_STEP_FLAG_DETERMINISTIC | LMF_STEP_FLAG_RETURN_TOPK,
+                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_RETURN_TOPK,
                 top_k: k as u32,
                 slot_ids: &[slot_id],
                 pos_offsets: &[pos as u32],

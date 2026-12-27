@@ -83,26 +83,27 @@ impl HfTokenizer {
             eos_ids.push(fallback);
         }
         let eos_id = eos_ids[0];
-        let mut bos_id = config
+        let explicit_bos_id = config
             .bos_token
             .as_deref()
             .and_then(|s| inner.token_to_id(s))
-            .or(config.bos_token_id)
-            .or_else(|| inner.token_to_id("<s>"));
+            .or(config.bos_token_id);
+        let mut pp_bos_id = None;
         let add_bos_token = if config.add_bos_token {
             true
         } else if config.add_bos_token_explicit() == Some(false) {
             false
-        } else if let Some(pp_bos_id) =
-            detect_post_processor_bos(root.get("post_processor"), &inner, config, bos_id)
+        } else if let Some(detected) =
+            detect_post_processor_bos(root.get("post_processor"), &inner, config, explicit_bos_id)
         {
-            if bos_id.is_none() {
-                bos_id = pp_bos_id;
-            }
+            pp_bos_id = detected;
             true
         } else {
             false
         };
+        let bos_id = explicit_bos_id
+            .or(pp_bos_id)
+            .or_else(|| inner.token_to_id("<s>"));
 
         let pure_byte_level_decoder = root
             .get("decoder")

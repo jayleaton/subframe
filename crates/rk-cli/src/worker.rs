@@ -167,9 +167,12 @@ pub(crate) fn cmd_worker(args: &[String]) -> Result<String, String> {
         .or_else(|| profile.as_ref().and_then(|p| p.drafter.clone()));
     if spec_mode == SpecMode::Mtp
         && aux_dir.is_none()
-        && let Some(spec) = drafter_raw
-            .as_deref()
-            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("none"))
+        && let Some(spec) = drafter_raw.as_deref().filter(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("none")
+                && !trimmed.eq_ignore_ascii_case("mock")
+        })
     {
         aux_dir = Some(spec.to_string());
     }

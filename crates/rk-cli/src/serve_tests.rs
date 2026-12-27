@@ -314,6 +314,21 @@ fn mtp_mode_forwards_drafter_to_aux_dir_when_aux_dir_unset() {
         Some("/opt/explicit-aux")
     );
 
+    // Sentinel `--drafter mock` is never forwarded into aux_dir under `--spec-mode mtp`.
+    let cli_mock = parse_args(&s(&[
+        "--core",
+        "mock",
+        "--spec-mode",
+        "mtp",
+        "--drafter",
+        "mock",
+    ]))
+    .expect("parse mtp mock drafter")
+    .expect("args");
+    let resolved_mock = resolve_serve_config(&cli_mock, None, None).expect("resolve");
+    assert_eq!(resolved_mock.spec_mode, SpecMode::Mtp);
+    assert_eq!(resolved_mock.aux_dir, None);
+
     // Non-MTP mode does NOT forward --drafter into aux_dir.
     let cli_draft = parse_args(&s(&[
         "--core",

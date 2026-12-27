@@ -478,6 +478,39 @@ fn detects_add_bos_from_tokenizer_json_post_processor_and_respects_explicit_fals
     assert!(!tok3.add_bos_token());
     assert!(!cfg3.add_bos_token);
     let _ = std::fs::remove_dir_all(&dir3);
+
+    // 4. Vocab has both `<s>` and `<bos>`, config omits bos_token/bos_token_id,
+    // and TemplateProcessing prepends `<bos>` -> must resolve `<bos>`, not `<s>`.
+    let dir4 = temp_dir("pp_bos_prefers_post_processor_over_s_fallback");
+    std::fs::write(
+        dir4.join("tokenizer_config.json"),
+        json!({"eos_token": "</s>"}).to_string(),
+    )
+    .unwrap();
+    let mut doc4: serde_json::Value = serde_json::from_str(&minimal_bpe_tokenizer_json(&[
+        added_tok(10, "<s>"),
+        added_tok(11, "</s>"),
+        added_tok(12, "<bos>"),
+    ]))
+    .expect("valid base json");
+    doc4["post_processor"] = json!({
+        "type": "TemplateProcessing",
+        "single": [
+            {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}}
+        ],
+        "pair": [],
+        "special_tokens": {
+            "<bos>": {"id": "<bos>", "ids": [12], "tokens": ["<bos>"]}
+        }
+    });
+    std::fs::write(dir4.join("tokenizer.json"), doc4.to_string()).unwrap();
+    let (tok4, cfg4) = load_from_dir(&dir4).expect("load bos vs <s>");
+    assert!(tok4.add_bos_token());
+    assert!(cfg4.add_bos_token);
+    assert_eq!(tok4.bos_token_id(), Some(12));
+    assert_eq!(cfg4.bos_token_id, Some(12));
+    let _ = std::fs::remove_dir_all(&dir4);
 }
 
 #[test]

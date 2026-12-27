@@ -185,7 +185,9 @@ fn resolve_serve_config(
     };
     let mut aux_dir = opt_str(&args.aux_dir, manifest.and_then(|m| m.aux_dir.as_ref()));
     if spec_mode == SpecMode::Mtp && aux_dir.is_none() {
-        aux_dir = drafter_spec.clone();
+        aux_dir = drafter_spec
+            .clone()
+            .filter(|s| !s.trim().eq_ignore_ascii_case("mock"));
     }
 
     Ok(ResolvedServeConfig {

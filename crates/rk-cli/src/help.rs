@@ -136,7 +136,7 @@ pub(crate) fn kl_eval_help() -> String {
         "Usage: subframe kl-eval [--manifest <subframe.toml>] [--core <path|mock>] [--ref-core <path|mock>]",
         "                        [--url <http://host:port>] [--ref-url <http://host:port>]",
         "                        [--mode <decode|decode16|prefill>] [--tokens <n>] [--top-k <k>]",
-        "                        [--device <idx>] [--model <dir>] [--ref-model <dir>] [--out <path>]",
+        "                        [--device <idx>] [--model <dir>] [--ref-model <dir>] [--out <path>] [--json]",
         "",
         "Run exact float64 Top-and-KLD teacher-forced KL evaluation (requires SF_CORE_CAP_LOGITS_TOPK).",
         "",
@@ -153,6 +153,7 @@ pub(crate) fn kl_eval_help() -> String {
         "  --model <dir>            Candidate model weights directory",
         "  --ref-model <dir>        Reference model weights directory (defaults to `--model`)",
         "  --out <path>             Write JSON metrics to file",
+        "  --json                   Accepted as a no-op (output is always JSON)",
         "  -h, --help               Print this help and exit 0",
     ]
     .join("\n")
@@ -160,7 +161,7 @@ pub(crate) fn kl_eval_help() -> String {
 
 pub(crate) fn capabilities_help() -> String {
     [
-        "Usage: subframe capabilities [--manifest <subframe.toml>] [--core <path|mock>] [--model <dir>] [--device <idx>]",
+        "Usage: subframe capabilities [--manifest <subframe.toml>] [--core <path|mock>] [--model <dir>] [--device <idx>] [--json]",
         "",
         "Print merged ISA, device, model, and core capabilities JSON.",
         "",
@@ -169,6 +170,7 @@ pub(crate) fn capabilities_help() -> String {
         "  --core <path|mock>       Core shared library path or `mock`",
         "  --model <dir>            Model weights directory",
         "  --device <idx>           Device index (default: 0)",
+        "  --json                   Accepted as a no-op (output is always JSON)",
         "  -h, --help               Print this help and exit 0",
     ]
     .join("\n")

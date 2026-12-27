@@ -419,3 +419,77 @@ test "MLX 8-bit capabilities report mlx_affine_8bit and RETURN_TOPK rejects top_
     try t.expectEqual(out_tok[0], top_ids[32]);
     try t.expect(std.math.isFinite(row_lse[0]) and std.math.isFinite(row_lse[1]));
 }
+
+test "detectPrefix recognizes model.language_model. and loads HF BF16 untied model.language_model.lm_head" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const pid = std.c.getpid();
+    const tmp_dir = try std.fmt.allocPrint(aa, "/tmp/subframe_qwen35_hf_mlm_test_{d}", .{pid});
+    const tmp_dir_z = try aa.dupeSentinel(u8, tmp_dir, 0);
+    _ = std.c.mkdir(tmp_dir_z, 0o755);
+    defer helpers.removeDirTree(t.allocator, tmp_dir);
+
+    const cfg_json =
+        \\{"tie_word_embeddings":false,
+        \\ "text_config":{"num_hidden_layers":2,"hidden_size":16,"intermediate_size":32,"vocab_size":32,
+        \\  "num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,
+        \\  "linear_num_key_heads":2,"linear_num_value_heads":2,"linear_key_head_dim":8,
+        \\  "linear_value_head_dim":8,"linear_conv_kernel_dim":4,"max_position_embeddings":64,
+        \\  "attn_output_gate":true,"full_attention_interval":2}}
+    ;
+    const cfg_path = try std.fmt.allocPrintSentinel(aa, "{s}/config.json", .{tmp_dir}, 0);
+    {
+        const fd = std.c.open(cfg_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        if (fd < 0) return error.IoError;
+        defer _ = std.c.close(fd);
+        try helpers.writeAllFd(fd, cfg_json);
+    }
+
+    var entries: std.ArrayListUnmanaged(helpers.TensorEntry) = .empty;
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.embed_tokens.weight", 32, 16, 1);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.lm_head.weight", 32, 16, 99);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.norm.weight", &.{16}, 0.0);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.0.input_layernorm.weight", &.{16}, 0.0);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.0.post_attention_layernorm.weight", &.{16}, 0.0);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight", 48, 16, 3);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.0.linear_attn.in_proj_z.weight", 16, 16, 4);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.0.linear_attn.in_proj_a.weight", 2, 16, 5);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.0.linear_attn.in_proj_b.weight", 2, 16, 6);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.0.linear_attn.out_proj.weight", 16, 16, 7);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.0.linear_attn.conv1d.weight", &.{ 48, 1, 4 }, 0.25);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.0.linear_attn.A_log", &.{2}, 0.1);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.0.linear_attn.dt_bias", &.{2}, 0.05);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.0.linear_attn.norm.weight", &.{8}, 1.0);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.0.mlp.gate_proj.weight", 32, 16, 8);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.0.mlp.up_proj.weight", 32, 16, 9);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.0.mlp.down_proj.weight", 16, 32, 10);
+
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.1.input_layernorm.weight", &.{16}, 0.0);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.1.post_attention_layernorm.weight", &.{16}, 0.0);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.1.self_attn.q_proj.weight", 32, 16, 11);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.1.self_attn.k_proj.weight", 8, 16, 12);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.1.self_attn.v_proj.weight", 8, 16, 13);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.1.self_attn.o_proj.weight", 16, 16, 14);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.1.self_attn.q_norm.weight", &.{8}, 0.0);
+    try helpers.appendBf16Vec(aa, &entries, "model.language_model.layers.1.self_attn.k_norm.weight", &.{8}, 0.0);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.1.mlp.gate_proj.weight", 32, 16, 15);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.1.mlp.up_proj.weight", 32, 16, 16);
+    try helpers.appendBf16Mat(aa, &entries, "model.language_model.layers.1.mlp.down_proj.weight", 16, 32, 17);
+
+    const st_path = try std.fmt.allocPrintSentinel(aa, "{s}/model.safetensors", .{tmp_dir}, 0);
+    try helpers.writeSafetensorsFile(aa, st_path, entries.items);
+
+    var store = try st.ShardStore.openDir(t.allocator, tmp_dir);
+    defer store.deinit();
+    const detected = weights.detectPrefix(&store) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings("model.language_model.", detected);
+
+    var cfg = try config.Config.loadFromDir(t.allocator, tmp_dir);
+    var mw = try weights.ModelWeights.loadFromDir(t.allocator, &cfg, tmp_dir);
+    defer mw.deinit();
+    try t.expectEqual(@as(u32, abi.SF_FMT_BF16), mw.weight_format);
+    try t.expect(cfg.norm_weight_shift);
+    try t.expect(mw.embed_tokens.dense_bf16.bytes.ptr != mw.lm_head.dense_bf16.bytes.ptr);
+}

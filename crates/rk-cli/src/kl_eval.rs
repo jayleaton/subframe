@@ -82,6 +82,7 @@ fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
                 cfg.ref_model = Some(next_arg(args, &mut i, "--ref-model")?.to_string());
             }
             "--out" => cfg.out = Some(next_arg(args, &mut i, "--out")?.to_string()),
+            "--json" => {}
             "--help" | "-h" => return Ok(None),
             other => return Err(format!("unknown `subframe kl-eval` option `{other}`")),
         }
@@ -583,5 +584,15 @@ mod tests {
             .expect("kl-eval config");
         assert_eq!(cfg.device, Some(2));
         assert_eq!(cfg.tokens, 8);
+    }
+
+    #[test]
+    fn accepts_json_noop_flag() {
+        let args: Vec<String> = ["--core", "mock", "--tokens", "4", "--json"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let cfg = parse_args(&args).expect("parse --json").expect("config");
+        assert_eq!(cfg.tokens, 4);
     }
 }

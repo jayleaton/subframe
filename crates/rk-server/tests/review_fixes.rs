@@ -419,12 +419,16 @@ async fn s6_reload_refreshes_tokenizer_and_n4_rejects_unsupported_sampling_field
         )
         .expect("start"),
     );
+    let tmp = std::env::temp_dir().join(format!("rk-s6-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
     let mut cfg = ServerConfig::new(
         "127.0.0.1:0".to_string(),
         "mock-reference-0.1b".to_string(),
         sched_cfg,
     );
     cfg.allow_reload = true;
+    cfg.reload_allowed_dirs = vec![tmp.clone()];
     let state = AppState::new(
         cfg,
         backend,
@@ -467,9 +471,6 @@ async fn s6_reload_refreshes_tokenizer_and_n4_rejects_unsupported_sampling_field
     assert_eq!(st_ok, 200, "body={body_ok}");
 
     // S6: reload with a model_dir carrying a custom tokenizer.json swaps AppState's tokenizer!
-    let tmp = std::env::temp_dir().join(format!("rk-s6-reload-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).expect("mkdir");
     std::fs::write(
         tmp.join("tokenizer.json"),
         r###"{

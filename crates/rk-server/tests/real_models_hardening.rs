@@ -242,14 +242,11 @@ async fn prompt_opened_think_and_completions_add_bos_work_end_to_end() {
     ));
 
     let state = AppState::new(
-        ServerConfig {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            model_name: "demo-reasoning-model".to_string(),
-            scheduler: test_sched_cfg(),
-            topology: rk_abi::TopologyConfig::default(),
-            allow_reload: false,
-            think_tags: None,
-        },
+        ServerConfig::new(
+            "127.0.0.1:0".to_string(),
+            "demo-reasoning-model".to_string(),
+            test_sched_cfg(),
+        ),
         backend,
         tok.clone(),
         cfg,

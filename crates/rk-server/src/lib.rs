@@ -2,18 +2,20 @@
 
 pub mod backend;
 mod handlers;
+mod reload;
 pub mod routes;
 mod sse;
 mod stop;
 pub mod tools;
+mod tools_stream;
 mod tools_xml;
 pub mod types;
 mod validate;
 
 pub use backend::{
-    BackendError, InferenceBackend, InferenceRequest, InferenceStream, MockCoreBackend,
-    ReloadRequest, SchedulerBackend, TeacherForceRequest, TeacherForceResponse, TeacherForceRow,
-    TokenEvent,
+    BackendError, BackendErrorKind, InferenceBackend, InferenceRequest, InferenceStream,
+    MockCoreBackend, ReloadRequest, SchedulerBackend, TeacherForceRequest, TeacherForceResponse,
+    TeacherForceRow, TokenEvent,
 };
 pub use routes::{AppState, build_router, serve};
 pub use tools::{
@@ -26,6 +28,8 @@ use rk_abi::{CoreMetadata, TopologyConfig};
 use rk_scheduler::SchedulerConfig;
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use rk_tokenizer::ThinkTags;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
 /// Canonical HTTP endpoints exposed by every `recipe-kit` server.
 pub const ENDPOINTS: &[&str] = &[
@@ -49,6 +53,13 @@ pub struct ServerConfig {
     pub scheduler: SchedulerConfig,
     pub topology: TopologyConfig,
     pub allow_reload: bool,
+    /// Optional explicit toggle for `/v1/internal/teacher_force`.
+    /// When `None` (default), teacher-force is allowed ONLY on loopback bind addresses.
+    pub allow_teacher_force: Option<bool>,
+    /// Canonical directory roots permitted for `/v1/internal/reload` `core_path` / `model_dir`.
+    pub reload_allowed_dirs: Vec<PathBuf>,
+    /// Optional path to the dynamic core library loaded at startup (for same-path reload checks).
+    pub initial_core_path: Option<PathBuf>,
     /// Optional reasoning/think tag markers (opt-in; disabled by default).
     pub think_tags: Option<ThinkTags>,
 }
@@ -63,9 +74,40 @@ impl ServerConfig {
             scheduler,
             topology: TopologyConfig::default(),
             allow_reload: false,
+            allow_teacher_force: None,
+            reload_allowed_dirs: Vec::new(),
+            initial_core_path: None,
             think_tags: None,
         }
     }
+
+    /// Return `true` when `/v1/internal/teacher_force` is authorized for this server config.
+    #[must_use]
+    pub fn teacher_force_allowed(&self) -> bool {
+        match self.allow_teacher_force {
+            Some(explicit) => explicit,
+            None => is_loopback_bind(&self.bind_addr),
+        }
+    }
+}
+
+/// Return `true` when `bind_addr` refers strictly to a loopback interface (`127.0.0.1`, `::1`, `localhost`).
+#[must_use]
+pub fn is_loopback_bind(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Top-level shell handle wiring immutable ABI metadata and telemetry.
@@ -108,10 +150,10 @@ mod tests {
     use rk_kv::KvBudget;
 
     fn sample_config() -> ServerConfig {
-        ServerConfig {
-            bind_addr: "127.0.0.1:8080".to_string(),
-            model_name: "example-model".to_string(),
-            scheduler: SchedulerConfig {
+        ServerConfig::new(
+            "127.0.0.1:8080".to_string(),
+            "example-model".to_string(),
+            SchedulerConfig {
                 max_batch_size: 16,
                 max_context_tokens: 49_152,
                 kv_budget: KvBudget {
@@ -120,10 +162,7 @@ mod tests {
                     nvme_bytes: 0,
                 },
             },
-            topology: TopologyConfig::default(),
-            allow_reload: false,
-            think_tags: None,
-        }
+        )
     }
 
     #[test]

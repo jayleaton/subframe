@@ -1,7 +1,7 @@
 //! OpenAI `/v1/completions` and `/v1/chat/completions` JSON + SSE handlers.
 
 use crate::backend::{InferenceRequest, InferenceStream, TokenEvent};
-use crate::routes::{AppState, parse_json_body};
+use crate::routes::{AppState, parse_json_body, require_json_content_type};
 use crate::sse::{
     ActiveCounterGuard, SseContext, chat_sse_response, completion_sse_response, finish_reason_str,
 };
@@ -16,6 +16,7 @@ use crate::types::{
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use rk_scheduler::FinishReason;
 use rk_tokenizer::{
@@ -58,11 +59,15 @@ fn resolve_request_eos_ids(tokenizer: &dyn Tokenizer, config: &TokenizerConfig) 
 
 pub(crate) async fn completions_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    require_json_content_type(&headers)?;
     let req: CompletionRequest = parse_json_body(&body)?;
+    let snap = state.snapshot();
     let meta = state.backend.metadata();
-    let tokenizer = state.tokenizer();
+    let tokenizer = Arc::clone(&snap.tokenizer);
+    let tokenizer_config = Arc::clone(&snap.tokenizer_config);
     let logprobs_on = req
         .logprobs
         .as_ref()
@@ -94,7 +99,6 @@ pub(crate) async fn completions_handler(
     let stop_sequences = parse_stop_sequences(req.stop.as_ref())?;
 
     let prompt_text = extract_prompt_text(&req.prompt)?;
-    let tokenizer_config = state.tokenizer_config();
     let mut prompt_tokens = tokenizer.encode(&prompt_text);
     if prompt_tokens.is_empty() {
         return Err(ApiError::bad_request(
@@ -130,7 +134,7 @@ pub(crate) async fn completions_handler(
     let guard = ActiveCounterGuard::enter(Arc::clone(&state.metrics), false);
     let stream = state
         .backend
-        .submit(InferenceRequest {
+        .submit_async(InferenceRequest {
             prompt_tokens,
             max_tokens: sampling.max_tokens,
             temperature: sampling.temperature,
@@ -139,14 +143,11 @@ pub(crate) async fn completions_handler(
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
             eos_token_ids,
+            expected_generation: Some(snap.generation),
         })
-        .map_err(|e| {
-            if e.invalid_request {
-                ApiError::bad_request(e.message, None)
-            } else {
-                ApiError::internal(e.message)
-            }
-        })?;
+        .await
+        .map_err(|_| ApiError::service_unavailable("engine submission cancelled"))?
+        .map_err(ApiError::from_backend)?;
 
     let req_id = state.next_id("cmpl");
     let created = unix_now();
@@ -209,8 +210,10 @@ pub(crate) async fn completions_handler(
 
 pub(crate) async fn chat_completions_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    require_json_content_type(&headers)?;
     let req: ChatCompletionRequest = parse_json_body(&body)?;
     if req.messages.is_empty() {
         return Err(ApiError::bad_request(
@@ -218,6 +221,7 @@ pub(crate) async fn chat_completions_handler(
             Some("messages"),
         ));
     }
+    let snap = state.snapshot();
     let meta = state.backend.metadata();
     let max_tok_req = req.max_completion_tokens.or(req.max_tokens);
     let sampling = validate_common(
@@ -256,9 +260,9 @@ pub(crate) async fn chat_completions_handler(
     let allow_tools = tools.is_some() && tool_choice_str != Some("none");
     let prompt_tools = allow_tools.then_some(tools).flatten();
 
-    let tokenizer = state.tokenizer();
-    let tokenizer_config = state.tokenizer_config();
-    let think_tags = state.effective_think_tags();
+    let tokenizer = Arc::clone(&snap.tokenizer);
+    let tokenizer_config = Arc::clone(&snap.tokenizer_config);
+    let think_tags = state.effective_think_tags_for(&tokenizer_config);
     let normalized = normalize_messages(&req.messages)?;
     let prompt_text = render_chat_prompt(
         &normalized,
@@ -297,7 +301,7 @@ pub(crate) async fn chat_completions_handler(
     let guard = ActiveCounterGuard::enter(Arc::clone(&state.metrics), true);
     let stream = state
         .backend
-        .submit(InferenceRequest {
+        .submit_async(InferenceRequest {
             prompt_tokens,
             max_tokens: sampling.max_tokens,
             temperature: sampling.temperature,
@@ -306,14 +310,11 @@ pub(crate) async fn chat_completions_handler(
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
             eos_token_ids,
+            expected_generation: Some(snap.generation),
         })
-        .map_err(|e| {
-            if e.invalid_request {
-                ApiError::bad_request(e.message, None)
-            } else {
-                ApiError::internal(e.message)
-            }
-        })?;
+        .await
+        .map_err(|_| ApiError::service_unavailable("engine submission cancelled"))?
+        .map_err(ApiError::from_backend)?;
 
     let req_id = state.next_id("chatcmpl");
     let created = unix_now();

@@ -11,11 +11,11 @@ use crate::dist_follower_ops::{
 };
 use crate::dist_proto::{
     Decoder, FLAG_REQUIRE_ACK, OP_ACK, OP_DRAFT_ABSORB, OP_DRAFT_CLONE_SLOT, OP_DRAFT_PROPOSE,
-    OP_DRAFT_RESET_SLOT, OP_HELLO, OP_READY, OP_RELOAD, OP_SHUTDOWN, OP_SLOT_ALLOC,
-    OP_SLOT_CLONE_COW, OP_SLOT_COMMIT_BATCH, OP_SLOT_FREE, OP_SLOT_RESET, OP_SLOT_RESTORE,
-    OP_SLOT_ROLLBACK, OP_SLOT_SNAPSHOT, OP_SLOT_SPILL, OP_STEP, OP_VISION_ENCODE,
-    OP_VISION_SPAN_FREE, OP_WELCOME, PROTO_MAGIC, PROTO_VERSION, begin_frame, encode_status_frame,
-    finish_frame, put_u32, read_frame_into, write_frame,
+    OP_DRAFT_RESET_SLOT, OP_HELLO, OP_RELOAD, OP_SHUTDOWN, OP_SLOT_ALLOC, OP_SLOT_CLONE_COW,
+    OP_SLOT_COMMIT_BATCH, OP_SLOT_FREE, OP_SLOT_RESET, OP_SLOT_RESTORE, OP_SLOT_ROLLBACK,
+    OP_SLOT_SNAPSHOT, OP_SLOT_SPILL, OP_STEP, OP_VISION_ENCODE, OP_VISION_SPAN_FREE, OP_WELCOME,
+    PROTO_MAGIC, PROTO_VERSION, begin_frame, encode_ready_frame, encode_status_frame, finish_frame,
+    put_bytes_u32_len, put_u32, read_frame_into, write_frame,
 };
 use crate::dist_rendezvous::DEFAULT_RENDEZVOUS_TIMEOUT;
 use rk_abi::{
@@ -36,6 +36,7 @@ pub struct FollowerConfig {
     pub weight_cfg: WeightLoadConfig,
     pub drafter_cfg: Option<DrafterLoadConfig>,
     pub rendezvous_addr: String,
+    pub rendezvous_token: Option<String>,
     pub connect_timeout: Duration,
 }
 
@@ -54,8 +55,16 @@ impl FollowerConfig {
             weight_cfg,
             drafter_cfg: None,
             rendezvous_addr,
+            rendezvous_token: None,
             connect_timeout: DEFAULT_RENDEZVOUS_TIMEOUT,
         }
+    }
+
+    /// Attach a shared rendezvous authentication token sent in the `Hello` handshake.
+    #[must_use]
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.rendezvous_token = token.filter(|t| !t.is_empty());
+        self
     }
 }
 
@@ -90,6 +99,10 @@ pub fn run_follower(mut cfg: FollowerConfig) -> Result<(), EngineError> {
     put_u32(&mut scratch.tx_buf, topo.tp_rank);
     put_u32(&mut scratch.tx_buf, topo.pp_rank);
     put_u32(&mut scratch.tx_buf, topo.ep_rank);
+    put_bytes_u32_len(
+        &mut scratch.tx_buf,
+        cfg.rendezvous_token.as_deref().unwrap_or("").as_bytes(),
+    );
     finish_frame(&mut scratch.tx_buf);
     write_frame(&mut stream, &scratch.tx_buf).map_err(|e| {
         EngineError::Execution(format!("follower failed to send Hello to coordinator: {e}"))
@@ -103,7 +116,7 @@ pub fn run_follower(mut cfg: FollowerConfig) -> Result<(), EngineError> {
             "expected Welcome (0x{OP_WELCOME:02x}), got 0x{op:02x}"
         )));
     }
-    let (welcome_status, _has_drafter, welcome_slots, welcome_seq) = {
+    let (welcome_status, welcome_has_drafter, welcome_slots, welcome_seq) = {
         let mut dec = Decoder::new(&scratch.rx_buf);
         let st = dec.read_i32().map_err(proto_err)?;
         let hd = dec.read_u8().map_err(proto_err)? != 0;
@@ -115,6 +128,22 @@ pub fn run_follower(mut cfg: FollowerConfig) -> Result<(), EngineError> {
         return Err(EngineError::Execution(format!(
             "coordinator rejected follower Hello (status {welcome_status})"
         )));
+    }
+    if welcome_has_drafter && cfg.drafter_cfg.is_none() {
+        let err = EngineError::InvalidRequest(
+            "coordinator requires an external drafter but follower was started without drafter_cfg"
+                .to_string(),
+        );
+        encode_ready_frame(
+            &mut scratch.tx_buf,
+            SF_ERR_INTERNAL,
+            &err.to_string(),
+            0,
+            0,
+            false,
+        );
+        let _ = write_frame(&mut stream, &scratch.tx_buf);
+        return Err(err);
     }
     if cfg.create_cfg.max_batch_slots == 0 && welcome_slots > 0 {
         cfg.create_cfg.max_batch_slots = welcome_slots;
@@ -132,14 +161,37 @@ pub fn run_follower(mut cfg: FollowerConfig) -> Result<(), EngineError> {
     );
     let (mut core, mut drafter) = match init_res {
         Ok((c, d)) => {
-            encode_status_frame(&mut scratch.tx_buf, OP_READY, SF_OK, 0, "");
+            let desc = match c.describe() {
+                Ok(desc) => desc,
+                Err(err) => {
+                    let e = EngineError::from(err);
+                    encode_ready_frame(
+                        &mut scratch.tx_buf,
+                        engine_err_raw(&e),
+                        &e.to_string(),
+                        0,
+                        0,
+                        false,
+                    );
+                    let _ = write_frame(&mut stream, &scratch.tx_buf);
+                    return Err(e);
+                }
+            };
+            encode_ready_frame(
+                &mut scratch.tx_buf,
+                SF_OK,
+                "",
+                desc.max_batch_slots,
+                desc.max_seq_len,
+                d.is_some(),
+            );
             write_frame(&mut stream, &scratch.tx_buf)
                 .map_err(|e| EngineError::Execution(format!("failed to send Ready: {e}")))?;
             (c, d)
         }
         Err(err) => {
             let code = engine_err_raw(&err);
-            encode_status_frame(&mut scratch.tx_buf, OP_READY, code, 0, &err.to_string());
+            encode_ready_frame(&mut scratch.tx_buf, code, &err.to_string(), 0, 0, false);
             let _ = write_frame(&mut stream, &scratch.tx_buf);
             return Err(err);
         }

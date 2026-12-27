@@ -1,6 +1,7 @@
 //! OpenAI tool-call extractor/sanitizer and re-exported `rk-telemetry` SHA-256 helpers.
 
-use crate::tools_xml::parse_xml_function_calls;
+pub use crate::tools_stream::{StreamToolDelta, StreamingToolParser};
+use crate::tools_xml::parse_xml_function_calls_strict;
 pub use rk_telemetry::{Sha256, TokenHashDigest, TokenHasher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,132 +28,75 @@ pub struct ToolCallOutput {
     pub function: ToolCallFunction,
 }
 
-const CONTROL_TAGS: &[&str] = &[
-    "[TOOL_CALLS]",
-    "[/TOOL_CALLS]",
-    "[CALL_ID]",
-    "[ARGS]",
-    "<tool_call>",
-    "</tool_call>",
-    "<|tool_call|>",
-    "<|tool_calls_section_begin|>",
-    "<function=",
-    "</function>",
-    "<|python_tag|>",
-];
-
-/// Extract structured tool calls from `<tool_call>{...}</tool_call>`,
+/// Extract validated tool calls from `<tool_call>{...}</tool_call>`,
 /// `<tool_call><function=...>...</function></tool_call>`, bare `<function=...>...</function>`,
-/// or `[TOOL_CALLS][...]` markup and strip any leaked control tags from remaining text.
+/// or `[TOOL_CALLS][...]` markup.
+///
+/// Malformed JSON, missing/non-object arguments, and unclosed blocks are preserved verbatim
+/// in the returned content rather than dropped or replaced with `{}`.
 #[must_use]
 pub fn extract_tool_calls(raw: &str, allow_tools: bool) -> (String, Vec<ToolCallOutput>) {
     if !allow_tools {
         return (raw.to_string(), Vec::new());
     }
-    let mut calls = Vec::new();
-    let mut cleaned = String::with_capacity(raw.len());
-    let mut rest = raw;
-
-    while let Some(start) = rest.find("<tool_call>") {
-        cleaned.push_str(&rest[..start]);
-        let after = &rest[start + "<tool_call>".len()..];
-        if let Some(end) = after.find("</tool_call>") {
-            if allow_tools {
-                parse_tool_payload(after[..end].trim(), &mut calls);
-            }
-            rest = &after[end + "</tool_call>".len()..];
-        } else {
-            if allow_tools {
-                parse_tool_payload(after.trim(), &mut calls);
-            }
-            rest = "";
-            break;
-        }
-    }
-    cleaned.push_str(rest);
-
-    if cleaned.contains("<function=") {
-        let mut without_fn = String::with_capacity(cleaned.len());
-        let mut fn_rest = cleaned.as_str();
-        while let Some(start) = fn_rest.find("<function=") {
-            without_fn.push_str(&fn_rest[..start]);
-            let after = &fn_rest[start..];
-            if let Some(end) = after.find("</function>") {
-                let block = &after[..end + "</function>".len()];
-                if allow_tools {
-                    parse_tool_payload(block, &mut calls);
-                }
-                fn_rest = &after[end + "</function>".len()..];
-            } else {
-                if allow_tools {
-                    parse_tool_payload(after, &mut calls);
-                }
-                fn_rest = "";
-                break;
-            }
-        }
-        without_fn.push_str(fn_rest);
-        cleaned = without_fn;
-    }
-
-    if let Some(idx) = cleaned.find("[TOOL_CALLS]") {
-        let before = cleaned[..idx].to_string();
-        let after = cleaned[idx + "[TOOL_CALLS]".len()..].trim();
-        let payload = after.strip_suffix("[/TOOL_CALLS]").unwrap_or(after).trim();
-        if allow_tools {
-            parse_tool_payload(payload, &mut calls);
-        }
-        cleaned = before;
-    }
-
-    for tag in CONTROL_TAGS {
-        if cleaned.contains(tag) {
-            cleaned = cleaned.replace(tag, "");
-        }
-    }
-
-    (cleaned.trim().to_string(), calls)
+    let mut parser = StreamingToolParser::new(true);
+    let mut delta = parser.push(raw);
+    let tail = parser.finish();
+    delta.content.push_str(&tail.content);
+    delta.tool_calls.extend(tail.tool_calls);
+    let calls = delta.tool_calls.into_iter().map(|(_, c)| c).collect();
+    (delta.content.trim().to_string(), calls)
 }
 
-fn parse_tool_payload(payload: &str, out: &mut Vec<ToolCallOutput>) {
-    let mut next_idx = out.len();
-    let mut indexed = Vec::new();
-    parse_tool_payload_indexed(payload, &mut next_idx, &mut indexed);
-    for (_, call) in indexed {
-        out.push(call);
-    }
-}
-
-fn parse_tool_payload_indexed(
+/// Strictly validate and parse a single tool-call block payload (XML function or JSON object/array).
+///
+/// Returns `true` iff at least one valid tool call was extracted and every entry in the payload
+/// passed schema validation. On failure, `next_idx` and `out` are unchanged.
+pub(crate) fn parse_tool_payload_strict(
     payload: &str,
     next_idx: &mut usize,
     out: &mut Vec<(usize, ToolCallOutput)>,
-) {
-    if payload.contains("<function=") {
-        parse_xml_function_calls(payload, next_idx, out);
-        return;
+) -> bool {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return false;
     }
-    let Ok(val) = serde_json::from_str::<Value>(payload) else {
-        return;
+    if trimmed.starts_with("<function=") {
+        return parse_xml_function_calls_strict(trimmed, next_idx, out);
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
     };
+    let saved_idx = *next_idx;
+    let saved_len = out.len();
     match val {
         Value::Object(_) => {
             let idx = *next_idx;
             if let Some(call) = parse_tool_obj(&val, idx) {
                 *next_idx += 1;
                 out.push((idx, call));
+                true
+            } else {
+                false
             }
         }
         Value::Array(items) => {
+            if items.is_empty() {
+                return false;
+            }
             for item in &items {
                 let idx = *next_idx;
-                if let Some(call) = parse_tool_obj(item, idx) {
-                    *next_idx += 1;
-                    out.push((idx, call));
-                }
+                let Some(call) = parse_tool_obj(item, idx) else {
+                    *next_idx = saved_idx;
+                    out.truncate(saved_len);
+                    return false;
+                };
+                *next_idx += 1;
+                out.push((idx, call));
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -161,13 +105,17 @@ fn parse_tool_obj(obj: &Value, idx: usize) -> Option<ToolCallOutput> {
     if name.trim().is_empty() {
         return None;
     }
-    let args_val = obj
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Default::default()));
+    let args_val = obj.get("arguments").or_else(|| obj.get("parameters"))?;
     let arguments = match args_val {
-        Value::String(s) => s,
-        other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string()),
+        Value::Object(_) => serde_json::to_string(args_val).ok()?,
+        Value::String(s) => {
+            let parsed = serde_json::from_str::<Value>(s).ok()?;
+            if !parsed.is_object() {
+                return None;
+            }
+            s.clone()
+        }
+        _ => return None,
     };
     let id = obj
         .get("id")
@@ -182,234 +130,6 @@ fn parse_tool_obj(obj: &Value, idx: usize) -> Option<ToolCallOutput> {
             arguments,
         },
     })
-}
-
-/// Incremental output chunk emitted by [`StreamingToolParser`].
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct StreamToolDelta {
-    pub content: String,
-    pub tool_calls: Vec<(usize, ToolCallOutput)>,
-}
-
-impl StreamToolDelta {
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.content.is_empty() && self.tool_calls.is_empty()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParserState {
-    Normal,
-    InXmlToolCall,
-    InXmlFunction,
-    InBracketToolCalls,
-}
-
-/// Incremental SSE parser that extracts `<tool_call>` and `[TOOL_CALLS]` blocks across
-/// arbitrary chunk boundaries while stripping leaked control tags from streamed `content`.
-#[derive(Debug)]
-pub struct StreamingToolParser {
-    allow_tools: bool,
-    state: ParserState,
-    buf: String,
-    next_call_index: usize,
-    extracted_any: bool,
-}
-
-impl StreamingToolParser {
-    #[must_use]
-    pub fn new(allow_tools: bool) -> Self {
-        Self {
-            allow_tools,
-            state: ParserState::Normal,
-            buf: String::new(),
-            next_call_index: 0,
-            extracted_any: false,
-        }
-    }
-
-    #[must_use]
-    pub fn has_tool_calls(&self) -> bool {
-        self.extracted_any
-    }
-
-    /// Push the next visible text fragment and return sanitized content plus any complete tool calls.
-    #[must_use]
-    pub fn push(&mut self, piece: &str) -> StreamToolDelta {
-        if !self.allow_tools {
-            return StreamToolDelta {
-                content: piece.to_string(),
-                tool_calls: Vec::new(),
-            };
-        }
-        self.buf.push_str(piece);
-        self.drain(false)
-    }
-
-    /// Flush any buffered tail at end-of-stream.
-    #[must_use]
-    pub fn finish(&mut self) -> StreamToolDelta {
-        if !self.allow_tools {
-            return StreamToolDelta::default();
-        }
-        self.drain(true)
-    }
-
-    fn drain(&mut self, is_final: bool) -> StreamToolDelta {
-        let mut out = StreamToolDelta::default();
-        loop {
-            match self.state {
-                ParserState::Normal => {
-                    if let Some((pos, tag)) = find_earliest_tag(&self.buf, CONTROL_TAGS) {
-                        out.content.push_str(&self.buf[..pos]);
-                        self.buf.drain(..pos + tag.len());
-                        if tag == "<tool_call>" {
-                            self.state = ParserState::InXmlToolCall;
-                        } else if tag == "<function=" {
-                            self.state = ParserState::InXmlFunction;
-                        } else if tag == "[TOOL_CALLS]" {
-                            self.state = ParserState::InBracketToolCalls;
-                        }
-                        continue;
-                    }
-                    if is_final {
-                        out.content.push_str(&self.buf);
-                        self.buf.clear();
-                    } else {
-                        let hold = longest_tag_prefix(&self.buf, CONTROL_TAGS);
-                        let emit_len = self.buf.len() - hold;
-                        if emit_len > 0 {
-                            out.content.push_str(&self.buf[..emit_len]);
-                            self.buf.drain(..emit_len);
-                        }
-                    }
-                    break;
-                }
-                ParserState::InXmlToolCall => {
-                    if let Some(end) = self.buf.find("</tool_call>") {
-                        let payload = self.buf[..end].trim().to_string();
-                        self.buf.drain(..end + "</tool_call>".len());
-                        if self.allow_tools {
-                            parse_tool_payload_indexed(
-                                &payload,
-                                &mut self.next_call_index,
-                                &mut out.tool_calls,
-                            );
-                        }
-                        self.state = ParserState::Normal;
-                        continue;
-                    }
-                    if is_final {
-                        let payload = self.buf.trim().to_string();
-                        self.buf.clear();
-                        if self.allow_tools && !payload.is_empty() {
-                            parse_tool_payload_indexed(
-                                &payload,
-                                &mut self.next_call_index,
-                                &mut out.tool_calls,
-                            );
-                        }
-                        self.state = ParserState::Normal;
-                    }
-                    break;
-                }
-                ParserState::InXmlFunction => {
-                    if let Some(end) = self.buf.find("</function>") {
-                        let payload = format!("<function={}</function>", &self.buf[..end]);
-                        self.buf.drain(..end + "</function>".len());
-                        if self.allow_tools {
-                            parse_tool_payload_indexed(
-                                &payload,
-                                &mut self.next_call_index,
-                                &mut out.tool_calls,
-                            );
-                        }
-                        self.state = ParserState::Normal;
-                        continue;
-                    }
-                    if is_final {
-                        let payload = format!("<function={}", self.buf.trim());
-                        self.buf.clear();
-                        if self.allow_tools {
-                            parse_tool_payload_indexed(
-                                &payload,
-                                &mut self.next_call_index,
-                                &mut out.tool_calls,
-                            );
-                        }
-                        self.state = ParserState::Normal;
-                    }
-                    break;
-                }
-                ParserState::InBracketToolCalls => {
-                    if let Some(end) = self.buf.find("[/TOOL_CALLS]") {
-                        let payload = self.buf[..end].trim().to_string();
-                        self.buf.drain(..end + "[/TOOL_CALLS]".len());
-                        if self.allow_tools {
-                            parse_tool_payload_indexed(
-                                &payload,
-                                &mut self.next_call_index,
-                                &mut out.tool_calls,
-                            );
-                        }
-                        self.state = ParserState::Normal;
-                        continue;
-                    }
-                    if is_final {
-                        let payload = self.buf.trim().to_string();
-                        self.buf.clear();
-                        if self.allow_tools && !payload.is_empty() {
-                            parse_tool_payload_indexed(
-                                &payload,
-                                &mut self.next_call_index,
-                                &mut out.tool_calls,
-                            );
-                        }
-                        self.state = ParserState::Normal;
-                    }
-                    break;
-                }
-            }
-        }
-        if !out.tool_calls.is_empty() {
-            self.extracted_any = true;
-        }
-        out
-    }
-}
-
-fn find_earliest_tag<'a>(haystack: &str, tags: &[&'a str]) -> Option<(usize, &'a str)> {
-    let mut best: Option<(usize, &'a str)> = None;
-    for &tag in tags {
-        if let Some(pos) = haystack.find(tag)
-            && best.is_none_or(|(bpos, btag)| pos < bpos || (pos == bpos && tag.len() > btag.len()))
-        {
-            best = Some((pos, tag));
-        }
-    }
-    best
-}
-
-fn longest_tag_prefix(s: &str, tags: &[&str]) -> usize {
-    let max_tag = tags.iter().map(|t| t.len()).max().unwrap_or(0);
-    if max_tag <= 1 || s.is_empty() {
-        return 0;
-    }
-    let min_start = s.len().saturating_sub(max_tag - 1);
-    for start in min_start..s.len() {
-        if !s.is_char_boundary(start) {
-            continue;
-        }
-        let suffix = &s[start..];
-        if tags
-            .iter()
-            .any(|t| t.len() > suffix.len() && t.starts_with(suffix))
-        {
-            return suffix.len();
-        }
-    }
-    0
 }
 
 #[cfg(test)]

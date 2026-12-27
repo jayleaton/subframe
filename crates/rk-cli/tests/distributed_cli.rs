@@ -346,12 +346,93 @@ fn cli_serve_external_workers_and_worker_crash_fail_closed() {
         "fail-closed error took too long: {:?}",
         t0.elapsed()
     );
+
+    // Truthful /health must immediately report HTTP 503 ready=false after follower fault.
+    let (h_st, h_body) = http_request(http_port, "GET", "/health", None).expect("GET /health");
+    assert_eq!(
+        h_st, 503,
+        "expected 503 /health after worker crash: {h_body}"
+    );
+    let h_doc: Value = serde_json::from_str(&h_body).unwrap();
+    assert_eq!(h_doc["ready"], false);
+    assert!(h_doc["reason"].as_str().is_some_and(|r| !r.is_empty()));
+}
+
+#[test]
+fn cli_rendezvous_token_auth_and_capacity_mismatch() {
+    let unauth = Command::new(bin())
+        .args([
+            "serve",
+            "--core",
+            "mock",
+            "--tp",
+            "2",
+            "--external-workers",
+            "--rendezvous",
+            "0.0.0.0:29599",
+        ])
+        .output()
+        .expect("run unauth serve");
+    assert!(!unauth.status.success());
+    assert!(String::from_utf8_lossy(&unauth.stderr).contains("--rendezvous-token"));
+
+    let http_port = free_port();
+    let rdv_addr = format!("127.0.0.1:{}", free_port());
+    let mut srv = spawn_serve(
+        http_port,
+        &[
+            "--tp",
+            "2",
+            "--rank",
+            "0",
+            "--rendezvous",
+            &rdv_addr,
+            "--rendezvous-token",
+            "cli-secret-99",
+            "--external-workers",
+        ],
+    );
+    let spawn_w = |tok: &str| {
+        ChildGuard(
+            Command::new(bin())
+                .args([
+                    "worker",
+                    "--core",
+                    "mock",
+                    "--tp",
+                    "2",
+                    "--rank",
+                    "1",
+                    "--rendezvous",
+                    &rdv_addr,
+                    "--rendezvous-token",
+                    tok,
+                    "--spec-mode",
+                    "off",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn worker"),
+        )
+    };
+    let mut bad_worker = spawn_w("wrong-secret");
+    let _good_worker = spawn_w("cli-secret-99");
+    let health = wait_for_health(http_port, &mut srv);
+    assert_eq!(health["ready"], true);
+    assert!(!bad_worker.0.wait().expect("wait bad worker").success());
 }
 
 #[test]
 fn cli_bench_decode_tp2_pp2_and_hybrid_json() {
     for (tp, pp, extra) in [
         (2u32, 1u32, vec!["--tp", "2"]),
+        (
+            2,
+            1,
+            vec!["--tp", "2", "--rendezvous-token", "bench-secret-42"],
+        ),
         (1, 2, vec!["--pp", "2"]),
         (2, 2, vec!["--tp", "2", "--pp", "2"]),
     ] {

@@ -54,6 +54,12 @@ impl CoordinatorCluster {
     }
 
     #[inline]
+    #[must_use]
+    pub(crate) fn poisoned_reason(&self) -> Option<&str> {
+        self.poisoned.as_deref()
+    }
+
+    #[inline]
     pub(crate) fn check_healthy(&self) -> Result<(), AbiError> {
         if let Some(reason) = &self.poisoned {
             return Err(AbiError::Status {

@@ -14,6 +14,8 @@ pub const DEFAULT_PREFILL_CHUNK_COLD: usize = 8192;
 pub const DEFAULT_PREFILL_CHUNK_MIXED: usize = 1536;
 /// Default top-K width requested for deterministic stochastic sampling (`temperature > 0`).
 pub const DEFAULT_SAMPLING_TOP_K: u32 = 64;
+/// Maximum aggregate `(rows * top_k)` entries permitted for a single `teacher_force` call.
+pub const MAX_TEACHER_FORCE_ENTRIES: usize = 65_536;
 
 /// Monotonic identifier assigned to an admitted inference request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,6 +135,7 @@ pub struct EngineConfig {
     pub capture_phase: bool,
     pub phase_ring_capacity: usize,
     pub token_channel_capacity: usize,
+    pub max_pending_requests: usize,
     pub copy_history_len: usize,
     pub prefix_cache_override: Option<PrefixCacheConfig>,
 }
@@ -141,6 +144,7 @@ impl EngineConfig {
     /// Construct default engine configuration from a `SchedulerConfig`.
     #[must_use]
     pub fn from_scheduler(scheduler: SchedulerConfig) -> Self {
+        let max_pending_requests = scheduler.max_batch_size.saturating_mul(8).max(256);
         Self {
             scheduler,
             prefill_chunk_cold: DEFAULT_PREFILL_CHUNK_COLD,
@@ -154,6 +158,7 @@ impl EngineConfig {
             capture_phase: false,
             phase_ring_capacity: 64,
             token_channel_capacity: 1024,
+            max_pending_requests,
             copy_history_len: 4096,
             prefix_cache_override: None,
         }
@@ -180,6 +185,7 @@ pub struct SubmitRequest {
     pub min_p: f32,
     pub stop_token_ids: Vec<u32>,
     pub allow_speculation: bool,
+    pub expected_generation: Option<u64>,
     pub on_event: Option<EventNotifier>,
 }
 
@@ -194,6 +200,7 @@ impl SubmitRequest {
             min_p: 0.0,
             stop_token_ids: Vec::new(),
             allow_speculation: true,
+            expected_generation: None,
             on_event: None,
         }
     }
@@ -394,6 +401,8 @@ pub struct ReloadConfig {
 pub enum EngineError {
     Abi(AbiError),
     InvalidRequest(String),
+    Overloaded(String),
+    Unavailable(String),
     Execution(String),
     EngineStopped,
     ThreadSpawn(String),
@@ -410,6 +419,8 @@ impl fmt::Display for EngineError {
         match self {
             Self::Abi(err) => write!(f, "{err}"),
             Self::InvalidRequest(msg) => write!(f, "invalid request: {msg}"),
+            Self::Overloaded(msg) => write!(f, "engine overloaded: {msg}"),
+            Self::Unavailable(msg) => write!(f, "engine unavailable: {msg}"),
             Self::Execution(msg) => write!(f, "engine execution error: {msg}"),
             Self::EngineStopped => write!(f, "engine thread stopped"),
             Self::ThreadSpawn(msg) => write!(f, "failed to spawn engine thread: {msg}"),

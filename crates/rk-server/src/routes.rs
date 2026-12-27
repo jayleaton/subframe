@@ -3,36 +3,47 @@
 use crate::ServerConfig;
 use crate::backend::{InferenceBackend, ReloadRequest, TeacherForceRequest};
 use crate::handlers::{chat_completions_handler, completions_handler};
+use crate::reload::execute_serialized_reload;
 use crate::types::{
     ApiError, HttpActiveLoad, LoadResponse, TokenizeRequest, TokenizeResponse, normalize_messages,
     parse_chat_template_kwargs,
 };
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rk_abi::{
     decode_core_cap_flags, decode_dev_runtime_flags, decode_isa_feature_flags, decode_state_flags,
 };
+use rk_scheduler::{EngineHealth, MAX_TEACHER_FORCE_ENTRIES};
 use rk_telemetry::MetricsRegistry;
-use rk_tokenizer::{
-    ChatFormatOptions, ThinkTags, Tokenizer, TokenizerConfig, load_from_dir, render_chat_prompt,
-};
+use rk_tokenizer::{ChatFormatOptions, ThinkTags, Tokenizer, TokenizerConfig, render_chat_prompt};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
+
+/// Atomic bundle pairing the active model generation with its matching tokenizer and template config.
+#[derive(Clone)]
+pub struct RuntimeSnapshot {
+    pub generation: u64,
+    pub tokenizer: Arc<dyn Tokenizer>,
+    pub tokenizer_config: Arc<TokenizerConfig>,
+}
 
 /// Shared state mounted on the Axum router.
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub backend: Arc<dyn InferenceBackend>,
-    tokenizer: Arc<RwLock<Arc<dyn Tokenizer>>>,
-    tokenizer_config: Arc<RwLock<Arc<TokenizerConfig>>>,
+    runtime: Arc<RwLock<Arc<RuntimeSnapshot>>>,
+    loaded_core_paths: Arc<RwLock<HashSet<PathBuf>>>,
+    reload_lock: Arc<AsyncMutex<()>>,
     pub metrics: Arc<MetricsRegistry>,
     next_req_id: Arc<AtomicU64>,
 }
@@ -52,55 +63,113 @@ impl AppState {
         {
             tokenizer_config.chat_template = Some(mock_tpl.to_string());
         }
+        let mut loaded_cores = HashSet::new();
+        if let Some(p) = config.initial_core_path.as_ref() {
+            loaded_cores.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+        }
+        let generation = backend.generation();
+        let snapshot = Arc::new(RuntimeSnapshot {
+            generation,
+            tokenizer,
+            tokenizer_config: Arc::new(tokenizer_config),
+        });
         Self {
             config: Arc::new(config),
             backend,
-            tokenizer: Arc::new(RwLock::new(tokenizer)),
-            tokenizer_config: Arc::new(RwLock::new(Arc::new(tokenizer_config))),
+            runtime: Arc::new(RwLock::new(snapshot)),
+            loaded_core_paths: Arc::new(RwLock::new(loaded_cores)),
+            reload_lock: Arc::new(AsyncMutex::new(())),
             metrics,
             next_req_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
+    /// Capture one atomic `(generation, tokenizer, tokenizer_config)` snapshot for a request.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<RuntimeSnapshot> {
+        Arc::clone(&self.runtime.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Return the configured opt-in reasoning markers (server config overrides tokenizer config).
     #[must_use]
     pub fn effective_think_tags(&self) -> Option<ThinkTags> {
+        self.effective_think_tags_for(&self.snapshot().tokenizer_config)
+    }
+
+    #[must_use]
+    pub(crate) fn effective_think_tags_for(&self, cfg: &TokenizerConfig) -> Option<ThinkTags> {
         self.config
             .think_tags
             .clone()
-            .or_else(|| self.tokenizer_config().think_tags.clone())
+            .or_else(|| cfg.think_tags.clone())
     }
 
     #[must_use]
     pub fn tokenizer(&self) -> Arc<dyn Tokenizer> {
-        Arc::clone(
-            &self
-                .tokenizer
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+        Arc::clone(&self.snapshot().tokenizer)
     }
 
     #[must_use]
     pub fn tokenizer_config(&self) -> Arc<TokenizerConfig> {
-        Arc::clone(
-            &self
-                .tokenizer_config
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+        Arc::clone(&self.snapshot().tokenizer_config)
     }
 
     /// Atomically replace the active tokenizer and chat-template configuration (e.g. after reload).
     pub fn replace_tokenizer(&self, tokenizer: Arc<dyn Tokenizer>, config: TokenizerConfig) {
-        *self
-            .tokenizer
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = tokenizer;
-        *self
-            .tokenizer_config
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
+        let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+        let generation = guard.generation;
+        *guard = Arc::new(RuntimeSnapshot {
+            generation,
+            tokenizer,
+            tokenizer_config: Arc::new(config),
+        });
+    }
+
+    pub(crate) fn reload_lock(&self) -> Arc<AsyncMutex<()>> {
+        Arc::clone(&self.reload_lock)
+    }
+
+    pub(crate) fn loaded_core_paths(&self) -> HashSet<PathBuf> {
+        self.loaded_core_paths
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn publish_reload_snapshot(
+        &self,
+        generation: u64,
+        replacement_tokenizer: Option<(Arc<dyn Tokenizer>, TokenizerConfig)>,
+        next_core_canonical: Option<PathBuf>,
+    ) {
+        let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+        let (tokenizer, tokenizer_config) = match replacement_tokenizer {
+            Some((tok, mut cfg)) => {
+                if !cfg.has_chat_template()
+                    && !cfg.is_explicit_config()
+                    && let Some(mock_tpl) = tok.mock_chat_template()
+                {
+                    cfg.chat_template = Some(mock_tpl.to_string());
+                }
+                (tok, Arc::new(cfg))
+            }
+            None => (
+                Arc::clone(&guard.tokenizer),
+                Arc::clone(&guard.tokenizer_config),
+            ),
+        };
+        *guard = Arc::new(RuntimeSnapshot {
+            generation,
+            tokenizer,
+            tokenizer_config,
+        });
+        drop(guard);
+        if let Some(canonical) = next_core_canonical {
+            self.loaded_core_paths
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(canonical);
+        }
     }
 
     pub(crate) fn next_id(&self, prefix: &str) -> String {
@@ -136,6 +205,25 @@ pub async fn serve(
         .await
 }
 
+pub(crate) fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(raw) = headers.get(header::CONTENT_TYPE) else {
+        return Err(ApiError::unsupported_media_type(
+            "Content-Type must be application/json",
+        ));
+    };
+    let val = raw
+        .to_str()
+        .map_err(|_| ApiError::unsupported_media_type("invalid Content-Type header"))?;
+    let media_type = val.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("application/json") {
+        Ok(())
+    } else {
+        Err(ApiError::unsupported_media_type(format!(
+            "unsupported Content-Type `{media_type}`; expected application/json"
+        )))
+    }
+}
+
 pub(crate) fn parse_json_body<T: serde::de::DeserializeOwned>(
     bytes: &Bytes,
 ) -> Result<T, ApiError> {
@@ -155,13 +243,30 @@ fn topology_json(topo: &rk_abi::TopologyConfig) -> Value {
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let meta = state.backend.metadata();
-    Json(json!({
-        "status": "ok",
-        "ready": true,
-        "model": state.config.model_name,
-        "backend": meta.backend_name(),
-        "topology": topology_json(&state.config.topology),
-    }))
+    let health = state.backend.health();
+    match health {
+        EngineHealth::Ready => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "ready": true,
+                "model": state.config.model_name,
+                "backend": meta.backend_name(),
+                "topology": topology_json(&state.config.topology),
+            })),
+        ),
+        other => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": other.status_str(),
+                "ready": false,
+                "reason": other.reason().unwrap_or("engine unavailable"),
+                "model": state.config.model_name,
+                "backend": meta.backend_name(),
+                "topology": topology_json(&state.config.topology),
+            })),
+        ),
+    }
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -267,11 +372,14 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
 
 async fn tokenize_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<TokenizeResponse>, ApiError> {
+    require_json_content_type(&headers)?;
     let req: TokenizeRequest = parse_json_body(&body)?;
-    let tokenizer = state.tokenizer();
-    let tokenizer_config = state.tokenizer_config();
+    let snap = state.snapshot();
+    let tokenizer = &snap.tokenizer;
+    let tokenizer_config = &snap.tokenizer_config;
     let text = if let Some(prompt) = req.prompt {
         prompt
     } else if let Some(text) = req.text {
@@ -292,7 +400,7 @@ async fn tokenize_handler(
                 tools,
                 chat_template_kwargs,
             },
-            &tokenizer_config,
+            tokenizer_config,
         )
         .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?
     } else {
@@ -308,75 +416,52 @@ async fn tokenize_handler(
 
 async fn teacher_force_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<crate::backend::TeacherForceResponse>, ApiError> {
+    require_json_content_type(&headers)?;
+    if !state.config.teacher_force_allowed() {
+        return Err(ApiError::forbidden(
+            "teacher_force endpoint is restricted to loopback binds; start server with --allow-teacher-force to enable on non-loopback addresses",
+            "teacher_force_disabled",
+        ));
+    }
     let req: TeacherForceRequest = parse_json_body(&body)?;
+    let entries = req.token_ids.len().saturating_mul(req.top_k as usize);
+    if entries > MAX_TEACHER_FORCE_ENTRIES {
+        return Err(ApiError::bad_request(
+            format!(
+                "teacher_force rows * top_k ({entries}) exceeds limit {MAX_TEACHER_FORCE_ENTRIES}"
+            ),
+            Some("top_k"),
+        ));
+    }
     let res = state
         .backend
         .teacher_force(req)
         .await
         .map_err(|_| ApiError::internal("teacher_force task cancelled"))?
-        .map_err(|e| {
-            if e.invalid_request {
-                ApiError::bad_request(e.message, None)
-            } else {
-                ApiError::internal(e.message)
-            }
-        })?;
+        .map_err(ApiError::from_backend)?;
     Ok(Json(res))
 }
 
-async fn reload_handler(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
-    if !state.config.allow_reload {
-        return Err(ApiError::forbidden(
-            "reload endpoint is disabled; start server with --allow-reload",
-            "reload_disabled",
-        ));
-    }
+async fn reload_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    require_json_content_type(&headers)?;
     let req: ReloadRequest = if body.is_empty() {
         ReloadRequest::default()
     } else {
         parse_json_body(&body)?
     };
-    // Pre-load replacement tokenizer when the new model_dir carries a `tokenizer.json`
-    // (or `tokenizer-compat/tokenizer.json`) so parse errors fail cleanly before tearing
-    // down the live backend.
-    let pending_tokenizer = if let Some(dir) = req.model_dir.as_deref() {
-        let dir_path = Path::new(dir);
-        if dir_path.join("tokenizer.json").is_file()
-            || dir_path
-                .join("tokenizer-compat")
-                .join("tokenizer.json")
-                .is_file()
-        {
-            let (tok, cfg) = load_from_dir(dir_path).map_err(|e| {
-                ApiError::bad_request(format!("failed to load tokenizer: {e}"), Some("model_dir"))
-            })?;
-            if cfg.has_chat_template() {
-                cfg.validate_chat_template().map_err(|e| {
-                    ApiError::bad_request(format!("invalid chat template: {e}"), Some("model_dir"))
-                })?;
-            }
-            Some((Arc::from(tok) as Arc<dyn Tokenizer>, cfg))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let meta = state
-        .backend
-        .reload(req)
-        .await
-        .map_err(|_| ApiError::internal("reload task cancelled"))?
-        .map_err(|e| ApiError::internal(e.message))?;
-    if let Some((tok, cfg)) = pending_tokenizer {
-        state.replace_tokenizer(tok, cfg);
-    }
+    let outcome = execute_serialized_reload(state, req).await?;
     Ok(Json(json!({
         "status": "reloaded",
-        "model_id": meta.model_id(),
-        "backend": meta.backend_name(),
+        "model_id": outcome.metadata.model_id(),
+        "backend": outcome.metadata.backend_name(),
+        "generation": outcome.generation,
     }))
     .into_response())
 }

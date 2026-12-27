@@ -1,7 +1,8 @@
 //! Chunked prefill execution, vision span encoding, and teacher-force diagnostics.
 
 use crate::api::{
-    EngineError, TeacherForceMode, TeacherForceRequest, TeacherForceResponse, VisionPayload,
+    EngineError, MAX_TEACHER_FORCE_ENTRIES, TeacherForceMode, TeacherForceRequest,
+    TeacherForceResponse, VisionPayload,
 };
 use crate::core_cluster::{CoreCluster, TrackedVisionSpan};
 use crate::sampler::sample_from_topk;
@@ -44,14 +45,26 @@ impl Scheduler {
                 req.top_k, self.model_desc.vocab_size
             )));
         }
+        let entries = req.token_ids.len().saturating_mul(req.top_k as usize);
+        if entries > MAX_TEACHER_FORCE_ENTRIES {
+            return Err(EngineError::InvalidRequest(format!(
+                "teacher_force rows * top_k ({entries}) exceeds limit {MAX_TEACHER_FORCE_ENTRIES}"
+            )));
+        }
         let top_k = req.top_k;
         let slot_id = self
             .prefix_cache
             .alloc_slot_with_eviction_exec(&mut self.cluster, self.metrics.as_deref())?;
 
         let result = self.run_teacher_force_on_slot(slot_id, &req.token_ids, req.mode, top_k);
-        let _ = self.cluster.slot_free(slot_id);
+        let free_res = self.cluster.slot_free(slot_id);
         let _ = self.cluster.draft_reset_slot(slot_id);
+        if let Err(free_err) = free_res {
+            self.mark_slot_free_uncertain(slot_id, &free_err);
+            if result.is_ok() {
+                return Err(free_err.into());
+            }
+        }
         result
     }
 
@@ -144,10 +157,10 @@ impl Scheduler {
     }
 
     pub(crate) fn run_prefill_step(&mut self) -> Result<(), EngineError> {
-        let has_active_decode = self
-            .active
-            .iter()
-            .any(|s| s.as_ref().is_some_and(|a| a.phase == SlotPhase::Decode));
+        let has_active_decode = self.active.iter().any(|s| {
+            s.as_ref()
+                .is_some_and(|a| a.phase == SlotPhase::Decode && !a.sender.is_backpressured())
+        });
         let chunk_budget = if has_active_decode {
             self.config.prefill_chunk_mixed.max(1)
         } else {
@@ -157,7 +170,7 @@ impl Scheduler {
         self.scratch.clear_prefill_buckets();
         for (idx, slot_opt) in self.active.iter().enumerate() {
             let Some(slot) = slot_opt else { continue };
-            if slot.phase != SlotPhase::Prefill {
+            if slot.phase != SlotPhase::Prefill || slot.sender.is_backpressured() {
                 continue;
             }
             let remaining = slot.prompt_tokens.len().saturating_sub(slot.prefill_cursor);

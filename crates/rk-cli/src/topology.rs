@@ -4,13 +4,15 @@ use crate::manifest::Manifest;
 use crate::{next_arg, parse_u32};
 use rk_abi::{SF_COMM_NONE, SF_COMM_PCIE_P2P, TopologyConfig, parse_comm_transport};
 use rk_scheduler::SpecMode;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_MULTI_NODE_RENDEZVOUS: &str = "0.0.0.0:29500";
+const DEFAULT_EXTERNAL_RENDEZVOUS: &str = "127.0.0.1:29500";
+static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Common topology CLI flags shared by `subframe serve`, `subframe worker`, and `subframe bench-decode`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,6 +24,7 @@ pub(crate) struct TopologyCliArgs {
     pub(crate) devices: Option<Vec<u32>>,
     pub(crate) comm_transport: Option<u32>,
     pub(crate) rendezvous: Option<String>,
+    pub(crate) rendezvous_token: Option<String>,
     pub(crate) external_workers: bool,
 }
 
@@ -32,6 +35,7 @@ pub(crate) struct ResolvedTopology {
     pub(crate) device_for_rank: u32,
     pub(crate) worker_devices: Vec<u32>,
     pub(crate) rendezvous_addr: Option<String>,
+    pub(crate) rendezvous_token: Option<String>,
     pub(crate) external_workers: bool,
 }
 
@@ -70,6 +74,10 @@ pub(crate) fn try_parse_topology_flag(
         }
         "--rendezvous" => {
             dst.rendezvous = Some(next_arg(args, i, "--rendezvous")?.to_string());
+            Ok(true)
+        }
+        "--rendezvous-token" => {
+            dst.rendezvous_token = Some(next_arg(args, i, "--rendezvous-token")?.to_string());
             Ok(true)
         }
         "--external-workers" => {
@@ -182,6 +190,7 @@ pub(crate) fn resolve_topology(
             device_for_rank: dev,
             worker_devices: Vec::new(),
             rendezvous_addr: None,
+            rendezvous_token: None,
             external_workers: false,
         });
     }
@@ -238,11 +247,23 @@ pub(crate) fn resolve_topology(
         }
         raw
     } else if cli.external_workers {
-        rendezvous_raw.unwrap_or_else(|| DEFAULT_MULTI_NODE_RENDEZVOUS.to_string())
+        rendezvous_raw.unwrap_or_else(|| DEFAULT_EXTERNAL_RENDEZVOUS.to_string())
     } else {
         rendezvous_raw.unwrap_or_else(|| "127.0.0.1:0".to_string())
     };
     let (rdv_host, rdv_port) = split_host_port(&rendezvous_addr)?;
+    let rdv_token = cli
+        .rendezvous_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if !is_worker && !is_loopback_host(&rdv_host) && rdv_token.is_none() {
+        return Err(format!(
+            "refusing unauthenticated non-loopback --rendezvous `{rendezvous_addr}`\n  \
+             fix: pass `--rendezvous-token <secret>` or bind to a loopback address (`127.0.0.1:<port>`)"
+        ));
+    }
 
     let mut topo = TopologyConfig::from_dims(
         tp,
@@ -293,8 +314,36 @@ pub(crate) fn resolve_topology(
         device_for_rank,
         worker_devices,
         rendezvous_addr: Some(rendezvous_addr),
+        rendezvous_token: rdv_token,
         external_workers: cli.external_workers,
     })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Generate a per-launch rendezvous token for auto-spawned local workers.
+pub(crate) fn generate_ephemeral_rendezvous_token() -> String {
+    let mut seed = Vec::with_capacity(64);
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let mut buf = [0u8; 32];
+        if f.read_exact(&mut buf).is_ok() {
+            seed.extend_from_slice(&buf);
+        }
+    }
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    seed.extend_from_slice(&nanos.to_le_bytes());
+    seed.extend_from_slice(&TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let digest = rk_telemetry::TokenHashDigest(rk_telemetry::Sha256::digest(&seed));
+    digest.hex64()
 }
 
 /// Parameters forwarded to each auto-spawned local `subframe worker` child process.
@@ -318,11 +367,22 @@ pub(crate) struct WorkerSpawnSpec<'a> {
 ///
 /// Explicitly isolates manifest discovery (`--manifest <path>` or `--no-manifest`) and always
 /// passes `--drafter <path|none>` so workers never silently drift onto a CWD `./subframe.toml`.
+#[cfg(test)]
 pub(crate) fn build_worker_args(
     spec: &WorkerSpawnSpec<'_>,
     rank: u32,
     dev: u32,
     connect_addr: &str,
+) -> Vec<String> {
+    build_worker_args_with_token(spec, rank, dev, connect_addr, None)
+}
+
+pub(crate) fn build_worker_args_with_token(
+    spec: &WorkerSpawnSpec<'_>,
+    rank: u32,
+    dev: u32,
+    connect_addr: &str,
+    rendezvous_token: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
         "worker".to_string(),
@@ -353,6 +413,10 @@ pub(crate) fn build_worker_args(
         "--drafter".to_string(),
         spec.drafter.unwrap_or("none").to_string(),
     ];
+    if let Some(tok) = rendezvous_token.filter(|t| !t.is_empty()) {
+        args.push("--rendezvous-token".to_string());
+        args.push(tok.to_string());
+    }
     if let Some(path) = spec.manifest_path {
         args.push("--manifest".to_string());
         args.push(path.to_string_lossy().into_owned());
@@ -380,7 +444,10 @@ pub(crate) struct WorkerProcessGroup {
 }
 
 impl WorkerProcessGroup {
-    pub(crate) fn spawn_local(spec: &WorkerSpawnSpec<'_>) -> Result<Self, String> {
+    pub(crate) fn spawn_local_with_token(
+        spec: &WorkerSpawnSpec<'_>,
+        rendezvous_token: Option<&str>,
+    ) -> Result<Self, String> {
         let exe = std::env::current_exe()
             .map_err(|e| format!("failed to locate current `subframe` binary: {e}"))?;
         let connect_addr = local_connect_addr(spec.rendezvous_local_addr);
@@ -392,10 +459,16 @@ impl WorkerProcessGroup {
         for rank in 1..world_size {
             let dev = spec.worker_devices.get(rank as usize).copied().unwrap_or(0);
             let mut cmd = Command::new(&exe);
-            cmd.args(build_worker_args(spec, rank, dev, &connect_addr))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit());
+            cmd.args(build_worker_args_with_token(
+                spec,
+                rank,
+                dev,
+                &connect_addr,
+                rendezvous_token,
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
 
             let child = cmd.spawn().map_err(|e| {
                 format!(
@@ -451,100 +524,5 @@ fn local_connect_addr(addr: SocketAddr) -> String {
         }
     } else {
         addr.to_string()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rk_abi::SF_KV_GROUP_UNEVEN_SPLIT;
-
-    #[test]
-    fn resolve_topology_preserves_manifest_uneven_split_kv_group_fields() {
-        let manifest = Manifest::parse_with_base(
-            r#"
-            [core]
-            library = "mock"
-            [topology]
-            tp_size = 2
-            world_size = 2
-            comm_transport = "pcie_p2p"
-            kv_group_mode = "uneven_split"
-            kv_group_start = 2
-            kv_group_count = 4
-            "#,
-            Path::new("."),
-        )
-        .expect("parse manifest");
-
-        let resolved = resolve_topology(
-            &TopologyCliArgs::default(),
-            Some(&manifest),
-            None,
-            0,
-            true,
-            false,
-        )
-        .expect("resolve uneven_split topology");
-        let topo = resolved.topology.expect("distributed topology");
-        assert_eq!(topo.kv_group_mode, SF_KV_GROUP_UNEVEN_SPLIT);
-        assert_eq!(topo.kv_group_start, 2);
-        assert_eq!(topo.kv_group_count, 4);
-    }
-
-    #[test]
-    fn build_worker_args_isolates_manifest_and_passes_explicit_drafter_none() {
-        let topo =
-            TopologyConfig::from_dims(2, 1, 1, 0, SF_COMM_PCIE_P2P, Some("127.0.0.1".into()), 9000)
-                .unwrap();
-        let addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
-
-        let no_manifest_spec = WorkerSpawnSpec {
-            manifest_path: None,
-            core: "mock",
-            model: "mock/weights",
-            aux_dir: None,
-            spill_dir: None,
-            core_options_json: None,
-            drafter: None,
-            spec_mode: SpecMode::Auto,
-            max_batch_size: 8,
-            max_context_tokens: 1024,
-            topology: &topo,
-            worker_devices: &[0, 1],
-            rendezvous_local_addr: addr,
-        };
-        let argv = build_worker_args(&no_manifest_spec, 1, 1, "127.0.0.1:9000");
-        assert!(
-            argv.windows(2).any(|w| w == ["--drafter", "none"]),
-            "expected explicit `--drafter none` in {argv:?}"
-        );
-        assert!(
-            argv.iter().any(|a| a == "--no-manifest"),
-            "expected `--no-manifest` when Rank 0 has no manifest: {argv:?}"
-        );
-
-        let alt_manifest = Path::new("/opt/alt/subframe.toml");
-        let with_manifest_spec = WorkerSpawnSpec {
-            manifest_path: Some(alt_manifest),
-            drafter: Some("mock"),
-            ..no_manifest_spec
-        };
-        let argv2 = build_worker_args(&with_manifest_spec, 1, 1, "127.0.0.1:9000");
-        assert!(
-            argv2
-                .windows(2)
-                .any(|w| w == ["--manifest", "/opt/alt/subframe.toml"]),
-            "expected explicit `--manifest` forwarding in {argv2:?}"
-        );
-        assert!(!argv2.iter().any(|a| a == "--no-manifest"));
-        assert!(argv2.windows(2).any(|w| w == ["--drafter", "mock"]));
-    }
-
-    #[test]
-    fn initial_probe_device_honors_cli_devices_before_fallback() {
-        assert_eq!(initial_probe_device(Some(&[2, 3]), 0), 2);
-        assert_eq!(initial_probe_device(Some(&[]), 1), 1);
-        assert_eq!(initial_probe_device(None, 3), 3);
     }
 }

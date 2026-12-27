@@ -2,23 +2,22 @@
 //! (and optional `DrafterHandle`) with chunked prefill, prefix caching, and cancellation.
 
 use crate::api::{
-    EngineConfig, EngineError, FinishReason, RequestId, RequestStream, SubmitRequest, TokenEvent,
-    bounded_token_channel,
+    EngineConfig, EngineError, RequestId, RequestStream, SubmitRequest, bounded_token_channel,
 };
 use crate::core_cluster::CoreCluster;
 use crate::dist_coordinator::CoordinatorCluster;
-use crate::sampler::DEFAULT_SAMPLING_SEED;
-use crate::scheduler_prefill::encode_vision_spans;
+use crate::health::EngineHealthTracker;
 use crate::scratch::{SamplingPolicy, SpeculationLimits, StepScratchBuffers};
-pub(crate) use crate::slot::{ActiveSlot, SlotPhase, WaitingRequest};
+pub(crate) use crate::slot::{
+    ActiveSlot, DrainingStream, FlushState, NotifyingSender, SlotPhase, WaitingRequest,
+};
 use crate::spec::{CopyIndex, PairState, VerifyLatencyCurve, Vl3Calibrator};
 use rk_abi::{
     AbiError, CoreHandle, CoreMetadata, DrafterHandle, SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
-    SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SfModelDesc,
-    StatusCode,
+    SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SfModelDesc,
 };
-use rk_kv::{PrefixCache, PrefixCacheConfig, VisionHashSpan};
-use rk_telemetry::{MetricsRegistry, PhaseRing, TokenHasher};
+use rk_kv::{PrefixCache, PrefixCacheConfig};
+use rk_telemetry::{MetricsRegistry, PhaseRing};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,12 +43,16 @@ pub struct Scheduler {
     pub(crate) active_count: usize,
     pub(crate) active_context_tokens: usize,
     pub(crate) waiting: VecDeque<WaitingRequest>,
+    pub(crate) draining: Vec<DrainingStream>,
     pub(crate) next_request_id: u64,
     pub(crate) core_supports_batched_prefill: bool,
     pub(crate) core_supports_logits_topk: bool,
     pub(crate) core_supports_vision: bool,
     pub(crate) drafter_emits_confidences: bool,
     pub(crate) drafter_requires_prefill_absorb: bool,
+    pub(crate) generation: u64,
+    pub(crate) physical_slot_state_uncertain: Option<String>,
+    pub(crate) health: Option<Arc<EngineHealthTracker>>,
 }
 
 impl Scheduler {
@@ -143,13 +146,33 @@ impl Scheduler {
             active_count: 0,
             active_context_tokens: 0,
             waiting: VecDeque::new(),
+            draining: Vec::new(),
             next_request_id: 1,
             core_supports_batched_prefill: features.batched_prefill,
             core_supports_logits_topk: features.logits_topk,
             core_supports_vision: features.vision_encode,
             drafter_emits_confidences,
             drafter_requires_prefill_absorb,
+            generation: 0,
+            physical_slot_state_uncertain: None,
+            health: None,
         })
+    }
+
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    pub(crate) fn set_health_tracker(&mut self, health: Arc<EngineHealthTracker>) {
+        self.health = Some(health);
+    }
+
+    #[must_use]
+    pub fn unhealthy_reason(&self) -> Option<&str> {
+        if let Some(reason) = self.physical_slot_state_uncertain.as_deref() {
+            return Some(reason);
+        }
+        self.cluster.poisoned_reason()
     }
 
     #[must_use]
@@ -172,9 +195,43 @@ impl Scheduler {
         self.pair_state
     }
 
+    pub(crate) fn mark_slot_free_uncertain(&mut self, slot_id: u32, err: &AbiError) -> String {
+        let msg = format!("slot {slot_id} free failed: {err}");
+        if self.physical_slot_state_uncertain.is_none() {
+            self.physical_slot_state_uncertain = Some(msg.clone());
+        }
+        if let Some(h) = &self.health {
+            h.set_unavailable(msg.clone());
+        }
+        msg
+    }
+
     #[must_use]
     pub fn has_pending_work(&self) -> bool {
-        self.active_count > 0 || !self.waiting.is_empty()
+        self.active_count > 0 || !self.waiting.is_empty() || !self.draining.is_empty()
+    }
+
+    /// Returns `true` when at least one request can make forward progress immediately without
+    /// waiting on a backpressured consumer channel to drain.
+    #[must_use]
+    pub fn has_runnable_work(&self) -> bool {
+        if !self.waiting.is_empty() && self.active_count < self.active.len() {
+            return true;
+        }
+        if self
+            .waiting
+            .iter()
+            .any(|w| w.cancel_flag.load(Ordering::Acquire) || w.stop_flag.load(Ordering::Acquire))
+        {
+            return true;
+        }
+        self.active.iter().any(|s| {
+            s.as_ref().is_some_and(|a| {
+                !a.sender.is_backpressured()
+                    || a.cancel_flag.load(Ordering::Acquire)
+                    || a.stop_flag.load(Ordering::Acquire)
+            })
+        })
     }
 
     #[must_use]
@@ -201,7 +258,18 @@ impl Scheduler {
     }
 
     /// Validate and enqueue a request, returning a `RequestStream` for token events and cancel.
-    pub fn submit(&mut self, req: SubmitRequest) -> Result<RequestStream, EngineError> {
+    pub fn submit(&mut self, mut req: SubmitRequest) -> Result<RequestStream, EngineError> {
+        if let Some(reason) = self.unhealthy_reason() {
+            return Err(EngineError::Unavailable(reason.to_string()));
+        }
+        if let Some(expected) = req.expected_generation
+            && expected != self.generation
+        {
+            return Err(EngineError::Unavailable(format!(
+                "stale model generation {expected} (current {})",
+                self.generation
+            )));
+        }
         if req.prompt_tokens.is_empty() {
             return Err(EngineError::InvalidRequest(
                 "prompt_tokens must not be empty".to_string(),
@@ -234,16 +302,27 @@ impl Scheduler {
                 "vision inputs require SF_CORE_CAP_VISION_ENCODE".to_string(),
             ));
         }
+        let max_pending = self.config.max_pending_requests.max(1);
+        if self.waiting.len() >= max_pending {
+            return Err(EngineError::Overloaded(format!(
+                "request queue full (max_pending_requests={max_pending})"
+            )));
+        }
 
         let request_id = RequestId(self.next_request_id);
         self.next_request_id += 1;
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let remaining_ctx = max_ctx
+            .saturating_sub(req.prompt_tokens.len())
+            .saturating_add(1);
         let cap = self
             .config
             .token_channel_capacity
-            .max(req.sampling.max_tokens as usize + 4);
+            .min(remaining_ctx.saturating_add(4))
+            .max(8);
         let (tx, rx) = bounded_token_channel(cap);
+        let sender = NotifyingSender::new(tx, req.on_event.take());
 
         if let Some(m) = &self.metrics {
             m.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -256,7 +335,7 @@ impl Scheduler {
             req,
             cancel_flag: Arc::clone(&cancel_flag),
             stop_flag: Arc::clone(&stop_flag),
-            tx,
+            sender,
             submitted_at: Instant::now(),
         });
         self.sync_load_gauges();
@@ -269,32 +348,67 @@ impl Scheduler {
     /// (no admission or completion), this performs zero heap allocations.
     pub fn tick(&mut self) -> Result<bool, EngineError> {
         self.drain_cancellations()?;
+        self.drain_backpressure()?;
         if !self.waiting.is_empty() {
             self.admit_waiting()?;
         }
         if self.active_count == 0 {
             self.sync_load_gauges();
-            return Ok(!self.waiting.is_empty());
+            return Ok(self.has_pending_work());
         }
 
-        let has_prefill = self
-            .active
-            .iter()
-            .any(|s| s.as_ref().is_some_and(|a| a.phase == SlotPhase::Prefill));
+        let has_prefill = self.active.iter().any(|s| {
+            s.as_ref()
+                .is_some_and(|a| a.phase == SlotPhase::Prefill && !a.sender.is_backpressured())
+        });
         if has_prefill {
             self.run_prefill_step()?;
         }
 
-        let has_decode = self
-            .active
-            .iter()
-            .any(|s| s.as_ref().is_some_and(|a| a.phase == SlotPhase::Decode));
+        let has_decode = self.active.iter().any(|s| {
+            s.as_ref()
+                .is_some_and(|a| a.phase == SlotPhase::Decode && !a.sender.is_backpressured())
+        });
         if has_decode {
             self.run_decode_step()?;
         }
 
         self.sync_load_gauges();
         Ok(self.has_pending_work())
+    }
+
+    fn drain_backpressure(&mut self) -> Result<(), EngineError> {
+        if !self.draining.is_empty() {
+            let mut i = 0;
+            while i < self.draining.len() {
+                let cancelled = self.draining[i].cancel_flag.load(Ordering::Acquire);
+                let keep = !cancelled
+                    && matches!(
+                        self.draining[i].sender.try_flush(),
+                        FlushState::Backpressured
+                    );
+                if keep {
+                    i += 1;
+                } else {
+                    self.draining.swap_remove(i);
+                }
+            }
+        }
+        for idx in 0..self.active.len() {
+            let disconnected = match self.active[idx].as_mut() {
+                Some(slot) if slot.sender.is_backpressured() => {
+                    matches!(slot.sender.try_flush(), FlushState::Disconnected)
+                }
+                _ => false,
+            };
+            if disconnected {
+                self.finish_slot(idx, crate::api::FinishReason::Cancelled)?;
+                if let Some(m) = &self.metrics {
+                    m.record_disconnect();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Release all active and cached core slots cleanly prior to dropping `Scheduler`.
@@ -311,24 +425,41 @@ impl Scheduler {
     }
 
     fn shutdown_slots_only(&mut self) -> Result<(), AbiError> {
+        let mut first_err: Option<AbiError> = None;
         for idx in 0..self.active.len() {
             if let Some(mut slot) = self.active[idx].take() {
-                self.cluster.release_vision_spans(&mut slot.vision_spans);
-                if slot.in_verify {
-                    let _ = self.cluster.slot_rollback(slot.core_slot_id);
-                }
-                let _ = self.cluster.slot_free(slot.core_slot_id);
-                let _ = self.cluster.draft_reset_slot(slot.core_slot_id);
                 self.active_count = self.active_count.saturating_sub(1);
                 self.active_context_tokens = self
                     .active_context_tokens
                     .saturating_sub(slot.prompt_tokens.len());
+                slot.sender
+                    .try_send_error("engine shutting down".to_string());
+                self.cluster.release_vision_spans(&mut slot.vision_spans);
+                if slot.in_verify {
+                    let _ = self.cluster.slot_rollback(slot.core_slot_id);
+                }
+                if let Err(err) = self.cluster.slot_free(slot.core_slot_id)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+                let _ = self.cluster.draft_reset_slot(slot.core_slot_id);
             }
         }
-        self.waiting.clear();
-        self.prefix_cache.clear_exec(&mut self.cluster)?;
+        while let Some(w) = self.waiting.pop_front() {
+            w.sender.try_send_error("engine shutting down".to_string());
+        }
+        self.draining.clear();
+        if let Err(err) = self.prefix_cache.clear_exec(&mut self.cluster)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
         self.sync_load_gauges();
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn sync_load_gauges(&self) {
@@ -340,250 +471,5 @@ impl Scheduler {
                 Ordering::Relaxed,
             );
         }
-    }
-
-    fn send_empty_finish(
-        tx: &std::sync::mpsc::SyncSender<TokenEvent>,
-        on_event: Option<&crate::api::EventNotifier>,
-        reason: FinishReason,
-        prompt_tokens: u32,
-    ) {
-        let _ = tx.try_send(TokenEvent::Finished {
-            reason,
-            prompt_tokens,
-            cached_tokens: 0,
-            generated_tokens: 0,
-            token_sha256: TokenHasher::new().digest().0,
-            spec_drafted: 0,
-            spec_accepted: 0,
-            spec_delivered: 0,
-            mtp_capacity_tokens: 0,
-            mtp_bonus_emitted: 0,
-            mtp_bonus_delivered: 0,
-        });
-        if let Some(n) = on_event {
-            n.notify();
-        }
-    }
-
-    fn drain_cancellations(&mut self) -> Result<(), EngineError> {
-        let mut idx = 0;
-        while idx < self.waiting.len() {
-            let stopped = self.waiting[idx].stop_flag.load(Ordering::Acquire);
-            let cancelled = !stopped && self.waiting[idx].cancel_flag.load(Ordering::Acquire);
-            if stopped || cancelled {
-                let w = self.waiting.remove(idx).expect("index in bounds");
-                let reason = if stopped {
-                    FinishReason::Stop
-                } else {
-                    FinishReason::Cancelled
-                };
-                Self::send_empty_finish(
-                    &w.tx,
-                    w.req.on_event.as_ref(),
-                    reason,
-                    w.req.prompt_tokens.len() as u32,
-                );
-                if cancelled && let Some(m) = &self.metrics {
-                    m.record_disconnect();
-                }
-            } else {
-                idx += 1;
-            }
-        }
-
-        for slot_idx in 0..self.active.len() {
-            let stop_or_cancel = self.active[slot_idx].as_ref().and_then(|s| {
-                if s.stop_flag.load(Ordering::Acquire) {
-                    Some(FinishReason::Stop)
-                } else if s.cancel_flag.load(Ordering::Acquire) {
-                    Some(FinishReason::Cancelled)
-                } else {
-                    None
-                }
-            });
-            if let Some(reason) = stop_or_cancel {
-                self.finish_slot(slot_idx, reason)?;
-                if reason == FinishReason::Cancelled
-                    && let Some(m) = &self.metrics
-                {
-                    m.record_disconnect();
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn send_waiting_err(waiting: &WaitingRequest, msg: String) {
-        let _ = waiting.tx.try_send(TokenEvent::Error(msg));
-        if let Some(n) = &waiting.req.on_event {
-            n.notify();
-        }
-    }
-
-    fn admit_waiting(&mut self) -> Result<(), EngineError> {
-        let max_batch = self.active.len();
-        let max_ctx = self.config.scheduler.max_context_tokens;
-
-        while self.active_count < max_batch {
-            let Some(front) = self.waiting.front() else {
-                break;
-            };
-            let prompt_len = front.req.prompt_tokens.len();
-            if self.active_count > 0 && self.active_context_tokens + prompt_len > max_ctx {
-                break;
-            }
-
-            let Some(free_idx) = self.active.iter().position(Option::is_none) else {
-                break;
-            };
-            let waiting = self.waiting.pop_front().expect("checked front");
-            let stopped = waiting.stop_flag.load(Ordering::Acquire);
-            let cancelled = !stopped && waiting.cancel_flag.load(Ordering::Acquire);
-            if stopped || cancelled {
-                let reason = if stopped {
-                    FinishReason::Stop
-                } else {
-                    FinishReason::Cancelled
-                };
-                Self::send_empty_finish(
-                    &waiting.tx,
-                    waiting.req.on_event.as_ref(),
-                    reason,
-                    prompt_len as u32,
-                );
-                if cancelled && let Some(m) = &self.metrics {
-                    m.record_disconnect();
-                }
-                continue;
-            }
-
-            let vision_hashes: Vec<VisionHashSpan> = waiting
-                .req
-                .vision_inputs
-                .iter()
-                .map(|v| {
-                    VisionHashSpan::from_raw(
-                        v.dtype,
-                        v.width,
-                        v.height,
-                        v.channels,
-                        v.insert_token_pos,
-                        &v.data,
-                    )
-                })
-                .collect();
-
-            let allow_exact = waiting.req.sampling.temperature <= 0.0;
-            let prefix_hit = if self.config.enable_prefix_cache {
-                match self.prefix_cache.clone_prefix_slot_exec(
-                    &mut self.cluster,
-                    &waiting.req.prompt_tokens,
-                    &vision_hashes,
-                    allow_exact,
-                    self.metrics.as_deref(),
-                ) {
-                    Ok(hit) => hit,
-                    Err(AbiError::Status {
-                        code: StatusCode::NoFreeSlots,
-                        ..
-                    }) => {
-                        self.waiting.push_front(waiting);
-                        break;
-                    }
-                    Err(err) => {
-                        Self::send_waiting_err(&waiting, err.to_string());
-                        return Err(err.into());
-                    }
-                }
-            } else {
-                None
-            };
-
-            let (core_slot_id, matched_tokens, exact_first_token, had_prefix_hit) =
-                if let Some(hit) = prefix_hit {
-                    (
-                        hit.dst_slot_id,
-                        hit.matched_tokens,
-                        hit.first_greedy_token,
-                        true,
-                    )
-                } else {
-                    match self
-                        .prefix_cache
-                        .alloc_slot_with_eviction_exec(&mut self.cluster, self.metrics.as_deref())
-                    {
-                        Ok(slot_id) => (slot_id, 0usize, None, false),
-                        Err(AbiError::Status {
-                            code: StatusCode::NoFreeSlots,
-                            ..
-                        }) => {
-                            self.waiting.push_front(waiting);
-                            break;
-                        }
-                        Err(err) => {
-                            Self::send_waiting_err(&waiting, err.to_string());
-                            return Err(err.into());
-                        }
-                    }
-                };
-
-            let vision_spans = match encode_vision_spans(
-                &mut self.cluster,
-                &waiting.req.vision_inputs,
-                matched_tokens as u32,
-            ) {
-                Ok(spans) => spans,
-                Err(err) => {
-                    let _ = self.cluster.slot_free(core_slot_id);
-                    let _ = self.cluster.draft_reset_slot(core_slot_id);
-                    Self::send_waiting_err(&waiting, err.to_string());
-                    if let Some(m) = &self.metrics {
-                        m.requests_failed_total.fetch_add(1, Ordering::Relaxed);
-                    }
-                    continue;
-                }
-            };
-
-            let drafter_lacks_clone = self
-                .cluster
-                .drafter_desc()
-                .is_some_and(|d| (d.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) == 0);
-            let allow_speculation =
-                waiting.req.allow_speculation && !(had_prefix_hit && drafter_lacks_clone);
-
-            let seed = waiting.req.sampling.seed.unwrap_or(DEFAULT_SAMPLING_SEED);
-            let mut slot = waiting.into_active_slot(
-                core_slot_id,
-                vision_hashes,
-                vision_spans,
-                matched_tokens,
-                allow_speculation,
-                seed,
-            );
-
-            self.copy_indices[free_idx].reset();
-            self.active_context_tokens += slot.prompt_tokens.len();
-            self.active_count += 1;
-
-            if let Some(first_tok) = exact_first_token {
-                // Exact greedy prefix cache hit: skip prefill completely!
-                self.copy_indices[free_idx].push_slice(&slot.prompt_tokens);
-                slot.phase = SlotPhase::Decode;
-                slot.anchor_token = first_tok;
-                self.active[free_idx] = Some(slot);
-                let done_reason = self.emit_token(free_idx, first_tok);
-                if let Some(reason) = done_reason {
-                    self.finish_slot(free_idx, reason)?;
-                }
-            } else {
-                assert!(
-                    slot.prefill_cursor < slot.prompt_tokens.len(),
-                    "non-exact admission must leave at least 1 token to prefill"
-                );
-                self.active[free_idx] = Some(slot);
-            }
-        }
-        Ok(())
     }
 }

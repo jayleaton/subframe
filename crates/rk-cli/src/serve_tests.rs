@@ -1,4 +1,7 @@
 use super::*;
+use crate::topology::{build_worker_args, build_worker_args_with_token};
+use rk_abi::{SF_COMM_PCIE_P2P, SF_KV_GROUP_UNEVEN_SPLIT, TopologyConfig};
+use std::net::SocketAddr;
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|v| (*v).to_string()).collect()
@@ -127,4 +130,150 @@ fn parses_tokenizer_and_think_tags_cli_flags_and_manifest_defaults() {
         overridden.think_tags,
         Some(Some(ThinkTags::new("<thought>", "</thought>")))
     );
+}
+
+#[test]
+fn parses_hardening_flags_and_rejects_zero_pending_cap() {
+    let cli = parse_args(&s(&[
+        "--core",
+        "mock",
+        "--allow-teacher-force",
+        "--reload-allowed-dir",
+        "/opt/cores",
+        "--reload-allowed-dir",
+        "/opt/models",
+        "--max-pending-requests",
+        "64",
+        "--rendezvous-token",
+        "s3cr3t",
+    ]))
+    .expect("parse hardening flags")
+    .expect("args");
+    assert_eq!(cli.allow_teacher_force, Some(true));
+    assert_eq!(cli.reload_allowed_dirs, vec!["/opt/cores", "/opt/models"]);
+    assert_eq!(cli.max_pending_requests, Some(64));
+    assert_eq!(cli.topology.rendezvous_token.as_deref(), Some("s3cr3t"));
+
+    let resolved = resolve_serve_config(&cli, None, None).expect("resolve");
+    assert_eq!(resolved.allow_teacher_force, Some(true));
+    assert_eq!(
+        resolved.reload_allowed_dirs,
+        vec![PathBuf::from("/opt/cores"), PathBuf::from("/opt/models")]
+    );
+    assert_eq!(resolved.max_pending_requests, Some(64));
+
+    let zero_cli = parse_args(&s(&["--max-pending-requests", "0"]))
+        .expect("parse 0")
+        .expect("args");
+    let err = resolve_serve_config(&zero_cli, None, None).unwrap_err();
+    assert!(err.contains("--max-pending-requests must be >= 1"), "{err}");
+}
+
+#[test]
+fn resolve_topology_preserves_manifest_uneven_split_kv_group_fields() {
+    let manifest = Manifest::parse_with_base(
+        r#"
+            [core]
+            library = "mock"
+            [topology]
+            tp_size = 2
+            world_size = 2
+            comm_transport = "pcie_p2p"
+            kv_group_mode = "uneven_split"
+            kv_group_start = 2
+            kv_group_count = 4
+            "#,
+        Path::new("."),
+    )
+    .expect("parse manifest");
+
+    let resolved = resolve_topology(
+        &TopologyCliArgs::default(),
+        Some(&manifest),
+        None,
+        0,
+        true,
+        false,
+    )
+    .expect("resolve uneven_split topology");
+    let topo = resolved.topology.expect("distributed topology");
+    assert_eq!(topo.kv_group_mode, SF_KV_GROUP_UNEVEN_SPLIT);
+    assert_eq!(topo.kv_group_start, 2);
+    assert_eq!(topo.kv_group_count, 4);
+}
+
+#[test]
+fn resolve_topology_rejects_unauthenticated_non_loopback_rendezvous() {
+    let cli = TopologyCliArgs {
+        tp: Some(2),
+        external_workers: true,
+        rendezvous: Some("0.0.0.0:29500".to_string()),
+        ..Default::default()
+    };
+    let err = resolve_topology(&cli, None, None, 0, true, false).unwrap_err();
+    assert!(
+        err.contains("--rendezvous-token"),
+        "expected token error, got: {err}"
+    );
+
+    let mut authed = cli.clone();
+    authed.rendezvous_token = Some("cluster-secret".to_string());
+    let resolved = resolve_topology(&authed, None, None, 0, true, false)
+        .expect("authenticated non-loopback rendezvous succeeds");
+    assert_eq!(resolved.rendezvous_token.as_deref(), Some("cluster-secret"));
+}
+
+#[test]
+fn build_worker_args_isolates_manifest_and_forwards_token() {
+    let topo =
+        TopologyConfig::from_dims(2, 1, 1, 0, SF_COMM_PCIE_P2P, Some("127.0.0.1".into()), 9000)
+            .unwrap();
+    let addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+
+    let no_manifest_spec = WorkerSpawnSpec {
+        manifest_path: None,
+        core: "mock",
+        model: "mock/weights",
+        aux_dir: None,
+        spill_dir: None,
+        core_options_json: None,
+        drafter: None,
+        spec_mode: SpecMode::Auto,
+        max_batch_size: 8,
+        max_context_tokens: 1024,
+        topology: &topo,
+        worker_devices: &[0, 1],
+        rendezvous_local_addr: addr,
+    };
+    let argv = build_worker_args(&no_manifest_spec, 1, 1, "127.0.0.1:9000");
+    assert!(argv.windows(2).any(|w| w == ["--drafter", "none"]));
+    assert!(argv.iter().any(|a| a == "--no-manifest"));
+
+    let alt_manifest = Path::new("/opt/alt/subframe.toml");
+    let with_manifest_spec = WorkerSpawnSpec {
+        manifest_path: Some(alt_manifest),
+        drafter: Some("mock"),
+        ..no_manifest_spec
+    };
+    let argv2 =
+        build_worker_args_with_token(&with_manifest_spec, 1, 1, "127.0.0.1:9000", Some("tok123"));
+    assert!(
+        argv2
+            .windows(2)
+            .any(|w| w == ["--manifest", "/opt/alt/subframe.toml"])
+    );
+    assert!(!argv2.iter().any(|a| a == "--no-manifest"));
+    assert!(argv2.windows(2).any(|w| w == ["--drafter", "mock"]));
+    assert!(
+        argv2
+            .windows(2)
+            .any(|w| w == ["--rendezvous-token", "tok123"])
+    );
+}
+
+#[test]
+fn initial_probe_device_honors_cli_devices_before_fallback() {
+    assert_eq!(initial_probe_device(Some(&[2, 3]), 0), 2);
+    assert_eq!(initial_probe_device(Some(&[]), 1), 1);
+    assert_eq!(initial_probe_device(None, 3), 3);
 }

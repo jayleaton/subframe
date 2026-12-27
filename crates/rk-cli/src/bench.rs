@@ -2,8 +2,8 @@
 
 use crate::manifest::Manifest;
 use crate::topology::{
-    TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, initial_probe_device, resolve_topology,
-    try_parse_topology_flag,
+    TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, generate_ephemeral_rendezvous_token,
+    initial_probe_device, resolve_topology, try_parse_topology_flag,
 };
 use crate::{
     help, load_core_library, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize,
@@ -186,29 +186,43 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
 
     let mut worker_group: Option<WorkerProcessGroup> = None;
     let (active_topo, _lib, mut core, mut coord) = if let Some(topo) = resolved_topo.topology {
+        let rdv_token = if resolved_topo.external_workers {
+            resolved_topo.rendezvous_token.clone()
+        } else {
+            Some(
+                resolved_topo
+                    .rendezvous_token
+                    .clone()
+                    .unwrap_or_else(generate_ephemeral_rendezvous_token),
+            )
+        };
         let rdv = CoordinatorRendezvous::bind(
             topo,
             resolved_topo.rendezvous_addr.as_deref(),
             DEFAULT_RENDEZVOUS_TIMEOUT,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .with_token(rdv_token.clone());
         let rdv_topo = rdv.topology().clone();
         if !resolved_topo.external_workers {
-            worker_group = Some(WorkerProcessGroup::spawn_local(&WorkerSpawnSpec {
-                manifest_path: manifest_opt.as_ref().map(|(p, _)| p.as_path()),
-                core: &core_spec,
-                model: &model_dir,
-                aux_dir: launch.weights.aux_dir.as_deref(),
-                spill_dir: launch.weights.spill_dir.as_deref(),
-                core_options_json: launch.create.core_options_json.as_deref(),
-                drafter: None,
-                spec_mode: SpecMode::Off,
-                max_batch_size: max_slots as usize,
-                max_context_tokens: min_seq as usize,
-                topology: &rdv_topo,
-                worker_devices: &resolved_topo.worker_devices,
-                rendezvous_local_addr: rdv.local_addr(),
-            })?);
+            worker_group = Some(WorkerProcessGroup::spawn_local_with_token(
+                &WorkerSpawnSpec {
+                    manifest_path: manifest_opt.as_ref().map(|(p, _)| p.as_path()),
+                    core: &core_spec,
+                    model: &model_dir,
+                    aux_dir: launch.weights.aux_dir.as_deref(),
+                    spill_dir: launch.weights.spill_dir.as_deref(),
+                    core_options_json: launch.create.core_options_json.as_deref(),
+                    drafter: None,
+                    spec_mode: SpecMode::Off,
+                    max_batch_size: max_slots as usize,
+                    max_context_tokens: min_seq as usize,
+                    topology: &rdv_topo,
+                    worker_devices: &resolved_topo.worker_devices,
+                    rendezvous_local_addr: rdv.local_addr(),
+                },
+                rdv_token.as_deref(),
+            )?);
         }
         launch.create.topology = Some(rdv_topo.clone());
         let accepted = rdv
@@ -221,7 +235,10 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
                 return Err(err);
             }
         };
-        let coord = accepted.wait_all_ready().map_err(|e| e.to_string())?;
+        let local_desc = core.describe().map_err(|e| e.to_string())?;
+        let coord = accepted
+            .wait_all_ready_matching(local_desc.max_batch_slots, local_desc.max_seq_len, false)
+            .map_err(|e| e.to_string())?;
         (rdv_topo, lib, core, Some(coord))
     } else {
         let (lib, core) = open_loaded_core_with_launch(&core_spec, &launch)?;

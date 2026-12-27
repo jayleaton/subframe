@@ -3,8 +3,9 @@
 use crate::api::EngineError;
 use crate::dist_coordinator::CoordinatorCluster;
 use crate::dist_proto::{
-    Decoder, OP_HELLO, OP_READY, OP_SHUTDOWN, OP_WELCOME, PROTO_MAGIC, PROTO_VERSION, begin_frame,
-    decode_status_payload, finish_frame, put_i32, put_u8, put_u32, read_frame_into, write_frame,
+    Decoder, HELLO_READ_TIMEOUT, MAX_HELLO_BYTES, OP_HELLO, OP_READY, OP_SHUTDOWN, OP_WELCOME,
+    PROTO_MAGIC, PROTO_VERSION, begin_frame, ct_eq, decode_ready_payload, finish_frame, put_i32,
+    put_u8, put_u32, read_frame_into, read_frame_into_bounded, write_frame,
 };
 use rk_abi::{SF_OK, TopologyConfig};
 use std::io::ErrorKind;
@@ -27,6 +28,7 @@ pub struct CoordinatorRendezvous {
     local_addr: SocketAddr,
     topology: TopologyConfig,
     accept_timeout: Duration,
+    auth_token: Option<String>,
 }
 
 impl CoordinatorRendezvous {
@@ -81,7 +83,15 @@ impl CoordinatorRendezvous {
             local_addr,
             topology,
             accept_timeout,
+            auth_token: None,
         })
+    }
+
+    /// Require followers to present `token` in their `Hello` handshake.
+    #[must_use]
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token.filter(|t| !t.is_empty());
+        self
     }
 
     /// Actual bound socket address (useful when binding with port `0` for auto-spawn).
@@ -128,29 +138,57 @@ impl CoordinatorRendezvous {
             }
             match self.listener.accept() {
                 Ok((mut stream, peer_addr)) => {
-                    stream.set_nonblocking(false).map_err(|e| {
-                        EngineError::Execution(format!("follower {peer_addr} nonblocking: {e}"))
-                    })?;
+                    if let Err(e) = stream.set_nonblocking(false) {
+                        eprintln!(
+                            "subframe rendezvous: rejecting {peer_addr} (set_nonblocking): {e}"
+                        );
+                        continue;
+                    }
                     let _ = stream.set_nodelay(true);
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    let io_t = remaining.max(Duration::from_millis(50));
-                    let _ = stream.set_read_timeout(Some(io_t));
-                    let _ = stream.set_write_timeout(Some(io_t));
+                    let hello_t = remaining
+                        .min(HELLO_READ_TIMEOUT)
+                        .max(Duration::from_millis(50));
+                    let _ = stream.set_read_timeout(Some(hello_t));
+                    let _ = stream.set_write_timeout(Some(hello_t));
 
-                    let (op, _) = read_frame_into(&mut stream, &mut rx_buf).map_err(|e| {
-                        EngineError::Execution(format!("follower {peer_addr} Hello read: {e}"))
-                    })?;
+                    let (op, _) = match read_frame_into_bounded(
+                        &mut stream,
+                        &mut rx_buf,
+                        MAX_HELLO_BYTES,
+                    ) {
+                        Ok(hdr) => hdr,
+                        Err(e) => {
+                            eprintln!(
+                                "subframe rendezvous: ignoring stray/malformed peer {peer_addr}: {e}"
+                            );
+                            continue;
+                        }
+                    };
                     if op != OP_HELLO {
-                        return Err(EngineError::Execution(format!(
-                            "follower {peer_addr} sent opcode 0x{op:02x} instead of Hello"
-                        )));
+                        eprintln!(
+                            "subframe rendezvous: ignoring peer {peer_addr} sending opcode 0x{op:02x}"
+                        );
+                        continue;
                     }
-                    let rank = validate_hello(&self.topology, &rx_buf, peer_addr)?;
+                    let rank = match validate_hello(
+                        &self.topology,
+                        self.auth_token.as_deref(),
+                        &rx_buf,
+                        peer_addr,
+                    ) {
+                        Ok(rank) => rank,
+                        Err(e) => {
+                            eprintln!("subframe rendezvous: rejecting peer {peer_addr}: {e}");
+                            continue;
+                        }
+                    };
                     let idx = (rank - 1) as usize;
                     if slots[idx].is_some() {
-                        return Err(EngineError::Execution(format!(
-                            "duplicate connection for follower rank {rank} from {peer_addr}"
-                        )));
+                        eprintln!(
+                            "subframe rendezvous: ignoring duplicate rank {rank} from {peer_addr}"
+                        );
+                        continue;
                     }
                     slots[idx] = Some(stream);
                     connected += 1;
@@ -192,6 +230,9 @@ impl CoordinatorRendezvous {
             topology: self.topology,
             followers,
             ready_timeout: self.accept_timeout,
+            expected_has_drafter: has_drafter,
+            expected_max_batch_slots: max_batch_slots,
+            expected_max_seq_len: max_seq_len,
         })
     }
 }
@@ -201,14 +242,32 @@ pub struct AcceptedFollowers {
     topology: TopologyConfig,
     followers: Vec<FollowerPeer>,
     ready_timeout: Duration,
+    expected_has_drafter: bool,
+    expected_max_batch_slots: u32,
+    expected_max_seq_len: u32,
 }
 
 impl AcceptedFollowers {
-    /// Wait for every follower to send `Ready` after creating its core and loading weights.
+    /// Wait for every follower to send `Ready` after creating its core and loading weights,
+    /// validating advertised capacities against the coordinator's `accept_all` limits.
+    pub fn wait_all_ready(self) -> Result<CoordinatorCluster, EngineError> {
+        let slots = self.expected_max_batch_slots;
+        let seq = self.expected_max_seq_len;
+        let drafter = self.expected_has_drafter;
+        self.wait_all_ready_matching(slots, seq, drafter)
+    }
+
+    /// Wait for every follower to send `Ready`, validating each follower's effective
+    /// `(max_batch_slots, max_seq_len, has_drafter)` against Rank 0's resolved core limits.
     ///
     /// Uses a single shared deadline across all followers and fails fast on the first
-    /// startup error so sibling ranks blocked in collective init are shut down immediately.
-    pub fn wait_all_ready(mut self) -> Result<CoordinatorCluster, EngineError> {
+    /// startup error or capacity mismatch so sibling ranks are shut down immediately.
+    pub fn wait_all_ready_matching(
+        mut self,
+        required_batch_slots: u32,
+        required_seq_len: u32,
+        require_drafter: bool,
+    ) -> Result<CoordinatorCluster, EngineError> {
         let mut rx_buf = Vec::with_capacity(INITIAL_BUF_CAP);
         let deadline = Instant::now() + self.ready_timeout;
         let mut first_err: Option<String> = None;
@@ -222,9 +281,31 @@ impl AcceptedFollowers {
                 .stream
                 .set_write_timeout(Some(DEFAULT_CONTROL_IO_TIMEOUT));
             match read_frame_into(&mut peer.stream, &mut rx_buf) {
-                Ok((OP_READY, _)) => match decode_status_payload(&rx_buf) {
-                    Ok((SF_OK, _, _)) => {}
-                    Ok((status, _, msg)) => {
+                Ok((OP_READY, _)) => match decode_ready_payload(&rx_buf) {
+                    Ok((SF_OK, _, f_slots, f_seq, f_drafter)) => {
+                        if required_batch_slots > 0 && f_slots < required_batch_slots {
+                            first_err = Some(format!(
+                                "follower rank {} max_batch_slots ({f_slots}) < coordinator ({required_batch_slots})",
+                                peer.global_rank
+                            ));
+                            break;
+                        }
+                        if required_seq_len > 0 && f_seq < required_seq_len {
+                            first_err = Some(format!(
+                                "follower rank {} max_seq_len ({f_seq}) < coordinator ({required_seq_len})",
+                                peer.global_rank
+                            ));
+                            break;
+                        }
+                        if require_drafter && !f_drafter {
+                            first_err = Some(format!(
+                                "follower rank {} missing required external drafter",
+                                peer.global_rank
+                            ));
+                            break;
+                        }
+                    }
+                    Ok((status, msg, _, _, _)) => {
                         first_err = Some(format!(
                             "follower rank {} failed startup (status {status}): {msg}",
                             peer.global_rank
@@ -308,6 +389,7 @@ fn send_shutdown_all(followers: &mut [FollowerPeer]) {
 
 fn validate_hello(
     expected: &TopologyConfig,
+    expected_token: Option<&str>,
     payload: &[u8],
     peer_addr: SocketAddr,
 ) -> Result<u32, EngineError> {
@@ -336,6 +418,16 @@ fn validate_hello(
     let tp_rank = dec.read_u32().map_err(io_err)?;
     let pp_rank = dec.read_u32().map_err(io_err)?;
     let ep_rank = dec.read_u32().map_err(io_err)?;
+    let token_len = dec.read_u32().map_err(io_err)? as usize;
+    let token = dec.read_exact_bytes(token_len).map_err(io_err)?;
+
+    if let Some(req_tok) = expected_token
+        && !ct_eq(token, req_tok.as_bytes())
+    {
+        return Err(EngineError::Execution(format!(
+            "follower {peer_addr} rendezvous authentication failed"
+        )));
+    }
 
     if tp_size != expected.tp_size
         || pp_size != expected.pp_size
@@ -372,7 +464,9 @@ fn io_err(err: std::io::Error) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dist_proto::{OP_READY, OP_SHUTDOWN, encode_status_frame, put_u32};
+    use crate::dist_proto::{
+        OP_READY, OP_SHUTDOWN, encode_status_frame, put_bytes_u32_len, put_u32,
+    };
     use rk_abi::{SF_COMM_PCIE_P2P, SF_ERR_INTERNAL};
     use std::net::TcpStream;
 
@@ -390,6 +484,7 @@ mod tests {
         put_u32(&mut tx, topo.tp_rank);
         put_u32(&mut tx, topo.pp_rank);
         put_u32(&mut tx, topo.ep_rank);
+        put_bytes_u32_len(&mut tx, b"");
         finish_frame(&mut tx);
         write_frame(&mut s, &tx).expect("write hello");
         let mut rx = Vec::new();

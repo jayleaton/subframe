@@ -8,9 +8,11 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 pub const PROTO_MAGIC: [u8; 4] = *b"SFCP";
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 pub const HEADER_LEN: usize = 8;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_HELLO_BYTES: usize = 4096;
+pub const HELLO_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 // Header flags
 pub const FLAG_REQUIRE_ACK: u8 = 1 << 0;
@@ -247,15 +249,24 @@ pub fn write_frame(stream: &mut TcpStream, frame: &[u8]) -> io::Result<()> {
 
 /// Read one framed message into `payload_buf` (resizing only if payload exceeds current capacity).
 pub fn read_frame_into(stream: &mut TcpStream, payload_buf: &mut Vec<u8>) -> io::Result<(u8, u8)> {
+    read_frame_into_bounded(stream, payload_buf, MAX_FRAME_BYTES)
+}
+
+/// Read one framed message into `payload_buf`, enforcing an explicit `max_bytes` payload cap.
+pub fn read_frame_into_bounded(
+    stream: &mut TcpStream,
+    payload_buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<(u8, u8)> {
     let mut hdr = [0u8; HEADER_LEN];
     stream.read_exact(&mut hdr)?;
     let opcode = hdr[0];
     let flags = hdr[1];
     let payload_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-    if payload_len > MAX_FRAME_BYTES {
+    if payload_len > max_bytes {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            format!("frame payload length {payload_len} exceeds max {MAX_FRAME_BYTES}"),
+            format!("frame payload length {payload_len} exceeds max {max_bytes}"),
         ));
     }
     payload_buf.clear();
@@ -316,4 +327,51 @@ pub fn decode_status_payload(payload: &[u8]) -> io::Result<(i32, u32, String)> {
     let value = dec.read_u32()?;
     let msg = dec.read_string_u32()?;
     Ok((status, value, msg))
+}
+
+/// Encode a v2 `Ready` frame advertising the follower's effective batch/seq/drafter limits.
+pub fn encode_ready_frame(
+    buf: &mut Vec<u8>,
+    status: i32,
+    err_msg: &str,
+    max_batch_slots: u32,
+    max_seq_len: u32,
+    has_drafter: bool,
+) {
+    begin_frame(buf, OP_READY, 0);
+    put_i32(buf, status);
+    put_u32(buf, 0);
+    put_bytes_u32_len(buf, err_msg.as_bytes());
+    put_u32(buf, max_batch_slots);
+    put_u32(buf, max_seq_len);
+    put_u8(buf, u8::from(has_drafter));
+    finish_frame(buf);
+}
+
+/// Decode a v2 `Ready` payload. Error statuses may omit trailing capacity metadata.
+pub fn decode_ready_payload(payload: &[u8]) -> io::Result<(i32, String, u32, u32, bool)> {
+    let mut dec = Decoder::new(payload);
+    let status = dec.read_i32()?;
+    let _reserved = dec.read_u32()?;
+    let msg = dec.read_string_u32()?;
+    if status != 0 {
+        return Ok((status, msg, 0, 0, false));
+    }
+    let max_batch_slots = dec.read_u32()?;
+    let max_seq_len = dec.read_u32()?;
+    let has_drafter = dec.read_u8()? != 0;
+    Ok((status, msg, max_batch_slots, max_seq_len, has_drafter))
+}
+
+/// Constant-time byte-slice comparison for rendezvous authentication tokens.
+#[must_use]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }

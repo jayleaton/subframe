@@ -494,10 +494,10 @@ fn recoverable_vision_encode_error_keeps_tp2_and_pp2_healthy() {
 fn spawn_dropping_fake_follower(addr: String, topo: TopologyConfig) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut s = TcpStream::connect(&addr).expect("connect fake follower");
-        let mut payload = Vec::with_capacity(40);
+        let mut payload = Vec::with_capacity(44);
         payload.extend_from_slice(b"SFCP");
         for v in [
-            1u32,
+            2u32,
             topo.tp_size,
             topo.pp_size,
             topo.ep_size,
@@ -506,6 +506,7 @@ fn spawn_dropping_fake_follower(addr: String, topo: TopologyConfig) -> thread::J
             topo.tp_rank,
             topo.pp_rank,
             topo.ep_rank,
+            0u32, // empty rendezvous token
         ] {
             payload.extend_from_slice(&v.to_le_bytes());
         }
@@ -521,12 +522,15 @@ fn spawn_dropping_fake_follower(addr: String, topo: TopologyConfig) -> thread::J
         let mut body = vec![0u8; len];
         s.read_exact(&mut body).expect("read welcome body");
 
-        let mut ready = Vec::with_capacity(20);
+        let mut ready = Vec::with_capacity(29);
         ready.extend_from_slice(&[0x03, 0, 0, 0]);
-        ready.extend_from_slice(&12u32.to_le_bytes());
+        ready.extend_from_slice(&21u32.to_le_bytes());
         ready.extend_from_slice(&0i32.to_le_bytes());
         ready.extend_from_slice(&0u32.to_le_bytes());
         ready.extend_from_slice(&0u32.to_le_bytes());
+        ready.extend_from_slice(&8u32.to_le_bytes());
+        ready.extend_from_slice(&256u32.to_le_bytes());
+        ready.push(0u8);
         s.write_all(&ready).expect("write ready");
         drop(s);
     })

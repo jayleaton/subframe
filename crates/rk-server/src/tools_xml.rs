@@ -1,68 +1,94 @@
-//! Parser for XML `<function=name><parameter=k>v</parameter></function>` tool-call payloads.
+//! Strict parser for XML `<function=name><parameter=k>v</parameter></function>` tool-call payloads.
 
 use crate::tools::{ToolCallFunction, ToolCallOutput};
 use serde_json::Value;
 
-pub(crate) fn parse_xml_function_calls(
+/// Strictly parse one or more complete `<function=name>...</function>` blocks.
+///
+/// Returns `true` only if at least one valid function call was parsed and no malformed/unclosed
+/// `<function=` or `<parameter=` tags or trailing non-whitespace garbage remained. On failure,
+/// `next_idx` and `out` are rolled back completely so callers can preserve the raw text.
+pub(crate) fn parse_xml_function_calls_strict(
     payload: &str,
     next_idx: &mut usize,
     out: &mut Vec<(usize, ToolCallOutput)>,
-) {
-    let mut rest = payload;
-    while let Some(start) = rest.find("<function=") {
-        let after_eq = &rest[start + "<function=".len()..];
-        let Some(gt) = after_eq.find('>') else {
-            break;
-        };
-        let name = after_eq[..gt].trim();
-        let body_start = &after_eq[gt + 1..];
-        let (body, next_rest) = if let Some(end) = body_start.find("</function>") {
-            (&body_start[..end], &body_start[end + "</function>".len()..])
-        } else {
-            (body_start, "")
-        };
-        if !name.is_empty() {
-            let mut args = serde_json::Map::new();
-            let mut param_rest = body;
-            while let Some(p_start) = param_rest.find("<parameter=") {
-                let p_after = &param_rest[p_start + "<parameter=".len()..];
-                let Some(p_gt) = p_after.find('>') else {
-                    break;
-                };
-                let p_name = p_after[..p_gt].trim();
-                let val_start = &p_after[p_gt + 1..];
-                let (raw_val, after_param) = if let Some(p_end) = val_start.find("</parameter>") {
-                    (
-                        &val_start[..p_end],
-                        &val_start[p_end + "</parameter>".len()..],
-                    )
-                } else {
-                    (val_start, "")
-                };
-                if !p_name.is_empty() {
-                    let stripped = strip_single_edge_newlines(raw_val);
-                    args.insert(p_name.to_string(), parse_xml_param_value(stripped));
-                }
-                param_rest = after_param;
-            }
-            let idx = *next_idx;
-            *next_idx += 1;
-            let arguments =
-                serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".to_string());
-            out.push((
-                idx,
-                ToolCallOutput {
-                    id: format!("call_{idx}"),
-                    kind: "function".to_string(),
-                    function: ToolCallFunction {
-                        name: name.to_string(),
-                        arguments,
-                    },
-                },
-            ));
-        }
-        rest = next_rest;
+) -> bool {
+    let saved_idx = *next_idx;
+    let saved_len = out.len();
+    let mut rest = payload.trim();
+    if rest.is_empty() {
+        return false;
     }
+
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix("<function=") else {
+            *next_idx = saved_idx;
+            out.truncate(saved_len);
+            return false;
+        };
+        let Some(gt) = after_open.find('>') else {
+            *next_idx = saved_idx;
+            out.truncate(saved_len);
+            return false;
+        };
+        let name = after_open[..gt].trim();
+        if name.is_empty() || name.contains('<') {
+            *next_idx = saved_idx;
+            out.truncate(saved_len);
+            return false;
+        }
+        let body_start = &after_open[gt + 1..];
+        let Some(end) = body_start.find("</function>") else {
+            *next_idx = saved_idx;
+            out.truncate(saved_len);
+            return false;
+        };
+        let body = &body_start[..end];
+        let Some(args) = parse_xml_parameters_strict(body) else {
+            *next_idx = saved_idx;
+            out.truncate(saved_len);
+            return false;
+        };
+
+        let idx = *next_idx;
+        *next_idx += 1;
+        let arguments =
+            serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".to_string());
+        out.push((
+            idx,
+            ToolCallOutput {
+                id: format!("call_{idx}"),
+                kind: "function".to_string(),
+                function: ToolCallFunction {
+                    name: name.to_string(),
+                    arguments,
+                },
+            },
+        ));
+        rest = body_start[end + "</function>".len()..].trim();
+    }
+
+    out.len() > saved_len
+}
+
+fn parse_xml_parameters_strict(body: &str) -> Option<serde_json::Map<String, Value>> {
+    let mut args = serde_json::Map::new();
+    let mut rest = body.trim();
+    while !rest.is_empty() {
+        let after_open = rest.strip_prefix("<parameter=")?;
+        let gt = after_open.find('>')?;
+        let p_name = after_open[..gt].trim();
+        if p_name.is_empty() || p_name.contains('<') {
+            return None;
+        }
+        let val_start = &after_open[gt + 1..];
+        let p_end = val_start.find("</parameter>")?;
+        let raw_val = &val_start[..p_end];
+        let stripped = strip_single_edge_newlines(raw_val);
+        args.insert(p_name.to_string(), parse_xml_param_value(stripped));
+        rest = val_start[p_end + "</parameter>".len()..].trim();
+    }
+    Some(args)
 }
 
 fn strip_single_edge_newlines(s: &str) -> &str {

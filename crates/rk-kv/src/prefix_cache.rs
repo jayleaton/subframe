@@ -1,14 +1,14 @@
 //! Content-addressed prefix cache with hybrid-SSM slot cloning, vision disambiguation,
 //! tiered accounting, spill/restore, and LRU eviction before `SF_ERR_NO_FREE_SLOTS`.
 
-use crate::executor::{DirectSlotExecutor, KvSlotExecutor};
+use crate::executor::KvSlotExecutor;
 pub use crate::prefix_key::{
     CachedPrefixInfo, PrefixCacheConfig, PrefixKey, PrefixMatch, common_prefix_len_with_vision,
 };
 use crate::{KvBlockId, KvTier, TierUsage, VisionHashSpan};
 use rk_abi::{
-    AbiError, CoreHandle, DrafterHandle, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
-    SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, StatusCode,
+    AbiError, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
+    StatusCode,
 };
 use rk_telemetry::MetricsRegistry;
 
@@ -79,17 +79,6 @@ impl PrefixCache {
             .collect()
     }
 
-    /// Allocate a fresh core slot, evicting LRU cached prefix slots before surfacing `NoFreeSlots`.
-    pub fn alloc_slot_with_eviction(
-        &mut self,
-        core: &mut CoreHandle,
-        drafter: Option<&mut DrafterHandle>,
-        metrics: Option<&MetricsRegistry>,
-    ) -> Result<u32, AbiError> {
-        let mut exec = DirectSlotExecutor { core, drafter };
-        self.alloc_slot_with_eviction_exec(&mut exec, metrics)
-    }
-
     /// Generic executor form of [`Self::alloc_slot_with_eviction`] (supports multi-rank lockstep).
     pub fn alloc_slot_with_eviction_exec<E: KvSlotExecutor>(
         &mut self,
@@ -113,20 +102,6 @@ impl PrefixCache {
                 Err(err) => return Err(err),
             }
         }
-    }
-
-    /// Match `(tokens, vision_spans)` against cached prefixes and clone the best matching slot.
-    pub fn clone_prefix_slot(
-        &mut self,
-        core: &mut CoreHandle,
-        drafter: Option<&mut DrafterHandle>,
-        tokens: &[u32],
-        vision_spans: &[VisionHashSpan],
-        allow_exact_match: bool,
-        metrics: Option<&MetricsRegistry>,
-    ) -> Result<Option<PrefixMatch>, AbiError> {
-        let mut exec = DirectSlotExecutor { core, drafter };
-        self.clone_prefix_slot_exec(&mut exec, tokens, vision_spans, allow_exact_match, metrics)
     }
 
     /// Generic executor form of [`Self::clone_prefix_slot`] (supports multi-rank lockstep).
@@ -229,7 +204,9 @@ impl PrefixCache {
 
         let src_slot = self.entries[entry_idx].cache_slot;
         if self.entries[entry_idx].tier != KvTier::Device {
-            exec.slot_restore(src_slot)?;
+            if let Err(err) = exec.slot_restore(src_slot) {
+                return self.quarantine_on_recoverable_err(exec, entry_idx, err, metrics);
+            }
             self.move_entry_tier(entry_idx, KvTier::Device);
             if let Some(m) = metrics {
                 m.record_prefix_restore();
@@ -264,7 +241,9 @@ impl PrefixCache {
                     }
                     return Ok(None);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    return self.quarantine_on_recoverable_err(exec, entry_idx, err, metrics);
+                }
             }
         };
 
@@ -303,29 +282,6 @@ impl PrefixCache {
             first_greedy_token,
             cache_block_id,
         }))
-    }
-
-    /// Snapshot `(cache_slot, first_greedy_token)` immediately after a prompt finishes prefill.
-    #[allow(clippy::too_many_arguments)]
-    pub fn cache_post_prefill(
-        &mut self,
-        core: &mut CoreHandle,
-        drafter: Option<&mut DrafterHandle>,
-        src_slot_id: u32,
-        tokens: &[u32],
-        vision_spans: &[VisionHashSpan],
-        first_greedy_token: u32,
-        metrics: Option<&MetricsRegistry>,
-    ) -> Result<Option<KvBlockId>, AbiError> {
-        let mut exec = DirectSlotExecutor { core, drafter };
-        self.cache_post_prefill_exec(
-            &mut exec,
-            src_slot_id,
-            tokens,
-            vision_spans,
-            first_greedy_token,
-            metrics,
-        )
     }
 
     /// Generic executor form of [`Self::cache_post_prefill`] (supports multi-rank lockstep).
@@ -424,18 +380,6 @@ impl PrefixCache {
         Ok(Some(content_id))
     }
 
-    /// Evict the least-recently-used cached prefix entry (excluding `exclude_slot`), freeing its slot.
-    pub fn evict_lru(
-        &mut self,
-        core: &mut CoreHandle,
-        drafter: Option<&mut DrafterHandle>,
-        exclude_slot: Option<u32>,
-        metrics: Option<&MetricsRegistry>,
-    ) -> Result<bool, AbiError> {
-        let mut exec = DirectSlotExecutor { core, drafter };
-        self.evict_lru_exec(&mut exec, exclude_slot, metrics)
-    }
-
     /// Generic executor form of [`Self::evict_lru`] (supports multi-rank lockstep).
     pub fn evict_lru_exec<E: KvSlotExecutor>(
         &mut self,
@@ -457,6 +401,45 @@ impl PrefixCache {
         exec.slot_free(victim_slot)?;
         let victim = self.entries.remove(victim_idx);
         let _ = exec.draft_reset_slot(victim.cache_slot);
+        self.remove_entry_accounting(&victim, metrics);
+        Ok(true)
+    }
+
+    fn quarantine_on_recoverable_err<E: KvSlotExecutor>(
+        &mut self,
+        exec: &mut E,
+        entry_idx: usize,
+        err: AbiError,
+        metrics: Option<&MetricsRegistry>,
+    ) -> Result<Option<PrefixMatch>, AbiError> {
+        if matches!(
+            err.status_code(),
+            Some(StatusCode::Backend | StatusCode::Internal)
+        ) {
+            return Err(err);
+        }
+        let victim = self.entries.remove(entry_idx);
+        self.remove_entry_accounting(&victim, metrics);
+        if let Err(free_err) = exec.slot_free(victim.cache_slot)
+            && matches!(
+                free_err.status_code(),
+                Some(StatusCode::Backend | StatusCode::Internal)
+            )
+        {
+            return Err(free_err);
+        }
+        let _ = exec.draft_reset_slot(victim.cache_slot);
+        if let Some(m) = metrics {
+            m.record_prefix_miss();
+        }
+        Ok(None)
+    }
+
+    fn remove_entry_accounting(
+        &mut self,
+        victim: &CachedPrefixEntry,
+        metrics: Option<&MetricsRegistry>,
+    ) {
         self.adjust_tier_bytes(victim.tier, victim.estimated_bytes, false);
         if victim.tier != KvTier::Device {
             self.usage.spilled_entries = self.usage.spilled_entries.saturating_sub(1);
@@ -473,21 +456,6 @@ impl PrefixCache {
         if let Some(m) = metrics {
             m.record_prefix_eviction();
         }
-        Ok(true)
-    }
-
-    /// Spill the least-recently-used `Device`-tier cached entry to `Nvme` or `HostRam`.
-    pub fn spill_lru(
-        &mut self,
-        core: &mut CoreHandle,
-        exclude_slot: Option<u32>,
-        metrics: Option<&MetricsRegistry>,
-    ) -> Result<bool, AbiError> {
-        let mut exec = DirectSlotExecutor {
-            core,
-            drafter: None,
-        };
-        self.spill_lru_exec(&mut exec, exclude_slot, metrics)
     }
 
     /// Generic executor form of [`Self::spill_lru`] (supports multi-rank lockstep).
@@ -532,16 +500,6 @@ impl PrefixCache {
             m.record_prefix_spill();
         }
         Ok(true)
-    }
-
-    /// Free every cached prefix slot cleanly on engine shutdown or cache flush.
-    pub fn clear(
-        &mut self,
-        core: &mut CoreHandle,
-        drafter: Option<&mut DrafterHandle>,
-    ) -> Result<(), AbiError> {
-        let mut exec = DirectSlotExecutor { core, drafter };
-        self.clear_exec(&mut exec)
     }
 
     /// Generic executor form of [`Self::clear`] (supports multi-rank lockstep).

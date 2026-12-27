@@ -382,6 +382,7 @@ pub struct DrafterLoadConfig {
 #[derive(Clone, Default)]
 pub struct ReloadConfig {
     pub library: Option<Arc<CoreLibrary>>,
+    pub core_path: Option<String>,
     pub create_cfg: Option<CoreCreateConfig>,
     pub weight_cfg: Option<WeightLoadConfig>,
     pub model_dir: Option<String>,

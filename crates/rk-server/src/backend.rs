@@ -2,9 +2,10 @@
 
 use rk_abi::{CoreCreateConfig, CoreLibrary, CoreMetadata, WeightLoadConfig};
 use rk_scheduler::{
-    DrafterLoadConfig, EngineConfig, EngineError, EngineHandle, EventNotifier, FinishReason,
-    ReloadConfig, RequestStream, SamplingParams, SubmitRequest, TeacherForceMode,
-    TeacherForceRequest as SchedTeacherForceRequest, TokenEvent as SchedTokenEvent,
+    CoordinatorRendezvous, DrafterLoadConfig, EngineConfig, EngineError, EngineHandle,
+    EventNotifier, FinishReason, ReloadConfig, RequestStream, SamplingParams, SubmitRequest,
+    TeacherForceMode, TeacherForceRequest as SchedTeacherForceRequest,
+    TokenEvent as SchedTokenEvent,
 };
 use rk_telemetry::{LoadSnapshot, MetricsRegistry, TokenHashDigest};
 use serde::{Deserialize, Serialize};
@@ -282,6 +283,31 @@ impl SchedulerBackend {
         })
     }
 
+    /// Spawn a multi-rank Rank 0 coordinator `EngineHandle` bound to `rendezvous`.
+    pub fn start_distributed(
+        library: Arc<CoreLibrary>,
+        create_cfg: CoreCreateConfig,
+        weight_cfg: WeightLoadConfig,
+        drafter_cfg: Option<DrafterLoadConfig>,
+        engine_cfg: EngineConfig,
+        metrics: Arc<MetricsRegistry>,
+        rendezvous: CoordinatorRendezvous,
+    ) -> Result<Self, BackendError> {
+        let engine = EngineHandle::spawn_distributed(
+            library,
+            create_cfg,
+            weight_cfg,
+            drafter_cfg,
+            engine_cfg,
+            metrics,
+            rendezvous,
+        )
+        .map_err(map_engine_error)?;
+        Ok(Self {
+            engine: Arc::new(engine),
+        })
+    }
+
     /// Wrap an already-running `rk-scheduler::EngineHandle`.
     #[must_use]
     pub fn from_handle(engine: EngineHandle) -> Self {
@@ -405,6 +431,7 @@ impl InferenceBackend for SchedulerBackend {
             let res = engine
                 .reload(ReloadConfig {
                     library,
+                    core_path: req.core_path,
                     create_cfg: None,
                     weight_cfg: None,
                     model_dir: req.model_dir,

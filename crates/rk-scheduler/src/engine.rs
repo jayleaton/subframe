@@ -4,6 +4,7 @@ use crate::api::{
     DrafterLoadConfig, EngineConfig, EngineError, ReloadConfig, RequestStream, SubmitRequest,
     TeacherForceRequest, TeacherForceResponse,
 };
+use crate::dist_rendezvous::CoordinatorRendezvous;
 use crate::scheduler::Scheduler;
 use rk_abi::{
     AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, SfSlotStats,
@@ -66,6 +67,47 @@ impl EngineHandle {
         engine_cfg: EngineConfig,
         metrics: Arc<MetricsRegistry>,
     ) -> Result<Self, EngineError> {
+        Self::spawn_inner(
+            library,
+            create_cfg,
+            weight_cfg,
+            drafter_cfg,
+            engine_cfg,
+            metrics,
+            None,
+        )
+    }
+
+    /// Spawn a multi-rank Rank 0 coordinator engine thread bound to `rendezvous`.
+    pub fn spawn_distributed(
+        library: Arc<CoreLibrary>,
+        create_cfg: CoreCreateConfig,
+        weight_cfg: WeightLoadConfig,
+        drafter_cfg: Option<DrafterLoadConfig>,
+        engine_cfg: EngineConfig,
+        metrics: Arc<MetricsRegistry>,
+        rendezvous: CoordinatorRendezvous,
+    ) -> Result<Self, EngineError> {
+        Self::spawn_inner(
+            library,
+            create_cfg,
+            weight_cfg,
+            drafter_cfg,
+            engine_cfg,
+            metrics,
+            Some(rendezvous),
+        )
+    }
+
+    fn spawn_inner(
+        library: Arc<CoreLibrary>,
+        create_cfg: CoreCreateConfig,
+        weight_cfg: WeightLoadConfig,
+        drafter_cfg: Option<DrafterLoadConfig>,
+        engine_cfg: EngineConfig,
+        metrics: Arc<MetricsRegistry>,
+        rendezvous: Option<CoordinatorRendezvous>,
+    ) -> Result<Self, EngineError> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EngineCommand>(256);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Arc<CoreMetadata>, EngineError>>(1);
         let thread_metrics = Arc::clone(&metrics);
@@ -91,7 +133,7 @@ impl EngineHandle {
                     shared_meta: thread_meta,
                     unavailable_reason: None,
                 };
-                engine_thread_main(state, ready_tx, cmd_rx);
+                engine_thread_main(state, rendezvous, ready_tx, cmd_rx);
             })
             .map_err(|err| EngineError::ThreadSpawn(err.to_string()))?;
 
@@ -213,14 +255,12 @@ impl Drop for EngineHandle {
     }
 }
 
-fn build_scheduler(
+fn init_local_core_and_drafter(
     library: Arc<CoreLibrary>,
     create_cfg: &CoreCreateConfig,
     weight_cfg: &WeightLoadConfig,
     drafter_cfg: Option<&DrafterLoadConfig>,
-    engine_cfg: EngineConfig,
-    metrics: Arc<MetricsRegistry>,
-) -> Result<Scheduler, EngineError> {
+) -> Result<(CoreHandle, Option<rk_abi::DrafterHandle>), EngineError> {
     create_cfg.validate()?;
     weight_cfg.validate()?;
     let mut core = CoreHandle::create(library, create_cfg)?;
@@ -239,22 +279,35 @@ fn build_scheduler(
         }
         None => None,
     };
-    Scheduler::new(core, drafter, engine_cfg, Some(metrics))
+    Ok((core, drafter))
 }
 
-fn engine_thread_main(
-    mut state: EngineRuntimeState,
-    ready_tx: SyncSender<Result<Arc<CoreMetadata>, EngineError>>,
-    cmd_rx: Receiver<EngineCommand>,
-) {
-    let init = build_scheduler(
+fn build_scheduler(state: &EngineRuntimeState) -> Result<Scheduler, EngineError> {
+    let (core, drafter) = init_local_core_and_drafter(
         Arc::clone(&state.library),
         &state.create_cfg,
         &state.weight_cfg,
         state.drafter_cfg.as_ref(),
+    )?;
+    Scheduler::new_distributed(
+        core,
+        drafter,
+        None,
         state.engine_cfg.clone(),
-        Arc::clone(&state.metrics),
-    );
+        Some(Arc::clone(&state.metrics)),
+    )
+}
+
+fn engine_thread_main(
+    mut state: EngineRuntimeState,
+    rendezvous: Option<CoordinatorRendezvous>,
+    ready_tx: SyncSender<Result<Arc<CoreMetadata>, EngineError>>,
+    cmd_rx: Receiver<EngineCommand>,
+) {
+    let init = match rendezvous {
+        Some(rdv) => init_distributed_scheduler(&state, rdv),
+        None => build_scheduler(&state),
+    };
 
     let mut scheduler = match init {
         Ok(sched) => {
@@ -317,23 +370,30 @@ fn engine_thread_main(
             && sched.has_pending_work()
             && let Err(err) = sched.tick()
         {
-            // Surface unexpected core errors cleanly and clear active state to prevent lockup.
+            // Surface unexpected core/cluster errors cleanly to both active and waiting callers.
+            let err_msg = err.to_string();
             for slot_opt in &mut sched.active {
-                if let Some(slot) = slot_opt.take() {
+                if let Some(mut slot) = slot_opt.take() {
                     let _ = slot
                         .tx
-                        .try_send(crate::api::TokenEvent::Error(err.to_string()));
+                        .try_send(crate::api::TokenEvent::Error(err_msg.clone()));
                     if let Some(n) = &slot.on_event {
                         n.notify();
                     }
-                    let _ = sched.core.slot_free(slot.core_slot_id);
-                    if let Some(d) = sched.drafter.as_mut() {
-                        let _ = d.reset_slot(slot.core_slot_id);
-                    }
+                    sched.cluster.release_vision_spans(&mut slot.vision_spans);
+                    let _ = sched.cluster.slot_free(slot.core_slot_id);
+                    let _ = sched.cluster.draft_reset_slot(slot.core_slot_id);
                     sched.active_count = sched.active_count.saturating_sub(1);
                     sched.active_context_tokens = sched
                         .active_context_tokens
                         .saturating_sub(slot.prompt_tokens.len());
+                }
+            }
+            while let Some(w) = sched.waiting.pop_front() {
+                let _ =
+                    w.tx.try_send(crate::api::TokenEvent::Error(err_msg.clone()));
+                if let Some(n) = &w.req.on_event {
+                    n.notify();
                 }
             }
             if let Some(m) = &sched.metrics {
@@ -349,6 +409,8 @@ fn handle_reload(
     state: &mut EngineRuntimeState,
     cfg: ReloadConfig,
 ) -> Result<Arc<CoreMetadata>, EngineError> {
+    let reload_model_dir = cfg.model_dir.clone();
+    let reload_core_path = cfg.core_path.clone();
     let next_lib = cfg.library.unwrap_or_else(|| Arc::clone(&state.library));
     let next_create = cfg.create_cfg.unwrap_or_else(|| state.create_cfg.clone());
     let mut next_weight = cfg.weight_cfg.unwrap_or_else(|| state.weight_cfg.clone());
@@ -363,64 +425,125 @@ fn handle_reload(
 
     // Drain in-flight requests and drop the old CoreHandle before loading new weights
     // so device memory never peaks at 2x weights during hot-reload.
-    if let Some(mut old_sched) = scheduler.take() {
+    let mut coord = if let Some(mut old_sched) = scheduler.take() {
         while old_sched.has_pending_work() {
             if old_sched.tick().is_err() {
                 break;
             }
         }
-        let _ = old_sched.shutdown();
+        let coord = old_sched.shutdown_keep_cluster();
         drop(old_sched);
+        coord
+    } else {
+        None
+    };
+
+    if let Some(c) = coord.as_mut() {
+        c.broadcast_reload_start(reload_model_dir.as_deref(), reload_core_path.as_deref())?;
     }
 
-    match build_scheduler(
+    let local_res = init_local_core_and_drafter(
         Arc::clone(&next_lib),
         &next_create,
         &next_weight,
         next_drafter.as_ref(),
-        state.engine_cfg.clone(),
-        Arc::clone(&state.metrics),
-    ) {
+    );
+    let reload_res = match local_res {
+        Ok((core, drafter)) => {
+            if let Some(c) = coord.as_mut()
+                && let Err(err) = c.wait_reload_ready()
+            {
+                Err(err)
+            } else {
+                Scheduler::new_distributed(
+                    core,
+                    drafter,
+                    coord.take(),
+                    state.engine_cfg.clone(),
+                    Some(Arc::clone(&state.metrics)),
+                )
+            }
+        }
+        Err(err) => {
+            if let Some(c) = coord.as_mut() {
+                let _ = c.wait_reload_ready();
+            }
+            Err(err)
+        }
+    };
+
+    match reload_res {
         Ok(next_sched) => {
-            let meta = Arc::clone(next_sched.metadata());
-            next_sched.sync_load_gauges();
-            *scheduler = Some(next_sched);
+            let meta = install_scheduler(scheduler, state, next_sched);
             state.library = next_lib;
             state.create_cfg = next_create;
             state.weight_cfg = next_weight;
             state.drafter_cfg = next_drafter;
-            state.unavailable_reason = None;
-            if let Ok(mut guard) = state.shared_meta.write() {
-                *guard = Arc::clone(&meta);
-            }
             Ok(meta)
         }
         Err(load_err) => {
-            // Attempt to restore previous weights cleanly after releasing the old handle.
-            match build_scheduler(
-                Arc::clone(&state.library),
-                &state.create_cfg,
-                &state.weight_cfg,
-                state.drafter_cfg.as_ref(),
-                state.engine_cfg.clone(),
-                Arc::clone(&state.metrics),
-            ) {
-                Ok(restored) => {
-                    let meta = Arc::clone(restored.metadata());
-                    restored.sync_load_gauges();
-                    *scheduler = Some(restored);
-                    state.unavailable_reason = None;
-                    if let Ok(mut guard) = state.shared_meta.write() {
-                        *guard = meta;
+            if coord.is_none() {
+                match build_scheduler(state) {
+                    Ok(restored) => {
+                        install_scheduler(scheduler, state, restored);
+                    }
+                    Err(restore_err) => {
+                        state.unavailable_reason = Some(format!(
+                            "reload failed ({load_err}); previous weights failed to restore ({restore_err})"
+                        ));
                     }
                 }
-                Err(restore_err) => {
-                    state.unavailable_reason = Some(format!(
-                        "reload failed ({load_err}); previous weights failed to restore ({restore_err})"
-                    ));
-                }
+            } else {
+                state.unavailable_reason = Some(format!("distributed reload failed ({load_err})"));
             }
             Err(load_err)
+        }
+    }
+}
+
+fn install_scheduler(
+    slot: &mut Option<Scheduler>,
+    state: &mut EngineRuntimeState,
+    sched: Scheduler,
+) -> Arc<CoreMetadata> {
+    let meta = Arc::clone(sched.metadata());
+    sched.sync_load_gauges();
+    *slot = Some(sched);
+    state.unavailable_reason = None;
+    if let Ok(mut guard) = state.shared_meta.write() {
+        *guard = Arc::clone(&meta);
+    }
+    meta
+}
+
+fn init_distributed_scheduler(
+    state: &EngineRuntimeState,
+    rdv: CoordinatorRendezvous,
+) -> Result<Scheduler, EngineError> {
+    let accepted = rdv.accept_all(
+        state.drafter_cfg.is_some(),
+        state.create_cfg.max_batch_slots,
+        state.create_cfg.max_seq_len,
+    )?;
+    match init_local_core_and_drafter(
+        Arc::clone(&state.library),
+        &state.create_cfg,
+        &state.weight_cfg,
+        state.drafter_cfg.as_ref(),
+    ) {
+        Ok((core, drafter)) => {
+            let coord = accepted.wait_all_ready()?;
+            Scheduler::new_distributed(
+                core,
+                drafter,
+                Some(coord),
+                state.engine_cfg.clone(),
+                Some(Arc::clone(&state.metrics)),
+            )
+        }
+        Err(err) => {
+            accepted.abort_startup();
+            Err(err)
         }
     }
 }
@@ -441,40 +564,34 @@ fn handle_command(
 ) -> bool {
     match cmd {
         EngineCommand::Submit { req, reply } => {
-            let res = match scheduler.as_mut() {
-                Some(sched) => sched.submit(req),
-                None => Err(unavailable_err(state)),
-            };
+            let res = scheduler
+                .as_mut()
+                .map_or_else(|| Err(unavailable_err(state)), |s| s.submit(req));
             let _ = reply.send(res);
-            false
         }
         EngineCommand::TeacherForce { req, reply } => {
-            let res = match scheduler.as_mut() {
-                Some(sched) => sched.teacher_force(req),
-                None => Err(unavailable_err(state)),
-            };
+            let res = scheduler
+                .as_mut()
+                .map_or_else(|| Err(unavailable_err(state)), |s| s.teacher_force(req));
             let _ = reply.send(res);
-            false
         }
         EngineCommand::SlotStats { reply } => {
-            let res = match scheduler.as_ref() {
-                Some(sched) => sched.core_slot_stats().map_err(EngineError::from),
-                None => Err(unavailable_err(state)),
-            };
+            let res = scheduler.as_ref().map_or_else(
+                || Err(unavailable_err(state)),
+                |s| s.core_slot_stats().map_err(EngineError::from),
+            );
             let _ = reply.send(res);
-            false
         }
         EngineCommand::Reload { cfg, reply } => {
             let _ = reply.send(handle_reload(scheduler, state, cfg));
-            false
         }
         EngineCommand::Shutdown { reply } => {
-            let res = match scheduler.as_mut() {
-                Some(sched) => sched.shutdown().map_err(EngineError::from),
-                None => Ok(()),
-            };
+            let res = scheduler
+                .as_mut()
+                .map_or(Ok(()), |s| s.shutdown().map_err(EngineError::from));
             let _ = reply.send(res);
-            true
+            return true;
         }
     }
+    false
 }

@@ -1,4 +1,4 @@
-//! Help text for `subframe` and all 9 subcommands.
+//! Help text for `subframe` and all 10 subcommands.
 
 pub(crate) fn usage() -> String {
     [
@@ -10,6 +10,7 @@ pub(crate) fn usage() -> String {
         "  new            Scaffold a new Rust, C, C++, or Zig model core with subframe.toml",
         "  check-abi      Validate a model core against include/subframe_core.h v1",
         "  serve          Boot OpenAI-compatible HTTP/SSE server (reads ./subframe.toml if present)",
+        "  worker         Run headless multi-rank follower (ranks 1..world_size-1) for TP/PP/EP",
         "  bench-decode   Run in-process decode microbenchmark directly over CoreHandle",
         "  kl-eval        Run Top-and-KLD teacher-forced KL evaluation",
         "  capabilities   Print merged ISA, device, model, and core capabilities JSON",
@@ -102,6 +103,47 @@ pub(crate) fn serve_help() -> String {
         "  --max-batch-size <n>     Max concurrent batch slots (default: 16)",
         "  --max-context-tokens <n> Max prompt + completion tokens (default: 49152)",
         "  --device <idx>           Device index (default: 0)",
+        "  --tp <n>                 Tensor-parallel degree (default: 1)",
+        "  --pp <n>                 Pipeline-parallel stages (default: 1)",
+        "  --ep <n>                 Expert-parallel degree (default: 1)",
+        "  --rank <r>               Global rank (must be 0 for `serve`)",
+        "  --devices <d0,d1,...>    Comma-separated device indices for all ranks",
+        "  --comm-transport <kind>  pcie_p2p (default when world>1), nvlink, ipc, roce, roce_multi, roce_relay",
+        "  --rendezvous <host:port> Control-plane rendezvous bind address (default: 127.0.0.1:0)",
+        "  --external-workers       Wait for externally launched `subframe worker` ranks instead of auto-spawning",
+        "  -h, --help               Print this help and exit 0",
+    ]
+    .join("\n")
+}
+
+pub(crate) fn worker_help() -> String {
+    [
+        "Usage: subframe worker --tp <n> [--pp <n>] [--ep <n>] --rank <r> --rendezvous <host:port>",
+        "                       [--core <path|mock>] [--model <dir>] [--device <idx>] [options]",
+        "",
+        "Run a headless multi-rank follower (ranks 1..world_size-1) driven by Rank 0 in lockstep.",
+        "",
+        "Options:",
+        "  --manifest <path>        Explicit subframe.toml path (auto-discovers ./subframe.toml)",
+        "  --no-manifest            Disable automatic ./subframe.toml discovery",
+        "  --core <path|mock>       Core shared library path or `mock`",
+        "  --model <dir>            Model weights directory",
+        "  --aux-dir <dir>          Optional auxiliary weights/assets directory",
+        "  --spill-dir <dir>        Optional KV spill directory",
+        "  --core-options-json <s>  Optional core-specific JSON options string",
+        "  --profile <path>         Hardware profile TOML (hardware/*.toml)",
+        "  --drafter <path|mock|none>  External drafter weights dir, `mock`, or `none`",
+        "  --spec-mode <mode>       Speculation mode: auto (default), off, mtp, draft",
+        "  --max-batch-size <n>     Max concurrent batch slots (default: 16)",
+        "  --max-context-tokens <n> Max prompt + completion tokens (default: 49152)",
+        "  --device <idx>           Local device index for this rank",
+        "  --tp <n>                 Tensor-parallel degree (default: 1)",
+        "  --pp <n>                 Pipeline-parallel stages (default: 1)",
+        "  --ep <n>                 Expert-parallel degree (default: 1)",
+        "  --rank <r>               Global rank (required: 1..world_size-1)",
+        "  --devices <d0,d1,...>    Optional full device list indexed by --rank",
+        "  --comm-transport <kind>  pcie_p2p (default), nvlink, ipc, roce, roce_multi, roce_relay",
+        "  --rendezvous <host:port> Coordinator control-plane rendezvous address (required)",
         "  -h, --help               Print this help and exit 0",
     ]
     .join("\n")
@@ -125,6 +167,13 @@ pub(crate) fn bench_decode_help() -> String {
         "  --warmup <n>             Warmup decode steps (default: 8)",
         "  --profile                Capture per-phase timings (SF_STEP_FLAG_CAPTURE_PHASE)",
         "  --device <idx>           Device index (default: 0)",
+        "  --tp <n>                 Tensor-parallel degree (default: 1)",
+        "  --pp <n>                 Pipeline-parallel stages (default: 1)",
+        "  --ep <n>                 Expert-parallel degree (default: 1)",
+        "  --devices <d0,d1,...>    Comma-separated device indices for all ranks",
+        "  --comm-transport <kind>  pcie_p2p (default when world>1), nvlink, ipc, roce, roce_multi, roce_relay",
+        "  --rendezvous <host:port> Control-plane rendezvous bind address",
+        "  --external-workers       Wait for externally launched `subframe worker` ranks",
         "  --json                   Emit JSON report",
         "  -h, --help               Print this help and exit 0",
     ]

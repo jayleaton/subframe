@@ -2,7 +2,14 @@
 
 use core::cell::RefCell;
 use core::ffi::c_char;
-use rk_abi::write_fixed_c_str;
+use core::mem::size_of;
+use rk_abi::{
+    SF_ABI_VERSION_MAJOR, SF_ERR_ABI_MISMATCH, SF_ERR_INVALID_ARG, SfStatus, SfTopologyConfig,
+    comm_transport_str, write_fixed_c_str,
+};
+
+pub const PP_NON_TERMINAL_SENTINEL_TOKEN: u32 = 0xFFFF_FF00;
+pub const PP_NON_TERMINAL_SENTINEL_LOGIT: f32 = -9999.0;
 
 pub const DEFAULT_MAX_BATCH_SLOTS: usize = 32;
 pub const MAX_ALLOWED_BATCH_SLOTS: usize = 256;
@@ -188,12 +195,104 @@ impl MockSlot {
     }
 }
 
+/// Topology metadata stored inside [`MockCoreState`] from `SfCoreCreateParams.topology`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MockTopology {
+    pub tp_size: u32,
+    pub pp_size: u32,
+    pub ep_size: u32,
+    pub tp_rank: u32,
+    pub pp_rank: u32,
+    pub ep_rank: u32,
+    pub world_size: u32,
+    pub global_rank: u32,
+    pub comm_transport: u32,
+}
+
+impl Default for MockTopology {
+    fn default() -> Self {
+        Self {
+            tp_size: 1,
+            pp_size: 1,
+            ep_size: 1,
+            tp_rank: 0,
+            pp_rank: 0,
+            ep_rank: 0,
+            world_size: 1,
+            global_rank: 0,
+            comm_transport: 0,
+        }
+    }
+}
+
+impl MockTopology {
+    /// Validate and copy an optional raw `SfTopologyConfig` pointer.
+    ///
+    /// # Safety
+    /// If `ptr` is non-null it must point to a valid `SfTopologyConfig`.
+    pub unsafe fn from_raw(ptr: *const SfTopologyConfig) -> Result<Self, (SfStatus, &'static str)> {
+        if ptr.is_null() {
+            return Ok(Self::default());
+        }
+        // SAFETY: Caller guarantees non-null `ptr` is readable.
+        let t = unsafe { &*ptr };
+        if (t.struct_size as usize) < size_of::<SfTopologyConfig>() {
+            return Err((SF_ERR_INVALID_ARG, "invalid SfTopologyConfig struct_size"));
+        }
+        if (t.abi_version >> 16) != SF_ABI_VERSION_MAJOR {
+            return Err((SF_ERR_ABI_MISMATCH, "invalid SfTopologyConfig abi_version"));
+        }
+        let product = t
+            .tp_size
+            .checked_mul(t.pp_size)
+            .and_then(|v| v.checked_mul(t.ep_size));
+        if t.tp_size == 0
+            || t.pp_size == 0
+            || t.ep_size == 0
+            || product != Some(t.world_size)
+            || t.tp_rank >= t.tp_size
+            || t.pp_rank >= t.pp_size
+            || t.ep_rank >= t.ep_size
+            || t.global_rank >= t.world_size
+        {
+            return Err((
+                SF_ERR_INVALID_ARG,
+                "invalid SfTopologyConfig rank dimensions",
+            ));
+        }
+        Ok(Self {
+            tp_size: t.tp_size,
+            pp_size: t.pp_size,
+            ep_size: t.ep_size,
+            tp_rank: t.tp_rank,
+            pp_rank: t.pp_rank,
+            ep_rank: t.ep_rank,
+            world_size: t.world_size,
+            global_rank: t.global_rank,
+            comm_transport: t.comm_transport,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_non_terminal_pp_stage(&self) -> bool {
+        self.pp_size > 1 && self.pp_rank + 1 < self.pp_size
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn sentinel_token(&self) -> u32 {
+        PP_NON_TERMINAL_SENTINEL_TOKEN | (self.pp_rank & 0xff)
+    }
+}
+
 /// Internal state behind opaque `SfCore*`.
 pub struct MockCoreState {
     pub device_index: u32,
     pub max_batch_slots: usize,
     pub max_seq_len: usize,
     pub kv_page_tokens: u32,
+    pub topology: MockTopology,
     pub weights_loaded: bool,
     pub model_id: [c_char; 64],
     pub capabilities_json: String,
@@ -202,7 +301,12 @@ pub struct MockCoreState {
 }
 
 impl MockCoreState {
-    pub fn new(device_index: u32, max_batch_slots: usize, max_seq_len: usize) -> Self {
+    pub fn new(
+        device_index: u32,
+        max_batch_slots: usize,
+        max_seq_len: usize,
+        topology: MockTopology,
+    ) -> Self {
         let mut model_id = [0 as c_char; 64];
         write_fixed_c_str(&mut model_id, "mock/reference-core-v1");
 
@@ -211,9 +315,23 @@ impl MockCoreState {
             slots.push(MockSlot::with_capacity(max_seq_len));
         }
 
+        let is_pp_terminal = !topology.is_non_terminal_pp_stage();
         let capabilities_json = format!(
-            "{{\"backend\":\"cpu_mock\",\"model_id\":\"mock/reference-core-v1\",\"vocab_size\":{},\"max_batch_slots\":{},\"max_seq_len\":{},\"kv_page_tokens\":{},\"supports_ext_drafter\":true,\"supports_in_model_mtp\":true,\"supports_vision_encode\":true,\"supports_logits_topk\":true}}",
-            MOCK_VOCAB_SIZE, max_batch_slots, max_seq_len, DEFAULT_KV_PAGE_TOKENS
+            "{{\"backend\":\"cpu_mock\",\"model_id\":\"mock/reference-core-v1\",\"vocab_size\":{},\"max_batch_slots\":{},\"max_seq_len\":{},\"kv_page_tokens\":{},\"supports_ext_drafter\":true,\"supports_in_model_mtp\":true,\"supports_vision_encode\":true,\"supports_logits_topk\":true,\"topology\":{{\"tp_size\":{},\"pp_size\":{},\"ep_size\":{},\"tp_rank\":{},\"pp_rank\":{},\"ep_rank\":{},\"world_size\":{},\"global_rank\":{},\"comm_transport\":\"{}\",\"is_pp_terminal\":{}}}}}",
+            MOCK_VOCAB_SIZE,
+            max_batch_slots,
+            max_seq_len,
+            DEFAULT_KV_PAGE_TOKENS,
+            topology.tp_size,
+            topology.pp_size,
+            topology.ep_size,
+            topology.tp_rank,
+            topology.pp_rank,
+            topology.ep_rank,
+            topology.world_size,
+            topology.global_rank,
+            comm_transport_str(topology.comm_transport),
+            is_pp_terminal
         );
 
         Self {
@@ -221,6 +339,7 @@ impl MockCoreState {
             max_batch_slots,
             max_seq_len,
             kv_page_tokens: DEFAULT_KV_PAGE_TOKENS,
+            topology,
             weights_loaded: false,
             model_id,
             capabilities_json,

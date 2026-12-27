@@ -8,6 +8,7 @@ pub mod ext_handles;
 pub mod handle;
 mod handle_step;
 pub mod loader;
+mod topology;
 pub mod types;
 pub mod vtable;
 

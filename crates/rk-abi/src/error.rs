@@ -128,6 +128,17 @@ pub enum AbiError {
     },
 }
 
+impl AbiError {
+    /// Return the underlying C ABI `StatusCode` when this error originated from an `SfStatus`.
+    #[must_use]
+    pub const fn status_code(&self) -> Option<StatusCode> {
+        match self {
+            Self::Status { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for AbiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

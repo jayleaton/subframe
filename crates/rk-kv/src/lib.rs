@@ -1,8 +1,10 @@
 //! Tiered KV-cache placement, content-addressed prefix keys, and hybrid-SSM prefix caching.
 
+pub mod executor;
 pub mod prefix_cache;
 pub mod prefix_key;
 
+pub use executor::KvSlotExecutor;
 pub use prefix_cache::PrefixCache;
 pub use prefix_key::{
     CachedPrefixInfo, PrefixCacheConfig, PrefixKey, PrefixMatch, common_prefix_len_with_vision,

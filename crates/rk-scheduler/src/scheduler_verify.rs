@@ -71,11 +71,11 @@ impl Scheduler {
         let mut draft_us = 0.0f32;
         let mut have_confs = false;
 
-        if let Some(drafter) = self.drafter.as_mut() {
+        if self.cluster.has_drafter() {
             let t_draft = Instant::now();
             let emits_conf = self.drafter_emits_confidences;
             let conf_opt = emits_conf.then_some(self.scratch.draft_out_confidences.as_mut_slice());
-            drafter.propose(
+            self.cluster.draft_propose(
                 &self.scratch.draft_slot_ids,
                 &self.scratch.draft_pos_offsets,
                 &self.scratch.draft_anchors,
@@ -186,7 +186,7 @@ impl Scheduler {
 
         if n > 1 {
             let max_batch_rows = self.scratch.max_step_tokens.min(256).max(n);
-            let min_k_floor = if self.drafter.is_some() {
+            let min_k_floor = if self.cluster.has_drafter() {
                 if n >= 16 { 2 } else { 3 }
             } else {
                 0
@@ -237,7 +237,7 @@ impl Scheduler {
                 .then_some(self.scratch.phases.as_mut_slice()),
         );
         let t_verify = Instant::now();
-        self.core.step(
+        self.cluster.step(
             &StepInputView {
                 mode: SF_STEP_VERIFY_REPLAY,
                 flags,
@@ -249,6 +249,7 @@ impl Scheduler {
                 vision_span_counts: None,
                 vision_spans: None,
             },
+            None,
             &mut StepOutputView {
                 out_tokens: Some(&mut self.scratch.out_tokens[..total_tokens]),
                 out_accepted_counts: None,
@@ -348,16 +349,14 @@ impl Scheduler {
         }
 
         // Single batched commit + post-commit drafter absorb.
-        self.core.slot_commit_batch(
+        self.cluster.slot_commit_batch(
             &self.scratch.commit_slot_ids,
             &self.scratch.commit_accepted_counts,
         )?;
-        if let Some(d) = self.drafter.as_mut() {
-            d.absorb(
-                &self.scratch.commit_slot_ids,
-                &self.scratch.commit_accepted_counts,
-            )?;
-        }
+        self.cluster.draft_absorb(
+            &self.scratch.commit_slot_ids,
+            &self.scratch.commit_accepted_counts,
+        )?;
 
         // Emit verified tokens, advance anchor/pos/CopyIndex, and retire completed slots.
         let mut out_offset = 0usize;

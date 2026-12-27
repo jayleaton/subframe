@@ -9,6 +9,7 @@ fn all_nine_subcommands_help_flags_exit_zero_to_stdout() {
         "new",
         "check-abi",
         "serve",
+        "worker",
         "bench-decode",
         "kl-eval",
         "capabilities",

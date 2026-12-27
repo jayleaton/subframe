@@ -246,6 +246,7 @@ async fn prompt_opened_think_and_completions_add_bos_work_end_to_end() {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             model_name: "demo-reasoning-model".to_string(),
             scheduler: test_sched_cfg(),
+            topology: rk_abi::TopologyConfig::default(),
             allow_reload: false,
             think_tags: None,
         },

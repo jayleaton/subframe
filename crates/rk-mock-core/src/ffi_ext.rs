@@ -263,7 +263,11 @@ unsafe extern "C" fn mock_draft_propose(
             };
             // SAFETY: `cursor + j < cap`.
             unsafe {
-                *out.out_draft_tokens.add(cursor + j) = draft_tok;
+                *out.out_draft_tokens.add(cursor + j) = if c.topology.is_non_terminal_pp_stage() {
+                    c.topology.sentinel_token()
+                } else {
+                    draft_tok
+                };
                 if !out.out_confidences.is_null() {
                     *out.out_confidences.add(cursor + j) = conf;
                 }

@@ -2,8 +2,8 @@
 
 use crate::ffi_core::{check_header, core_mut, fail_core};
 use crate::state::{
-    MAX_VERIFY_TOKENS, MOCK_VOCAB_SIZE, MockVisionSpanState, advance_state, argmax_token,
-    write_topk_row,
+    MAX_VERIFY_TOKENS, MOCK_VOCAB_SIZE, MockVisionSpanState, PP_NON_TERMINAL_SENTINEL_LOGIT,
+    advance_state, argmax_token, write_topk_row,
 };
 use core::mem::size_of;
 use rk_abi::{
@@ -35,6 +35,8 @@ fn emit_topk_into(
     state: u64,
     row_idx: usize,
     top_k: u32,
+    non_terminal_pp: bool,
+    sentinel_tok: u32,
     out: &mut SfStepOutput,
 ) -> Result<(), SfStatus> {
     if row_idx >= out.out_topk_rows_cap as usize {
@@ -49,7 +51,13 @@ fn emit_topk_into(
     let ids = unsafe { core::slice::from_raw_parts_mut(out.out_top_ids.add(base), k) };
     let logits = unsafe { core::slice::from_raw_parts_mut(out.out_top_logits.add(base), k) };
     let lse = unsafe { &mut *out.out_row_lse.add(row_idx) };
-    write_topk_row(state, top_k, ids, logits, lse);
+    if non_terminal_pp {
+        ids.fill(sentinel_tok);
+        logits.fill(PP_NON_TERMINAL_SENTINEL_LOGIT);
+        *lse = PP_NON_TERMINAL_SENTINEL_LOGIT;
+    } else {
+        write_topk_row(state, top_k, ids, logits, lse);
+    }
     Ok(())
 }
 
@@ -136,6 +144,8 @@ pub(crate) unsafe extern "C" fn mock_step(
     let mut vision_cursor = 0usize;
     let mut out_cursor = 0usize;
     let mut topk_cursor = 0usize;
+    let non_terminal_pp = c.topology.is_non_terminal_pp_stage();
+    let sentinel_tok = c.topology.sentinel_token();
 
     match inp.mode {
         SF_STEP_PREFILL => {
@@ -200,7 +210,14 @@ pub(crate) unsafe extern "C" fn mock_step(
                     cur = advance_state(cur, pos, token_ids[tok_cursor + j], vmix);
                     slot.state_history[pos0 + 1 + j] = cur;
                     if return_topk && all_rows {
-                        if let Err(code) = emit_topk_into(cur, topk_cursor, inp.top_k, out) {
+                        if let Err(code) = emit_topk_into(
+                            cur,
+                            topk_cursor,
+                            inp.top_k,
+                            non_terminal_pp,
+                            sentinel_tok,
+                            out,
+                        ) {
                             return fail_core(c, code, "prefill ALL_ROW_LOGITS buffer error");
                         }
                         topk_cursor += 1;
@@ -212,10 +229,21 @@ pub(crate) unsafe extern "C" fn mock_step(
                 if !no_logits {
                     // SAFETY: `out_tokens` capacity `>= n` verified above.
                     unsafe {
-                        *out.out_tokens.add(i) = argmax_token(cur);
+                        *out.out_tokens.add(i) = if non_terminal_pp {
+                            sentinel_tok
+                        } else {
+                            argmax_token(cur)
+                        };
                     }
                     if return_topk && !all_rows {
-                        if let Err(code) = emit_topk_into(cur, topk_cursor, inp.top_k, out) {
+                        if let Err(code) = emit_topk_into(
+                            cur,
+                            topk_cursor,
+                            inp.top_k,
+                            non_terminal_pp,
+                            sentinel_tok,
+                            out,
+                        ) {
                             return fail_core(c, code, "prefill RETURN_TOPK buffer error");
                         }
                         topk_cursor += 1;
@@ -293,10 +321,21 @@ pub(crate) unsafe extern "C" fn mock_step(
                     slot.seq_len = pos0 + 1;
                     // SAFETY: `out_tokens` has capacity `>= n`.
                     unsafe {
-                        *out.out_tokens.add(i) = argmax_token(next_state);
+                        *out.out_tokens.add(i) = if non_terminal_pp {
+                            sentinel_tok
+                        } else {
+                            argmax_token(next_state)
+                        };
                     }
                     if return_topk {
-                        if let Err(code) = emit_topk_into(next_state, topk_cursor, inp.top_k, out) {
+                        if let Err(code) = emit_topk_into(
+                            next_state,
+                            topk_cursor,
+                            inp.top_k,
+                            non_terminal_pp,
+                            sentinel_tok,
+                            out,
+                        ) {
                             return fail_core(c, code, "decode RETURN_TOPK buffer error");
                         }
                         topk_cursor += 1;
@@ -314,7 +353,8 @@ pub(crate) unsafe extern "C" fn mock_step(
                         let pred = argmax_token(cur_state);
                         // SAFETY: Preflight verified `sum(emitted) <= out_tokens_cap`.
                         unsafe {
-                            *out.out_tokens.add(out_cursor + m) = pred;
+                            *out.out_tokens.add(out_cursor + m) =
+                                if non_terminal_pp { sentinel_tok } else { pred };
                         }
                         feed_tok = pred;
                     }
@@ -387,10 +427,21 @@ pub(crate) unsafe extern "C" fn mock_step(
                     slot.pending_verify_states[j] = cur;
                     // SAFETY: `tok_cursor + j < total <= out_tokens_cap`.
                     unsafe {
-                        *out.out_tokens.add(tok_cursor + j) = argmax_token(cur);
+                        *out.out_tokens.add(tok_cursor + j) = if non_terminal_pp {
+                            sentinel_tok
+                        } else {
+                            argmax_token(cur)
+                        };
                     }
                     if return_topk {
-                        if let Err(code) = emit_topk_into(cur, topk_cursor, inp.top_k, out) {
+                        if let Err(code) = emit_topk_into(
+                            cur,
+                            topk_cursor,
+                            inp.top_k,
+                            non_terminal_pp,
+                            sentinel_tok,
+                            out,
+                        ) {
                             return fail_core(c, code, "VERIFY_REPLAY RETURN_TOPK buffer error");
                         }
                         topk_cursor += 1;

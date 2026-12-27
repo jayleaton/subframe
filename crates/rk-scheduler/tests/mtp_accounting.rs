@@ -29,7 +29,7 @@ fn greedy_params(max_tokens: u32, ignore_eos: bool) -> SamplingParams {
 
 fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
     let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
-    CoreLibrary::from_static_vtable(static_ref).expect("valid vtable")
+    unsafe { CoreLibrary::from_static(static_ref) }.expect("valid vtable")
 }
 
 fn spawn_mtp_engine(lib: Arc<CoreLibrary>, spec_mode: SpecMode) -> EngineHandle {
@@ -116,7 +116,7 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
     vt.step = Some(tracking_step);
     let lib = leak_vtable(vt);
     let mtp_engine = spawn_mtp_engine(lib, SpecMode::Mtp);
-    let plain_lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let plain_lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
     let plain_engine = spawn_mtp_engine(plain_lib, SpecMode::Off);
 
     let prompt = vec![10u32, 20, 30, 40, 50];
@@ -432,7 +432,7 @@ fn native_mtp_two_widths_with_identical_bonus_emit_distinct_capacity_and_no_fake
 
 #[test]
 fn verify_replay_stop_token_truncation_separates_accepted_from_delivered_drafts() {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
     let scheduler = SchedulerConfig {
         max_batch_size: 2,
         max_context_tokens: 1024,

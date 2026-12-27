@@ -278,28 +278,25 @@ SfStatus qwen_backend_slot_commit_batch(
     const uint32_t *accepted,
     uint32_t num_slots
 ) {
+    /* Preflight-validate all entries before mutating any slot state. */
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t id = slot_ids[i];
         if (id >= be->max_slots || be->slots[id].occupied == 0u) return SF_ERR_INVALID_SLOT;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (slot_ids[j] == id) return SF_ERR_INVALID_ARG;
+        }
         const CpuSlot *s = &be->slots[id];
-        if (s->verify_width > 0u) {
-            if (accepted[i] > s->verify_width) return SF_ERR_INVALID_ARG;
-        } else if (accepted[i] > 0u && (s->seq_len < s->snap_len || accepted[i] > s->seq_len - s->snap_len)) {
+        if (s->verify_width == 0u) return SF_ERR_STATE_NOT_REPLAYABLE;
+        if (accepted[i] > s->verify_width) return SF_ERR_INVALID_ARG;
+        if (s->snap_len > be->max_seq_len || accepted[i] > be->max_seq_len - s->snap_len) {
             return SF_ERR_INVALID_ARG;
         }
     }
     for (uint32_t i = 0u; i < num_slots; ++i) {
         CpuSlot *s = &be->slots[slot_ids[i]];
-        if (s->verify_width > 0u) {
-            s->seq_len = s->snap_len + accepted[i];
-            s->state_hash = s->verify_hashes[accepted[i]];
-            s->verify_width = 0u;
-        } else if (accepted[i] == 0u) {
-            s->seq_len = s->snap_len;
-            s->state_hash = s->snap_hash;
-        } else {
-            s->seq_len = s->snap_len + accepted[i];
-        }
+        s->seq_len = s->snap_len + accepted[i];
+        s->state_hash = s->verify_hashes[accepted[i]];
+        s->verify_width = 0u;
     }
     return SF_OK;
 }

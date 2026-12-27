@@ -69,11 +69,12 @@ curl -N -s http://127.0.0.1:8080/v1/chat/completions \
 Embed the full serving shell directly into a Rust binary with static linking (zero `dlopen`) or dynamic loading (`CoreSource::dynamic`):
 
 ```rust
-use subframe::{Server, SpecMode};
+use subframe::{CoreSource, Server, SpecMode};
 use tokio::net::TcpListener;
 
 let listener = TcpListener::bind("127.0.0.1:8080").await?;
-let running = Server::builder(my_core::vtable())
+let core = unsafe { CoreSource::from_static_vtable(my_core::vtable()) }?;
+let running = Server::builder(core)
     .model_dir("path/to/weights")
     .model_name("my-served-model")
     .max_batch_size(16)

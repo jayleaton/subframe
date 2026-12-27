@@ -250,6 +250,7 @@ SfStatus qwen_backend_slot_snapshot(QwenBackend *be, uint32_t slot_id) {
     be->slots[slot_id].snap_ple_ctx[0] = be->slots[slot_id].ple_ctx[0];
     be->slots[slot_id].snap_ple_ctx[1] = be->slots[slot_id].ple_ctx[1];
     be->slots[slot_id].has_snap = 1u;
+    be->slots[slot_id].verify_rc = 0u;
     if (be->has_real_weights != 0u) {
         size_t gdn = be->num_gdn_layers, hc_dim = (size_t)be->cfg.hidden_size * be->cfg.hc_count;
         size_t ssm_b = gdn * 32u * 128u * 128u * sizeof(float);
@@ -267,6 +268,7 @@ SfStatus qwen_backend_slot_rollback(QwenBackend *be, uint32_t slot_id) {
     be->slots[slot_id].seq_len = be->slots[slot_id].snap_len;
     be->slots[slot_id].ple_ctx[0] = be->slots[slot_id].snap_ple_ctx[0];
     be->slots[slot_id].ple_ctx[1] = be->slots[slot_id].snap_ple_ctx[1];
+    be->slots[slot_id].verify_rc = 0u;
     if (be->has_real_weights != 0u && be->slots[slot_id].has_snap != 0u) {
         size_t gdn = be->num_gdn_layers, hc_dim = (size_t)be->cfg.hidden_size * be->cfg.hc_count;
         size_t ssm_b = gdn * 32u * 128u * 128u * sizeof(float);
@@ -285,6 +287,15 @@ SfStatus qwen_backend_slot_commit_batch(
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t sid = slot_ids[i];
         if (sid >= be->max_slots || be->slots[sid].occupied == 0u) return SF_ERR_INVALID_SLOT;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (slot_ids[j] == sid) return SF_ERR_INVALID_ARG;
+        }
+        const QwenSlotHost *sl = &be->slots[sid];
+        if (sl->verify_rc == 0u) return SF_ERR_STATE_NOT_REPLAYABLE;
+        if (accepted[i] > sl->verify_rc) return SF_ERR_INVALID_ARG;
+        if (sl->snap_len > be->max_seq_len || accepted[i] > be->max_seq_len - sl->snap_len) {
+            return SF_ERR_INVALID_ARG;
+        }
     }
     int need_sync = 0;
     for (uint32_t i = 0u; i < num_slots; ++i) {
@@ -376,6 +387,13 @@ SfStatus qwen_backend_step(
         uint32_t cursor = 0u, tk_row = 0u;
         for (uint32_t i = 0u; i < in->num_slots; ++i) {
             uint32_t sid = in->slot_ids[i], rc = in->row_counts[i];
+            if (is_verify_mode) {
+                be->slots[sid].snap_len = be->slots[sid].seq_len;
+                be->slots[sid].verify_rc = rc;
+                be->slots[sid].verify_pos0 = in->pos_offsets[i];
+            } else {
+                be->slots[sid].verify_rc = 0u;
+            }
             if (!no_logits && out->out_tokens != NULL && i < out->out_tokens_cap) {
                 out->out_tokens[i] = (in->token_ids[cursor + rc - 1u] + 1u) % be->cfg.vocab_size;
             }
@@ -418,6 +436,8 @@ SfStatus qwen_backend_step(
                 be->slots[sid].verify_rc = 1u;
                 be->slots[sid].verify_pos0 = in->pos_offsets[b];
                 be->slots[sid].verify_tokens[0] = in->token_ids[b];
+            } else {
+                be->slots[sid].verify_rc = 0u;
             }
             be->h_meta->slot_ids[b] = sid;
             be->h_meta->pos[b] = in->pos_offsets[b];
@@ -475,6 +495,8 @@ SfStatus qwen_backend_step(
                 be->slots[sid].verify_rc = rc;
                 be->slots[sid].verify_pos0 = pos0;
                 memcpy(be->slots[sid].verify_tokens, in->token_ids + cursor, (size_t)rc * 4u);
+            } else {
+                be->slots[sid].verify_rc = 0u;
             }
 
             for (uint32_t off = 0u; off < rc; off += QWEN_PREFILL_CHUNK) {

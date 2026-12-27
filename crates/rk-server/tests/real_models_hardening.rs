@@ -32,7 +32,7 @@ fn test_sched_cfg() -> SchedulerConfig {
 }
 
 fn mock_metadata() -> Arc<CoreMetadata> {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock lib");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock lib");
     let core = CoreHandle::create(
         lib,
         &CoreCreateConfig {

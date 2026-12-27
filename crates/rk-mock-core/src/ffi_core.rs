@@ -456,12 +456,21 @@ pub(crate) unsafe extern "C" fn mock_slot_commit_batch(
     let ids = unsafe { core::slice::from_raw_parts(slot_ids, n) };
     let acc = unsafe { core::slice::from_raw_parts(accepted_tokens, n) };
 
+    // Preflight-validate all entries before mutating any slot state.
     for i in 0..n {
-        let Some(slot) = c.slots.get_mut(ids[i] as usize) else {
+        let id = ids[i];
+        let Some(slot) = c.slots.get(id as usize) else {
             return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range");
         };
         if !slot.active || slot.spilled {
             return fail_core(c, SF_ERR_INVALID_SLOT, "slot is inactive or spilled");
+        }
+        if ids[..i].contains(&id) {
+            return fail_core(
+                c,
+                SF_ERR_INVALID_ARG,
+                "duplicate slot_id in slot_commit_batch",
+            );
         }
         let k = acc[i] as usize;
         if !slot.pending_verify {
@@ -478,16 +487,19 @@ pub(crate) unsafe extern "C" fn mock_slot_commit_batch(
                 "accepted_tokens exceeds verified token count",
             );
         }
+        if k > 0 && slot.pending_verify_base_len + k > c.max_seq_len {
+            return fail_core(c, SF_ERR_INVALID_ARG, "commit exceeds max_seq_len");
+        }
+    }
+    for i in 0..n {
+        let slot = &mut c.slots[ids[i] as usize];
+        let k = acc[i] as usize;
         if k == 0 {
             slot.seq_len = slot.snapshot_len;
         } else {
             let base = slot.pending_verify_base_len;
-            if base + k > c.max_seq_len {
-                return fail_core(c, SF_ERR_INVALID_ARG, "commit exceeds max_seq_len");
-            }
-            for j in 0..k {
-                slot.state_history[base + 1 + j] = slot.pending_verify_states[j];
-            }
+            slot.state_history[base + 1..base + 1 + k]
+                .copy_from_slice(&slot.pending_verify_states[..k]);
             slot.seq_len = base + k;
         }
         slot.pending_verify = false;

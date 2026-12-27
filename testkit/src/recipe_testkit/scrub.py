@@ -50,7 +50,7 @@ PATTERNS = (
         r"""\b(?:api[_-]?key|(?<!(?:bos|eos|pad|unk|sep|cls)_)(?<!mask_)token|secret|password|passwd)["']?\s*[:=]\s*"""
         r"""["'](?!<\|[^|"'<>]+\|>)[^"'\s]{12,}["']"""
         r"""|\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|secret|password|passwd)"""
-        r"""\s*[:=]\s*(?![<"'{(\[])[A-Za-z0-9_/+.:@-]{12,}\b""",
+        r"""\s*[:=]\s*(?![<"'{(\[])[A-Za-z0-9_/+.:@-]{12,}(?![A-Za-z0-9_/+.:@(-])""",
     ),
     (
         "AI attribution trailers",

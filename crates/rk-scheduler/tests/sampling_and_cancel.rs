@@ -249,7 +249,7 @@ fn run_sampling_and_teacher_force(lib: Arc<CoreLibrary>) {
 
 #[test]
 fn seeded_sampling_and_teacher_force_static_and_dynamic() {
-    let static_lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let static_lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
     run_sampling_and_teacher_force(static_lib);
 
     let cdylib = locate_mock_cdylib();
@@ -260,7 +260,7 @@ fn seeded_sampling_and_teacher_force_static_and_dynamic() {
 
 #[test]
 fn chunk_and_step_boundary_cancellation_frees_slots_cleanly() {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
     let mut core = CoreHandle::create(
         lib,
         &CoreCreateConfig {

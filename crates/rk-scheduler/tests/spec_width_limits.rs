@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
     let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
-    CoreLibrary::from_static_vtable(static_ref).expect("valid vtable")
+    unsafe { CoreLibrary::from_static(static_ref) }.expect("valid vtable")
 }
 
 fn spawn_engine(
@@ -114,7 +114,7 @@ fn zero_target_max_draft_width_disables_all_speculation_including_copy_draft() {
     // Repetitive prompt that strongly triggers CopyIndex if CopyIndex were allowed to run.
     let prompt = vec![10, 20, 30, 40, 10, 20, 30, 40, 10, 20, 30, 40];
     let baseline = spawn_engine(
-        CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap(),
+        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap(),
         SpecMode::Off,
         false,
         None,
@@ -192,7 +192,7 @@ fn target_width_one_never_exceeds_two_verify_rows() {
 
     let prompt = vec![10, 20, 30, 40, 10, 20, 30, 40];
     let baseline = spawn_engine(
-        CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap(),
+        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap(),
         SpecMode::Off,
         false,
         None,
@@ -310,7 +310,7 @@ fn explicit_mtp_uses_target_width_even_with_narrower_or_zero_width_external_draf
 
     let prompt = vec![5, 15, 25, 35, 45];
     let baseline = spawn_engine(
-        CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap(),
+        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap(),
         SpecMode::Off,
         false,
         None,

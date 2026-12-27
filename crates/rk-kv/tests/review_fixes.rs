@@ -111,7 +111,7 @@ fn prefill(core: &mut CoreHandle, slot: u32, tokens: &[u32]) -> u32 {
 #[test]
 fn b6_drafter_without_clone_slot_refuses_hit_when_absorb_required_or_resets_slot() {
     FAIL_SLOT_FREE.store(false, Ordering::Release);
-    let lib = CoreLibrary::from_static_vtable(spy_vtable()).expect("spy lib");
+    let lib = unsafe { CoreLibrary::from_static(spy_vtable()) }.expect("spy lib");
 
     // Case 1: lacks SUPPORTS_CLONE_SLOT and REQUIRES_PREFILL_ABSORB -> refuse prefix hit.
     DRAFTER_FLAGS_OVERRIDE.store(SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, Ordering::Release);
@@ -197,7 +197,7 @@ fn b6_drafter_without_clone_slot_refuses_hit_when_absorb_required_or_resets_slot
 #[test]
 fn s5_spill_checks_victim_size_and_evict_preserves_entry_on_slot_free_error() {
     FAIL_SLOT_FREE.store(false, Ordering::Release);
-    let lib = CoreLibrary::from_static_vtable(spy_vtable()).expect("spy lib");
+    let lib = unsafe { CoreLibrary::from_static(spy_vtable()) }.expect("spy lib");
     let mut core = make_core(Arc::clone(&lib), 8);
     let desc = core.describe().expect("desc");
 

@@ -27,7 +27,8 @@ impl Drop for TestServer {
 }
 
 async fn spawn_server(allow_reload: bool) -> TestServer {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock core vtable");
+    let lib =
+        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock core vtable");
     let metrics = Arc::new(MetricsRegistry::new());
     let sched_cfg = SchedulerConfig {
         max_batch_size: 16,

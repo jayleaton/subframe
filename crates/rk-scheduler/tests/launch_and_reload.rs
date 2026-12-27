@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
-    CoreLibrary::from_static_vtable(Box::leak(Box::new(vt))).expect("valid vtable")
+    unsafe { CoreLibrary::from_static(Box::leak(Box::new(vt))) }.expect("valid vtable")
 }
 
 fn base_engine_cfg() -> EngineConfig {

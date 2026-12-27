@@ -24,12 +24,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal
 
 ### Option A: Static Vtable (Zero `dlopen`, Single Binary)
 
-Link your Rust (or C/C++ staticlib) core directly and pass `&'static SfCoreVtableV1`:
+Link your Rust (or C/C++ staticlib) core directly and wrap `&'static SfCoreVtableV1` with `unsafe { CoreSource::from_static_vtable(...) }`:
 
 ```rust
-use subframe::{Server, SpecMode};
+use subframe::{CoreSource, Server, SpecMode};
 
-let server = Server::builder(my_core::vtable())
+let core = unsafe { CoreSource::from_static_vtable(my_core::vtable()) }?;
+let server = Server::builder(core)
     .model_dir("weights/my-model")
     .model_name("my-model")
     .max_batch_size(16)
@@ -57,9 +58,10 @@ let server = Server::builder(core)
 ## 3. Configuring Budgets, Speculation & Tokenizer
 
 ```rust
-use subframe::{DrafterLoadConfig, KvBudget, Server, SpecMode};
+use subframe::{CoreSource, DrafterLoadConfig, KvBudget, Server, SpecMode};
 
-let server = Server::builder(my_core::vtable())
+let core = unsafe { CoreSource::from_static_vtable(my_core::vtable()) }?;
+let server = Server::builder(core)
     .model_dir("weights/my-model")
     .aux_dir("weights/aux")
     .spill_dir("/tmp/kv-spill")

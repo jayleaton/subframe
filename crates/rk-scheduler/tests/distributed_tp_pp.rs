@@ -42,7 +42,7 @@ struct SuiteReceipt {
 }
 
 fn mock_lib() -> Arc<CoreLibrary> {
-    CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock vtable")
+    unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock vtable")
 }
 
 fn greedy(max_tokens: u32) -> SamplingParams {

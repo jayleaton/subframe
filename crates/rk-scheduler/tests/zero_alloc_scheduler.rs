@@ -56,7 +56,7 @@ fn measure_allocs<F: FnOnce()>(f: F) -> usize {
 }
 
 fn build_scheduler(enable_speculation: bool, with_drafter: bool) -> Scheduler {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
     let mut core = CoreHandle::create(
         lib,
         &CoreCreateConfig {

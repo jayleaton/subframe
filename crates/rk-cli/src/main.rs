@@ -24,7 +24,8 @@ use std::sync::Arc;
 
 pub(crate) fn load_core_library(spec: &str) -> Result<Arc<CoreLibrary>, String> {
     if spec == "mock" {
-        CoreLibrary::from_static_vtable(rk_mock_core::vtable()).map_err(|e| e.to_string())
+        // SAFETY: `rk_mock_core::vtable()` is our in-tree reference v1 C ABI vtable.
+        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.map_err(|e| e.to_string())
     } else {
         // SAFETY: Caller explicitly selected a core shared library path via `--core` or `subframe.toml`.
         unsafe { CoreLibrary::load_dynamic(spec) }.map_err(|e| e.to_string())

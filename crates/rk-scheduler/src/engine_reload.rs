@@ -7,6 +7,7 @@ use crate::scheduler::Scheduler;
 use rk_abi::{AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, WeightLoadConfig};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 pub(crate) fn init_local_core_and_drafter(
     library: Arc<CoreLibrary>,
@@ -93,6 +94,7 @@ pub(crate) fn handle_tick_error(
         failed_count += 1;
         w.sender.try_send_error(err_msg.clone());
     }
+    sched.draining.clear();
     if failed_count > 0
         && let Some(m) = &sched.metrics
     {
@@ -137,9 +139,21 @@ pub(crate) fn handle_reload(
     state.health.set_reloading();
 
     // Drain in-flight requests and drop the old CoreHandle before loading new weights
-    // so device memory never peaks at 2x weights during hot-reload.
+    // so device memory never peaks at 2x weights during hot-reload. Backpressured-only
+    // streams get a bounded 250ms grace window so a stalled client cannot hang reload.
     let mut coord = if let Some(mut old_sched) = scheduler.take() {
+        let mut backpressure_deadline: Option<Instant> = None;
         while old_sched.has_pending_work() {
+            if !old_sched.has_runnable_work() {
+                let deadline = *backpressure_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            } else {
+                backpressure_deadline = None;
+            }
             if old_sched.tick().is_err() {
                 break;
             }

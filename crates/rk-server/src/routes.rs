@@ -21,6 +21,7 @@ use rk_scheduler::{EngineHealth, MAX_TEACHER_FORCE_ENTRIES};
 use rk_telemetry::MetricsRegistry;
 use rk_tokenizer::{ChatFormatOptions, ThinkTags, Tokenizer, TokenizerConfig, render_chat_prompt};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -41,7 +42,7 @@ pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub backend: Arc<dyn InferenceBackend>,
     runtime: Arc<RwLock<Arc<RuntimeSnapshot>>>,
-    loaded_core_canonical: Arc<RwLock<Option<PathBuf>>>,
+    loaded_core_paths: Arc<RwLock<HashSet<PathBuf>>>,
     reload_lock: Arc<AsyncMutex<()>>,
     pub metrics: Arc<MetricsRegistry>,
     next_req_id: Arc<AtomicU64>,
@@ -62,10 +63,10 @@ impl AppState {
         {
             tokenizer_config.chat_template = Some(mock_tpl.to_string());
         }
-        let initial_core = config
-            .initial_core_path
-            .as_ref()
-            .and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.clone())));
+        let mut loaded_cores = HashSet::new();
+        if let Some(p) = config.initial_core_path.as_ref() {
+            loaded_cores.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+        }
         let generation = backend.generation();
         let snapshot = Arc::new(RuntimeSnapshot {
             generation,
@@ -76,7 +77,7 @@ impl AppState {
             config: Arc::new(config),
             backend,
             runtime: Arc::new(RwLock::new(snapshot)),
-            loaded_core_canonical: Arc::new(RwLock::new(initial_core)),
+            loaded_core_paths: Arc::new(RwLock::new(loaded_cores)),
             reload_lock: Arc::new(AsyncMutex::new(())),
             metrics,
             next_req_id: Arc::new(AtomicU64::new(1)),
@@ -128,8 +129,8 @@ impl AppState {
         Arc::clone(&self.reload_lock)
     }
 
-    pub(crate) fn loaded_core_canonical(&self) -> Option<PathBuf> {
-        self.loaded_core_canonical
+    pub(crate) fn loaded_core_paths(&self) -> HashSet<PathBuf> {
+        self.loaded_core_paths
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -164,10 +165,10 @@ impl AppState {
         });
         drop(guard);
         if let Some(canonical) = next_core_canonical {
-            *self
-                .loaded_core_canonical
+            self.loaded_core_paths
                 .write()
-                .unwrap_or_else(PoisonError::into_inner) = Some(canonical);
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(canonical);
         }
     }
 

@@ -179,6 +179,7 @@ pub(crate) fn bench_decode_help() -> String {
         "  --devices <d0,d1,...>    Comma-separated device indices for all ranks",
         "  --comm-transport <kind>  pcie_p2p (default when world>1), nvlink, ipc, roce, roce_multi, roce_relay",
         "  --rendezvous <host:port> Control-plane rendezvous bind address",
+        "  --rendezvous-token <s>   Shared secret authenticating rendezvous Handshake (required on non-loopback)",
         "  --external-workers       Wait for externally launched `subframe worker` ranks",
         "  --json                   Emit JSON report",
         "  -h, --help               Print this help and exit 0",

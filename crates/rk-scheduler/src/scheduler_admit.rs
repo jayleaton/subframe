@@ -11,22 +11,19 @@ use std::sync::atomic::Ordering;
 
 impl Scheduler {
     fn send_empty_finish(sender: &NotifyingSender, reason: FinishReason, prompt_tokens: u32) {
-        sender.send_terminal(
-            TokenEvent::Finished {
-                reason,
-                prompt_tokens,
-                cached_tokens: 0,
-                generated_tokens: 0,
-                token_sha256: TokenHasher::new().digest().0,
-                spec_drafted: 0,
-                spec_accepted: 0,
-                spec_delivered: 0,
-                mtp_capacity_tokens: 0,
-                mtp_bonus_emitted: 0,
-                mtp_bonus_delivered: 0,
-            },
-            false,
-        );
+        sender.try_send_best_effort(TokenEvent::Finished {
+            reason,
+            prompt_tokens,
+            cached_tokens: 0,
+            generated_tokens: 0,
+            token_sha256: TokenHasher::new().digest().0,
+            spec_drafted: 0,
+            spec_accepted: 0,
+            spec_delivered: 0,
+            mtp_capacity_tokens: 0,
+            mtp_bonus_emitted: 0,
+            mtp_bonus_delivered: 0,
+        });
     }
 
     pub(crate) fn drain_cancellations(&mut self) -> Result<(), EngineError> {
@@ -191,11 +188,15 @@ impl Scheduler {
             ) {
                 Ok(spans) => spans,
                 Err(err) => {
-                    let _ = self.cluster.slot_free(core_slot_id);
+                    let free_res = self.cluster.slot_free(core_slot_id);
                     let _ = self.cluster.draft_reset_slot(core_slot_id);
                     Self::send_waiting_err(&waiting, err.to_string());
                     if let Some(m) = &self.metrics {
                         m.requests_failed_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Err(free_err) = free_res {
+                        self.mark_slot_free_uncertain(core_slot_id, &free_err);
+                        return Err(free_err.into());
                     }
                     continue;
                 }

@@ -8,7 +8,9 @@ use crate::core_cluster::CoreCluster;
 use crate::dist_coordinator::CoordinatorCluster;
 use crate::health::EngineHealthTracker;
 use crate::scratch::{SamplingPolicy, SpeculationLimits, StepScratchBuffers};
-pub(crate) use crate::slot::{ActiveSlot, NotifyingSender, SlotPhase, WaitingRequest};
+pub(crate) use crate::slot::{
+    ActiveSlot, DrainingStream, FlushState, NotifyingSender, SlotPhase, WaitingRequest,
+};
 use crate::spec::{CopyIndex, PairState, VerifyLatencyCurve, Vl3Calibrator};
 use rk_abi::{
     AbiError, CoreHandle, CoreMetadata, DrafterHandle, SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
@@ -41,6 +43,7 @@ pub struct Scheduler {
     pub(crate) active_count: usize,
     pub(crate) active_context_tokens: usize,
     pub(crate) waiting: VecDeque<WaitingRequest>,
+    pub(crate) draining: Vec<DrainingStream>,
     pub(crate) next_request_id: u64,
     pub(crate) core_supports_batched_prefill: bool,
     pub(crate) core_supports_logits_topk: bool,
@@ -143,6 +146,7 @@ impl Scheduler {
             active_count: 0,
             active_context_tokens: 0,
             waiting: VecDeque::new(),
+            draining: Vec::new(),
             next_request_id: 1,
             core_supports_batched_prefill: features.batched_prefill,
             core_supports_logits_topk: features.logits_topk,
@@ -191,9 +195,43 @@ impl Scheduler {
         self.pair_state
     }
 
+    pub(crate) fn mark_slot_free_uncertain(&mut self, slot_id: u32, err: &AbiError) -> String {
+        let msg = format!("slot {slot_id} free failed: {err}");
+        if self.physical_slot_state_uncertain.is_none() {
+            self.physical_slot_state_uncertain = Some(msg.clone());
+        }
+        if let Some(h) = &self.health {
+            h.set_unavailable(msg.clone());
+        }
+        msg
+    }
+
     #[must_use]
     pub fn has_pending_work(&self) -> bool {
-        self.active_count > 0 || !self.waiting.is_empty()
+        self.active_count > 0 || !self.waiting.is_empty() || !self.draining.is_empty()
+    }
+
+    /// Returns `true` when at least one request can make forward progress immediately without
+    /// waiting on a backpressured consumer channel to drain.
+    #[must_use]
+    pub fn has_runnable_work(&self) -> bool {
+        if !self.waiting.is_empty() && self.active_count < self.active.len() {
+            return true;
+        }
+        if self
+            .waiting
+            .iter()
+            .any(|w| w.cancel_flag.load(Ordering::Acquire) || w.stop_flag.load(Ordering::Acquire))
+        {
+            return true;
+        }
+        self.active.iter().any(|s| {
+            s.as_ref().is_some_and(|a| {
+                !a.sender.is_backpressured()
+                    || a.cancel_flag.load(Ordering::Acquire)
+                    || a.stop_flag.load(Ordering::Acquire)
+            })
+        })
     }
 
     #[must_use]
@@ -310,32 +348,67 @@ impl Scheduler {
     /// (no admission or completion), this performs zero heap allocations.
     pub fn tick(&mut self) -> Result<bool, EngineError> {
         self.drain_cancellations()?;
+        self.drain_backpressure()?;
         if !self.waiting.is_empty() {
             self.admit_waiting()?;
         }
         if self.active_count == 0 {
             self.sync_load_gauges();
-            return Ok(!self.waiting.is_empty());
+            return Ok(self.has_pending_work());
         }
 
-        let has_prefill = self
-            .active
-            .iter()
-            .any(|s| s.as_ref().is_some_and(|a| a.phase == SlotPhase::Prefill));
+        let has_prefill = self.active.iter().any(|s| {
+            s.as_ref()
+                .is_some_and(|a| a.phase == SlotPhase::Prefill && !a.sender.is_backpressured())
+        });
         if has_prefill {
             self.run_prefill_step()?;
         }
 
-        let has_decode = self
-            .active
-            .iter()
-            .any(|s| s.as_ref().is_some_and(|a| a.phase == SlotPhase::Decode));
+        let has_decode = self.active.iter().any(|s| {
+            s.as_ref()
+                .is_some_and(|a| a.phase == SlotPhase::Decode && !a.sender.is_backpressured())
+        });
         if has_decode {
             self.run_decode_step()?;
         }
 
         self.sync_load_gauges();
         Ok(self.has_pending_work())
+    }
+
+    fn drain_backpressure(&mut self) -> Result<(), EngineError> {
+        if !self.draining.is_empty() {
+            let mut i = 0;
+            while i < self.draining.len() {
+                let cancelled = self.draining[i].cancel_flag.load(Ordering::Acquire);
+                let keep = !cancelled
+                    && matches!(
+                        self.draining[i].sender.try_flush(),
+                        FlushState::Backpressured
+                    );
+                if keep {
+                    i += 1;
+                } else {
+                    self.draining.swap_remove(i);
+                }
+            }
+        }
+        for idx in 0..self.active.len() {
+            let disconnected = match self.active[idx].as_mut() {
+                Some(slot) if slot.sender.is_backpressured() => {
+                    matches!(slot.sender.try_flush(), FlushState::Disconnected)
+                }
+                _ => false,
+            };
+            if disconnected {
+                self.finish_slot(idx, crate::api::FinishReason::Cancelled)?;
+                if let Some(m) = &self.metrics {
+                    m.record_disconnect();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Release all active and cached core slots cleanly prior to dropping `Scheduler`.
@@ -376,6 +449,7 @@ impl Scheduler {
         while let Some(w) = self.waiting.pop_front() {
             w.sender.try_send_error("engine shutting down".to_string());
         }
+        self.draining.clear();
         if let Err(err) = self.prefix_cache.clear_exec(&mut self.cluster)
             && first_err.is_none()
         {

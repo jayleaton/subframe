@@ -6,6 +6,7 @@ use crate::routes::AppState;
 use crate::types::ApiError;
 use rk_abi::CoreMetadata;
 use rk_tokenizer::{Tokenizer, TokenizerConfig, load_from_dir};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -19,10 +20,30 @@ fn contains_parent_traversal(path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn canonical_allowed_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    dirs.iter()
-        .filter_map(|d| std::fs::canonicalize(d).ok())
-        .collect()
+fn resolve_allowed_dirs(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, ApiError> {
+    let mut out = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let canonical = std::fs::canonicalize(dir).map_err(|err| {
+            ApiError::forbidden(
+                format!(
+                    "configured reload_allowed_dir `{}` cannot be resolved: {err}",
+                    dir.display()
+                ),
+                "reload_path_not_allowed",
+            )
+        })?;
+        if !canonical.is_dir() {
+            return Err(ApiError::forbidden(
+                format!(
+                    "configured reload_allowed_dir `{}` is not a directory",
+                    canonical.display()
+                ),
+                "reload_path_not_allowed",
+            ));
+        }
+        out.push(canonical);
+    }
+    Ok(out)
 }
 
 fn is_under_allowed_dir(canonical: &Path, allowed: &[PathBuf]) -> bool {
@@ -35,11 +56,14 @@ fn is_mock_model_dir(dir: &str) -> bool {
 
 /// Validate reload policy:
 /// - Refuse distributed multi-rank HTTP hot-reload with 501 Not Implemented.
-/// - Reject path traversal (`..`), paths outside `reload_allowed_dirs`, and same-path dynamic
-///   `core_path` reloads (where `RTLD_NODELETE` would silently reuse the prior image).
+/// - Fail closed when any configured `reload_allowed_dirs` entry is unresolvable or not a directory,
+///   or when `reload_allowed_dirs` is empty for `core_path` or non-mock `model_dir` reloads.
+/// - Reject path traversal (`..`), paths outside `reload_allowed_dirs`, and any previously loaded
+///   dynamic `core_path` (where `RTLD_NODELETE` would silently reuse the prior image across A->A
+///   or multi-hop A->B->A sequences).
 pub(crate) fn validate_reload_request(
     config: &ServerConfig,
-    loaded_core_canonical: Option<&Path>,
+    loaded_core_paths: &HashSet<PathBuf>,
     req: &ReloadRequest,
 ) -> Result<Option<PathBuf>, ApiError> {
     if !config.allow_reload {
@@ -54,7 +78,7 @@ pub(crate) fn validate_reload_request(
         ));
     }
 
-    let allowed = canonical_allowed_dirs(&config.reload_allowed_dirs);
+    let allowed = resolve_allowed_dirs(&config.reload_allowed_dirs)?;
 
     let next_core_canonical = if let Some(core_raw) = req.core_path.as_deref() {
         let p = Path::new(core_raw);
@@ -91,11 +115,9 @@ pub(crate) fn validate_reload_request(
                 "reload_path_not_allowed",
             ));
         }
-        if let Some(current) = loaded_core_canonical
-            && current == canonical.as_path()
-        {
+        if loaded_core_paths.contains(canonical.as_path()) {
             return Err(ApiError::bad_request(
-                "core_path resolves to the already-loaded library (RTLD_NODELETE prevents in-place reload of the same path); supply a distinct library path or restart the server",
+                "core_path resolves to a previously loaded library (RTLD_NODELETE prevents in-place reload of the same path); supply a distinct library path or restart the server",
                 Some("core_path"),
             ));
         }
@@ -112,7 +134,13 @@ pub(crate) fn validate_reload_request(
                 Some("model_dir"),
             ));
         }
-        if !is_mock_model_dir(dir_raw) && !allowed.is_empty() {
+        if !is_mock_model_dir(dir_raw) {
+            if allowed.is_empty() {
+                return Err(ApiError::forbidden(
+                    "model_dir reload requires --reload-allowed-dir",
+                    "reload_path_not_allowed",
+                ));
+            }
             let canonical = std::fs::canonicalize(p).map_err(|err| {
                 ApiError::bad_request(
                     format!("model_dir cannot be resolved: {err}"),
@@ -169,8 +197,8 @@ pub(crate) async fn execute_serialized_reload(
     req: ReloadRequest,
 ) -> Result<ReloadOutcome, ApiError> {
     // Fast pre-check before spawning so obvious rejections fail immediately.
-    let current_core = state.loaded_core_canonical();
-    let _ = validate_reload_request(&state.config, current_core.as_deref(), &req)?;
+    let loaded_cores = state.loaded_core_paths();
+    let _ = validate_reload_request(&state.config, &loaded_cores, &req)?;
 
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
@@ -187,9 +215,8 @@ async fn run_locked_reload(
     state: &AppState,
     req: ReloadRequest,
 ) -> Result<ReloadOutcome, ApiError> {
-    let current_core = state.loaded_core_canonical();
-    let next_core_canonical =
-        validate_reload_request(&state.config, current_core.as_deref(), &req)?;
+    let loaded_cores = state.loaded_core_paths();
+    let next_core_canonical = validate_reload_request(&state.config, &loaded_cores, &req)?;
     let pending_tokenizer = preload_tokenizer_if_present(req.model_dir.as_deref())?;
 
     let metadata = state

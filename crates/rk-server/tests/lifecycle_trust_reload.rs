@@ -147,6 +147,21 @@ async fn spawn_router(state: AppState) -> SocketAddr {
     addr
 }
 
+async fn spawn_mock_router(cfg: ServerConfig) -> SocketAddr {
+    spawn_router(AppState::new(
+        cfg,
+        Arc::new(ControllableBackend::new(Duration::ZERO)),
+        Arc::new(MockTokenizer),
+        TokenizerConfig::default(),
+        Arc::new(MetricsRegistry::new()),
+    ))
+    .await
+}
+
+async fn post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
+    http_req(addr, "POST", path, Some("application/json"), Some(body)).await
+}
+
 async fn http_req(
     addr: SocketAddr,
     method: &str,
@@ -335,9 +350,13 @@ fn t08_p1_b_p1_d_single_threaded_tokio_health_stays_responsive_and_queue_cap_ret
 
 #[tokio::test]
 async fn t03_client_disconnect_mid_reload_still_publishes_tokenizer_and_generation() {
+    let tmp = std::env::temp_dir().join(format!("rk-t03-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
     let backend = Arc::new(ControllableBackend::new(Duration::from_millis(120)));
     let mut cfg = default_server_cfg("127.0.0.1:0");
     cfg.allow_reload = true;
+    cfg.reload_allowed_dirs = vec![tmp.clone()];
     let state = AppState::new(
         cfg,
         backend.clone(),
@@ -347,9 +366,6 @@ async fn t03_client_disconnect_mid_reload_still_publishes_tokenizer_and_generati
     );
     let addr = spawn_router(state.clone()).await;
 
-    let tmp = std::env::temp_dir().join(format!("rk-t03-reload-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
     std::fs::write(
         tmp.join("tokenizer.json"),
         r###"{
@@ -423,8 +439,10 @@ async fn t04_p1_c_t06_p1_s2_reload_trust_boundaries_and_distributed_refusal() {
     std::fs::create_dir_all(&allowed_dir).unwrap();
     std::fs::create_dir_all(&outside_dir).unwrap();
     let initial_so = allowed_dir.join("libcore_v1.so");
+    let second_so = allowed_dir.join("libcore_v2.so");
     let outside_so = outside_dir.join("libevil.so");
     std::fs::write(&initial_so, b"fake-so-1").unwrap();
+    std::fs::write(&second_so, b"fake-so-2").unwrap();
     std::fs::write(&outside_so, b"fake-so-evil").unwrap();
 
     // Distributed topology returns 501 Not Implemented.
@@ -433,93 +451,77 @@ async fn t04_p1_c_t06_p1_s2_reload_trust_boundaries_and_distributed_refusal() {
     dist_cfg.topology =
         TopologyConfig::from_dims(2, 1, 1, 0, SF_COMM_PCIE_P2P, Some("127.0.0.1".into()), 0)
             .unwrap();
-    let dist_addr = spawn_router(AppState::new(
-        dist_cfg,
-        Arc::new(ControllableBackend::new(Duration::ZERO)),
-        Arc::new(MockTokenizer),
-        TokenizerConfig::default(),
-        Arc::new(MetricsRegistry::new()),
-    ))
-    .await;
-    let (st, _) = http_req(
-        dist_addr,
-        "POST",
-        "/v1/internal/reload",
-        Some("application/json"),
-        Some("{}"),
-    )
-    .await;
-    assert_eq!(st, 501);
+    let dist_addr = spawn_mock_router(dist_cfg).await;
+    assert_eq!(
+        post_json(dist_addr, "/v1/internal/reload", "{}").await.0,
+        501
+    );
 
-    // Empty reload_allowed_dirs rejects core_path with 403.
+    // Empty reload_allowed_dirs fails CLOSED for both core_path and non-mock model_dir (403).
     let mut empty_cfg = default_server_cfg("127.0.0.1:0");
     empty_cfg.allow_reload = true;
-    let empty_addr = spawn_router(AppState::new(
-        empty_cfg,
-        Arc::new(ControllableBackend::new(Duration::ZERO)),
-        Arc::new(MockTokenizer),
-        TokenizerConfig::default(),
-        Arc::new(MetricsRegistry::new()),
-    ))
-    .await;
-    let body = json!({"core_path": initial_so.to_string_lossy()}).to_string();
-    let (st, _) = http_req(
-        empty_addr,
-        "POST",
-        "/v1/internal/reload",
-        Some("application/json"),
-        Some(&body),
-    )
-    .await;
-    assert_eq!(st, 403);
+    let empty_addr = spawn_mock_router(empty_cfg).await;
+    let core_v1 = json!({"core_path": initial_so.to_string_lossy()}).to_string();
+    let core_v2 = json!({"core_path": second_so.to_string_lossy()}).to_string();
+    let model_allowed = json!({"model_dir": allowed_dir.to_string_lossy()}).to_string();
+    assert_eq!(
+        post_json(empty_addr, "/v1/internal/reload", &core_v1)
+            .await
+            .0,
+        403
+    );
+    let (st_model_empty, body_model_empty) =
+        post_json(empty_addr, "/v1/internal/reload", &model_allowed).await;
+    assert_eq!(st_model_empty, 403, "body={body_model_empty}");
+    assert!(
+        body_model_empty.contains("reload_path_not_allowed"),
+        "{body_model_empty}"
+    );
 
-    // Configured allowlist rejects outside_so (403), `..` traversal (400), and same-path (400).
+    // Unresolvable reload_allowed_dirs fails CLOSED with 403 instead of silently dropping entries.
+    let mut bad_dir_cfg = default_server_cfg("127.0.0.1:0");
+    bad_dir_cfg.allow_reload = true;
+    bad_dir_cfg.reload_allowed_dirs = vec![tmp.join("does-not-exist-allow-dir")];
+    let bad_dir_addr = spawn_mock_router(bad_dir_cfg).await;
+    let (st_bad_dir, body_bad_dir) =
+        post_json(bad_dir_addr, "/v1/internal/reload", &model_allowed).await;
+    assert_eq!(st_bad_dir, 403, "body={body_bad_dir}");
+
+    // Configured allowlist rejects outside_so (403), `..` traversal (400), same-path (400),
+    // and multi-hop A -> B -> A core_path reloads (400 RTLD_NODELETE).
     let mut restricted_cfg = default_server_cfg("127.0.0.1:0");
     restricted_cfg.allow_reload = true;
     restricted_cfg.reload_allowed_dirs = vec![allowed_dir.clone()];
     restricted_cfg.initial_core_path = Some(initial_so.clone());
-    let addr = spawn_router(AppState::new(
-        restricted_cfg,
-        Arc::new(ControllableBackend::new(Duration::ZERO)),
-        Arc::new(MockTokenizer),
-        TokenizerConfig::default(),
-        Arc::new(MetricsRegistry::new()),
-    ))
-    .await;
+    let addr = spawn_mock_router(restricted_cfg).await;
 
-    let (st_out, _) = http_req(
-        addr,
-        "POST",
-        "/v1/internal/reload",
-        Some("application/json"),
-        Some(&json!({"core_path": outside_so.to_string_lossy()}).to_string()),
-    )
-    .await;
-    assert_eq!(st_out, 403);
+    let outside_body = json!({"core_path": outside_so.to_string_lossy()}).to_string();
+    assert_eq!(
+        post_json(addr, "/v1/internal/reload", &outside_body)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        post_json(addr, "/v1/internal/reload", r#"{"model_dir":"../etc"}"#)
+            .await
+            .0,
+        400
+    );
 
-    let (st_trav, _) = http_req(
-        addr,
-        "POST",
-        "/v1/internal/reload",
-        Some("application/json"),
-        Some(r#"{"model_dir":"../etc"}"#),
-    )
-    .await;
-    assert_eq!(st_trav, 400);
-
-    let (st_same, resp_same) = http_req(
-        addr,
-        "POST",
-        "/v1/internal/reload",
-        Some("application/json"),
-        Some(&json!({"core_path": initial_so.to_string_lossy()}).to_string()),
-    )
-    .await;
+    let (st_same, resp_same) = post_json(addr, "/v1/internal/reload", &core_v1).await;
     assert_eq!(
         st_same, 400,
         "same-path reload must be rejected: {resp_same}"
     );
     assert!(resp_same.contains("RTLD_NODELETE"), "{resp_same}");
+
+    // Multi-hop A -> B succeeds, then B -> A is rejected by the full loaded_core_paths set.
+    let (st_b, resp_b) = post_json(addr, "/v1/internal/reload", &core_v2).await;
+    assert_eq!(st_b, 200, "A->B reload should succeed: {resp_b}");
+    let (st_aba, resp_aba) = post_json(addr, "/v1/internal/reload", &core_v1).await;
+    assert_eq!(st_aba, 400, "A->B->A reload must be rejected: {resp_aba}");
+    assert!(resp_aba.contains("RTLD_NODELETE"), "{resp_aba}");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -528,14 +530,7 @@ async fn t04_p1_c_t06_p1_s2_reload_trust_boundaries_and_distributed_refusal() {
 async fn p1_s1_content_type_loopback_teacher_force_and_entry_cap() {
     let mut cfg = default_server_cfg("0.0.0.0:8080");
     cfg.allow_teacher_force = None;
-    let addr = spawn_router(AppState::new(
-        cfg,
-        Arc::new(ControllableBackend::new(Duration::ZERO)),
-        Arc::new(MockTokenizer),
-        TokenizerConfig::default(),
-        Arc::new(MetricsRegistry::new()),
-    ))
-    .await;
+    let addr = spawn_mock_router(cfg).await;
 
     let (st_ct, _) = http_req(
         addr,
@@ -548,43 +543,27 @@ async fn p1_s1_content_type_loopback_teacher_force_and_entry_cap() {
     assert_eq!(st_ct, 415);
 
     let tf_ok = json!({"token_ids": [1, 2, 3], "mode": "prefill", "top_k": 4}).to_string();
-    let (st_403, _) = http_req(
-        addr,
-        "POST",
-        "/v1/internal/teacher_force",
-        Some("application/json"),
-        Some(&tf_ok),
-    )
-    .await;
-    assert_eq!(st_403, 403);
+    assert_eq!(
+        post_json(addr, "/v1/internal/teacher_force", &tf_ok)
+            .await
+            .0,
+        403
+    );
 
-    let lb_addr = spawn_router(AppState::new(
-        default_server_cfg("127.0.0.1:8080"),
-        Arc::new(ControllableBackend::new(Duration::ZERO)),
-        Arc::new(MockTokenizer),
-        TokenizerConfig::default(),
-        Arc::new(MetricsRegistry::new()),
-    ))
-    .await;
-    let (st_200, _) = http_req(
-        lb_addr,
-        "POST",
-        "/v1/internal/teacher_force",
-        Some("application/json"),
-        Some(&tf_ok),
-    )
-    .await;
-    assert_eq!(st_200, 200);
+    let lb_addr = spawn_mock_router(default_server_cfg("127.0.0.1:8080")).await;
+    assert_eq!(
+        post_json(lb_addr, "/v1/internal/teacher_force", &tf_ok)
+            .await
+            .0,
+        200
+    );
 
     let too_many: Vec<u32> = (0..((MAX_TEACHER_FORCE_ENTRIES / 16) + 2) as u32).collect();
     let oversized = json!({"token_ids": too_many, "mode": "prefill", "top_k": 16}).to_string();
-    let (st_400, _) = http_req(
-        lb_addr,
-        "POST",
-        "/v1/internal/teacher_force",
-        Some("application/json"),
-        Some(&oversized),
-    )
-    .await;
-    assert_eq!(st_400, 400);
+    assert_eq!(
+        post_json(lb_addr, "/v1/internal/teacher_force", &oversized)
+            .await
+            .0,
+        400
+    );
 }

@@ -444,10 +444,6 @@ pub(crate) struct WorkerProcessGroup {
 }
 
 impl WorkerProcessGroup {
-    pub(crate) fn spawn_local(spec: &WorkerSpawnSpec<'_>) -> Result<Self, String> {
-        Self::spawn_local_with_token(spec, None)
-    }
-
     pub(crate) fn spawn_local_with_token(
         spec: &WorkerSpawnSpec<'_>,
         rendezvous_token: Option<&str>,

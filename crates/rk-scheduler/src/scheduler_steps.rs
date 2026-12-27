@@ -25,7 +25,7 @@ impl Scheduler {
             let Some(slot) = self.active[idx].as_ref() else {
                 continue;
             };
-            if slot.phase != SlotPhase::Decode {
+            if slot.phase != SlotPhase::Decode || slot.sender.is_backpressured() {
                 continue;
             }
             if slot.pos >= max_seq {
@@ -438,7 +438,7 @@ impl Scheduler {
             token_id,
             pos: emit_pos,
         };
-        if !slot.sender.send_token(ev) {
+        if !slot.sender.try_enqueue(ev) {
             return Some(FinishReason::Cancelled);
         }
 
@@ -471,12 +471,8 @@ impl Scheduler {
             let _ = self.cluster.slot_rollback(slot.core_slot_id);
         }
         if let Err(err) = self.cluster.slot_free(slot.core_slot_id) {
-            let err_msg = format!("slot {} free failed: {err}", slot.core_slot_id);
             let _ = self.cluster.draft_reset_slot(slot.core_slot_id);
-            self.physical_slot_state_uncertain = Some(err_msg.clone());
-            if let Some(h) = &self.health {
-                h.set_unavailable(err_msg.clone());
-            }
+            let err_msg = self.mark_slot_free_uncertain(slot.core_slot_id, &err);
             if let Some(m) = &self.metrics {
                 m.requests_failed_total.fetch_add(1, Ordering::Relaxed);
             }
@@ -500,8 +496,14 @@ impl Scheduler {
             mtp_bonus_emitted: slot.mtp_bonus_emitted,
             mtp_bonus_delivered: slot.mtp_bonus_delivered,
         };
-        slot.sender
-            .send_terminal(ev, reason != FinishReason::Cancelled);
+        if reason == FinishReason::Cancelled {
+            slot.sender.try_send_best_effort(ev);
+        } else if slot.sender.try_enqueue(ev) && slot.sender.is_backpressured() {
+            self.draining.push(crate::scheduler::DrainingStream {
+                sender: slot.sender,
+                cancel_flag: slot.cancel_flag,
+            });
+        }
 
         if let Some(m) = &self.metrics {
             m.requests_completed_total.fetch_add(1, Ordering::Relaxed);

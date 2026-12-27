@@ -15,9 +15,10 @@ use rk_abi::{CoreCreateConfig, CoreLibrary, CoreMetadata, SfSlotStats, WeightLoa
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 pub(crate) enum SubmitReply {
     Sync(SyncSender<Result<RequestStream, EngineError>>),
@@ -448,6 +449,7 @@ fn engine_thread_main(
 
     loop {
         let has_work = scheduler.as_ref().is_some_and(Scheduler::has_pending_work);
+        let has_runnable = scheduler.as_ref().is_some_and(Scheduler::has_runnable_work);
         if !has_work {
             match cmd_rx.recv() {
                 Ok(cmd) => {
@@ -456,6 +458,21 @@ fn engine_thread_main(
                     }
                 }
                 Err(_) => {
+                    if let Some(sched) = scheduler.as_mut() {
+                        let _ = sched.shutdown();
+                    }
+                    break;
+                }
+            }
+        } else if !has_runnable {
+            match cmd_rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(cmd) => {
+                    if handle_command(&mut scheduler, &mut state, cmd) {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
                     if let Some(sched) = scheduler.as_mut() {
                         let _ = sched.shutdown();
                     }
@@ -490,9 +507,11 @@ fn engine_thread_main(
 
         if let Some(sched) = scheduler.as_mut()
             && sched.has_pending_work()
-            && let Err(err) = sched.tick()
         {
-            handle_tick_error(sched, &mut state, &err);
+            match sched.tick() {
+                Ok(_) => sync_scheduler_health(sched, &mut state),
+                Err(err) => handle_tick_error(sched, &mut state, &err),
+            }
         }
     }
 }

@@ -428,6 +428,11 @@ fn cli_rendezvous_token_auth_and_capacity_mismatch() {
 fn cli_bench_decode_tp2_pp2_and_hybrid_json() {
     for (tp, pp, extra) in [
         (2u32, 1u32, vec!["--tp", "2"]),
+        (
+            2,
+            1,
+            vec!["--tp", "2", "--rendezvous-token", "bench-secret-42"],
+        ),
         (1, 2, vec!["--pp", "2"]),
         (2, 2, vec!["--tp", "2", "--pp", "2"]),
     ] {

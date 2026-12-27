@@ -28,7 +28,7 @@ struct TeacherForceTrace {
 struct KlArgs {
     manifest: Option<String>,
     core: Option<String>,
-    ref_core: String,
+    ref_core: Option<String>,
     url: Option<String>,
     ref_url: Option<String>,
     mode: String,
@@ -36,6 +36,7 @@ struct KlArgs {
     top_k: u32,
     device: Option<u32>,
     model: Option<String>,
+    ref_model: Option<String>,
     out: Option<String>,
 }
 
@@ -44,7 +45,7 @@ impl Default for KlArgs {
         Self {
             manifest: None,
             core: None,
-            ref_core: "mock".to_string(),
+            ref_core: None,
             url: None,
             ref_url: None,
             mode: "decode16".to_string(),
@@ -52,6 +53,7 @@ impl Default for KlArgs {
             top_k: 64,
             device: None,
             model: None,
+            ref_model: None,
             out: None,
         }
     }
@@ -64,7 +66,7 @@ fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
         match args[i].as_str() {
             "--manifest" => cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
             "--core" => cfg.core = Some(next_arg(args, &mut i, "--core")?.to_string()),
-            "--ref-core" => cfg.ref_core = next_arg(args, &mut i, "--ref-core")?.to_string(),
+            "--ref-core" => cfg.ref_core = Some(next_arg(args, &mut i, "--ref-core")?.to_string()),
             "--url" => cfg.url = Some(next_arg(args, &mut i, "--url")?.to_string()),
             "--ref-url" => cfg.ref_url = Some(next_arg(args, &mut i, "--ref-url")?.to_string()),
             "--mode" => cfg.mode = next_arg(args, &mut i, "--mode")?.to_string(),
@@ -76,6 +78,9 @@ fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
                 cfg.device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
             }
             "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
+            "--ref-model" => {
+                cfg.ref_model = Some(next_arg(args, &mut i, "--ref-model")?.to_string());
+            }
             "--out" => cfg.out = Some(next_arg(args, &mut i, "--out")?.to_string()),
             "--help" | "-h" => return Ok(None),
             other => return Err(format!("unknown `subframe kl-eval` option `{other}`")),
@@ -424,6 +429,19 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
         .model
         .or_else(|| manifest.and_then(|m| m.model.clone()))
         .unwrap_or_else(|| "mock/weights".to_string());
+    let ref_core = cfg.ref_core.unwrap_or_else(|| {
+        if cfg.ref_model.is_some() {
+            core_spec.clone()
+        } else {
+            "mock".to_string()
+        }
+    });
+    let ref_model_dir = cfg.ref_model.unwrap_or_else(|| model_dir.clone());
+    let ref_manifest = if ref_core == core_spec {
+        manifest
+    } else {
+        None
+    };
     let device = cfg
         .device
         .or_else(|| manifest.and_then(|m| m.device))
@@ -442,9 +460,9 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
         trace_via_http(ref_url, &cfg.mode, &token_ids, cfg.top_k)?
     } else {
         trace_in_process(
-            &cfg.ref_core,
-            None,
-            &model_dir,
+            &ref_core,
+            ref_manifest,
+            &ref_model_dir,
             device,
             &cfg.mode,
             &token_ids,

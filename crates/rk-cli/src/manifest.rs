@@ -18,6 +18,7 @@ pub(crate) struct Manifest {
     pub backend: Option<String>,
     pub core_library: Option<String>,
     pub model: Option<String>,
+    pub tokenizer: Option<String>,
     pub aux_dir: Option<String>,
     pub spill_dir: Option<String>,
     pub core_options_json: Option<String>,
@@ -107,7 +108,7 @@ impl Manifest {
                     if s.trim().is_empty() {
                         return Err(format!("line {line_no}: [core].library must not be empty"));
                     }
-                    m.core_library = Some(resolve_special_path(&s, base_dir, &["mock"]));
+                    m.core_library = Some(resolve_core_library_path(&s, base_dir));
                 }
                 ("core", "model") => {
                     let s = parse_string(val, line_no)?;
@@ -119,6 +120,12 @@ impl Manifest {
                         base_dir,
                         &["mock", "mock/weights"],
                     ));
+                }
+                ("core", "tokenizer") => {
+                    let s = parse_string(val, line_no)?;
+                    if !s.trim().is_empty() {
+                        m.tokenizer = Some(resolve_special_path(&s, base_dir, &[]));
+                    }
                 }
                 ("core", "aux_dir") => {
                     let s = parse_string(val, line_no)?;
@@ -291,6 +298,38 @@ impl Manifest {
             _ => "make / cargo build / zig build",
         }
     }
+}
+
+fn resolve_core_library_path(raw: &str, base_dir: &Path) -> String {
+    let resolved = resolve_special_path(raw, base_dir, &["mock"]);
+    if resolved.eq_ignore_ascii_case("mock") {
+        return resolved;
+    }
+    let host_ext = if cfg!(target_os = "macos") {
+        ".dylib"
+    } else {
+        ".so"
+    };
+    resolve_shared_lib_ext(&resolved, host_ext)
+}
+
+pub(crate) fn resolve_shared_lib_ext(path_str: &str, host_ext: &str) -> String {
+    if Path::new(path_str).exists() {
+        return path_str.to_string();
+    }
+    let swapped = if let Some(stem) = path_str.strip_suffix(".so") {
+        (host_ext != ".so").then(|| format!("{stem}{host_ext}"))
+    } else if let Some(stem) = path_str.strip_suffix(".dylib") {
+        (host_ext != ".dylib").then(|| format!("{stem}{host_ext}"))
+    } else {
+        None
+    };
+    if let Some(alt) = swapped
+        && Path::new(&alt).exists()
+    {
+        return alt;
+    }
+    path_str.to_string()
 }
 
 fn resolve_special_path(raw: &str, base_dir: &Path, keep_literal: &[&str]) -> String {
@@ -521,5 +560,41 @@ mod tests {
         "#;
         let err = Manifest::parse_with_base(bad_toml, Path::new(".")).unwrap_err();
         assert!(err.contains("topology.comm_transport"));
+    }
+
+    #[test]
+    fn resolves_cross_platform_shared_lib_extension_and_tokenizer_field() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("rk_manifest_ext_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dylib = dir.join("libdemo.dylib");
+        std::fs::write(&dylib, b"").expect("create dylib");
+
+        let so_path = dir.join("libdemo.so");
+        assert_eq!(
+            resolve_shared_lib_ext(&so_path.display().to_string(), ".dylib"),
+            dylib.display().to_string()
+        );
+        // When target extension is already .so and file is absent, original path is kept.
+        assert_eq!(
+            resolve_shared_lib_ext(&so_path.display().to_string(), ".so"),
+            so_path.display().to_string()
+        );
+
+        let m = Manifest::parse_with_base(
+            "[core]\nlibrary = \"mock\"\ntokenizer = \"tok-dir\"\n",
+            &dir,
+        )
+        .expect("parse tokenizer field");
+        assert_eq!(
+            m.tokenizer.as_deref(),
+            Some(dir.join("tok-dir").display().to_string().as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

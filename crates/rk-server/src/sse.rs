@@ -118,6 +118,7 @@ pub(crate) struct SseContext {
     pub(crate) stop_token_ids: Vec<u32>,
     pub(crate) stop_sequences: Vec<String>,
     pub(crate) think_tags: Option<ThinkTags>,
+    pub(crate) think_open_in_prompt: bool,
     pub(crate) tokenizer: Arc<dyn Tokenizer>,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) guard: ActiveCounterGuard,
@@ -473,6 +474,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
         stop_token_ids,
         stop_sequences,
         think_tags,
+        think_open_in_prompt,
         tokenizer,
         metrics,
         guard,
@@ -482,7 +484,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
     tokio::spawn(async move {
         let mut detok = StreamingDetokenizer::new();
         let mut stop_matcher = StopStringMatcher::new(stop_sequences);
-        let mut think = ThinkSplitter::from_option(think_tags);
+        let mut think = ThinkSplitter::from_option_in_think(think_tags, think_open_in_prompt);
         let mut tool_parser = StreamingToolParser::new(allow_tools);
         let mut hasher = TokenHasher::new();
         let mut matched_tokens = 0usize;

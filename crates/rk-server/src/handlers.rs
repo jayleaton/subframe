@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use rk_scheduler::FinishReason;
 use rk_tokenizer::{
     ChatFormatOptions, StreamingDetokenizer, Tokenizer, TokenizerConfig, render_chat_prompt,
-    split_think_with_tags,
+    split_think_with_tags_in_think,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -94,12 +94,19 @@ pub(crate) async fn completions_handler(
     let stop_sequences = parse_stop_sequences(req.stop.as_ref())?;
 
     let prompt_text = extract_prompt_text(&req.prompt)?;
-    let prompt_tokens = tokenizer.encode(&prompt_text);
+    let tokenizer_config = state.tokenizer_config();
+    let mut prompt_tokens = tokenizer.encode(&prompt_text);
     if prompt_tokens.is_empty() {
         return Err(ApiError::bad_request(
             "prompt must produce at least one token",
             Some("prompt"),
         ));
+    }
+    if (tokenizer_config.add_bos_token || tokenizer.add_bos_token())
+        && let Some(bos_id) = tokenizer.bos_token_id().or(tokenizer_config.bos_token_id)
+        && prompt_tokens.first().copied() != Some(bos_id)
+    {
+        prompt_tokens.insert(0, bos_id);
     }
     let max_ctx = state
         .config
@@ -114,7 +121,6 @@ pub(crate) async fn completions_handler(
     }
 
     let prompt_len = prompt_tokens.len();
-    let tokenizer_config = state.tokenizer_config();
     let eos_token_ids = resolve_request_eos_ids(tokenizer.as_ref(), &tokenizer_config);
     let stop_token_ids = if sampling.ignore_eos {
         Vec::new()
@@ -159,6 +165,7 @@ pub(crate) async fn completions_handler(
                 stop_token_ids,
                 stop_sequences,
                 think_tags: None,
+                think_open_in_prompt: false,
                 tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
@@ -265,6 +272,9 @@ pub(crate) async fn chat_completions_handler(
     )
     .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?;
     let prompt_tokens = tokenizer.encode(&prompt_text);
+    let think_open_in_prompt = think_tags
+        .as_ref()
+        .is_some_and(|t| prompt_text.trim_end().ends_with(&t.open));
     let max_ctx = state
         .config
         .scheduler
@@ -322,6 +332,7 @@ pub(crate) async fn chat_completions_handler(
                 stop_token_ids,
                 stop_sequences,
                 think_tags,
+                think_open_in_prompt,
                 tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
@@ -338,7 +349,8 @@ pub(crate) async fn chat_completions_handler(
             stop_sequences,
         )
         .await?;
-    let (reasoning_content, visible) = split_think_with_tags(&raw_text, think_tags.as_ref());
+    let (reasoning_content, visible) =
+        split_think_with_tags_in_think(&raw_text, think_tags.as_ref(), think_open_in_prompt);
     let (clean_content, tool_calls) = extract_tool_calls(&visible, allow_tools);
     let effective_finish = if !tool_calls.is_empty() {
         FinishReason::ToolCalls

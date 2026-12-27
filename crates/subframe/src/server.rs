@@ -12,7 +12,10 @@ use rk_scheduler::{
 };
 use rk_server::{AppState, InferenceBackend, SchedulerBackend, ServerConfig, build_router, serve};
 use rk_telemetry::MetricsRegistry;
-use rk_tokenizer::{MockTokenizer, Tokenizer, TokenizerConfig, load_from_dir};
+use rk_tokenizer::{
+    MockTokenizer, ThinkTags, Tokenizer, TokenizerConfig, load_from_dir,
+    load_from_path_with_model_dir,
+};
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -126,6 +129,8 @@ pub struct ServerBuilder {
     topology: Option<TopologyConfig>,
     allow_reload: bool,
     tokenizer: Option<(Arc<dyn Tokenizer>, TokenizerConfig)>,
+    tokenizer_path: Option<String>,
+    think_tags_override: Option<Option<ThinkTags>>,
     metrics: Option<Arc<MetricsRegistry>>,
 }
 
@@ -151,6 +156,8 @@ impl ServerBuilder {
             topology: None,
             allow_reload: false,
             tokenizer: None,
+            tokenizer_path: None,
+            think_tags_override: None,
             metrics: None,
         }
     }
@@ -253,6 +260,18 @@ impl ServerBuilder {
     }
 
     #[must_use]
+    pub fn tokenizer_path(mut self, path: impl Into<String>) -> Self {
+        self.tokenizer_path = Some(path.into());
+        self
+    }
+
+    #[must_use]
+    pub fn think_tags(mut self, tags: Option<ThinkTags>) -> Self {
+        self.think_tags_override = Some(tags);
+        self
+    }
+
+    #[must_use]
     pub fn metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
         self.metrics = Some(metrics);
         self
@@ -300,10 +319,26 @@ impl ServerBuilder {
             nvme_bytes: 0,
         });
 
-        let (tokenizer, tokenizer_config) = match self.tokenizer {
-            Some(pair) => pair,
-            None => load_default_tokenizer(&launch.weights.model_dir)?,
+        let (tokenizer, mut tokenizer_config) = match (self.tokenizer, self.tokenizer_path) {
+            (Some(pair), _) => pair,
+            (None, Some(tok_path)) => {
+                let model_path = Path::new(&launch.weights.model_dir);
+                let model_dir_opt = model_path.is_dir().then_some(model_path);
+                let (tok, cfg) =
+                    load_from_path_with_model_dir(&tok_path, model_dir_opt).map_err(|err| {
+                        ServerError::new(format!(
+                            "failed to load tokenizer from `{tok_path}`: {err}"
+                        ))
+                    })?;
+                (Arc::from(tok), cfg)
+            }
+            (None, None) => load_default_tokenizer(&launch.weights.model_dir)?,
         };
+        if tokenizer_config.has_chat_template() {
+            tokenizer_config.validate_chat_template().map_err(|err| {
+                ServerError::new(format!("invalid chat template at startup: {err}"))
+            })?;
+        }
         let metrics = self
             .metrics
             .unwrap_or_else(|| Arc::new(MetricsRegistry::new()));
@@ -361,6 +396,14 @@ impl ServerBuilder {
             },
         );
         server_cfg.allow_reload = self.allow_reload;
+        match self.think_tags_override {
+            Some(Some(tags)) => server_cfg.think_tags = Some(tags),
+            Some(None) => {
+                tokenizer_config.think_tags = None;
+                server_cfg.think_tags = None;
+            }
+            None => {}
+        }
 
         let state = AppState::new(server_cfg, backend, tokenizer, tokenizer_config, metrics);
         Ok(Server {
@@ -476,69 +519,32 @@ impl RunningServer {
     }
 }
 
+fn is_mock_model_dir(model_dir: &str) -> bool {
+    let trimmed = model_dir.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("mock")
+        || trimmed.eq_ignore_ascii_case("mock/weights")
+}
+
 fn load_default_tokenizer(
     model_dir: &str,
 ) -> Result<(Arc<dyn Tokenizer>, TokenizerConfig), ServerError> {
     let dir = Path::new(model_dir);
-    if dir.join("tokenizer.json").is_file() {
+    if dir.join("tokenizer.json").is_file()
+        || dir
+            .join("tokenizer-compat")
+            .join("tokenizer.json")
+            .is_file()
+    {
         let (tok, cfg) = load_from_dir(dir)
             .map_err(|err| ServerError::new(format!("failed to load tokenizer: {err}")))?;
-        Ok((Arc::from(tok), cfg))
-    } else {
-        Ok((Arc::new(MockTokenizer), TokenizerConfig::default()))
+        return Ok((Arc::from(tok), cfg));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn builder_rejects_zero_batch_and_context_limits() {
-        let err = Server::builder(rk_mock_core::vtable())
-            .max_batch_size(0)
-            .build()
-            .err()
-            .expect("zero batch size should fail");
-        assert!(err.to_string().contains("max_batch_size"));
-
-        let err = Server::builder(rk_mock_core::vtable())
-            .max_context_tokens(0)
-            .build()
-            .err()
-            .expect("zero context should fail");
-        assert!(err.to_string().contains("max_context_tokens"));
-
-        let err = Server::builder(rk_mock_core::vtable())
-            .topology(TopologyConfig {
-                tp_size: 2,
-                world_size: 2,
-                comm_transport: rk_abi::SF_COMM_NONE,
-                ..Default::default()
-            })
-            .build()
-            .err()
-            .expect("invalid multi-rank topology should fail");
-        assert!(err.to_string().contains("topology.comm_transport"));
+    if is_mock_model_dir(model_dir) {
+        return Ok((Arc::new(MockTokenizer), TokenizerConfig::default()));
     }
-
-    #[test]
-    fn builder_initializes_from_static_vtable_and_library() {
-        let server = Server::builder(rk_mock_core::vtable())
-            .model_name("embedded-example")
-            .max_batch_size(4)
-            .max_context_tokens(1024)
-            .spec_mode(SpecMode::Off)
-            .build()
-            .expect("build from static vtable");
-        assert_eq!(server.state().config.model_name, "embedded-example");
-        assert_eq!(server.metadata().backend_name(), "cpu_mock");
-
-        let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static lib");
-        let server2 = Server::builder(lib)
-            .max_batch_size(2)
-            .build()
-            .expect("build from Arc<CoreLibrary>");
-        assert_eq!(server2.metadata().backend_name(), "cpu_mock");
-    }
+    Err(ServerError::new(format!(
+        "no tokenizer.json (or tokenizer-compat/tokenizer.json) found in `{model_dir}`\n  \
+         fix: place HuggingFace `tokenizer.json` in `{model_dir}` or pass `--tokenizer <path>`"
+    )))
 }

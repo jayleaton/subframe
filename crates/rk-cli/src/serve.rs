@@ -5,6 +5,7 @@ use crate::profile::HardwareProfile;
 use crate::{help, load_core_library, next_arg, parse_u16, parse_u32, parse_usize};
 use rk_kv::KvBudget;
 use rk_scheduler::{DrafterLoadConfig, SpecMode};
+use rk_tokenizer::ThinkTags;
 use std::path::Path;
 use subframe::Server;
 
@@ -18,6 +19,8 @@ struct ServeArgs {
     manifest: Option<String>,
     core: Option<String>,
     model: Option<String>,
+    tokenizer: Option<String>,
+    think_tags: Option<Option<ThinkTags>>,
     aux_dir: Option<String>,
     spill_dir: Option<String>,
     core_options_json: Option<String>,
@@ -41,6 +44,13 @@ fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
             "--manifest" => cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
             "--core" => cfg.core = Some(next_arg(args, &mut i, "--core")?.to_string()),
             "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
+            "--tokenizer" => {
+                cfg.tokenizer = Some(next_arg(args, &mut i, "--tokenizer")?.to_string());
+            }
+            "--think-tags" => {
+                let raw = next_arg(args, &mut i, "--think-tags")?;
+                cfg.think_tags = Some(parse_think_tags_flag(raw)?);
+            }
             "--aux-dir" => cfg.aux_dir = Some(next_arg(args, &mut i, "--aux-dir")?.to_string()),
             "--spill-dir" => {
                 cfg.spill_dir = Some(next_arg(args, &mut i, "--spill-dir")?.to_string());
@@ -92,6 +102,8 @@ fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
 struct ResolvedServeConfig {
     core: String,
     model: String,
+    tokenizer: Option<String>,
+    think_tags: Option<Option<ThinkTags>>,
     aux_dir: Option<String>,
     spill_dir: Option<String>,
     core_options_json: Option<String>,
@@ -124,6 +136,11 @@ fn resolve_serve_config(
         .clone()
         .or_else(|| manifest.and_then(|m| m.model.clone()))
         .unwrap_or_else(|| "mock/weights".to_string());
+    let tokenizer = args
+        .tokenizer
+        .clone()
+        .or_else(|| manifest.and_then(|m| m.tokenizer.clone()));
+    let think_tags = args.think_tags.clone();
     let aux_dir = args
         .aux_dir
         .clone()
@@ -206,6 +223,8 @@ fn resolve_serve_config(
     Ok(ResolvedServeConfig {
         core,
         model,
+        tokenizer,
+        think_tags,
         aux_dir,
         spill_dir,
         core_options_json,
@@ -222,6 +241,24 @@ fn resolve_serve_config(
         prefill_chunk_cold,
         prefill_chunk_mixed,
     })
+}
+
+fn parse_think_tags_flag(raw: &str) -> Result<Option<ThinkTags>, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    let Some((open, close)) = trimmed.split_once(',') else {
+        return Err(format!(
+            "invalid --think-tags value `{raw}` (expected `<open>,<close>` or `none`)"
+        ));
+    };
+    if open.is_empty() || close.is_empty() {
+        return Err(format!(
+            "invalid --think-tags value `{raw}` (both open and close tags must be non-empty)"
+        ));
+    }
+    Ok(Some(ThinkTags::new(open, close)))
 }
 
 fn build_drafter_config(
@@ -303,6 +340,12 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
         .allow_reload(resolved.allow_reload);
     if let Some(name) = resolved.model_name.clone() {
         builder = builder.model_name(name);
+    }
+    if let Some(tok_path) = resolved.tokenizer.clone() {
+        builder = builder.tokenizer_path(tok_path);
+    }
+    if let Some(think_override) = resolved.think_tags.clone() {
+        builder = builder.think_tags(think_override);
     }
     if let Some(aux_dir) = resolved.aux_dir.clone() {
         builder = builder.aux_dir(aux_dir);
@@ -452,5 +495,46 @@ mod tests {
 
         let d = build_drafter_config(SpecMode::Auto, Some("mock")).expect("drafter cfg");
         assert_eq!(d.drafter_dir, "mock/drafter");
+    }
+
+    #[test]
+    fn parses_tokenizer_and_think_tags_cli_flags_and_manifest_defaults() {
+        let cli = parse_args(&s(&[
+            "--core",
+            "mock",
+            "--tokenizer",
+            "/tmp/custom-tok",
+            "--think-tags",
+            "<thought>,</thought>",
+        ]))
+        .expect("parse flags")
+        .expect("serve args");
+        assert_eq!(cli.tokenizer.as_deref(), Some("/tmp/custom-tok"));
+        assert_eq!(
+            cli.think_tags,
+            Some(Some(ThinkTags::new("<thought>", "</thought>")))
+        );
+
+        let disabled = parse_args(&s(&["--think-tags", "none"]))
+            .expect("parse none")
+            .expect("args");
+        assert_eq!(disabled.think_tags, Some(None));
+
+        let bad = parse_args(&s(&["--think-tags", "missing-comma"])).unwrap_err();
+        assert!(bad.contains("invalid --think-tags"), "got {bad}");
+
+        let manifest = Manifest::parse_with_base(
+            "[core]\nlibrary = \"mock\"\ntokenizer = \"alt-tok\"\n",
+            Path::new("proj"),
+        )
+        .unwrap();
+        let resolved = resolve_serve_config(&ServeArgs::default(), Some(&manifest), None).unwrap();
+        assert_eq!(resolved.tokenizer.as_deref(), Some("proj/alt-tok"));
+        let overridden = resolve_serve_config(&cli, Some(&manifest), None).unwrap();
+        assert_eq!(overridden.tokenizer.as_deref(), Some("/tmp/custom-tok"));
+        assert_eq!(
+            overridden.think_tags,
+            Some(Some(ThinkTags::new("<thought>", "</thought>")))
+        );
     }
 }

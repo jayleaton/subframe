@@ -47,7 +47,7 @@ impl CoreLibrary {
     pub unsafe fn load_dynamic(path: impl AsRef<Path>) -> Result<Arc<Self>, AbiError> {
         let load_path = normalize_dynamic_load_path(path.as_ref());
         // SAFETY: Caller upholds shared-library loading safety contract.
-        let lib = unsafe { libloading::Library::new(&load_path) }
+        let lib = unsafe { open_dynamic_library(&load_path) }
             .map_err(|err| AbiError::LibraryLoad(err.to_string()))?;
 
         // SAFETY: `sf_core_export_v1` has C signature `const SfCoreVtableV1 *(*)(void)`.
@@ -267,6 +267,22 @@ fn validate_vtable_ptr(ptr: *const SfCoreVtableV1) -> Result<(), AbiError> {
         return Err(AbiError::IncompleteOptionalGroup("vision_*"));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+unsafe fn open_dynamic_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    // Use RTLD_NODELETE so OpenMP (`libgomp`) / C++ TLS-backed model cores do not
+    // SIGSEGV during process teardown when `CoreLibrary` drops and calls `dlclose()`.
+    let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+    // SAFETY: Caller upholds shared-library loading safety contract.
+    let unix_lib = unsafe { libloading::os::unix::Library::open(Some(path), flags) }?;
+    Ok(libloading::Library::from(unix_lib))
+}
+
+#[cfg(not(unix))]
+unsafe fn open_dynamic_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    // SAFETY: Caller upholds shared-library loading safety contract.
+    unsafe { libloading::Library::new(path) }
 }
 
 fn normalize_dynamic_load_path(path_ref: &Path) -> PathBuf {

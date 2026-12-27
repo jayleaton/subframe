@@ -43,6 +43,12 @@ pub enum SfDType {
     Int64 = 9,
     F64 = 10,
     Bool = 11,
+    Int16 = 12,
+    Uint8 = 13,
+    Uint16 = 14,
+    Uint32 = 15,
+    Uint64 = 16,
+    Fp8E8M0 = 17,
 }
 
 #[cfg(test)]

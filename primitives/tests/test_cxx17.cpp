@@ -3,12 +3,14 @@
  * headers across primitives/{common,cuda,hip,metal}/ and sf_cuda_loader.c.
  */
 #include "sf_arena.h"
+#include "sf_comm_topo.h"
 #include "sf_cuda_caps.h"
 #include "sf_cuda_comm.h"
 #include "sf_cuda_graph_cache.h"
 #include "sf_cuda_loader.h"
 #include "sf_cuda_pdl.h"
 #include "sf_hip_caps.h"
+#include "sf_hip_comm.h"
 #include "sf_hip_frame_graphs.h"
 #include "sf_hip_wmma_repack.h"
 #include "sf_mbucket_table.h"
@@ -18,6 +20,7 @@
 #include "sf_mmap_weights.h"
 #include "sf_phase_timer.h"
 #include "sf_pinned_ring.h"
+#include "test_tp_pp_comm.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -69,6 +72,11 @@ int main() {
     /* PDL no-op on host C++17 */
     SF_CUDA_PDL_WAIT();
     SF_CUDA_PDL_LAUNCH_DEPENDENTS();
+
+    /* Full C++17 TP/PP topology, HIP comm, and CUDA PP stage ring test suite */
+    int tp_pp_groups = 0;
+    run_tp_pp_comm_tests(&tp_pp_groups);
+    SF_ASSERT(tp_pp_groups == 4);
 
     std::printf("test_cxx17: PASS (all headers compiled and verified under C++17)\n");
     return 0;

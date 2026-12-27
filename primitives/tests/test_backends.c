@@ -7,11 +7,13 @@
 #include "sf_cuda_loader.h"
 #include "sf_cuda_pdl.h"
 #include "sf_hip_caps.h"
+#include "sf_hip_comm.h"
 #include "sf_hip_frame_graphs.h"
 #include "sf_hip_wmma_repack.h"
 #include "sf_metal_caps.h"
 #include "sf_metal_cb.h"
 #include "sf_metal_residency.h"
+#include "test_tp_pp_comm.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -543,6 +545,7 @@ int main(void) {
     test_cuda_loader_pdl_comm_and_graphs();
     test_hip_primitives();
     test_metal_primitives();
+    run_tp_pp_comm_tests(&g_tests_run);
     printf("test_backends: PASS (%d test groups)\n", g_tests_run);
     return 0;
 }

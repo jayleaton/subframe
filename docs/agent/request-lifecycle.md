@@ -11,7 +11,7 @@ create -> load -> validate -> admit -> prefix lookup -> chunked prefill
 ```
 
 1. **Create & Load (`CoreLaunchConfig`)**:
-   - `CoreLaunchConfig::validate()` verifies reserved `flags == 0`, non-empty `model_dir`, interior-NUL safety, and experimental `TopologyConfig::validate()` (`tp * pp * ep == world_size`, rank bounds, transport/rendezvous rules, KV group rules; single-rank plumbing only in `0.x`, multi-rank orchestration planned for v1.1) before crossing FFI.
+   - `CoreLaunchConfig::validate()` verifies reserved `flags == 0`, non-empty `model_dir`, interior-NUL safety, and `TopologyConfig::validate()` (`tp * pp * ep == world_size`, rank bounds, transport/rendezvous rules, KV group rules; see [Multi-Rank TP & PP](multi-rank-tp-pp.md)) before crossing FFI. In multi-rank launches (`world_size > 1`), coordinator rank 0 drives follower `subframe worker` ranks in lockstep over the control-plane rendezvous link and collects final tokens/logits from the terminal PP output rank.
    - On the dedicated `!Send + !Sync` engine thread, `CoreHandle::create` -> `CoreHandle::load_weights` -> `CoreHandle::snapshot_metadata` runs once.
    - `validate_core_metadata()` verifies `SfIsaCaps`, `SfDeviceCaps`, and `SfModelDesc` headers (`struct_size`, major version, `vocab_size > 0`, `max_batch_slots > 0`, `max_seq_len > 0`) and computes `ValidatedCoreFeatures`.
    - `Scheduler::new` derives semantic `SpeculationLimits` (`target_max_draft_width`, `verify_max_draft_width`, `mtp_max_draft_width` — preserving `0` as disabled) independently from `StepScratchBuffers.draft_stride` (storage stride floored to `1`).

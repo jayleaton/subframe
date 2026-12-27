@@ -1,0 +1,30 @@
+# Two AMD Radeon AI PRO R9700 (32 GB GDDR6 each, RDNA4, gfx1201) in one host over PCIe P2P.
+[chip]
+arch = "gfx1201"
+gpu = "gfx1201"
+ranks = 2
+sku = "AMD Radeon AI PRO R9700"
+memory_gib = 32
+unified = false
+
+[comm]
+transport = "pcie-p2p"
+numa = "same-node"
+env = {}
+
+[memory]
+floor_gib = 2.0
+gate_gib = "by-recipe"
+drop_caches = true
+
+[thermal]
+pause_c = 95
+resume_c = 88
+hard_c = 105
+hard_hold_s = 30
+
+[power]
+limit_w = 300
+
+[bench]
+note = "numbers from one host do not predict another host: PCIe collectives change prefill and decode"

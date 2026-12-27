@@ -51,9 +51,10 @@ sf_phase_timer_begin(&pt, 1u, "attention");
 /* Record duration or end phase; compile with -DSF_ENABLE_PHASE_TIMER=0 for zero instructions. */
 ```
 
-### M-Bucket Dispatch Table (`sf_mbucket_table.h`) & Pinned Ring (`sf_pinned_ring.h`)
+### M-Bucket Dispatch Table (`sf_mbucket_table.h`), Pinned Ring (`sf_pinned_ring.h`) & Multi-Rank Topology (`sf_comm_topo.h`)
 - `sf_mbucket_table.h`: Bind discrete kernel or graph entries (`M = 1, 2, 4, 8, 16, 32, 64`) at load time and dispatch via `O(1)` exact/ceiling LUTs with zero virtual interfaces.
 - `sf_pinned_ring.h`: Lock-free SPSC pinned-memory bounce ring for H2D/D2H transfers with custom allocator hooks (`cudaMallocHost`, `hipHostMalloc`, or `aligned_alloc`).
+- `sf_comm_topo.h`: Multi-rank TP/PP/EP rank-grid math (up to 16 ranks), TP peer groups, PP stage prev/next linkage, KV head-group sharding (`EVEN_SHARD`, `REPLICATED`, `UNEVEN_SPLIT`), balanced PP layer ranges, and backend-agnostic ring / halving-doubling / direct-P2P schedule helpers. See [Multi-GPU TP & PP Guide](multi-gpu-tp-pp.md).
 
 ## 2. CUDA Primitives (`primitives/cuda/`)
 
@@ -63,13 +64,14 @@ Add `-Iinclude -Iprimitives/cuda`. Link `-ldl` if compiling `sf_cuda_loader.c`.
 - **`sf_cuda_caps.h`**: Maps SM versions (`sm_70`..`sm_121`) into `SfIsaCaps` and `SfDeviceCaps`. Enforces the real hardware boundary: `SF_ISA_FEAT_TCGEN05` is set **only** on `sm_100`/`sm_103` (never `sm_120`/`sm_121`), while `SF_ISA_FEAT_FP4_MMA` and `SF_ISA_FEAT_MXFP8` are set on `sm_100`/`103`/`120`/`121`.
 - **`sf_cuda_graph_cache.h`**: Fixed-capacity LRU CUDA Graph executive cache keyed by `(step_kind, m_bucket, kv_bucket, flags)` using caller-injected `instantiate`/`launch`/`destroy` callbacks.
 - **`sf_cuda_pdl.h`**: Inline PTX `SF_CUDA_PDL_WAIT()` and `SF_CUDA_PDL_LAUNCH_DEPENDENTS()` macros (guarded by `__CUDA_ARCH__ >= 900`, safe no-op elsewhere) plus `SfCudaPdlLaunchAttr` for `cuLaunchKernelEx`.
-- **`sf_cuda_comm.h`**: Static-dispatch `SfCudaPeerSlotsDesc`, `SfCudaOwnerSlotsDesc`, epoch barrier, ring-allreduce, and RoCE multi-rail descriptors without forcing specialized exchanges through a virtual transport interface.
+- **`sf_cuda_comm.h`**: Static-dispatch `SfCudaPeerSlotsDesc`, `SfCudaOwnerSlotsDesc`, epoch barrier, ring-allreduce, RoCE multi-rail, and double-buffered `SfCudaPpStageRingDesc` PP handoff descriptors without forcing specialized exchanges through a virtual transport interface.
 
 ## 3. HIP / ROCm Primitives (`primitives/hip/`)
 
 Add `-Iinclude -Iprimitives/hip`:
 
 - **`sf_hip_caps.h`**: Parses `gcnArchName` (`"gfx1201"`, `"gfx1151:sramecc+:xnack-"`) and maps `gfx942` (CDNA3 wave64), `gfx11xx` (RDNA3/3.5 wave32 `WMMA11`), and `gfx12xx` (RDNA4 wave32 `WMMA12` + FP8), tracking `uma_carveout_bytes` explicitly for APU/UMA SKUs.
+- **`sf_hip_comm.h`**: Static-dispatch `SfHipPeerSlotsDesc`, `SfHipOwnerSlotsDesc`, `SfHipP2pBarrier`, `SfHipRingDesc`, and double-buffered `SfHipPpStageRingDesc` for PCIe P2P (e.g. 2x–8x R9700) and CDNA xGMI multi-GPU cores.
 - **`sf_hip_frame_graphs.h`**: Shape-keyed fixed-capacity LRU HIP FrameGraphs cache.
 - **`sf_hip_wmma_repack.h`**: Offline/load-time Wave32 `16x16` WMMA weight tile repack/unpack helpers.
 

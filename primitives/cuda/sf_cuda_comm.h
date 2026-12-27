@@ -22,6 +22,8 @@ extern "C" {
 
 #define SF_CUDA_COMM_MAX_RANKS 8u
 #define SF_CUDA_COMM_MAX_RAILS 8u
+#define SF_CUDA_PP_MAX_SLOTS   8u
+#define SF_CUDA_PP_NO_PEER     UINT32_MAX
 
 /* Direct IPC / P2P peer buffer table (PeerSlots pattern). */
 typedef struct SfCudaPeerSlotsDesc {
@@ -81,6 +83,26 @@ typedef struct SfCudaRoceRailDesc {
     uint32_t _pad0;
     uint32_t rail_qpn[SF_CUDA_COMM_MAX_RAILS];
 } SfCudaRoceRailDesc;
+
+/*
+ * Double-buffered (or N-buffered, 1..SF_CUDA_PP_MAX_SLOTS) pipeline-parallel
+ * stage activation-handoff descriptor between `prev_rank` and `next_rank`.
+ */
+typedef struct SfCudaPpStageRingDesc {
+    uint32_t pp_size;
+    uint32_t pp_rank;
+    uint32_t prev_rank;      /* SF_CUDA_PP_NO_PEER when pp_rank == 0 */
+    uint32_t next_rank;      /* SF_CUDA_PP_NO_PEER when pp_rank + 1 == pp_size */
+    uint32_t transport;      /* enum SfCommTransport */
+    uint32_t num_slots;      /* 1..SF_CUDA_PP_MAX_SLOTS (typically 2 for double-buffering) */
+    uint64_t slot_bytes;     /* activation staging capacity per slot in bytes */
+    uint64_t next_recv_seq;
+    uint64_t next_send_seq;
+    uint64_t recv_slot_ptrs[SF_CUDA_PP_MAX_SLOTS];
+    uint64_t send_slot_ptrs[SF_CUDA_PP_MAX_SLOTS];
+    uint64_t recv_signal_ptrs[SF_CUDA_PP_MAX_SLOTS];
+    uint64_t send_signal_ptrs[SF_CUDA_PP_MAX_SLOTS];
+} SfCudaPpStageRingDesc;
 
 static inline SfStatus sf_cuda_peer_slots_init(
     SfCudaPeerSlotsDesc *desc,
@@ -225,6 +247,140 @@ static inline uint32_t sf_cuda_roce_select_rail(const SfCudaRoceRailDesc *desc, 
         return 0u;
     }
     return (uint32_t)((byte_offset / (uint64_t)desc->stripe_bytes) % (uint64_t)desc->num_rails);
+}
+
+static inline SfStatus sf_cuda_pp_stage_ring_init(
+    SfCudaPpStageRingDesc *desc,
+    uint32_t pp_size,
+    uint32_t pp_rank,
+    uint32_t prev_rank,
+    uint32_t next_rank,
+    uint32_t transport,
+    uint32_t num_slots,
+    uint64_t slot_bytes
+) {
+    if (desc == NULL || pp_size == 0u || pp_rank >= pp_size
+        || num_slots == 0u || num_slots > SF_CUDA_PP_MAX_SLOTS || slot_bytes == 0u) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if (pp_rank == 0u && prev_rank != SF_CUDA_PP_NO_PEER) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if (pp_rank > 0u && prev_rank == SF_CUDA_PP_NO_PEER) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if ((pp_rank + 1u) == pp_size && next_rank != SF_CUDA_PP_NO_PEER) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if ((pp_rank + 1u) < pp_size && next_rank == SF_CUDA_PP_NO_PEER) {
+        return SF_ERR_INVALID_ARG;
+    }
+    memset(desc, 0, sizeof(*desc));
+    desc->pp_size = pp_size;
+    desc->pp_rank = pp_rank;
+    desc->prev_rank = prev_rank;
+    desc->next_rank = next_rank;
+    desc->transport = transport;
+    desc->num_slots = num_slots;
+    desc->slot_bytes = slot_bytes;
+    return SF_OK;
+}
+
+static inline int sf_cuda_pp_stage_has_prev(const SfCudaPpStageRingDesc *desc) {
+    return (desc != NULL && desc->prev_rank != SF_CUDA_PP_NO_PEER) ? 1 : 0;
+}
+
+static inline int sf_cuda_pp_stage_has_next(const SfCudaPpStageRingDesc *desc) {
+    return (desc != NULL && desc->next_rank != SF_CUDA_PP_NO_PEER) ? 1 : 0;
+}
+
+static inline uint32_t sf_cuda_pp_stage_slot_index(
+    const SfCudaPpStageRingDesc *desc,
+    uint64_t microbatch_seq
+) {
+    if (desc == NULL || desc->num_slots == 0u) {
+        return 0u;
+    }
+    return (uint32_t)(microbatch_seq % (uint64_t)desc->num_slots);
+}
+
+static inline SfStatus sf_cuda_pp_stage_acquire_recv(
+    SfCudaPpStageRingDesc *desc,
+    uint64_t payload_bytes,
+    uint32_t *out_slot,
+    uint64_t *out_buf_ptr,
+    uint64_t *out_sig_ptr,
+    uint64_t *out_seq
+) {
+    if (desc == NULL || payload_bytes == 0u || desc->num_slots == 0u
+        || desc->num_slots > SF_CUDA_PP_MAX_SLOTS) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if (!sf_cuda_pp_stage_has_prev(desc)) {
+        return SF_ERR_UNSUPPORTED;
+    }
+    if (payload_bytes > desc->slot_bytes) {
+        return SF_ERR_BUFFER_TOO_SMALL;
+    }
+    uint64_t seq = desc->next_recv_seq;
+    uint32_t slot = sf_cuda_pp_stage_slot_index(desc, seq);
+    desc->next_recv_seq = seq + 1u;
+    if (out_slot != NULL) {
+        *out_slot = slot;
+    }
+    if (out_buf_ptr != NULL) {
+        *out_buf_ptr = desc->recv_slot_ptrs[slot];
+    }
+    if (out_sig_ptr != NULL) {
+        *out_sig_ptr = desc->recv_signal_ptrs[slot];
+    }
+    if (out_seq != NULL) {
+        *out_seq = seq;
+    }
+    return SF_OK;
+}
+
+static inline SfStatus sf_cuda_pp_stage_acquire_send(
+    SfCudaPpStageRingDesc *desc,
+    uint64_t payload_bytes,
+    uint32_t *out_slot,
+    uint64_t *out_buf_ptr,
+    uint64_t *out_sig_ptr,
+    uint64_t *out_seq
+) {
+    if (desc == NULL || payload_bytes == 0u || desc->num_slots == 0u
+        || desc->num_slots > SF_CUDA_PP_MAX_SLOTS) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if (!sf_cuda_pp_stage_has_next(desc)) {
+        return SF_ERR_UNSUPPORTED;
+    }
+    if (payload_bytes > desc->slot_bytes) {
+        return SF_ERR_BUFFER_TOO_SMALL;
+    }
+    uint64_t seq = desc->next_send_seq;
+    uint32_t slot = sf_cuda_pp_stage_slot_index(desc, seq);
+    desc->next_send_seq = seq + 1u;
+    if (out_slot != NULL) {
+        *out_slot = slot;
+    }
+    if (out_buf_ptr != NULL) {
+        *out_buf_ptr = desc->send_slot_ptrs[slot];
+    }
+    if (out_sig_ptr != NULL) {
+        *out_sig_ptr = desc->send_signal_ptrs[slot];
+    }
+    if (out_seq != NULL) {
+        *out_seq = seq;
+    }
+    return SF_OK;
+}
+
+static inline void sf_cuda_pp_stage_reset_seq(SfCudaPpStageRingDesc *desc) {
+    if (desc != NULL) {
+        desc->next_recv_seq = 0u;
+        desc->next_send_seq = 0u;
+    }
 }
 
 #ifdef __cplusplus

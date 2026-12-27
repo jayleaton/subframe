@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import platform
 import re
 import sys
@@ -315,16 +314,36 @@ def add_parser(commands) -> None:
     sub.add_argument("--mock", action="store_true", help="Run synthetic stand-in probe with no GPU")
 
 
+def _resolve_receipt_ref(hw_path: Path, receipt_path: Path) -> str:
+    """Return a relative receipt path resolvable by hardware.load(), or fail closed."""
+    for base in (hw_path.parent.parent, hw_path.parent):
+        try:
+            return receipt_path.relative_to(base).as_posix()
+        except ValueError:
+            continue
+    raise ValueError(
+        f"refusing --write: --receipt {receipt_path} is outside {hw_path.parent.parent} and {hw_path.parent}; "
+        "place the receipt inside the repository or hardware directory so hardware.load() can resolve it"
+    )
+
+
 def run_cli(args: argparse.Namespace) -> int:
     if args.mock and args.write:
         raise ValueError(
             "refusing --mock with --write: synthetic ceilings cannot be written as measured hardware profiles"
         )
+    hw_name = args.write.stem if args.write else "host"
+    receipt_path = (args.receipt or Path(f"roofline-{hw_name}.json")).resolve()
+    hw_path = args.write.resolve() if args.write else None
+    receipt_ref: str | None = None
+    if hw_path is not None:
+        if not hw_path.is_file():
+            raise ValueError(f"no hardware profile {hw_path}")
+        receipt_ref = _resolve_receipt_ref(hw_path, receipt_path)
     ceilings, probe_meta = (
         roofline_probe.probe_mock(args.device) if args.mock else roofline_probe.probe_gpu(args.backend, args.device)
     )
     info = {} if args.mock else gpus.machine_info()
-    hw_name = args.write.stem if args.write else "host"
     machine = {
         "gpu_sku": probe_meta.get("gpu_sku") or info.get("gpu_sku") or ("mock-gpu" if args.mock else hw_name),
         "gpu_count": info.get("gpu_count") or 1,
@@ -334,7 +353,6 @@ def run_cli(args: argparse.Namespace) -> int:
         "pp": 1,
         "arch": info.get("arch") or platform.machine(),
     }
-    receipt_path = (args.receipt or Path(f"roofline-{hw_name}.json")).resolve()
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     head = {
         "kit": f"recipe-kit-{__version__}",
@@ -344,15 +362,8 @@ def run_cli(args: argparse.Namespace) -> int:
         "machine": machine,
     }
     receipt.write(receipt_path, "roofline", head, {"mock": args.mock, "ceilings": ceilings, "probe": probe_meta})
-    if args.write:
-        hw_path = args.write.resolve()
-        try:
-            ref = Path(os.path.relpath(receipt_path, hw_path.parent.parent)).as_posix()
-            if ref.startswith(".."):
-                ref = receipt_path.name
-        except ValueError:
-            ref = receipt_path.name
-        roofline_probe.write_hardware_roofline(hw_path, ceilings, ref, receipt_path=receipt_path)
+    if hw_path is not None and receipt_ref is not None:
+        roofline_probe.write_hardware_roofline(hw_path, ceilings, receipt_ref, receipt_path=receipt_path)
         print(f"roofline-probe: updated {args.write} from {receipt_path}", file=sys.stderr)
     summary = ", ".join(f"{k}={v:.1f}" for k, v in ceilings.items())
     print(f"roofline-probe ({probe_meta['backend']}): {summary}")

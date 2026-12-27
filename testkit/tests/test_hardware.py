@@ -122,3 +122,35 @@ def test_roofline_receipt_validation_rejects_missing_mock_and_mismatch(tmp_path:
     )
     with pytest.raises(hardware.HardwareError, match="does not match receipt"):
         hardware.load("drift", tmp_path)
+
+
+def test_write_hardware_roofline_leaves_profile_unchanged_on_validation_failure(tmp_path: Path):
+    repo_hw = tmp_path / "repo" / "hardware"
+    repo_hw.mkdir(parents=True)
+    hw_file = repo_hw / "demo.toml"
+    original = '[chip]\narch = 120\ngpu = "Demo GPU"\nranks = 1\n[comm]\ntransport = "none"\n'
+    hw_file.write_text(original)
+    ceilings = {"dram_gbps": 1450.0, "bf16_tflops": 720.0, "fp8_tflops": 1440.0, "fp4_tflops": 2880.0}
+
+    outside_rec = _write_measured_roofline_receipt(tmp_path / "outside" / "roofline-demo.json", ceilings, mock=False)
+    with pytest.raises(hardware.HardwareError, match="receipt not found"):
+        roofline_probe.write_hardware_roofline(hw_file, ceilings, outside_rec.name, receipt_path=outside_rec)
+    assert hw_file.read_text() == original
+
+    inside_rec = _write_measured_roofline_receipt(
+        tmp_path / "repo" / "receipts" / "roofline-demo.json", ceilings, mock=False
+    )
+    drifted = {**ceilings, "dram_gbps": 9999.0}
+    with pytest.raises(hardware.HardwareError, match="does not match receipt"):
+        roofline_probe.write_hardware_roofline(hw_file, drifted, "receipts/roofline-demo.json", receipt_path=inside_rec)
+    assert hw_file.read_text() == original
+
+    bad_hw = repo_hw / "broken.toml"
+    bad_original = (
+        '[chip]\narch = 120\ngpu = "Demo GPU"\nranks = 1\n[comm]\ntransport = "none"\n'
+        "[thermal]\nresume_c = 85\npause_c = 80\nhard_c = 90\n"
+    )
+    bad_hw.write_text(bad_original)
+    with pytest.raises(hardware.HardwareError, match="rise in order"):
+        roofline_probe.write_hardware_roofline(bad_hw, ceilings, "receipts/roofline-demo.json", receipt_path=inside_rec)
+    assert bad_hw.read_text() == bad_original

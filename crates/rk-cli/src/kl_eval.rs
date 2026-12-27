@@ -193,20 +193,29 @@ fn trace_in_process(
 }
 
 fn decode_chunked_bytes(mut bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+    let (mut out, mut saw_eof) = (Vec::new(), false);
     while let Some(end) = bytes.windows(2).position(|w| w == b"\r\n") {
         let line = std::str::from_utf8(&bytes[..end]).map_err(|_| "bad chunk UTF-8")?;
         let len_s = line.split(';').next().unwrap_or("").trim();
         let len = usize::from_str_radix(len_s, 16).map_err(|_| format!("bad chunk `{len_s}`"))?;
         let rest = &bytes[end + 2..];
         if len == 0 {
+            if rest != b"\r\n" && !rest.ends_with(b"\r\n\r\n") {
+                return Err("truncated chunked trailer".into());
+            }
+            saw_eof = true;
             break;
         }
         if rest.len() < len {
             return Err(format!("truncated chunk: need {len}, got {}", rest.len()));
         }
         out.extend_from_slice(&rest[..len]);
-        bytes = rest[len..].strip_prefix(b"\r\n").unwrap_or(&rest[len..]);
+        bytes = rest[len..]
+            .strip_prefix(b"\r\n")
+            .ok_or("missing chunk CRLF")?;
+    }
+    if !saw_eof {
+        return Err("truncated chunked response: missing 0 chunk".into());
     }
     Ok(out)
 }
@@ -526,26 +535,20 @@ mod tests {
         let ctrl = row(&[1, 2], &[0.9f32.ln(), 0.1f32.ln()], 0.0);
         let same = row_top_and_kld(&ctrl, &ctrl, Some(16), Some(16)).unwrap();
         assert_eq!((same.kl, same.missing_support), (0.0, 0));
-        let rev = row_top_and_kld(
-            &ctrl,
-            &row(&[2, 1], &[0.9f32.ln(), 0.1f32.ln()], 0.0),
-            Some(16),
-            Some(16),
-        )
-        .unwrap();
+        let rev_row = row(&[2, 1], &[0.9f32.ln(), 0.1f32.ln()], 0.0);
+        let rev = row_top_and_kld(&ctrl, &rev_row, Some(16), Some(16)).unwrap();
         assert!((rev.kl - 1.757_779_7).abs() < 1e-3);
         let lse = (2.0f64.exp() + 1.0f64.exp()).ln() as f32;
-        let miss =
-            row_top_and_kld(&ctrl, &row(&[3, 4], &[2.0, 1.0], lse), Some(16), Some(16)).unwrap();
+        let m_row = row(&[3, 4], &[2.0, 1.0], lse);
+        let miss = row_top_and_kld(&ctrl, &m_row, Some(16), Some(16)).unwrap();
         assert!(miss.missing_support == 2 && miss.kl > 0.5 && miss.kl.is_finite());
     }
 
     #[test]
     fn kld_rejects_empty_bad_width_duplicate_oob_nan_and_overflow() {
         let ctrl = row(&[1, 2], &[0.9f32.ln(), 0.1f32.ln()], 0.0);
-        assert!(
-            row_top_and_kld(&row(&[], &[], 0.0), &row(&[], &[], 0.0), Some(16), Some(16)).is_err()
-        );
+        let empty = row(&[], &[], 0.0);
+        assert!(row_top_and_kld(&empty, &empty, Some(16), Some(16)).is_err());
         for bad in [
             row(&[1], &[-0.1], 0.0),
             row(&[1, 1], &[-0.7, -0.7], 0.0),
@@ -556,18 +559,12 @@ mod tests {
         ] {
             assert!(row_top_and_kld(&ctrl, &bad, Some(16), Some(16)).is_err());
         }
-        assert!(
-            parse_http_trace(
-                &json!({"rows":[{"top_ids":[1,2],"top_logits":[1e50,0.0],"row_lse":0.0}]})
-            )
-            .is_err()
-        );
-        assert!(
-            parse_http_trace(
-                &json!({"rows":[{"top_ids":[1,"x"],"top_logits":[-0.1,-2.3],"row_lse":0.0}]})
-            )
-            .is_err()
-        );
+        for doc in [
+            json!({"rows":[{"top_ids":[1,2],"top_logits":[1e50,0.0],"row_lse":0.0}]}),
+            json!({"rows":[{"top_ids":[1,"x"],"top_logits":[-0.1,-2.3],"row_lse":0.0}]}),
+        ] {
+            assert!(parse_http_trace(&doc).is_err());
+        }
     }
 
     #[test]
@@ -580,14 +577,21 @@ mod tests {
             wire.extend_from_slice(b"\r\n");
         }
         wire.extend_from_slice(b"0\r\n\r\n");
-        assert_eq!(
-            std::str::from_utf8(&decode_chunked_bytes(&wire).unwrap()).unwrap(),
-            "{\"sym\":\"€🚀\"}"
-        );
-        let args: Vec<String> = ["--core", "mock", "--device", "2", "--tokens", "8", "--json"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let decoded = decode_chunked_bytes(&wire).unwrap();
+        assert_eq!(std::str::from_utf8(&decoded).unwrap(), "{\"sym\":\"€🚀\"}");
+        let bads: &[&[u8]] = &[
+            b"",
+            b"2\r\n{}\r\n",
+            b"2\r\n{}",
+            b"2\r\n{}EXTRA",
+            b"2\r\n{}EXTRA\r\n0\r\n\r\n",
+            b"2\r\n{}\r\n0\r\n",
+        ];
+        for bad in bads {
+            assert!(decode_chunked_bytes(bad).is_err());
+        }
+        let args =
+            ["--core", "mock", "--device", "2", "--tokens", "8", "--json"].map(str::to_string);
         let cfg = parse_args(&args).unwrap().unwrap();
         assert_eq!((cfg.device, cfg.tokens), (Some(2), 8));
     }

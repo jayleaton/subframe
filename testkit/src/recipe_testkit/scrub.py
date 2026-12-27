@@ -35,7 +35,7 @@ PATTERNS = (
     (
         "machine host names",
         r"\bdg[x]-?\d{1,2}\b|\bnod[e]-?\d{2}\b|\bgpu-?host-?\d{1,2}\b"
-        r"|(?<![.\w-])[a-z0-9][a-z0-9-]*\.(?:loca[l]|la[n]|interna[l])(?![(\w-])",
+        r"|(?<![.\w-])[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*\.(?:loca[l]|la[n]|interna[l])(?![(\w-])",
     ),
     ("MAC address", r"\b([0-9a-f]{2}:){5}[0-9a-f]{2}\b"),
     ("GPU or MIG UUID", r"\b(GP[U]|MI[G])-[0-9a-f]{8}-[0-9a-f]{4}"),

@@ -131,3 +131,15 @@ def test_scrub_tightened_rules_and_negative_controls(tmp_path: Path):
     ):
         assert expected in rendered, f"missing {expected!r} in:\n{rendered}"
     assert "path " + bad_name.name in rendered
+
+    for dotted_host in (
+        "sub.devbox." + "local",
+        "host.corp." + "internal",
+        "rack1.lab." + "lan",
+    ):
+        probe_dir = tmp_path / f"probe_{dotted_host.split('.')[0]}"
+        probe_dir.mkdir()
+        _init_repo(probe_dir)
+        (probe_dir / "host.txt").write_text(f"endpoint = {dotted_host}\n")
+        host_report = scrub.check(probe_dir)
+        assert "machine host names" in host_report.render(), f"missed {dotted_host}"

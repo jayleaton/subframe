@@ -411,6 +411,11 @@ def write_hardware_roofline(
         raise ValueError(f"no hardware profile {hw_path}")
     if source != "measured":
         raise ValueError('refusing to write non-measured [roofline] block (source must be "measured")')
+    if not isinstance(receipt_ref, str) or not receipt_ref:
+        raise ValueError("roofline receipt reference must be a non-empty path")
+    present = {k: round(float(ceilings[k]), 1) for k in hardware.ROOFLINE_METRICS if k in ceilings}
+    if not present or any(v <= 0 for v in present.values()):
+        raise ValueError("roofline ceilings must contain at least one positive metric")
     if receipt_path is not None:
         if not receipt_path.is_file():
             raise ValueError(f"roofline receipt not found: {receipt_path}")
@@ -425,12 +430,13 @@ def write_hardware_roofline(
             or doc.get("mock") is not False
             or (isinstance(probe, dict) and probe.get("backend") == "mock")
         ):
-            raise ValueError(f"refusing to write synthetic/non-measured roofline receipt {receipt_path}")
+            raise ValueError(f"refusing to write synthetic/mock roofline receipt {receipt_path}")
+    hardware._validate_roofline_receipt(hw_path, hw_path.parent, receipt_ref, present)
     block_lines = [
         "[roofline]",
         'source = "measured"',
         f'receipt = "{receipt_ref}"',
-        *[f"{k} = {ceilings[k]:.1f}" for k in hardware.ROOFLINE_METRICS if k in ceilings],
+        *[f"{k} = {present[k]:.1f}" for k in hardware.ROOFLINE_METRICS if k in present],
     ]
     block = "\n".join(block_lines) + "\n"
     text = hw_path.read_text()
@@ -440,4 +446,8 @@ def write_hardware_roofline(
     else:
         updated = text.rstrip() + "\n\n" + block
     hw_path.write_text(updated)
-    hardware.load(hw_path.stem, hw_path.parent)
+    try:
+        hardware.load(hw_path.stem, hw_path.parent)
+    except Exception:
+        hw_path.write_text(text)
+        raise

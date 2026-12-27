@@ -76,7 +76,7 @@ int main() {
     /* Full C++17 TP/PP topology, HIP comm, and CUDA PP stage ring test suite */
     int tp_pp_groups = 0;
     run_tp_pp_comm_tests(&tp_pp_groups);
-    SF_ASSERT(tp_pp_groups == 4);
+    SF_ASSERT(tp_pp_groups == 5);
 
     std::printf("test_cxx17: PASS (all headers compiled and verified under C++17)\n");
     return 0;

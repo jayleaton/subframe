@@ -487,13 +487,82 @@ static void sf_test_hip_comm_and_cuda_pp_stage(void) {
                     == SF_ERR_INVALID_ARG);
 }
 
+static void sf_test_ring_edge_guards_and_topo_size(void) {
+    /* 1. sf_topo_validate accepts larger compatible same-major struct_size and rejects short/bad major. */
+    SfTopologyConfig topo;
+    SF_TP_PP_ASSERT(sf_topo_init_config(&topo, 2u, 1u, 1u, 0u, SF_COMM_PCIE_P2P, SF_KV_GROUP_EVEN_SHARD)
+                    == SF_OK);
+    topo.struct_size = (uint32_t)sizeof(SfTopologyConfig) + 16u;
+    topo.abi_version = (SF_ABI_VERSION_MAJOR << 16u) | 1u;
+    SF_TP_PP_ASSERT(sf_topo_validate(&topo) == SF_OK);
+    topo.struct_size = (uint32_t)sizeof(SfTopologyConfig) - 4u;
+    SF_TP_PP_ASSERT(sf_topo_validate(&topo) == SF_ERR_ABI_MISMATCH);
+    topo.struct_size = (uint32_t)sizeof(SfTopologyConfig);
+    topo.abi_version = 2u << 16u;
+    SF_TP_PP_ASSERT(sf_topo_validate(&topo) == SF_ERR_ABI_MISMATCH);
+
+    /* 2. Zero group_size, chunk_id >= group_size, and NULL outputs across common/CUDA/HIP rings. */
+    uint64_t off = 999u, len = 999u;
+    sf_comm_ring_chunk_bounds(1024u, 0u, 0u, &off, &len);
+    SF_TP_PP_ASSERT(off == 0u && len == 0u);
+    off = 999u; len = 999u;
+    sf_cuda_ring_chunk_bounds(1024u, 0u, 0u, &off, &len);
+    SF_TP_PP_ASSERT(off == 0u && len == 0u);
+    off = 999u; len = 999u;
+    sf_hip_ring_chunk_bounds(1024u, 0u, 0u, &off, &len);
+    SF_TP_PP_ASSERT(off == 0u && len == 0u);
+
+    off = 999u; len = 999u;
+    sf_comm_ring_chunk_bounds(1024u, 4u, 4u, &off, &len);
+    SF_TP_PP_ASSERT(off == 0u && len == 0u);
+    off = 999u; len = 999u;
+    sf_cuda_ring_chunk_bounds(1024u, 4u, 4u, &off, &len);
+    SF_TP_PP_ASSERT(off == 0u && len == 0u);
+    off = 999u; len = 999u;
+    sf_hip_ring_chunk_bounds(1024u, 4u, 4u, &off, &len);
+    SF_TP_PP_ASSERT(off == 0u && len == 0u);
+
+    /* NULL out pointers must be safe on both invalid and valid calls. */
+    sf_comm_ring_chunk_bounds(1024u, 0u, 0u, NULL, NULL);
+    sf_cuda_ring_chunk_bounds(1024u, 0u, 0u, NULL, NULL);
+    sf_hip_ring_chunk_bounds(1024u, 0u, 0u, NULL, NULL);
+    uint64_t o_c = 0u, o_cu = 0u, o_h = 0u, l_c = 0u, l_cu = 0u, l_h = 0u;
+    sf_comm_ring_chunk_bounds(19u, 4u, 2u, &o_c, NULL);
+    sf_cuda_ring_chunk_bounds(19u, 4u, 2u, &o_cu, NULL);
+    sf_hip_ring_chunk_bounds(19u, 4u, 2u, &o_h, NULL);
+    SF_TP_PP_ASSERT(o_c == 10u && o_cu == 10u && o_h == 10u);
+    sf_comm_ring_chunk_bounds(19u, 4u, 2u, NULL, &l_c);
+    sf_cuda_ring_chunk_bounds(19u, 4u, 2u, NULL, &l_cu);
+    sf_hip_ring_chunk_bounds(19u, 4u, 2u, NULL, &l_h);
+    SF_TP_PP_ASSERT(l_c == 5u && l_cu == 5u && l_h == 5u);
+
+    /* 3. Ring init bounds (incl. CUDA MAX_RANKS) and malformed step-plan guard. */
+    SfCommRingDesc cr;
+    SfCudaRingDesc cur;
+    SfHipRingDesc hr;
+    SF_TP_PP_ASSERT(sf_comm_ring_init(&cr, SF_COMM_MAX_RANKS + 1u, 0u) == SF_ERR_INVALID_ARG);
+    SF_TP_PP_ASSERT(sf_cuda_ring_init(&cur, SF_CUDA_COMM_MAX_RANKS + 1u, 0u) == SF_ERR_INVALID_ARG);
+    SF_TP_PP_ASSERT(sf_hip_ring_init(&hr, SF_HIP_COMM_MAX_RANKS + 1u, 0u) == SF_ERR_INVALID_ARG);
+
+    memset(&cr, 0, sizeof(cr)); cr.total_steps = 2u;
+    memset(&cur, 0, sizeof(cur)); cur.total_steps = 2u;
+    memset(&hr, 0, sizeof(hr)); hr.total_steps = 2u;
+    SfCommRingStepPlan cp;
+    SfCudaRingStepPlan cup;
+    SfHipRingStepPlan hp;
+    SF_TP_PP_ASSERT(sf_comm_ring_step_plan(&cr, 0u, 256u, &cp) == SF_ERR_INVALID_ARG);
+    SF_TP_PP_ASSERT(sf_cuda_ring_step_plan(&cur, 0u, 256u, &cup) == SF_ERR_INVALID_ARG);
+    SF_TP_PP_ASSERT(sf_hip_ring_step_plan(&hr, 0u, 256u, &hp) == SF_ERR_INVALID_ARG);
+}
+
 static void run_tp_pp_comm_tests(int *tests_run) {
     sf_test_comm_topo_grids_and_validation();
     sf_test_kv_sharding_and_pp_layers();
     sf_test_simulate_ring_and_hd_schedules();
     sf_test_hip_comm_and_cuda_pp_stage();
+    sf_test_ring_edge_guards_and_topo_size();
     if (tests_run != NULL) {
-        *tests_run += 4;
+        *tests_run += 5;
     }
 }
 

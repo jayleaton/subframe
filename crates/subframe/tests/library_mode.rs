@@ -3,8 +3,13 @@
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use subframe::{Server, SpecMode};
+use subframe::{CoreSource, Server, SpecMode};
 use tokio::net::TcpListener;
+
+fn mock_core_source() -> CoreSource {
+    // SAFETY: `rk_mock_core::vtable()` conforms to `include/subframe_core.h` v1.
+    unsafe { CoreSource::from_static_vtable(rk_mock_core::vtable()) }.expect("mock vtable")
+}
 
 async fn http_request(
     addr: SocketAddr,
@@ -69,7 +74,7 @@ async fn library_mode_server_serves_health_models_and_chat_completions() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
-    let running = Server::builder(rk_mock_core::vtable())
+    let running = Server::builder(mock_core_source())
         .model_name("example-embedded-model")
         .max_batch_size(4)
         .max_context_tokens(2048)
@@ -131,7 +136,7 @@ async fn library_mode_server_serves_health_models_and_chat_completions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn library_mode_router_merges_with_reexported_axum() {
-    let server = Server::builder(rk_mock_core::vtable())
+    let server = Server::builder(mock_core_source())
         .model_name("router-merge-model")
         .max_batch_size(2)
         .max_context_tokens(1024)
@@ -175,21 +180,21 @@ async fn library_mode_router_merges_with_reexported_axum() {
 
 #[test]
 fn builder_rejects_zero_batch_and_context_limits_and_invalid_topology() {
-    let err = Server::builder(rk_mock_core::vtable())
+    let err = Server::builder(mock_core_source())
         .max_batch_size(0)
         .build()
         .err()
         .expect("zero batch size should fail");
     assert!(err.to_string().contains("max_batch_size"));
 
-    let err = Server::builder(rk_mock_core::vtable())
+    let err = Server::builder(mock_core_source())
         .max_context_tokens(0)
         .build()
         .err()
         .expect("zero context should fail");
     assert!(err.to_string().contains("max_context_tokens"));
 
-    let err = Server::builder(rk_mock_core::vtable())
+    let err = Server::builder(mock_core_source())
         .topology(subframe::abi::TopologyConfig {
             tp_size: 2,
             world_size: 2,
@@ -204,7 +209,7 @@ fn builder_rejects_zero_batch_and_context_limits_and_invalid_topology() {
 
 #[test]
 fn builder_initializes_from_static_vtable_and_library() {
-    let server = Server::builder(rk_mock_core::vtable())
+    let server = Server::builder(mock_core_source())
         .model_name("embedded-example")
         .max_batch_size(4)
         .max_context_tokens(1024)
@@ -215,7 +220,9 @@ fn builder_initializes_from_static_vtable_and_library() {
     assert_eq!(server.metadata().backend_name(), "cpu_mock");
 
     let lib =
-        subframe::abi::CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static lib");
+        // SAFETY: `rk_mock_core::vtable()` conforms to `include/subframe_core.h` v1.
+        unsafe { subframe::abi::CoreLibrary::from_static(rk_mock_core::vtable()) }
+            .expect("static lib");
     let server2 = Server::builder(lib)
         .max_batch_size(2)
         .build()
@@ -257,7 +264,7 @@ fn builder_fails_closed_without_tokenizer_and_validates_chat_template_at_startup
     std::fs::create_dir_all(&dir).expect("mkdir");
 
     // 1. Real model_dir without tokenizer.json must fail closed (never MockTokenizer).
-    let err = Server::builder(rk_mock_core::vtable())
+    let err = Server::builder(mock_core_source())
         .model_dir(dir.to_string_lossy().to_string())
         .build()
         .err()
@@ -271,7 +278,7 @@ fn builder_fails_closed_without_tokenizer_and_validates_chat_template_at_startup
     let compat = dir.join("tokenizer-compat");
     std::fs::create_dir_all(&compat).expect("mkdir compat");
     write_minimal_tokenizer(&compat.join("tokenizer.json"));
-    let server = Server::builder(rk_mock_core::vtable())
+    let server = Server::builder(mock_core_source())
         .model_dir(dir.to_string_lossy().to_string())
         .think_tags(Some(subframe::tokenizer::ThinkTags::new("[T]", "[/T]")))
         .build()
@@ -285,7 +292,7 @@ fn builder_fails_closed_without_tokenizer_and_validates_chat_template_at_startup
     let empty_dir =
         std::env::temp_dir().join(format!("sf_tok_explicit_{}_{nanos}", std::process::id()));
     std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
-    let server_explicit = Server::builder(rk_mock_core::vtable())
+    let server_explicit = Server::builder(mock_core_source())
         .model_dir(empty_dir.to_string_lossy().to_string())
         .tokenizer_path(compat.join("tokenizer.json").to_string_lossy().to_string())
         .think_tags(None)
@@ -296,7 +303,7 @@ fn builder_fails_closed_without_tokenizer_and_validates_chat_template_at_startup
     // 4. Broken chat_template.jinja fails fast at startup build(), not on first request.
     std::fs::write(dir.join("chat_template.jinja"), "{% for m in messages %}{{")
         .expect("write broken template");
-    let tpl_err = Server::builder(rk_mock_core::vtable())
+    let tpl_err = Server::builder(mock_core_source())
         .model_dir(dir.to_string_lossy().to_string())
         .build()
         .err()

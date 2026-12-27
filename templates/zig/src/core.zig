@@ -4,6 +4,8 @@ const abi = @import("subframe_abi");
 const MAX_SLOTS: usize = 16;
 const VOCAB_SIZE: u32 = 32_768;
 const MAX_SEQ_LEN: u32 = 4096;
+const SUPPORTED_STEP_FLAGS: u32 =
+    abi.SF_STEP_FLAG_DETERMINISTIC | abi.SF_STEP_FLAG_CAPTURE_PHASE | abi.SF_STEP_FLAG_PREFILL_NO_LOGITS;
 const SELECTED_BACKEND: []const u8 = "{{BACKEND}}";
 
 const BACKEND_KIND: u32 = if (std.mem.eql(u8, SELECTED_BACKEND, "cuda"))
@@ -48,6 +50,7 @@ const CoreState = struct {
     active_mask: u32,
     seq_lens: [MAX_SLOTS]u32,
     snap_lens: [MAX_SLOTS]u32,
+    verified_counts: [MAX_SLOTS]u32,
     last_error: [128]u8,
 };
 
@@ -74,6 +77,12 @@ fn failCore(state: *CoreState, code: abi.SfStatus, msg: []const u8) abi.SfStatus
     return code;
 }
 
+fn checkOutHeader(struct_size: u32, abi_version: u32, min_size: usize) abi.SfStatus {
+    if (struct_size < min_size) return abi.SF_ERR_INVALID_ARG;
+    if (abi_version != 0 and (abi_version >> 16) != abi.SF_ABI_VERSION_MAJOR) return abi.SF_ERR_ABI_MISMATCH;
+    return abi.SF_OK;
+}
+
 fn probeCaps(
     device_index: u32,
     out_isa: ?*abi.SfIsaCaps,
@@ -88,6 +97,16 @@ fn probeCaps(
         writeCStr(&g_thread_err, "probe_caps received NULL out_dev");
         return abi.SF_ERR_INVALID_ARG;
     };
+    const st_isa = checkOutHeader(isa.struct_size, isa.abi_version, @sizeOf(abi.SfIsaCaps));
+    if (st_isa != abi.SF_OK) {
+        writeCStr(&g_thread_err, "invalid SfIsaCaps header");
+        return st_isa;
+    }
+    const st_dev = checkOutHeader(dev.struct_size, dev.abi_version, @sizeOf(abi.SfDeviceCaps));
+    if (st_dev != abi.SF_OK) {
+        writeCStr(&g_thread_err, "invalid SfDeviceCaps header");
+        return st_dev;
+    }
     if (device_index != 0) {
         writeCStr(&g_thread_err, "template core only exposes device 0");
         return abi.SF_ERR_INVALID_ARG;
@@ -162,6 +181,8 @@ fn coreDescribe(
 ) callconv(.c) abi.SfStatus {
     const state = asConstState(core) orelse return abi.SF_ERR_INVALID_ARG;
     const desc = out_desc orelse return abi.SF_ERR_INVALID_ARG;
+    const st = checkOutHeader(desc.struct_size, desc.abi_version, @sizeOf(abi.SfModelDesc));
+    if (st != abi.SF_OK) return st;
     desc.* = std.mem.zeroes(abi.SfModelDesc);
     desc.struct_size = @sizeOf(abi.SfModelDesc);
     desc.abi_version = abi.SF_ABI_VERSION;
@@ -216,6 +237,7 @@ fn slotAlloc(core: ?*abi.SfCore, out_slot_id: ?*u32) callconv(.c) abi.SfStatus {
             state.active_mask |= bit;
             state.seq_lens[i] = 0;
             state.snap_lens[i] = 0;
+            state.verified_counts[i] = 0;
             out.* = i;
             return abi.SF_OK;
         }
@@ -225,19 +247,25 @@ fn slotAlloc(core: ?*abi.SfCore, out_slot_id: ?*u32) callconv(.c) abi.SfStatus {
 
 fn slotFree(core: ?*abi.SfCore, slot_id: u32) callconv(.c) abi.SfStatus {
     const state = asState(core) orelse return abi.SF_ERR_INVALID_ARG;
-    if (slot_id >= state.max_slots) return abi.SF_ERR_INVALID_SLOT;
+    if (slot_id >= state.max_slots or (state.active_mask & (@as(u32, 1) << @intCast(slot_id))) == 0) {
+        return failCore(state, abi.SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
+    }
     const bit: u32 = @as(u32, 1) << @intCast(slot_id);
     state.active_mask &= ~bit;
     state.seq_lens[slot_id] = 0;
     state.snap_lens[slot_id] = 0;
+    state.verified_counts[slot_id] = 0;
     return abi.SF_OK;
 }
 
 fn slotReset(core: ?*abi.SfCore, slot_id: u32) callconv(.c) abi.SfStatus {
     const state = asState(core) orelse return abi.SF_ERR_INVALID_ARG;
-    if (slot_id >= state.max_slots) return abi.SF_ERR_INVALID_SLOT;
+    if (slot_id >= state.max_slots or (state.active_mask & (@as(u32, 1) << @intCast(slot_id))) == 0) {
+        return failCore(state, abi.SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
+    }
     state.seq_lens[slot_id] = 0;
     state.snap_lens[slot_id] = 0;
+    state.verified_counts[slot_id] = 0;
     return abi.SF_OK;
 }
 
@@ -253,7 +281,9 @@ fn slotCloneCow(
 
 fn slotSnapshot(core: ?*abi.SfCore, slot_id: u32) callconv(.c) abi.SfStatus {
     const state = asState(core) orelse return abi.SF_ERR_INVALID_ARG;
-    if (slot_id >= state.max_slots) return abi.SF_ERR_INVALID_SLOT;
+    if (slot_id >= state.max_slots or (state.active_mask & (@as(u32, 1) << @intCast(slot_id))) == 0) {
+        return failCore(state, abi.SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
+    }
     state.snap_lens[slot_id] = state.seq_lens[slot_id];
     return abi.SF_OK;
 }
@@ -268,19 +298,46 @@ fn slotCommitBatch(
     if (num_slots == 0) return abi.SF_OK;
     const ids = slot_ids orelse return abi.SF_ERR_INVALID_ARG;
     const acc = accepted_tokens orelse return abi.SF_ERR_INVALID_ARG;
+    // Preflight all entries before mutating any slot so failures leave state untouched.
     var i: usize = 0;
     while (i < num_slots) : (i += 1) {
         const id = ids[i];
-        if (id >= state.max_slots) return abi.SF_ERR_INVALID_SLOT;
-        state.seq_lens[id] = state.snap_lens[id] +| acc[i];
+        const a = acc[i];
+        if (id >= state.max_slots or (state.active_mask & (@as(u32, 1) << @intCast(id))) == 0) {
+            return failCore(state, abi.SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
+        }
+        var j: usize = 0;
+        while (j < i) : (j += 1) {
+            if (ids[j] == id) {
+                return failCore(state, abi.SF_ERR_INVALID_ARG, "duplicate slot_id in slot_commit_batch");
+            }
+        }
+        if (state.verified_counts[id] == 0) {
+            return failCore(state, abi.SF_ERR_STATE_NOT_REPLAYABLE, "slot_commit_batch without pending verify");
+        }
+        if (a > state.verified_counts[id]) {
+            return failCore(state, abi.SF_ERR_INVALID_ARG, "accepted_tokens exceeds verified count");
+        }
+        if (state.snap_lens[id] > MAX_SEQ_LEN or a > MAX_SEQ_LEN - state.snap_lens[id]) {
+            return failCore(state, abi.SF_ERR_INVALID_ARG, "commit exceeds max_seq_len");
+        }
+    }
+    i = 0;
+    while (i < num_slots) : (i += 1) {
+        const id = ids[i];
+        state.seq_lens[id] = state.snap_lens[id] + acc[i];
+        state.verified_counts[id] = 0;
     }
     return abi.SF_OK;
 }
 
 fn slotRollback(core: ?*abi.SfCore, slot_id: u32) callconv(.c) abi.SfStatus {
     const state = asState(core) orelse return abi.SF_ERR_INVALID_ARG;
-    if (slot_id >= state.max_slots) return abi.SF_ERR_INVALID_SLOT;
+    if (slot_id >= state.max_slots or (state.active_mask & (@as(u32, 1) << @intCast(slot_id))) == 0) {
+        return failCore(state, abi.SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
+    }
     state.seq_lens[slot_id] = state.snap_lens[slot_id];
+    state.verified_counts[slot_id] = 0;
     return abi.SF_OK;
 }
 
@@ -297,6 +354,8 @@ fn slotRestore(core: ?*abi.SfCore, _: u32) callconv(.c) abi.SfStatus {
 fn slotStats(core: ?*const abi.SfCore, out_stats: ?*abi.SfSlotStats) callconv(.c) abi.SfStatus {
     const state = asConstState(core) orelse return abi.SF_ERR_INVALID_ARG;
     const stats = out_stats orelse return abi.SF_ERR_INVALID_ARG;
+    const st = checkOutHeader(stats.struct_size, stats.abi_version, @sizeOf(abi.SfSlotStats));
+    if (st != abi.SF_OK) return st;
     const active: u32 = @popCount(state.active_mask);
     stats.* = std.mem.zeroes(abi.SfSlotStats);
     stats.struct_size = @sizeOf(abi.SfSlotStats);
@@ -333,11 +392,11 @@ fn step(
         }
     }
 
-    if ((inp.flags & (abi.SF_STEP_FLAG_RETURN_TOPK | abi.SF_STEP_FLAG_USE_MTP)) != 0) {
+    if ((inp.flags & ~SUPPORTED_STEP_FLAGS) != 0) {
         return failCore(
             state,
             abi.SF_ERR_UNSUPPORTED,
-            "SF_STEP_FLAG_RETURN_TOPK and SF_STEP_FLAG_USE_MTP are not implemented in starter core",
+            "unsupported or unknown SF_STEP_FLAG_* bit in starter core",
         );
     }
     if (inp.mode != abi.SF_STEP_PREFILL and
@@ -410,13 +469,17 @@ fn step(
         const rc = row_counts[i];
         if (inp.mode == abi.SF_STEP_VERIFY_REPLAY) {
             state.snap_lens[id] = state.seq_lens[id];
+            state.verified_counts[id] = rc;
             for (0..rc) |r| {
                 const idx = cursor +% r;
                 out.out_tokens[idx] = (inp.token_ids[idx] +% 1) % VOCAB_SIZE;
             }
-        } else if (required_out > 0) {
-            const last_tok = inp.token_ids[cursor +% (rc - 1)];
-            out.out_tokens[i] = (last_tok +% 1) % VOCAB_SIZE;
+        } else {
+            state.verified_counts[id] = 0;
+            if (required_out > 0) {
+                const last_tok = inp.token_ids[cursor +% (rc - 1)];
+                out.out_tokens[i] = (last_tok +% 1) % VOCAB_SIZE;
+            }
         }
         state.seq_lens[id] = pos_offsets[i] +| rc;
         cursor +|= rc;

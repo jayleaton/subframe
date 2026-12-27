@@ -12,6 +12,8 @@
 #define CORE_MAX_SLOTS 16u
 #define CORE_VOCAB_SIZE 32768u
 #define CORE_MAX_SEQ_LEN 4096u
+#define CORE_SUPPORTED_STEP_FLAGS \
+    (SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_CAPTURE_PHASE | SF_STEP_FLAG_PREFILL_NO_LOGITS)
 
 #if defined(SF_TEMPLATE_BACKEND_CUDA)
 #define CORE_BACKEND_KIND SF_BACKEND_CUDA
@@ -30,6 +32,7 @@ struct SfCore {
     uint32_t active_mask;
     uint32_t seq_lens[CORE_MAX_SLOTS];
     uint32_t snap_lens[CORE_MAX_SLOTS];
+    uint32_t verified_counts[CORE_MAX_SLOTS];
     char last_error[128];
 };
 
@@ -49,6 +52,16 @@ static SfStatus fail_core(SfCore *core, SfStatus code, const char *msg) {
     return code;
 }
 
+static SfStatus check_out_header(uint32_t struct_size, uint32_t abi_version, size_t min_size) {
+    if (struct_size < (uint32_t)min_size) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if (abi_version != 0u && (abi_version >> 16u) != SF_ABI_VERSION_MAJOR) {
+        return SF_ERR_ABI_MISMATCH;
+    }
+    return SF_OK;
+}
+
 static SfStatus core_probe_caps(
     uint32_t device_index,
     SfIsaCaps *out_isa,
@@ -58,6 +71,16 @@ static SfStatus core_probe_caps(
     if (out_isa == NULL || out_dev == NULL) {
         copy_str(g_thread_err, sizeof(g_thread_err), "probe_caps received NULL output pointer");
         return SF_ERR_INVALID_ARG;
+    }
+    SfStatus st = check_out_header(out_isa->struct_size, out_isa->abi_version, sizeof(SfIsaCaps));
+    if (st != SF_OK) {
+        copy_str(g_thread_err, sizeof(g_thread_err), "invalid SfIsaCaps header");
+        return st;
+    }
+    st = check_out_header(out_dev->struct_size, out_dev->abi_version, sizeof(SfDeviceCaps));
+    if (st != SF_OK) {
+        copy_str(g_thread_err, sizeof(g_thread_err), "invalid SfDeviceCaps header");
+        return st;
     }
     if (device_index != 0u) {
         copy_str(g_thread_err, sizeof(g_thread_err), "template core only exposes device 0");
@@ -122,6 +145,10 @@ static SfStatus core_describe(const SfCore *core, SfModelDesc *out_desc) {
     if (core == NULL || out_desc == NULL) {
         return SF_ERR_INVALID_ARG;
     }
+    SfStatus st = check_out_header(out_desc->struct_size, out_desc->abi_version, sizeof(SfModelDesc));
+    if (st != SF_OK) {
+        return st;
+    }
     memset(out_desc, 0, sizeof(*out_desc));
     out_desc->struct_size = (uint32_t)sizeof(SfModelDesc);
     out_desc->abi_version = SF_ABI_VERSION;
@@ -175,6 +202,7 @@ static SfStatus core_slot_alloc(SfCore *core, uint32_t *out_slot_id) {
             core->active_mask |= (1u << i);
             core->seq_lens[i] = 0u;
             core->snap_lens[i] = 0u;
+            core->verified_counts[i] = 0u;
             *out_slot_id = i;
             return SF_OK;
         }
@@ -183,21 +211,29 @@ static SfStatus core_slot_alloc(SfCore *core, uint32_t *out_slot_id) {
 }
 
 static SfStatus core_slot_free(SfCore *core, uint32_t slot_id) {
-    if (core == NULL || slot_id >= core->max_slots) {
-        return SF_ERR_INVALID_SLOT;
+    if (core == NULL) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if (slot_id >= core->max_slots || (core->active_mask & (1u << slot_id)) == 0u) {
+        return fail_core(core, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
     }
     core->active_mask &= ~(1u << slot_id);
     core->seq_lens[slot_id] = 0u;
     core->snap_lens[slot_id] = 0u;
+    core->verified_counts[slot_id] = 0u;
     return SF_OK;
 }
 
 static SfStatus core_slot_reset(SfCore *core, uint32_t slot_id) {
-    if (core == NULL || slot_id >= core->max_slots) {
-        return SF_ERR_INVALID_SLOT;
+    if (core == NULL) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if (slot_id >= core->max_slots || (core->active_mask & (1u << slot_id)) == 0u) {
+        return fail_core(core, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
     }
     core->seq_lens[slot_id] = 0u;
     core->snap_lens[slot_id] = 0u;
+    core->verified_counts[slot_id] = 0u;
     return SF_OK;
 }
 
@@ -216,8 +252,11 @@ static SfStatus core_slot_clone_cow(
 }
 
 static SfStatus core_slot_snapshot(SfCore *core, uint32_t slot_id) {
-    if (core == NULL || slot_id >= core->max_slots) {
-        return SF_ERR_INVALID_SLOT;
+    if (core == NULL) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if (slot_id >= core->max_slots || (core->active_mask & (1u << slot_id)) == 0u) {
+        return fail_core(core, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
     }
     core->snap_lens[slot_id] = core->seq_lens[slot_id];
     return SF_OK;
@@ -232,21 +271,45 @@ static SfStatus core_slot_commit_batch(
     if (core == NULL || (num_slots > 0u && (slot_ids == NULL || accepted_tokens == NULL))) {
         return SF_ERR_INVALID_ARG;
     }
+    /* Preflight all entries before mutating any slot so failures leave state untouched. */
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t id = slot_ids[i];
-        if (id >= core->max_slots) {
-            return SF_ERR_INVALID_SLOT;
+        uint32_t acc = accepted_tokens[i];
+        if (id >= core->max_slots || (core->active_mask & (1u << id)) == 0u) {
+            return fail_core(core, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
         }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (slot_ids[j] == id) {
+                return fail_core(core, SF_ERR_INVALID_ARG, "duplicate slot_id in slot_commit_batch");
+            }
+        }
+        if (core->verified_counts[id] == 0u) {
+            return fail_core(core, SF_ERR_STATE_NOT_REPLAYABLE, "slot_commit_batch without pending verify");
+        }
+        if (acc > core->verified_counts[id]) {
+            return fail_core(core, SF_ERR_INVALID_ARG, "accepted_tokens exceeds verified count");
+        }
+        if (core->snap_lens[id] > CORE_MAX_SEQ_LEN || acc > CORE_MAX_SEQ_LEN - core->snap_lens[id]) {
+            return fail_core(core, SF_ERR_INVALID_ARG, "commit exceeds max_seq_len");
+        }
+    }
+    for (uint32_t i = 0u; i < num_slots; ++i) {
+        uint32_t id = slot_ids[i];
         core->seq_lens[id] = core->snap_lens[id] + accepted_tokens[i];
+        core->verified_counts[id] = 0u;
     }
     return SF_OK;
 }
 
 static SfStatus core_slot_rollback(SfCore *core, uint32_t slot_id) {
-    if (core == NULL || slot_id >= core->max_slots) {
-        return SF_ERR_INVALID_SLOT;
+    if (core == NULL) {
+        return SF_ERR_INVALID_ARG;
+    }
+    if (slot_id >= core->max_slots || (core->active_mask & (1u << slot_id)) == 0u) {
+        return fail_core(core, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
     }
     core->seq_lens[slot_id] = core->snap_lens[slot_id];
+    core->verified_counts[slot_id] = 0u;
     return SF_OK;
 }
 
@@ -267,6 +330,10 @@ static SfStatus core_slot_restore(SfCore *core, uint32_t slot_id) {
 static SfStatus core_slot_stats(const SfCore *core, SfSlotStats *out_stats) {
     if (core == NULL || out_stats == NULL) {
         return SF_ERR_INVALID_ARG;
+    }
+    SfStatus st = check_out_header(out_stats->struct_size, out_stats->abi_version, sizeof(SfSlotStats));
+    if (st != SF_OK) {
+        return st;
     }
     uint32_t active = 0u;
     for (uint32_t i = 0u; i < core->max_slots; ++i) {
@@ -307,11 +374,11 @@ static SfStatus core_step(
             return fail_core(core, SF_ERR_ABI_MISMATCH, "SfStepTelemetry ABI major mismatch");
         }
     }
-    if ((in->flags & (SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_USE_MTP)) != 0u) {
+    if ((in->flags & ~CORE_SUPPORTED_STEP_FLAGS) != 0u) {
         return fail_core(
             core,
             SF_ERR_UNSUPPORTED,
-            "SF_STEP_FLAG_RETURN_TOPK and SF_STEP_FLAG_USE_MTP are not implemented in starter core"
+            "unsupported or unknown SF_STEP_FLAG_* bit in starter core"
         );
     }
     if (in->mode != SF_STEP_PREFILL
@@ -380,13 +447,17 @@ static SfStatus core_step(
         uint32_t rc = in->row_counts[i];
         if (in->mode == SF_STEP_VERIFY_REPLAY) {
             core->snap_lens[id] = core->seq_lens[id];
+            core->verified_counts[id] = rc;
             for (uint32_t r = 0u; r < rc; ++r) {
                 uint32_t idx = cursor + r;
                 out->out_tokens[idx] = (in->token_ids[idx] + 1u) % CORE_VOCAB_SIZE;
             }
-        } else if (required_out > 0u) {
-            uint32_t last_tok = in->token_ids[cursor + rc - 1u];
-            out->out_tokens[i] = (last_tok + 1u) % CORE_VOCAB_SIZE;
+        } else {
+            core->verified_counts[id] = 0u;
+            if (required_out > 0u) {
+                uint32_t last_tok = in->token_ids[cursor + rc - 1u];
+                out->out_tokens[i] = (last_tok + 1u) % CORE_VOCAB_SIZE;
+            }
         }
         core->seq_lens[id] = in->pos_offsets[i] + rc;
         cursor += rc;

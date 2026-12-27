@@ -221,11 +221,24 @@ static inline void sf_hip_ring_chunk_bounds(
     uint64_t *out_offset,
     uint64_t *out_len
 ) {
+    if (world_size == 0u || chunk_id >= world_size) {
+        if (out_offset != NULL) {
+            *out_offset = 0u;
+        }
+        if (out_len != NULL) {
+            *out_len = 0u;
+        }
+        return;
+    }
     uint64_t base = total_bytes / (uint64_t)world_size;
     uint64_t rem = total_bytes % (uint64_t)world_size;
     uint64_t cid = (uint64_t)chunk_id;
-    *out_offset = cid * base + ((cid < rem) ? cid : rem);
-    *out_len = base + ((cid < rem) ? 1u : 0u);
+    if (out_offset != NULL) {
+        *out_offset = cid * base + ((cid < rem) ? cid : rem);
+    }
+    if (out_len != NULL) {
+        *out_len = base + ((cid < rem) ? 1u : 0u);
+    }
 }
 
 /* Compute exact send/recv chunk indices and byte ranges for ring step `step_index`. */
@@ -235,7 +248,8 @@ static inline SfStatus sf_hip_ring_step_plan(
     uint64_t total_bytes,
     SfHipRingStepPlan *out_plan
 ) {
-    if (ring == NULL || out_plan == NULL || step_index >= ring->total_steps) {
+    if (ring == NULL || out_plan == NULL || ring->world_size == 0u
+        || ring->rank >= ring->world_size || step_index >= ring->total_steps) {
         return SF_ERR_INVALID_ARG;
     }
     memset(out_plan, 0, sizeof(*out_plan));

@@ -75,13 +75,22 @@ impl CoreLibrary {
     }
 
     /// Construct a `CoreLibrary` from a statically linked vtable reference.
-    pub fn from_static_vtable(vtable: &'static SfCoreVtableV1) -> Result<Arc<Self>, AbiError> {
-        Self::from_static_vtable_with_extensions(vtable, None)
+    ///
+    /// # Safety
+    /// Every function pointer inside `vtable` must uphold the C11 `include/subframe_core.h` v1
+    /// ABI contract (signatures, pointer validity, output struct headers, and thread safety).
+    pub unsafe fn from_static(vtable: &'static SfCoreVtableV1) -> Result<Arc<Self>, AbiError> {
+        // SAFETY: Caller upholds the static vtable ABI contract.
+        unsafe { Self::from_static_with_extensions(vtable, None) }
     }
 
     /// Construct a `CoreLibrary` from a statically linked vtable and an optional v1.x extension
     /// query function (`sf_core_query_extension_v1` equivalent).
-    pub fn from_static_vtable_with_extensions(
+    ///
+    /// # Safety
+    /// Every function pointer inside `vtable`, plus `query_extension` when present, must uphold
+    /// the C11 `include/subframe_core.h` v1 ABI contract and return valid static tables.
+    pub unsafe fn from_static_with_extensions(
         vtable: &'static SfCoreVtableV1,
         query_extension: Option<SfCoreQueryExtensionV1Fn>,
     ) -> Result<Arc<Self>, AbiError> {
@@ -92,6 +101,26 @@ impl CoreLibrary {
             vtable: ptr,
             query_extension,
         }))
+    }
+
+    /// Construct a `CoreLibrary` from a statically linked vtable reference.
+    ///
+    /// Prefer `unsafe { CoreLibrary::from_static(vtable) }` for explicit FFI trust boundaries.
+    pub fn from_static_vtable(vtable: &'static SfCoreVtableV1) -> Result<Arc<Self>, AbiError> {
+        // SAFETY: Legacy wrapper retained while cross-crate test callers migrate to `from_static`.
+        unsafe { Self::from_static(vtable) }
+    }
+
+    /// Construct a `CoreLibrary` from a statically linked vtable and an optional v1.x extension
+    /// query function (`sf_core_query_extension_v1` equivalent).
+    ///
+    /// Prefer `unsafe { CoreLibrary::from_static_with_extensions(vtable, query_extension) }`.
+    pub fn from_static_vtable_with_extensions(
+        vtable: &'static SfCoreVtableV1,
+        query_extension: Option<SfCoreQueryExtensionV1Fn>,
+    ) -> Result<Arc<Self>, AbiError> {
+        // SAFETY: Legacy wrapper retained while cross-crate callers migrate to `from_static_with_extensions`.
+        unsafe { Self::from_static_with_extensions(vtable, query_extension) }
     }
 
     #[must_use]

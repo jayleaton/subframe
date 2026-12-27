@@ -8,25 +8,24 @@
  *     (subject to change before 1.0 freeze).
  *
  * Design invariants:
- *   - Zero external dependencies (standard C11 stddef.h / stdint.h only).
- *   - Coarse-grained step boundary: host calls step() once per batch step.
- *   - Zero heap allocations required inside hot-path step() / draft_*().
- *   - Backend-agnostic across CPU_MOCK, CUDA, HIP, and METAL from day 1.
- *   - Threading contract: SfCore* and SfDrafter* are !Sync and strictly
- *     non-reentrant. core_create, core_load_weights, slot_*, step, draft_*,
- *     and core_destroy MUST be called on the dedicated engine thread.
- *     The shell snapshots core_describe() and core_capabilities_json() once
- *     at startup before serving concurrent HTTP traffic.
- *   - Error string contract: core_last_error(core) returns a NUL-terminated
- *     UTF-8 string and NEVER returns NULL (returns "" if no error). When
- *     core == NULL, it returns the calling thread's last error from
- *     probe_caps() or a failed core_create(). Returned pointers stay valid
- *     until the next ABI call on that core/thread or core_destroy(core).
- *   - Execution scope (v1.0-candidate): SfCoreVtableV1.step drives
- *     SF_EXEC_CAUSAL_LM, SF_EXEC_MULTIMODAL_LM (HTTP vision experimental),
- *     and SF_EXEC_DECISION_HEAD. Non-LLM kinds (DIFFUSION, AUDIO_ENCODER,
- *     TTS_CODEC) are discoverable via SfModelDesc and attach dedicated
- *     extension tables via sf_core_query_extension_v1().
+ *   - Zero external deps (C11 stddef.h / stdint.h); coarse-grained step() boundary;
+ *     zero hot-path heap allocs in step()/draft_*(); backend-agnostic (CPU_MOCK/CUDA/HIP/METAL).
+ *   - Threading contract: probe_caps() may be called before and after core_create()
+ *     from more than one thread over time and MUST be stateless. SfCore* and SfDrafter*
+ *     are !Sync and non-reentrant: core_create, core_load_weights, slot_*, step, draft_*,
+ *     and core_destroy MUST run on the dedicated engine thread; core_describe() and
+ *     core_capabilities_json() are snapshotted once at startup before HTTP traffic.
+ *   - Output-struct sizing contract: v1 output structs (SfIsaCaps, SfDeviceCaps,
+ *     SfModelDesc, SfSlotStats, SfDrafterDesc) have frozen baseline sizes; v1.x extensions
+ *     use sf_core_query_extension_v1() or capability-gated flags. Callers set
+ *     out->struct_size = sizeof(*out) and abi_version = SF_ABI_VERSION; cores MUST check
+ *     out->struct_size >= sizeof(*out) before writing and write sizeof(*out) + SF_ABI_VERSION.
+ *   - Error string contract: core_last_error(core) returns NUL-terminated UTF-8 and NEVER
+ *     NULL ("" if none). core == NULL returns thread-local error from probe_caps() or failed
+ *     core_create(). Pointers stay valid until next call on that core/thread or core_destroy.
+ *   - Execution scope (v1.0-candidate): SfCoreVtableV1.step drives SF_EXEC_CAUSAL_LM,
+ *     SF_EXEC_MULTIMODAL_LM (HTTP vision experimental), and SF_EXEC_DECISION_HEAD;
+ *     non-LLM kinds attach extension tables via sf_core_query_extension_v1().
  */
 #ifndef SUBFRAME_CORE_H
 #define SUBFRAME_CORE_H
@@ -321,6 +320,7 @@ enum SfStepMode {
 #define SF_STEP_FLAG_CAPTURE_PHASE      (1u << 3) /* populate SfStepTelemetry.phases (CLI --profile) */
 #define SF_STEP_FLAG_ALL_ROW_LOGITS     (1u << 4) /* on PREFILL+RETURN_TOPK: emit all total_tokens rows */
 #define SF_STEP_FLAG_PREFILL_NO_LOGITS  (1u << 5) /* on intermediate PREFILL chunks: skip final norm/LM-head */
+/* Cores MUST reject unknown/reserved or unsupported SF_STEP_FLAG_* bits with SF_ERR_UNSUPPORTED. */
 
 typedef struct SfStepInput {
     uint32_t struct_size;
@@ -485,7 +485,8 @@ typedef struct SfCoreVtableV1 {
     SfStatus (*slot_snapshot)(SfCore *core, uint32_t slot_id);
     /* Batched commit after SF_STEP_VERIFY_REPLAY: accepted_tokens[i] == 0 rolls back
      * slot_ids[i] to its pre-verify snapshot; > 0 commits accepted_tokens[i] verified
-     * tokens. Guaranteed consistent before draft_absorb / slot_clone_cow / step. */
+     * tokens. Preflight-validates all rows (active slots, accepted <= verified count)
+     * before mutating any slot. Consistent before draft_absorb/slot_clone_cow/step. */
     SfStatus (*slot_commit_batch)(SfCore *core, const uint32_t *slot_ids,
                                   const uint32_t *accepted_tokens, uint32_t num_slots);
     SfStatus (*slot_rollback)(SfCore *core, uint32_t slot_id);

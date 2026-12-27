@@ -8,7 +8,8 @@ use rk_abi::{
 
 fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
     let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
-    CoreLibrary::from_static_vtable(static_ref).expect("valid vtable")
+    // SAFETY: Test vtables are based on `rk_mock_core::vtable()` with controlled probe overrides.
+    unsafe { CoreLibrary::from_static(static_ref) }.expect("valid vtable")
 }
 
 #[test]
@@ -407,5 +408,180 @@ fn strict_zero_draft_width_core_passes_check_abi() {
     assert!(
         !checks.contains(&"in_model_mtp"),
         "in_model_mtp should not run when cap is cleared: {checks:?}"
+    );
+}
+
+#[test]
+fn t13_unknown_flag_and_batch_commit_probes_pass_on_c_template_and_catch_faults() {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. Compile the real C starter template (`templates/c/src/core.c`) as a shared library
+    //    and prove it passes verify_core_library, unknown-flag rejection, atomic commit
+    //    preflight, and output-struct short `struct_size` rejection.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.join("../..");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let work_dir = std::env::temp_dir().join(format!("sf_tpl_abi_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&work_dir).expect("mkdir");
+    let src = std::fs::read_to_string(repo_root.join("templates/c/src/core.c"))
+        .expect("read templates/c/src/core.c")
+        .replace("{{NAME}}", "test-c-core")
+        .replace("{{BACKEND}}", "cpu");
+    let c_path = work_dir.join("core.c");
+    let so_path = work_dir.join(if cfg!(target_os = "macos") {
+        "libcore.dylib"
+    } else {
+        "libcore.so"
+    });
+    std::fs::write(&c_path, src).expect("write core.c");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let out = Command::new(&cc)
+        .args([
+            "-std=c11", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-I",
+        ])
+        .arg(repo_root.join("include"))
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&so_path)
+        .output()
+        .expect("compile C template");
+    assert!(
+        out.status.success(),
+        "C template compile failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let lib = unsafe { CoreLibrary::load_dynamic(&so_path) }.expect("load compiled C template");
+    verify_core_library(
+        lib.clone(),
+        "c-template",
+        "mock/weights".to_string(),
+        0,
+        false,
+    )
+    .expect("C template must pass check-abi");
+
+    // Verify output-struct short struct_size rejection directly via raw vtable.
+    let vt = lib.vtable();
+    let mut short_isa = SfIsaCaps {
+        struct_size: 4,
+        ..Default::default()
+    };
+    let mut ok_dev = SfDeviceCaps::default();
+    assert_eq!(
+        unsafe { (vt.probe_caps.unwrap())(0, &mut short_isa, &mut ok_dev) },
+        rk_abi::SF_ERR_INVALID_ARG
+    );
+
+    let mut handle =
+        CoreHandle::create(lib.clone(), &rk_abi::CoreCreateConfig::default()).expect("create");
+    handle
+        .load_weights(&rk_abi::WeightLoadConfig {
+            model_dir: "mock/weights".into(),
+            ..Default::default()
+        })
+        .expect("load_weights");
+    let meta = handle.snapshot_metadata().expect("snapshot_metadata");
+    let slot = handle.slot_alloc().expect("slot_alloc");
+    let prompt = [1u32, 2, 3, 4];
+    let mut prefill_tok = [0u32; 1];
+    let run_prefill = |h: &mut CoreHandle, s: u32, out_tok: &mut [u32; 1]| {
+        h.step(
+            &StepInputView {
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
+                top_k: 0,
+                slot_ids: &[s],
+                pos_offsets: &[0],
+                row_counts: &[4],
+                token_ids: &prompt,
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(out_tok),
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            None,
+        )
+        .expect("prefill");
+    };
+    run_prefill(&mut handle, slot, &mut prefill_tok);
+    let expected_decode = (prefill_tok[0] + 1) % meta.model.vocab_size;
+    step_probes::check_unknown_step_flag_rejection(
+        &mut handle,
+        &meta,
+        slot,
+        4,
+        prefill_tok[0],
+        expected_decode,
+    )
+    .expect("C template must reject unknown SF_STEP_FLAG_* bits");
+    step_probes::check_batch_commit_preflight_atomicity(&mut handle, &meta, slot, &prompt)
+        .expect("C template must preflight-validate slot_commit_batch atomically");
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    // 2. Self-contained planted-fault red checks (independent of rk-mock-core state):
+    unsafe extern "C" fn step_ignore_unknown_flag(
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        opt_tel: *mut SfStepTelemetry,
+    ) -> SfStatus {
+        let mut clean = unsafe { *input };
+        clean.flags &= !(1u32 << 31);
+        unsafe { (rk_mock_core::vtable().step.unwrap())(core, &clean, output, opt_tel) }
+    }
+    unsafe extern "C" fn commit_non_atomic(
+        core: *mut SfCore,
+        slot_ids: *const u32,
+        accepted: *const u32,
+        num_slots: u32,
+    ) -> SfStatus {
+        let base_commit = rk_mock_core::vtable().slot_commit_batch.unwrap();
+        if num_slots >= 2 {
+            let _ = unsafe { base_commit(core, slot_ids, accepted, 1) };
+            return rk_abi::SF_ERR_INVALID_SLOT;
+        }
+        unsafe { base_commit(core, slot_ids, accepted, num_slots) }
+    }
+    let mut bad_vt = *rk_mock_core::vtable();
+    bad_vt.step = Some(step_ignore_unknown_flag);
+    bad_vt.slot_commit_batch = Some(commit_non_atomic);
+    let mut bad_h = CoreHandle::create(leak_vtable(bad_vt), &rk_abi::CoreCreateConfig::default())
+        .expect("bad create");
+    bad_h
+        .load_weights(&rk_abi::WeightLoadConfig {
+            model_dir: "mock/weights".into(),
+            ..Default::default()
+        })
+        .expect("bad load");
+    let bad_meta = bad_h.snapshot_metadata().expect("bad meta");
+    let bad_slot = bad_h.slot_alloc().expect("bad slot");
+    let mut bad_pf = [0u32; 1];
+    run_prefill(&mut bad_h, bad_slot, &mut bad_pf);
+    assert!(
+        step_probes::check_unknown_step_flag_rejection(
+            &mut bad_h, &bad_meta, bad_slot, 4, bad_pf[0], 0
+        )
+        .is_err(),
+        "probe must fail red when core ignores unknown SF_STEP_FLAG_* bit"
+    );
+    assert!(
+        step_probes::check_batch_commit_preflight_atomicity(
+            &mut bad_h, &bad_meta, bad_slot, &prompt
+        )
+        .is_err(),
+        "probe must fail red when slot_commit_batch mutates slot 0 before failing"
     );
 }

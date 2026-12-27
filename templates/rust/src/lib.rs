@@ -6,11 +6,11 @@ use abi::{
     SF_ABI_VERSION, SF_ABI_VERSION_MAJOR, SF_BACKEND_CPU_MOCK, SF_BACKEND_CUDA,
     SF_BACKEND_HIP, SF_BACKEND_METAL, SF_CORE_CAP_DETERMINISTIC, SF_ERR_ABI_MISMATCH,
     SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_ERR_NO_FREE_SLOTS,
-    SF_ERR_UNSUPPORTED, SF_EXEC_CAUSAL_LM, SF_FMT_CUSTOM, SF_OK, SF_STEP_DECODE,
-    SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP,
-    SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, SfCoreCreateParams, SfCoreVtableV1, SfDeviceCaps,
-    SfIsaCaps, SfModelDesc, SfSlotStats, SfStepInput, SfStepOutput, SfStepTelemetry,
-    SfWeightLoadParams,
+    SF_ERR_STATE_NOT_REPLAYABLE, SF_ERR_UNSUPPORTED, SF_EXEC_CAUSAL_LM, SF_FMT_CUSTOM, SF_OK,
+    SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_DETERMINISTIC,
+    SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, SfCoreCreateParams,
+    SfCoreVtableV1, SfDeviceCaps, SfIsaCaps, SfModelDesc, SfSlotStats, SfStepInput, SfStepOutput,
+    SfStepTelemetry, SfWeightLoadParams,
 };
 use core::cell::RefCell;
 use core::ffi::c_char;
@@ -20,6 +20,8 @@ use core::ptr;
 const MAX_SLOTS: usize = 16;
 const VOCAB_SIZE: u32 = 32_768;
 const MAX_SEQ_LEN: u32 = 4096;
+const SUPPORTED_STEP_FLAGS: u32 =
+    SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_CAPTURE_PHASE | SF_STEP_FLAG_PREFILL_NO_LOGITS;
 const SELECTED_BACKEND: &str = "{{BACKEND}}";
 
 const fn selected_backend_kind() -> u32 {
@@ -60,6 +62,7 @@ pub struct SfCore {
     active_mask: u32,
     seq_lens: [u32; MAX_SLOTS],
     snap_lens: [u32; MAX_SLOTS],
+    verified_counts: [u32; MAX_SLOTS],
     last_error: [c_char; 128],
 }
 
@@ -84,6 +87,16 @@ fn fail_core(core: &mut SfCore, code: i32, msg: &str) -> i32 {
     code
 }
 
+fn check_out_header(struct_size: u32, abi_version: u32, min_size: usize) -> i32 {
+    if struct_size < min_size as u32 {
+        return SF_ERR_INVALID_ARG;
+    }
+    if abi_version != 0 && (abi_version >> 16) != SF_ABI_VERSION_MAJOR {
+        return SF_ERR_ABI_MISMATCH;
+    }
+    SF_OK
+}
+
 unsafe extern "C" fn probe_caps(
     device_index: u32,
     out_isa: *mut SfIsaCaps,
@@ -93,6 +106,16 @@ unsafe extern "C" fn probe_caps(
     if out_isa.is_null() || out_dev.is_null() {
         set_thread_err("probe_caps received NULL output pointer");
         return SF_ERR_INVALID_ARG;
+    }
+    let st = check_out_header(unsafe { (*out_isa).struct_size }, unsafe { (*out_isa).abi_version }, size_of::<SfIsaCaps>());
+    if st != SF_OK {
+        set_thread_err("invalid SfIsaCaps header");
+        return st;
+    }
+    let st = check_out_header(unsafe { (*out_dev).struct_size }, unsafe { (*out_dev).abi_version }, size_of::<SfDeviceCaps>());
+    if st != SF_OK {
+        set_thread_err("invalid SfDeviceCaps header");
+        return st;
     }
     if device_index != 0 {
         set_thread_err("template core only exposes device 0");
@@ -156,6 +179,7 @@ unsafe extern "C" fn core_create(
         active_mask: 0,
         seq_lens: [0; MAX_SLOTS],
         snap_lens: [0; MAX_SLOTS],
+        verified_counts: [0; MAX_SLOTS],
         last_error: [0; 128],
     });
     unsafe { *out_core = Box::into_raw(core) };
@@ -184,6 +208,10 @@ unsafe extern "C" fn core_load_weights(
 unsafe extern "C" fn core_describe(core: *const SfCore, out_desc: *mut SfModelDesc) -> i32 {
     if core.is_null() || out_desc.is_null() {
         return SF_ERR_INVALID_ARG;
+    }
+    let st = check_out_header(unsafe { (*out_desc).struct_size }, unsafe { (*out_desc).abi_version }, size_of::<SfModelDesc>());
+    if st != SF_OK {
+        return st;
     }
     let c = unsafe { &*core };
     let mut desc = SfModelDesc {
@@ -260,6 +288,7 @@ unsafe extern "C" fn slot_alloc(core: *mut SfCore, out_slot_id: *mut u32) -> i32
             c.active_mask |= 1u32 << i;
             c.seq_lens[i as usize] = 0;
             c.snap_lens[i as usize] = 0;
+            c.verified_counts[i as usize] = 0;
             unsafe { *out_slot_id = i };
             return SF_OK;
         }
@@ -268,55 +297,40 @@ unsafe extern "C" fn slot_alloc(core: *mut SfCore, out_slot_id: *mut u32) -> i32
 }
 
 unsafe extern "C" fn slot_free(core: *mut SfCore, slot_id: u32) -> i32 {
-    if core.is_null() {
-        return SF_ERR_INVALID_ARG;
-    }
+    if core.is_null() { return SF_ERR_INVALID_ARG; }
     let c = unsafe { &mut *core };
-    if slot_id >= c.max_slots {
-        return SF_ERR_INVALID_SLOT;
+    if slot_id >= c.max_slots || (c.active_mask & (1u32 << slot_id)) == 0 {
+        return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
     }
     c.active_mask &= !(1u32 << slot_id);
     c.seq_lens[slot_id as usize] = 0;
     c.snap_lens[slot_id as usize] = 0;
+    c.verified_counts[slot_id as usize] = 0;
     SF_OK
 }
 
 unsafe extern "C" fn slot_reset(core: *mut SfCore, slot_id: u32) -> i32 {
-    if core.is_null() {
-        return SF_ERR_INVALID_ARG;
-    }
+    if core.is_null() { return SF_ERR_INVALID_ARG; }
     let c = unsafe { &mut *core };
-    if slot_id >= c.max_slots {
-        return SF_ERR_INVALID_SLOT;
+    if slot_id >= c.max_slots || (c.active_mask & (1u32 << slot_id)) == 0 {
+        return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
     }
     c.seq_lens[slot_id as usize] = 0;
     c.snap_lens[slot_id as usize] = 0;
+    c.verified_counts[slot_id as usize] = 0;
     SF_OK
 }
 
-unsafe extern "C" fn slot_clone_cow(
-    core: *mut SfCore,
-    _src: u32,
-    _prefix: u32,
-    _dst: *mut u32,
-) -> i32 {
-    if core.is_null() {
-        return SF_ERR_INVALID_ARG;
-    }
-    fail_core(
-        unsafe { &mut *core },
-        SF_ERR_UNSUPPORTED,
-        "slot_clone_cow not implemented in starter core",
-    )
+unsafe extern "C" fn slot_clone_cow(core: *mut SfCore, _s: u32, _p: u32, _d: *mut u32) -> i32 {
+    if core.is_null() { return SF_ERR_INVALID_ARG; }
+    fail_core(unsafe { &mut *core }, SF_ERR_UNSUPPORTED, "slot_clone_cow not implemented in starter core")
 }
 
 unsafe extern "C" fn slot_snapshot(core: *mut SfCore, slot_id: u32) -> i32 {
-    if core.is_null() {
-        return SF_ERR_INVALID_ARG;
-    }
+    if core.is_null() { return SF_ERR_INVALID_ARG; }
     let c = unsafe { &mut *core };
-    if slot_id >= c.max_slots {
-        return SF_ERR_INVALID_SLOT;
+    if slot_id >= c.max_slots || (c.active_mask & (1u32 << slot_id)) == 0 {
+        return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
     }
     c.snap_lens[slot_id as usize] = c.seq_lens[slot_id as usize];
     SF_OK
@@ -332,54 +346,66 @@ unsafe extern "C" fn slot_commit_batch(
         return SF_ERR_INVALID_ARG;
     }
     let c = unsafe { &mut *core };
-    for i in 0..num_slots as usize {
+    let n = num_slots as usize;
+    // Preflight all entries before mutating any slot so failures leave state untouched.
+    for i in 0..n {
         let id = unsafe { *slot_ids.add(i) };
-        if id >= c.max_slots {
-            return SF_ERR_INVALID_SLOT;
+        let acc = unsafe { *accepted.add(i) };
+        if id >= c.max_slots || (c.active_mask & (1u32 << id)) == 0 {
+            return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
         }
-        c.seq_lens[id as usize] =
-            c.snap_lens[id as usize].saturating_add(unsafe { *accepted.add(i) });
+        for j in 0..i {
+            if unsafe { *slot_ids.add(j) } == id {
+                return fail_core(c, SF_ERR_INVALID_ARG, "duplicate slot_id in slot_commit_batch");
+            }
+        }
+        let idx = id as usize;
+        if c.verified_counts[idx] == 0 {
+            return fail_core(c, SF_ERR_STATE_NOT_REPLAYABLE, "slot_commit_batch without pending verify");
+        }
+        if acc > c.verified_counts[idx] {
+            return fail_core(c, SF_ERR_INVALID_ARG, "accepted_tokens exceeds verified count");
+        }
+        if c.snap_lens[idx] > MAX_SEQ_LEN || acc > MAX_SEQ_LEN - c.snap_lens[idx] {
+            return fail_core(c, SF_ERR_INVALID_ARG, "commit exceeds max_seq_len");
+        }
+    }
+    for i in 0..n {
+        let idx = unsafe { *slot_ids.add(i) } as usize;
+        c.seq_lens[idx] = c.snap_lens[idx] + unsafe { *accepted.add(i) };
+        c.verified_counts[idx] = 0;
     }
     SF_OK
 }
 
 unsafe extern "C" fn slot_rollback(core: *mut SfCore, slot_id: u32) -> i32 {
-    if core.is_null() {
-        return SF_ERR_INVALID_ARG;
-    }
+    if core.is_null() { return SF_ERR_INVALID_ARG; }
     let c = unsafe { &mut *core };
-    if slot_id >= c.max_slots {
-        return SF_ERR_INVALID_SLOT;
+    if slot_id >= c.max_slots || (c.active_mask & (1u32 << slot_id)) == 0 {
+        return fail_core(c, SF_ERR_INVALID_SLOT, "slot_id out of range or inactive");
     }
     c.seq_lens[slot_id as usize] = c.snap_lens[slot_id as usize];
+    c.verified_counts[slot_id as usize] = 0;
     SF_OK
 }
 
 unsafe extern "C" fn slot_spill(core: *mut SfCore, _slot_id: u32) -> i32 {
-    if core.is_null() {
-        return SF_ERR_INVALID_ARG;
-    }
-    fail_core(
-        unsafe { &mut *core },
-        SF_ERR_UNSUPPORTED,
-        "slot_spill not implemented in starter core",
-    )
+    if core.is_null() { return SF_ERR_INVALID_ARG; }
+    fail_core(unsafe { &mut *core }, SF_ERR_UNSUPPORTED, "slot_spill not implemented in starter core")
 }
 
 unsafe extern "C" fn slot_restore(core: *mut SfCore, _slot_id: u32) -> i32 {
-    if core.is_null() {
-        return SF_ERR_INVALID_ARG;
-    }
-    fail_core(
-        unsafe { &mut *core },
-        SF_ERR_UNSUPPORTED,
-        "slot_restore not implemented in starter core",
-    )
+    if core.is_null() { return SF_ERR_INVALID_ARG; }
+    fail_core(unsafe { &mut *core }, SF_ERR_UNSUPPORTED, "slot_restore not implemented in starter core")
 }
 
 unsafe extern "C" fn slot_stats(core: *const SfCore, out_stats: *mut SfSlotStats) -> i32 {
     if core.is_null() || out_stats.is_null() {
         return SF_ERR_INVALID_ARG;
+    }
+    let st = check_out_header(unsafe { (*out_stats).struct_size }, unsafe { (*out_stats).abi_version }, size_of::<SfSlotStats>());
+    if st != SF_OK {
+        return st;
     }
     let c = unsafe { &*core };
     let active = c.active_mask.count_ones();
@@ -429,11 +455,11 @@ unsafe extern "C" fn step(
             return fail_core(c, SF_ERR_ABI_MISMATCH, "SfStepTelemetry ABI major mismatch");
         }
     }
-    if (inp.flags & (SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_USE_MTP)) != 0 {
+    if (inp.flags & !SUPPORTED_STEP_FLAGS) != 0 {
         return fail_core(
             c,
             SF_ERR_UNSUPPORTED,
-            "SF_STEP_FLAG_RETURN_TOPK and SF_STEP_FLAG_USE_MTP are not implemented in starter core",
+            "unsupported or unknown SF_STEP_FLAG_* bit in starter core",
         );
     }
     if inp.mode != SF_STEP_PREFILL
@@ -505,14 +531,18 @@ unsafe extern "C" fn step(
         let rc = unsafe { *inp.row_counts.add(i) } as usize;
         if inp.mode == SF_STEP_VERIFY_REPLAY {
             c.snap_lens[id as usize] = c.seq_lens[id as usize];
+            c.verified_counts[id as usize] = rc as u32;
             for r in 0..rc {
                 let idx = cursor.wrapping_add(r);
                 let tok = unsafe { *inp.token_ids.add(idx) };
                 unsafe { *out.out_tokens.add(idx) = tok.wrapping_add(1) % VOCAB_SIZE };
             }
-        } else if required_out > 0 {
-            let last_tok = unsafe { *inp.token_ids.add(cursor.wrapping_add(rc - 1)) };
-            unsafe { *out.out_tokens.add(i) = last_tok.wrapping_add(1) % VOCAB_SIZE };
+        } else {
+            c.verified_counts[id as usize] = 0;
+            if required_out > 0 {
+                let last_tok = unsafe { *inp.token_ids.add(cursor.wrapping_add(rc - 1)) };
+                unsafe { *out.out_tokens.add(i) = last_tok.wrapping_add(1) % VOCAB_SIZE };
+            }
         }
         c.seq_lens[id as usize] = unsafe { *inp.pos_offsets.add(i) }.saturating_add(rc as u32);
         cursor = cursor.saturating_add(rc);

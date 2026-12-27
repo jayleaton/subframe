@@ -2,9 +2,15 @@
 
 use crate::manifest::Manifest;
 use crate::profile::HardwareProfile;
+use crate::topology::{
+    TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, resolve_topology, try_parse_topology_flag,
+};
 use crate::{help, load_core_library, next_arg, parse_u16, parse_u32, parse_usize};
+use rk_abi::SF_BACKEND_CPU_MOCK;
 use rk_kv::KvBudget;
-use rk_scheduler::{DrafterLoadConfig, SpecMode};
+use rk_scheduler::{
+    CoordinatorRendezvous, DEFAULT_RENDEZVOUS_TIMEOUT, DrafterLoadConfig, SpecMode,
+};
 use rk_tokenizer::ThinkTags;
 use std::path::Path;
 use subframe::Server;
@@ -34,6 +40,7 @@ struct ServeArgs {
     max_batch_size: Option<usize>,
     max_context_tokens: Option<usize>,
     device: Option<u32>,
+    topology: TopologyCliArgs,
 }
 
 fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
@@ -88,9 +95,11 @@ fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
             }
             "--help" | "-h" => return Ok(None),
             other => {
-                return Err(format!(
-                    "unknown `subframe serve` option `{other}`\n  fix: run `subframe serve --help`"
-                ));
+                if !try_parse_topology_flag(args, &mut i, &mut cfg.topology)? {
+                    return Err(format!(
+                        "unknown `subframe serve` option `{other}`\n  fix: run `subframe serve --help`"
+                    ));
+                }
             }
         }
         i += 1;
@@ -314,24 +323,41 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
             resolved.core, resolved.core
         )
     })?;
-    let (_, dev_caps) = lib
+    let (isa_caps, dev_caps) = lib
         .probe_caps(resolved.device)
         .map_err(|e| format!("probe_caps failed: {e}"))?;
+    let is_mock_backend = isa_caps.backend_kind == SF_BACKEND_CPU_MOCK;
+    let resolved_topo = resolve_topology(
+        &cfg.topology,
+        manifest,
+        cfg.device,
+        resolved.device,
+        is_mock_backend,
+        false,
+    )?;
+    let rank0_device = resolved_topo.device_for_rank;
+    let (_, rank0_dev_caps) = if rank0_device == resolved.device {
+        (isa_caps, dev_caps)
+    } else {
+        lib.probe_caps(rank0_device)
+            .map_err(|e| format!("probe_caps(device={rank0_device}) failed: {e}"))?
+    };
     let kv_budget = match &profile {
-        Some(prof) => prof.kv_budget(&dev_caps),
+        Some(prof) => prof.kv_budget(&rank0_dev_caps),
         None => KvBudget {
-            device_bytes: dev_caps.vram_bytes,
-            host_ram_bytes: dev_caps.uma_carveout_bytes,
+            device_bytes: rank0_dev_caps.vram_bytes,
+            host_ram_bytes: rank0_dev_caps.uma_carveout_bytes,
             nvme_bytes: 0,
         },
     };
     let drafter_cfg = build_drafter_config(resolved.spec_mode, resolved.drafter_spec.as_deref());
     let bind_addr = format!("{}:{}", resolved.host, resolved.port);
 
+    let mut worker_group: Option<WorkerProcessGroup> = None;
     let mut builder = Server::builder(lib)
         .model_dir(resolved.model.clone())
         .bind_addr(bind_addr.clone())
-        .device(resolved.device)
+        .device(rank0_device)
         .max_batch_size(resolved.max_batch_size)
         .max_context_tokens(resolved.max_context_tokens)
         .spec_mode(resolved.spec_mode)
@@ -356,16 +382,39 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     if let Some(opts) = resolved.core_options_json.clone() {
         builder = builder.core_options_json(opts);
     }
-    if let Some(topo) = resolved.topology.clone() {
-        builder = builder.topology(topo);
-    }
     if let Some(drafter) = drafter_cfg.clone() {
         builder = builder.drafter(drafter);
+    }
+    if let Some(topo) = resolved_topo.topology.clone() {
+        let rdv = CoordinatorRendezvous::bind(
+            topo,
+            resolved_topo.rendezvous_addr.as_deref(),
+            DEFAULT_RENDEZVOUS_TIMEOUT,
+        )
+        .map_err(|e| e.to_string())?;
+        if !resolved_topo.external_workers {
+            worker_group = Some(WorkerProcessGroup::spawn_local(&WorkerSpawnSpec {
+                core: &resolved.core,
+                model: &resolved.model,
+                aux_dir: resolved.aux_dir.as_deref(),
+                spill_dir: resolved.spill_dir.as_deref(),
+                core_options_json: resolved.core_options_json.as_deref(),
+                drafter: resolved.drafter_spec.as_deref(),
+                spec_mode: resolved.spec_mode,
+                max_batch_size: resolved.max_batch_size,
+                max_context_tokens: resolved.max_context_tokens,
+                topology: rdv.topology(),
+                worker_devices: &resolved_topo.worker_devices,
+                rendezvous_local_addr: rdv.local_addr(),
+            })?);
+        }
+        builder = builder.rendezvous(rdv);
     }
 
     let server = builder.build().map_err(|e| e.to_string())?;
     let meta = server.metadata();
     let model_name = server.state().config.model_name.clone();
+    let active_topo = server.state().config.topology.clone();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -375,7 +424,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     let drafter_label = drafter_cfg
         .as_ref()
         .map_or("none", |d| d.drafter_dir.as_str());
-    rt.block_on(async move {
+    let serve_res = rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&bind_addr)
             .await
             .map_err(|e| {
@@ -389,8 +438,12 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("failed to query local addr: {e}"))?;
         eprintln!(
             "subframe serve listening on http://{local_addr} (backend={}, model={model_name}, \
-             spec_mode={}, drafter={drafter_label}, allow_reload={})",
+             tp={}, pp={}, ep={}, world={}, spec_mode={}, drafter={drafter_label}, allow_reload={})",
             meta.backend_name(),
+            active_topo.tp_size,
+            active_topo.pp_size,
+            active_topo.ep_size,
+            active_topo.world_size,
             resolved.spec_mode.as_str(),
             resolved.allow_reload
         );
@@ -400,7 +453,11 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
             })
             .await
             .map_err(|e| e.to_string())
-    })?;
+    });
+    if let Some(mut workers) = worker_group {
+        workers.shutdown();
+    }
+    serve_res?;
 
     Ok(String::new())
 }

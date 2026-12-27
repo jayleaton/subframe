@@ -20,7 +20,7 @@ impl Scheduler {
     pub(crate) fn run_decode_step(&mut self) -> Result<(), EngineError> {
         self.scratch.clear_decode_buckets();
         let max_seq = self.model_desc.max_seq_len;
-        let has_ext_drafter = self.drafter.is_some();
+        let has_ext_drafter = self.cluster.has_drafter();
 
         for idx in 0..self.active.len() {
             let Some(slot) = self.active[idx].as_ref() else {
@@ -137,7 +137,7 @@ impl Scheduler {
                 .then_some(self.scratch.phases.as_mut_slice()),
         );
         let t0 = Instant::now();
-        self.core.step(
+        self.cluster.step(
             &StepInputView {
                 mode: SF_STEP_DECODE,
                 flags,
@@ -149,6 +149,7 @@ impl Scheduler {
                 vision_span_counts: None,
                 vision_spans: None,
             },
+            None,
             &mut StepOutputView {
                 out_tokens: Some(&mut self.scratch.out_tokens),
                 out_accepted_counts: Some(&mut self.scratch.out_accepted_counts[..n]),
@@ -259,7 +260,7 @@ impl Scheduler {
                 .then_some(self.scratch.phases.as_mut_slice()),
         );
         let t0 = Instant::now();
-        self.core.step(
+        self.cluster.step(
             &StepInputView {
                 mode: SF_STEP_DECODE,
                 flags,
@@ -271,6 +272,7 @@ impl Scheduler {
                 vision_span_counts: None,
                 vision_spans: None,
             },
+            None,
             &mut StepOutputView {
                 out_tokens: Some(&mut self.scratch.out_tokens[..n]),
                 out_accepted_counts: None,
@@ -337,7 +339,7 @@ impl Scheduler {
                 .then_some(self.scratch.phases.as_mut_slice()),
         );
         let t0 = Instant::now();
-        self.core.step(
+        self.cluster.step(
             &StepInputView {
                 mode: SF_STEP_DECODE,
                 flags,
@@ -349,6 +351,7 @@ impl Scheduler {
                 vision_span_counts: None,
                 vision_spans: None,
             },
+            None,
             &mut StepOutputView {
                 out_tokens: Some(&mut self.scratch.out_tokens[..n]),
                 out_accepted_counts: None,
@@ -470,16 +473,15 @@ impl Scheduler {
         slot_idx: usize,
         reason: FinishReason,
     ) -> Result<(), EngineError> {
-        let Some(slot) = self.active[slot_idx].take() else {
+        let Some(mut slot) = self.active[slot_idx].take() else {
             return Ok(());
         };
+        self.cluster.release_vision_spans(&mut slot.vision_spans);
         if slot.in_verify {
-            let _ = self.core.slot_rollback(slot.core_slot_id);
+            let _ = self.cluster.slot_rollback(slot.core_slot_id);
         }
-        self.core.slot_free(slot.core_slot_id)?;
-        if let Some(d) = self.drafter.as_mut() {
-            let _ = d.reset_slot(slot.core_slot_id);
-        }
+        self.cluster.slot_free(slot.core_slot_id)?;
+        let _ = self.cluster.draft_reset_slot(slot.core_slot_id);
         self.active_count = self.active_count.saturating_sub(1);
         self.active_context_tokens = self
             .active_context_tokens

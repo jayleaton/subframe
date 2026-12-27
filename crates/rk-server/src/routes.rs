@@ -143,6 +143,16 @@ pub(crate) fn parse_json_body<T: serde::de::DeserializeOwned>(
         .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}"), None))
 }
 
+fn topology_json(topo: &rk_abi::TopologyConfig) -> Value {
+    json!({
+        "tp_size": topo.tp_size,
+        "pp_size": topo.pp_size,
+        "ep_size": topo.ep_size,
+        "world_size": topo.world_size,
+        "comm_transport": topo.comm_transport_name(),
+    })
+}
+
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let meta = state.backend.metadata();
     Json(json!({
@@ -150,6 +160,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "ready": true,
         "model": state.config.model_name,
         "backend": meta.backend_name(),
+        "topology": topology_json(&state.config.topology),
     }))
 }
 
@@ -191,6 +202,7 @@ async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
             "object": "model",
             "created": 0,
             "owned_by": "recipe-kit",
+            "topology": topology_json(&state.config.topology),
             "capabilities": {
                 "thinking_switch": thinking_enabled,
                 "thinking_applicable": thinking_enabled
@@ -207,6 +219,7 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
         "abi_version": format!("{}.{}", meta.model.abi_version >> 16, meta.model.abi_version & 0xffff),
         "backend": meta.backend_name(),
         "model_id": meta.model_id(),
+        "topology": topology_json(&state.config.topology),
         "core_capabilities_json": meta.capabilities_json,
         "core_capabilities": core_caps,
         "isa": {

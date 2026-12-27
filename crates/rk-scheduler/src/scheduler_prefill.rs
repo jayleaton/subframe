@@ -3,11 +3,12 @@
 use crate::api::{
     EngineError, TeacherForceMode, TeacherForceRequest, TeacherForceResponse, VisionPayload,
 };
+use crate::core_cluster::{CoreCluster, TrackedVisionSpan};
 use crate::sampler::sample_from_topk;
 use crate::scheduler::{Scheduler, SlotPhase};
 use crate::scheduler_steps::record_step_telemetry_parts;
 use rk_abi::{
-    AbiError, CoreHandle, SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_CAPTURE_PHASE,
+    AbiError, SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_CAPTURE_PHASE,
     SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK,
     SF_STEP_PREFILL, StepInputView, StepOutputView, StepTelemetryView, VisionSpanHandle,
 };
@@ -44,17 +45,13 @@ impl Scheduler {
             )));
         }
         let top_k = req.top_k;
-        let slot_id = self.prefix_cache.alloc_slot_with_eviction(
-            &mut self.core,
-            self.drafter.as_mut(),
-            self.metrics.as_deref(),
-        )?;
+        let slot_id = self
+            .prefix_cache
+            .alloc_slot_with_eviction_exec(&mut self.cluster, self.metrics.as_deref())?;
 
         let result = self.run_teacher_force_on_slot(slot_id, &req.token_ids, req.mode, top_k);
-        let _ = self.core.slot_free(slot_id);
-        if let Some(d) = self.drafter.as_mut() {
-            let _ = d.reset_slot(slot_id);
-        }
+        let _ = self.cluster.slot_free(slot_id);
+        let _ = self.cluster.draft_reset_slot(slot_id);
         result
     }
 
@@ -74,7 +71,7 @@ impl Scheduler {
 
         match mode {
             TeacherForceMode::Prefill => {
-                self.core.step(
+                self.cluster.step(
                     &StepInputView {
                         mode: SF_STEP_PREFILL,
                         flags: SF_STEP_FLAG_DETERMINISTIC
@@ -88,6 +85,7 @@ impl Scheduler {
                         vision_span_counts: None,
                         vision_spans: None,
                     },
+                    None,
                     &mut StepOutputView {
                         out_tokens: Some(&mut out_tok),
                         out_accepted_counts: None,
@@ -109,7 +107,7 @@ impl Scheduler {
                     } else {
                         SF_STEP_DECODE
                     };
-                    self.core.step(
+                    self.cluster.step(
                         &StepInputView {
                             mode: step_mode,
                             flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_RETURN_TOPK,
@@ -121,6 +119,7 @@ impl Scheduler {
                             vision_span_counts: None,
                             vision_spans: None,
                         },
+                        None,
                         &mut StepOutputView {
                             out_tokens: Some(&mut out_tok),
                             out_accepted_counts: None,
@@ -246,6 +245,7 @@ impl Scheduler {
         }
         self.scratch.clear_step_inputs();
         let mut vision_refs: Vec<&VisionSpanHandle> = Vec::new();
+        let mut vision_ids: Vec<u64> = Vec::new();
         let per_slot_cap = (self.scratch.max_step_tokens / count.max(1))
             .min(chunk_budget)
             .max(1);
@@ -267,10 +267,11 @@ impl Scheduler {
                 .extend_from_slice(&slot.prompt_tokens[start..end]);
 
             let mut vcount = 0u32;
-            for (vpos, handle) in &slot.vision_spans {
+            for (vpos, span) in &slot.vision_spans {
                 let p = *vpos as usize;
                 if p >= start && p < end {
-                    vision_refs.push(handle);
+                    vision_refs.push(&span.handle);
+                    vision_ids.push(span.span_id);
                     vcount += 1;
                 }
             }
@@ -296,7 +297,7 @@ impl Scheduler {
                 .then_some(self.scratch.phases.as_mut_slice()),
         );
         let t0 = Instant::now();
-        self.core.step(
+        self.cluster.step(
             &StepInputView {
                 mode: SF_STEP_PREFILL,
                 flags,
@@ -308,6 +309,7 @@ impl Scheduler {
                 vision_span_counts: any_vision.then_some(self.scratch.vision_counts.as_slice()),
                 vision_spans: any_vision.then_some(vision_refs.as_slice()),
             },
+            any_vision.then_some(vision_ids.as_slice()),
             &mut StepOutputView {
                 out_tokens: None,
                 out_accepted_counts: None,
@@ -331,9 +333,8 @@ impl Scheduler {
         );
 
         // Absorb intermediate prefill chunk hidden-state taps into external drafter immediately.
-        if let Some(d) = self.drafter.as_mut() {
-            d.absorb(&self.scratch.slot_ids, &self.scratch.row_counts)?;
-        }
+        self.cluster
+            .draft_absorb(&self.scratch.slot_ids, &self.scratch.row_counts)?;
 
         for k in 0..count {
             let idx = self.scratch.prefill_nonfinal_idx[start_k + k];
@@ -356,6 +357,7 @@ impl Scheduler {
         }
         self.scratch.clear_step_inputs();
         let mut vision_refs: Vec<&VisionSpanHandle> = Vec::new();
+        let mut vision_ids: Vec<u64> = Vec::new();
 
         for k in start_k..end_k {
             let idx = if sampled {
@@ -384,10 +386,11 @@ impl Scheduler {
                 .extend_from_slice(&slot.prompt_tokens[start..end]);
 
             let mut vcount = 0u32;
-            for (vpos, handle) in &slot.vision_spans {
+            for (vpos, span) in &slot.vision_spans {
                 let p = *vpos as usize;
                 if p >= start && p < end {
-                    vision_refs.push(handle);
+                    vision_refs.push(&span.handle);
+                    vision_ids.push(span.span_id);
                     vcount += 1;
                 }
             }
@@ -421,7 +424,7 @@ impl Scheduler {
                 .then_some(self.scratch.phases.as_mut_slice()),
         );
         let t0 = Instant::now();
-        self.core.step(
+        self.cluster.step(
             &StepInputView {
                 mode: SF_STEP_PREFILL,
                 flags,
@@ -433,6 +436,7 @@ impl Scheduler {
                 vision_span_counts: any_vision.then_some(self.scratch.vision_counts.as_slice()),
                 vision_spans: any_vision.then_some(vision_refs.as_slice()),
             },
+            any_vision.then_some(vision_ids.as_slice()),
             &mut StepOutputView {
                 out_tokens: Some(&mut self.scratch.out_tokens[..admitted]),
                 out_accepted_counts: None,
@@ -456,9 +460,8 @@ impl Scheduler {
         );
 
         // Immediately absorb target hidden-state taps post-prefill before any other slot runs.
-        if let Some(d) = self.drafter.as_mut() {
-            d.absorb(&self.scratch.slot_ids, &self.scratch.row_counts)?;
-        }
+        self.cluster
+            .draft_absorb(&self.scratch.slot_ids, &self.scratch.row_counts)?;
 
         let top_k_usize = top_k as usize;
         for k in 0..admitted {
@@ -485,16 +488,16 @@ impl Scheduler {
                 greedy_tok
             };
 
-            let core_slot_id = {
+            let (core_slot_id, mut released_spans) = {
                 let slot = self.active[idx].as_mut().expect("active slot");
                 slot.prefill_cursor = slot.prompt_tokens.len();
                 slot.pos = slot.prompt_tokens.len() as u32;
                 slot.phase = SlotPhase::Decode;
                 slot.anchor_token = first_tok;
-                slot.vision_spans.clear();
                 self.copy_indices[idx].push_slice(&slot.prompt_tokens);
-                slot.core_slot_id
+                (slot.core_slot_id, std::mem::take(&mut slot.vision_spans))
             };
+            self.cluster.release_vision_spans(&mut released_spans);
 
             if self.config.enable_prefix_cache {
                 let (prompt_ref, vision_ref) = {
@@ -502,9 +505,8 @@ impl Scheduler {
                     (slot.prompt_tokens.as_slice(), slot.vision_hashes.as_slice())
                 };
                 // Snapshot post-prefill `(cache_slot, first_greedy_token)` (with absorbed drafter).
-                let _ = self.prefix_cache.cache_post_prefill(
-                    &mut self.core,
-                    self.drafter.as_mut(),
+                let _ = self.prefix_cache.cache_post_prefill_exec(
+                    &mut self.cluster,
                     core_slot_id,
                     prompt_ref,
                     vision_ref,
@@ -522,10 +524,10 @@ impl Scheduler {
 }
 
 pub(crate) fn encode_vision_spans(
-    core: &mut CoreHandle,
+    cluster: &mut CoreCluster,
     payloads: &[VisionPayload],
     skip_before_pos: u32,
-) -> Result<Vec<(u32, VisionSpanHandle)>, AbiError> {
+) -> Result<Vec<(u32, TrackedVisionSpan)>, AbiError> {
     if payloads.is_empty() {
         return Ok(Vec::new());
     }
@@ -534,7 +536,7 @@ pub(crate) fn encode_vision_spans(
         if v.insert_token_pos < skip_before_pos {
             continue;
         }
-        let handle = core.vision_encode(
+        let span = cluster.vision_encode(
             v.dtype,
             v.width,
             v.height,
@@ -542,7 +544,7 @@ pub(crate) fn encode_vision_spans(
             v.insert_token_pos,
             &v.data,
         )?;
-        out.push((v.insert_token_pos, handle));
+        out.push((v.insert_token_pos, span));
     }
     Ok(out)
 }

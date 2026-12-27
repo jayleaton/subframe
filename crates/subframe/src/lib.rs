@@ -17,6 +17,7 @@
 //! - Prometheus metric series prefix: `rk:`
 
 pub mod server;
+pub mod worker;
 
 pub use axum;
 pub use rk_abi as abi;
@@ -34,9 +35,13 @@ pub use rk_abi::{
     WeightLoadConfig,
 };
 pub use rk_kv::KvBudget;
-pub use rk_scheduler::{DrafterLoadConfig, EngineConfig, SchedulerConfig, SpecMode};
+pub use rk_scheduler::{
+    CoordinatorRendezvous, DrafterLoadConfig, EngineConfig, FollowerConfig, SchedulerConfig,
+    SpecMode, run_follower,
+};
 pub use rk_server::{AppState, ENDPOINTS, InferenceBackend, SchedulerBackend, ServerConfig};
 pub use rk_telemetry::MetricsRegistry;
 pub use rk_tokenizer::{MockTokenizer, Tokenizer, TokenizerConfig};
 
 pub use server::{CoreSource, RunningServer, Server, ServerBuilder, ServerError};
+pub use worker::{Worker, WorkerBuilder};

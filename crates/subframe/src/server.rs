@@ -7,8 +7,8 @@ use rk_abi::{
 };
 use rk_kv::KvBudget;
 use rk_scheduler::{
-    DEFAULT_PREFILL_CHUNK_COLD, DEFAULT_PREFILL_CHUNK_MIXED, DrafterLoadConfig, EngineConfig,
-    SchedulerConfig, SpecMode,
+    CoordinatorRendezvous, DEFAULT_PREFILL_CHUNK_COLD, DEFAULT_PREFILL_CHUNK_MIXED,
+    DrafterLoadConfig, EngineConfig, SchedulerConfig, SpecMode,
 };
 use rk_server::{AppState, InferenceBackend, SchedulerBackend, ServerConfig, build_router, serve};
 use rk_telemetry::MetricsRegistry;
@@ -88,7 +88,7 @@ impl CoreSource {
         Ok(Self::Library(lib))
     }
 
-    fn resolve(self) -> Result<Arc<CoreLibrary>, ServerError> {
+    pub(crate) fn resolve(self) -> Result<Arc<CoreLibrary>, ServerError> {
         match self {
             Self::Library(lib) => Ok(lib),
             Self::StaticVtable(vt) => CoreLibrary::from_static_vtable(vt)
@@ -127,6 +127,7 @@ pub struct ServerBuilder {
     prefill_chunk_mixed: usize,
     core_options_json: Option<String>,
     topology: Option<TopologyConfig>,
+    rendezvous: Option<CoordinatorRendezvous>,
     allow_reload: bool,
     tokenizer: Option<(Arc<dyn Tokenizer>, TokenizerConfig)>,
     tokenizer_path: Option<String>,
@@ -154,6 +155,7 @@ impl ServerBuilder {
             prefill_chunk_mixed: DEFAULT_PREFILL_CHUNK_MIXED,
             core_options_json: None,
             topology: None,
+            rendezvous: None,
             allow_reload: false,
             tokenizer: None,
             tokenizer_path: None,
@@ -247,6 +249,14 @@ impl ServerBuilder {
         self
     }
 
+    /// Attach a bound Rank 0 [`CoordinatorRendezvous`] for multi-rank TP/PP/EP execution.
+    #[must_use]
+    pub fn rendezvous(mut self, rendezvous: CoordinatorRendezvous) -> Self {
+        self.topology = Some(rendezvous.topology().clone());
+        self.rendezvous = Some(rendezvous);
+        self
+    }
+
     #[must_use]
     pub fn allow_reload(mut self, allow_reload: bool) -> Self {
         self.allow_reload = allow_reload;
@@ -289,12 +299,22 @@ impl ServerBuilder {
             return Err(ServerError::new("prefill chunk sizes must be >= 1"));
         }
 
+        let active_topology = self
+            .rendezvous
+            .as_ref()
+            .map(|r| r.topology().clone())
+            .or_else(|| self.topology.clone())
+            .unwrap_or_default();
         let launch = CoreLaunchConfig {
             create: CoreCreateConfig {
                 device_index: self.device_index,
                 max_batch_slots: self.max_batch_size.min(u32::MAX as usize) as u32,
                 max_seq_len: self.max_context_tokens.min(u32::MAX as usize) as u32,
-                topology: self.topology,
+                topology: if active_topology.is_distributed() {
+                    Some(active_topology.clone())
+                } else {
+                    self.topology
+                },
                 core_options_json: self.core_options_json,
                 ..Default::default()
             },
@@ -366,14 +386,25 @@ impl ServerBuilder {
         engine_cfg.eos_token_ids = tokenizer.eos_token_ids();
 
         let backend = Arc::new(
-            SchedulerBackend::start(
-                lib,
-                create_cfg,
-                weight_cfg,
-                drafter_cfg,
-                engine_cfg,
-                Arc::clone(&metrics),
-            )
+            match self.rendezvous {
+                Some(rdv) => SchedulerBackend::start_distributed(
+                    lib,
+                    create_cfg,
+                    weight_cfg,
+                    drafter_cfg,
+                    engine_cfg,
+                    Arc::clone(&metrics),
+                    rdv,
+                ),
+                None => SchedulerBackend::start(
+                    lib,
+                    create_cfg,
+                    weight_cfg,
+                    drafter_cfg,
+                    engine_cfg,
+                    Arc::clone(&metrics),
+                ),
+            }
             .map_err(|err| ServerError::new(format!("failed to start scheduler backend: {err}")))?,
         );
         let meta = backend.metadata();
@@ -395,6 +426,7 @@ impl ServerBuilder {
                 kv_budget,
             },
         );
+        server_cfg.topology = active_topology;
         server_cfg.allow_reload = self.allow_reload;
         match self.think_tags_override {
             Some(Some(tags)) => server_cfg.think_tags = Some(tags),

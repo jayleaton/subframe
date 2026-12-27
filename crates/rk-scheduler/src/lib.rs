@@ -3,6 +3,13 @@
 
 pub mod api;
 mod copy_index;
+mod core_cluster;
+mod dist_coordinator;
+mod dist_coordinator_ext;
+mod dist_follower;
+mod dist_follower_ops;
+mod dist_proto;
+mod dist_rendezvous;
 pub mod engine;
 pub mod sampler;
 pub mod scheduler;
@@ -20,6 +27,12 @@ pub use api::{
     FinishReason, ReloadConfig, RequestId, RequestStream, SamplingParams, SchedulerConfig,
     SpecMode, SubmitRequest, TeacherForceMode, TeacherForceRequest, TeacherForceResponse,
     TokenEvent, VisionPayload,
+};
+pub use dist_coordinator::CoordinatorCluster;
+pub use dist_follower::{FollowerConfig, run_follower};
+pub use dist_rendezvous::{
+    AcceptedFollowers, CoordinatorRendezvous, DEFAULT_CONTROL_IO_TIMEOUT,
+    DEFAULT_RENDEZVOUS_TIMEOUT,
 };
 pub use engine::EngineHandle;
 pub use sampler::{DEFAULT_SAMPLING_SEED, SplitMix64, sample_from_topk};

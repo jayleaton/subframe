@@ -156,8 +156,8 @@ enum SfKvGroupMode {
     SF_KV_GROUP_UNEVEN_SPLIT = 2u  /* explicit contiguous head-group range via kv_group_start/count */
 };
 
-/* Experimental (subject to change before 1.0 freeze): single-rank shell
- * plumbing only; multi-rank launch/follower orchestration is planned for v1.1. */
+/* Multi-rank TP/PP/EP topology descriptor passed by the shell to every rank
+ * (coordinator rank 0 and follower ranks 1..world_size-1). */
 typedef struct SfTopologyConfig {
     uint32_t struct_size;
     uint32_t abi_version;

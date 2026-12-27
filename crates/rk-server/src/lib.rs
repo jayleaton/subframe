@@ -22,7 +22,7 @@ pub use tools::{
 };
 pub use types::ApiError;
 
-use rk_abi::CoreMetadata;
+use rk_abi::{CoreMetadata, TopologyConfig};
 use rk_scheduler::SchedulerConfig;
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use rk_tokenizer::ThinkTags;
@@ -47,6 +47,7 @@ pub struct ServerConfig {
     pub bind_addr: String,
     pub model_name: String,
     pub scheduler: SchedulerConfig,
+    pub topology: TopologyConfig,
     pub allow_reload: bool,
     /// Optional reasoning/think tag markers (opt-in; disabled by default).
     pub think_tags: Option<ThinkTags>,
@@ -60,6 +61,7 @@ impl ServerConfig {
             bind_addr,
             model_name,
             scheduler,
+            topology: TopologyConfig::default(),
             allow_reload: false,
             think_tags: None,
         }
@@ -118,6 +120,7 @@ mod tests {
                     nvme_bytes: 0,
                 },
             },
+            topology: TopologyConfig::default(),
             allow_reload: false,
             think_tags: None,
         }

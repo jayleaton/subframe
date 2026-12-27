@@ -11,6 +11,8 @@ mod manifest;
 mod new_cmd;
 mod profile;
 mod serve;
+mod topology;
+mod worker;
 
 use rk_abi::{
     CoreCreateConfig, CoreHandle, CoreLaunchConfig, CoreLibrary, SF_ABI_VERSION_MAJOR,
@@ -130,6 +132,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("new") => new_cmd::cmd_new(&args[1..]),
         Some("check-abi") => check_abi::cmd_check_abi(&args[1..]),
         Some("serve") => serve::cmd_serve(&args[1..]),
+        Some("worker") => worker::cmd_worker(&args[1..]),
         Some("bench-decode") => bench::cmd_bench_decode(&args[1..]),
         Some("kl-eval") => kl_eval::cmd_kl_eval(&args[1..]),
         Some("capabilities") => inspect::cmd_capabilities(&args[1..]),
@@ -287,6 +290,7 @@ mod tests {
             "new",
             "check-abi",
             "serve",
+            "worker",
             "bench-decode",
             "kl-eval",
             "capabilities",

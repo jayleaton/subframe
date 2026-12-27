@@ -1,0 +1,367 @@
+//! Rank 0 control-plane TCP rendezvous listener and follower startup barrier.
+
+use crate::api::EngineError;
+use crate::dist_coordinator::CoordinatorCluster;
+use crate::dist_proto::{
+    Decoder, OP_HELLO, OP_READY, OP_SHUTDOWN, OP_WELCOME, PROTO_MAGIC, PROTO_VERSION, begin_frame,
+    decode_status_payload, finish_frame, put_i32, put_u8, put_u32, read_frame_into, write_frame,
+};
+use rk_abi::{SF_OK, TopologyConfig};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const INITIAL_BUF_CAP: usize = 256 * 1024;
+
+pub(crate) struct FollowerPeer {
+    pub(crate) global_rank: u32,
+    pub(crate) stream: TcpStream,
+}
+
+/// Bound TCP rendezvous listener on Rank 0 waiting for follower ranks `1..world_size-1`.
+pub struct CoordinatorRendezvous {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    topology: TopologyConfig,
+    accept_timeout: Duration,
+}
+
+impl CoordinatorRendezvous {
+    /// Bind the Rank 0 control-plane rendezvous listener for a multi-rank topology.
+    pub fn bind(
+        mut topology: TopologyConfig,
+        bind_addr_override: Option<&str>,
+        accept_timeout: Duration,
+    ) -> Result<Self, EngineError> {
+        topology.validate()?;
+        if !topology.is_distributed() {
+            return Err(EngineError::InvalidRequest(
+                "CoordinatorRendezvous requires world_size > 1".to_string(),
+            ));
+        }
+        if !topology.is_coordinator() {
+            return Err(EngineError::InvalidRequest(format!(
+                "coordinator must run with global_rank 0, got {}",
+                topology.global_rank
+            )));
+        }
+
+        let bind_str = match bind_addr_override {
+            Some(addr) => addr.to_string(),
+            None => {
+                let host = topology
+                    .rendezvous_addr
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("127.0.0.1");
+                format!("{host}:{}", topology.rendezvous_port)
+            }
+        };
+        let listener = TcpListener::bind(&bind_str).map_err(|err| {
+            EngineError::Execution(format!(
+                "failed to bind control-plane rendezvous on `{bind_str}`: {err}"
+            ))
+        })?;
+        let local_addr = listener.local_addr().map_err(|err| {
+            EngineError::Execution(format!("failed to query rendezvous local_addr: {err}"))
+        })?;
+
+        if topology.rendezvous_addr.is_none() {
+            topology.rendezvous_addr = Some(local_addr.ip().to_string());
+        }
+        if topology.rendezvous_port == 0 {
+            topology.rendezvous_port = u32::from(local_addr.port());
+        }
+
+        Ok(Self {
+            listener,
+            local_addr,
+            topology,
+            accept_timeout,
+        })
+    }
+
+    /// Actual bound socket address (useful when binding with port `0` for auto-spawn).
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Resolved Rank 0 topology (with concrete `rendezvous_addr` and `rendezvous_port`).
+    #[must_use]
+    pub const fn topology(&self) -> &TopologyConfig {
+        &self.topology
+    }
+
+    /// Accept all `world_size - 1` followers, validate their rank coordinates, and broadcast
+    /// `Welcome` so followers begin `core_create` + `core_load_weights` concurrently with Rank 0.
+    pub fn accept_all(
+        self,
+        has_drafter: bool,
+        max_batch_slots: u32,
+        max_seq_len: u32,
+    ) -> Result<AcceptedFollowers, EngineError> {
+        let expected = (self.topology.world_size - 1) as usize;
+        let mut slots: Vec<Option<TcpStream>> = (0..expected).map(|_| None).collect();
+        let mut connected = 0usize;
+        let mut rx_buf = Vec::with_capacity(256);
+
+        self.listener.set_nonblocking(true).map_err(|err| {
+            EngineError::Execution(format!("rendezvous set_nonblocking failed: {err}"))
+        })?;
+        let deadline = Instant::now() + self.accept_timeout;
+
+        while connected < expected {
+            if Instant::now() >= deadline {
+                let missing: Vec<u32> = slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.is_none().then_some((i + 1) as u32))
+                    .collect();
+                return Err(EngineError::Execution(format!(
+                    "timed out waiting for follower ranks {missing:?} on rendezvous {}",
+                    self.local_addr
+                )));
+            }
+            match self.listener.accept() {
+                Ok((mut stream, peer_addr)) => {
+                    stream.set_nonblocking(false).map_err(|e| {
+                        EngineError::Execution(format!("follower {peer_addr} nonblocking: {e}"))
+                    })?;
+                    let _ = stream.set_nodelay(true);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let io_t = remaining.max(Duration::from_millis(50));
+                    let _ = stream.set_read_timeout(Some(io_t));
+                    let _ = stream.set_write_timeout(Some(io_t));
+
+                    let (op, _) = read_frame_into(&mut stream, &mut rx_buf).map_err(|e| {
+                        EngineError::Execution(format!("follower {peer_addr} Hello read: {e}"))
+                    })?;
+                    if op != OP_HELLO {
+                        return Err(EngineError::Execution(format!(
+                            "follower {peer_addr} sent opcode 0x{op:02x} instead of Hello"
+                        )));
+                    }
+                    let rank = validate_hello(&self.topology, &rx_buf, peer_addr)?;
+                    let idx = (rank - 1) as usize;
+                    if slots[idx].is_some() {
+                        return Err(EngineError::Execution(format!(
+                            "duplicate connection for follower rank {rank} from {peer_addr}"
+                        )));
+                    }
+                    slots[idx] = Some(stream);
+                    connected += 1;
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    return Err(EngineError::Execution(format!(
+                        "rendezvous accept error on {}: {err}",
+                        self.local_addr
+                    )));
+                }
+            }
+        }
+
+        let mut tx_buf = Vec::with_capacity(64);
+        begin_frame(&mut tx_buf, OP_WELCOME, 0);
+        put_i32(&mut tx_buf, SF_OK);
+        put_u8(&mut tx_buf, u8::from(has_drafter));
+        put_u32(&mut tx_buf, max_batch_slots);
+        put_u32(&mut tx_buf, max_seq_len);
+        finish_frame(&mut tx_buf);
+
+        let mut followers = Vec::with_capacity(expected);
+        for (idx, stream_opt) in slots.into_iter().enumerate() {
+            let mut stream = stream_opt.expect("all follower slots filled");
+            let global_rank = (idx + 1) as u32;
+            write_frame(&mut stream, &tx_buf).map_err(|e| {
+                EngineError::Execution(format!("failed to send Welcome to rank {global_rank}: {e}"))
+            })?;
+            followers.push(FollowerPeer {
+                global_rank,
+                stream,
+            });
+        }
+
+        Ok(AcceptedFollowers {
+            topology: self.topology,
+            followers,
+            ready_timeout: self.accept_timeout,
+        })
+    }
+}
+
+/// Followers that have received `Welcome` and are loading their model cores in parallel with Rank 0.
+pub struct AcceptedFollowers {
+    topology: TopologyConfig,
+    followers: Vec<FollowerPeer>,
+    ready_timeout: Duration,
+}
+
+impl AcceptedFollowers {
+    /// Wait for every follower to send `Ready` after creating its core and loading weights.
+    pub fn wait_all_ready(mut self) -> Result<CoordinatorCluster, EngineError> {
+        let mut rx_buf = Vec::with_capacity(INITIAL_BUF_CAP);
+        let mut first_err: Option<String> = None;
+
+        for peer in &mut self.followers {
+            let _ = peer.stream.set_read_timeout(Some(self.ready_timeout));
+            let _ = peer
+                .stream
+                .set_write_timeout(Some(DEFAULT_CONTROL_IO_TIMEOUT));
+            match read_frame_into(&mut peer.stream, &mut rx_buf) {
+                Ok((OP_READY, _)) => match decode_status_payload(&rx_buf) {
+                    Ok((SF_OK, _, _)) => {}
+                    Ok((status, _, msg)) => {
+                        first_err.get_or_insert_with(|| {
+                            format!(
+                                "follower rank {} failed startup (status {status}): {msg}",
+                                peer.global_rank
+                            )
+                        });
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert_with(|| {
+                            format!(
+                                "follower rank {} invalid Ready frame: {e}",
+                                peer.global_rank
+                            )
+                        });
+                    }
+                },
+                Ok((op, _)) => {
+                    first_err.get_or_insert_with(|| {
+                        format!(
+                            "follower rank {} sent unexpected opcode 0x{op:02x} while awaiting Ready",
+                            peer.global_rank
+                        )
+                    });
+                }
+                Err(e) => {
+                    first_err.get_or_insert_with(|| {
+                        format!(
+                            "follower rank {} disconnected before Ready: {e}",
+                            peer.global_rank
+                        )
+                    });
+                }
+            }
+        }
+
+        if let Some(msg) = first_err {
+            send_shutdown_all(&mut self.followers);
+            return Err(EngineError::Execution(msg));
+        }
+
+        for peer in &mut self.followers {
+            let _ = peer
+                .stream
+                .set_read_timeout(Some(DEFAULT_CONTROL_IO_TIMEOUT));
+        }
+
+        let pp_output_idx = if self.topology.pp_size > 1 {
+            let target_rank = self.topology.pp_output_global_rank();
+            let idx = self
+                .followers
+                .iter()
+                .position(|p| p.global_rank == target_rank)
+                .ok_or_else(|| {
+                    EngineError::Execution(format!(
+                        "terminal PP output rank {target_rank} not present in followers"
+                    ))
+                })?;
+            Some(idx)
+        } else {
+            None
+        };
+
+        Ok(CoordinatorCluster::from_ready(
+            self.topology,
+            self.followers,
+            pp_output_idx,
+            rx_buf,
+        ))
+    }
+
+    /// Abort startup cleanly when Rank 0 fails local core creation/loading.
+    pub fn abort_startup(mut self) {
+        send_shutdown_all(&mut self.followers);
+    }
+}
+
+fn send_shutdown_all(followers: &mut [FollowerPeer]) {
+    let mut shut = Vec::with_capacity(16);
+    begin_frame(&mut shut, OP_SHUTDOWN, 0);
+    finish_frame(&mut shut);
+    for peer in followers {
+        let _ = write_frame(&mut peer.stream, &shut);
+    }
+}
+
+fn validate_hello(
+    expected: &TopologyConfig,
+    payload: &[u8],
+    peer_addr: SocketAddr,
+) -> Result<u32, EngineError> {
+    let mut dec = Decoder::new(payload);
+    let magic = dec
+        .read_exact_bytes(4)
+        .map_err(|e| EngineError::Execution(format!("follower {peer_addr} Hello magic: {e}")))?;
+    if magic != PROTO_MAGIC {
+        return Err(EngineError::Execution(format!(
+            "follower {peer_addr} bad protocol magic"
+        )));
+    }
+    let version = dec
+        .read_u32()
+        .map_err(|e| EngineError::Execution(format!("follower {peer_addr} Hello version: {e}")))?;
+    if version != PROTO_VERSION {
+        return Err(EngineError::Execution(format!(
+            "follower {peer_addr} protocol version {version} != {PROTO_VERSION}"
+        )));
+    }
+    let tp_size = dec.read_u32().map_err(io_err)?;
+    let pp_size = dec.read_u32().map_err(io_err)?;
+    let ep_size = dec.read_u32().map_err(io_err)?;
+    let world_size = dec.read_u32().map_err(io_err)?;
+    let global_rank = dec.read_u32().map_err(io_err)?;
+    let tp_rank = dec.read_u32().map_err(io_err)?;
+    let pp_rank = dec.read_u32().map_err(io_err)?;
+    let ep_rank = dec.read_u32().map_err(io_err)?;
+
+    if tp_size != expected.tp_size
+        || pp_size != expected.pp_size
+        || ep_size != expected.ep_size
+        || world_size != expected.world_size
+    {
+        return Err(EngineError::Execution(format!(
+            "follower {peer_addr} topology mismatch: got (tp={tp_size}, pp={pp_size}, ep={ep_size}, world={world_size}), expected (tp={}, pp={}, ep={}, world={})",
+            expected.tp_size, expected.pp_size, expected.ep_size, expected.world_size
+        )));
+    }
+    if global_rank == 0 || global_rank >= world_size {
+        return Err(EngineError::Execution(format!(
+            "follower {peer_addr} invalid global_rank {global_rank} for world_size {world_size}"
+        )));
+    }
+    let expected_rank = expected.for_rank(global_rank)?;
+    if tp_rank != expected_rank.tp_rank
+        || pp_rank != expected_rank.pp_rank
+        || ep_rank != expected_rank.ep_rank
+    {
+        return Err(EngineError::Execution(format!(
+            "follower rank {global_rank} coordinates ({tp_rank},{pp_rank},{ep_rank}) do not match canonical ({},{},{})",
+            expected_rank.tp_rank, expected_rank.pp_rank, expected_rank.ep_rank
+        )));
+    }
+    Ok(global_rank)
+}
+
+fn io_err(err: std::io::Error) -> EngineError {
+    EngineError::Execution(format!("malformed Hello frame: {err}"))
+}

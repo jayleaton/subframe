@@ -1,6 +1,7 @@
 //! Content-addressed prefix cache with hybrid-SSM slot cloning, vision disambiguation,
 //! tiered accounting, spill/restore, and LRU eviction before `SF_ERR_NO_FREE_SLOTS`.
 
+use crate::executor::{DirectSlotExecutor, KvSlotExecutor};
 pub use crate::prefix_key::{
     CachedPrefixInfo, PrefixCacheConfig, PrefixKey, PrefixMatch, common_prefix_len_with_vision,
 };
@@ -82,17 +83,27 @@ impl PrefixCache {
     pub fn alloc_slot_with_eviction(
         &mut self,
         core: &mut CoreHandle,
-        mut drafter: Option<&mut DrafterHandle>,
+        drafter: Option<&mut DrafterHandle>,
+        metrics: Option<&MetricsRegistry>,
+    ) -> Result<u32, AbiError> {
+        let mut exec = DirectSlotExecutor { core, drafter };
+        self.alloc_slot_with_eviction_exec(&mut exec, metrics)
+    }
+
+    /// Generic executor form of [`Self::alloc_slot_with_eviction`] (supports multi-rank lockstep).
+    pub fn alloc_slot_with_eviction_exec<E: KvSlotExecutor>(
+        &mut self,
+        exec: &mut E,
         metrics: Option<&MetricsRegistry>,
     ) -> Result<u32, AbiError> {
         loop {
-            match core.slot_alloc() {
+            match exec.slot_alloc() {
                 Ok(slot_id) => return Ok(slot_id),
                 Err(AbiError::Status {
                     code: StatusCode::NoFreeSlots,
                     ..
                 }) => {
-                    if !self.evict_lru(core, drafter.as_deref_mut(), None, metrics)? {
+                    if !self.evict_lru_exec(exec, None, metrics)? {
                         return Err(AbiError::Status {
                             code: StatusCode::NoFreeSlots,
                             message: "no free slots after evicting all cached prefixes".to_string(),
@@ -105,14 +116,23 @@ impl PrefixCache {
     }
 
     /// Match `(tokens, vision_spans)` against cached prefixes and clone the best matching slot.
-    ///
-    /// - For hybrid SSM cores (`hybrid_ssm == true`), clones occur at `prefix_tokens == entry.seq_len`
-    ///   and return `first_greedy_token` when `exact_prompt_match == true`.
-    /// - Evicts LRU cached slots (excluding the matched source slot) before surfacing `NoFreeSlots`.
     pub fn clone_prefix_slot(
         &mut self,
         core: &mut CoreHandle,
-        mut drafter: Option<&mut DrafterHandle>,
+        drafter: Option<&mut DrafterHandle>,
+        tokens: &[u32],
+        vision_spans: &[VisionHashSpan],
+        allow_exact_match: bool,
+        metrics: Option<&MetricsRegistry>,
+    ) -> Result<Option<PrefixMatch>, AbiError> {
+        let mut exec = DirectSlotExecutor { core, drafter };
+        self.clone_prefix_slot_exec(&mut exec, tokens, vision_spans, allow_exact_match, metrics)
+    }
+
+    /// Generic executor form of [`Self::clone_prefix_slot`] (supports multi-rank lockstep).
+    pub fn clone_prefix_slot_exec<E: KvSlotExecutor>(
+        &mut self,
+        exec: &mut E,
         tokens: &[u32],
         vision_spans: &[VisionHashSpan],
         allow_exact_match: bool,
@@ -124,8 +144,8 @@ impl PrefixCache {
             }
             return Ok(None);
         }
-        if let Some(d) = drafter.as_deref() {
-            let flags = d.desc().drafter_flags;
+        if let Some(desc) = exec.drafter_desc() {
+            let flags = desc.drafter_flags;
             let supports_clone = (flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0;
             let requires_absorb = (flags & SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0;
             if !supports_clone && requires_absorb {
@@ -147,7 +167,6 @@ impl PrefixCache {
         }
 
         let page = self.config.kv_page_tokens.max(1) as usize;
-        // (entry_idx, matchable_len, last_used_tick, is_exact_prompt_match)
         let mut best: Option<(usize, usize, u64, bool)> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
             let entry_len = entry.key.tokens.len();
@@ -157,9 +176,6 @@ impl PrefixCache {
                 tokens,
                 &canon_vision,
             );
-            // Only an exact full-prompt match with matching vision spans supplies a cached
-            // `first_greedy_token`; every other candidate must leave >= 1 token unprefilled so
-            // the final prefill chunk computes logits / argmax.
             let is_exact = allow_exact_match
                 && entry_len == tokens.len()
                 && full_common == entry_len
@@ -213,7 +229,7 @@ impl PrefixCache {
 
         let src_slot = self.entries[entry_idx].cache_slot;
         if self.entries[entry_idx].tier != KvTier::Device {
-            core.slot_restore(src_slot)?;
+            exec.slot_restore(src_slot)?;
             self.move_entry_tier(entry_idx, KvTier::Device);
             if let Some(m) = metrics {
                 m.record_prefix_restore();
@@ -221,19 +237,18 @@ impl PrefixCache {
         }
 
         let dst_slot_id = loop {
-            match core.slot_clone_cow(src_slot, matched_tokens as u32) {
+            match exec.slot_clone_cow(src_slot, matched_tokens as u32) {
                 Ok(dst) => break dst,
                 Err(AbiError::Status {
                     code: StatusCode::NoFreeSlots,
                     ..
                 }) => {
-                    if !self.evict_lru(core, drafter.as_deref_mut(), Some(src_slot), metrics)? {
+                    if !self.evict_lru_exec(exec, Some(src_slot), metrics)? {
                         return Err(AbiError::Status {
                             code: StatusCode::NoFreeSlots,
                             message: "no free slots to clone matched prefix".to_string(),
                         });
                     }
-                    // Refresh `entry_idx` after eviction shifted indices.
                     entry_idx = self
                         .entries
                         .iter()
@@ -253,14 +268,16 @@ impl PrefixCache {
             }
         };
 
-        if let Some(d) = drafter {
-            if (d.desc().drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0 {
-                if let Err(err) = d.clone_slot(src_slot, dst_slot_id, matched_tokens as u32) {
-                    let _ = core.slot_free(dst_slot_id);
+        if let Some(desc) = exec.drafter_desc() {
+            if (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0 {
+                if let Err(err) =
+                    exec.draft_clone_slot(src_slot, dst_slot_id, matched_tokens as u32)
+                {
+                    let _ = exec.slot_free(dst_slot_id);
                     return Err(err);
                 }
             } else {
-                let _ = d.reset_slot(dst_slot_id);
+                let _ = exec.draft_reset_slot(dst_slot_id);
             }
         }
 
@@ -293,7 +310,29 @@ impl PrefixCache {
     pub fn cache_post_prefill(
         &mut self,
         core: &mut CoreHandle,
-        mut drafter: Option<&mut DrafterHandle>,
+        drafter: Option<&mut DrafterHandle>,
+        src_slot_id: u32,
+        tokens: &[u32],
+        vision_spans: &[VisionHashSpan],
+        first_greedy_token: u32,
+        metrics: Option<&MetricsRegistry>,
+    ) -> Result<Option<KvBlockId>, AbiError> {
+        let mut exec = DirectSlotExecutor { core, drafter };
+        self.cache_post_prefill_exec(
+            &mut exec,
+            src_slot_id,
+            tokens,
+            vision_spans,
+            first_greedy_token,
+            metrics,
+        )
+    }
+
+    /// Generic executor form of [`Self::cache_post_prefill`] (supports multi-rank lockstep).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_post_prefill_exec<E: KvSlotExecutor>(
+        &mut self,
+        exec: &mut E,
         src_slot_id: u32,
         tokens: &[u32],
         vision_spans: &[VisionHashSpan],
@@ -321,9 +360,8 @@ impl PrefixCache {
 
         let estimated_bytes = (tokens.len() as u64).saturating_mul(self.config.bytes_per_token);
 
-        // Enforce device budget and cached-slot cap before cloning.
         while self.entries.len() >= self.config.max_cached_slots {
-            if !self.evict_lru(core, drafter.as_deref_mut(), None, metrics)? {
+            if !self.evict_lru_exec(exec, None, metrics)? {
                 break;
             }
         }
@@ -331,21 +369,20 @@ impl PrefixCache {
             && self.usage.device_bytes_used.saturating_add(estimated_bytes)
                 > self.config.budget.device_bytes
         {
-            let freed = self.spill_lru(core, None, metrics)?;
-            if !freed && !self.evict_lru(core, drafter.as_deref_mut(), None, metrics)? {
+            let freed = self.spill_lru_exec(exec, None, metrics)?;
+            if !freed && !self.evict_lru_exec(exec, None, metrics)? {
                 break;
             }
         }
 
         let cache_slot = loop {
-            match core.slot_clone_cow(src_slot_id, tokens.len() as u32) {
+            match exec.slot_clone_cow(src_slot_id, tokens.len() as u32) {
                 Ok(slot) => break slot,
                 Err(AbiError::Status {
                     code: StatusCode::NoFreeSlots,
                     ..
                 }) => {
-                    if !self.evict_lru(core, drafter.as_deref_mut(), None, metrics)? {
-                        // All slots are actively serving requests; skip caching gracefully.
+                    if !self.evict_lru_exec(exec, None, metrics)? {
                         return Ok(None);
                     }
                 }
@@ -357,12 +394,13 @@ impl PrefixCache {
             }
         };
 
-        if let Some(d) = drafter
-            && (d.desc().drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0
-            && d.clone_slot(src_slot_id, cache_slot, tokens.len() as u32)
+        if let Some(desc) = exec.drafter_desc()
+            && (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0
+            && exec
+                .draft_clone_slot(src_slot_id, cache_slot, tokens.len() as u32)
                 .is_err()
         {
-            let _ = core.slot_free(cache_slot);
+            let _ = exec.slot_free(cache_slot);
             return Ok(None);
         }
 
@@ -394,6 +432,17 @@ impl PrefixCache {
         exclude_slot: Option<u32>,
         metrics: Option<&MetricsRegistry>,
     ) -> Result<bool, AbiError> {
+        let mut exec = DirectSlotExecutor { core, drafter };
+        self.evict_lru_exec(&mut exec, exclude_slot, metrics)
+    }
+
+    /// Generic executor form of [`Self::evict_lru`] (supports multi-rank lockstep).
+    pub fn evict_lru_exec<E: KvSlotExecutor>(
+        &mut self,
+        exec: &mut E,
+        exclude_slot: Option<u32>,
+        metrics: Option<&MetricsRegistry>,
+    ) -> Result<bool, AbiError> {
         let Some((victim_idx, _)) = self
             .entries
             .iter()
@@ -405,12 +454,10 @@ impl PrefixCache {
         };
 
         let victim_slot = self.entries[victim_idx].cache_slot;
-        core.slot_free(victim_slot)?;
+        exec.slot_free(victim_slot)?;
         let victim = self.entries.remove(victim_idx);
-        if let Some(d) = drafter {
-            let _ = d.reset_slot(victim.cache_slot);
-        }
-        self.sub_tier_bytes(victim.tier, victim.estimated_bytes);
+        let _ = exec.draft_reset_slot(victim.cache_slot);
+        self.adjust_tier_bytes(victim.tier, victim.estimated_bytes, false);
         if victim.tier != KvTier::Device {
             self.usage.spilled_entries = self.usage.spilled_entries.saturating_sub(1);
         }
@@ -433,6 +480,20 @@ impl PrefixCache {
     pub fn spill_lru(
         &mut self,
         core: &mut CoreHandle,
+        exclude_slot: Option<u32>,
+        metrics: Option<&MetricsRegistry>,
+    ) -> Result<bool, AbiError> {
+        let mut exec = DirectSlotExecutor {
+            core,
+            drafter: None,
+        };
+        self.spill_lru_exec(&mut exec, exclude_slot, metrics)
+    }
+
+    /// Generic executor form of [`Self::spill_lru`] (supports multi-rank lockstep).
+    pub fn spill_lru_exec<E: KvSlotExecutor>(
+        &mut self,
+        exec: &mut E,
         exclude_slot: Option<u32>,
         metrics: Option<&MetricsRegistry>,
     ) -> Result<bool, AbiError> {
@@ -465,7 +526,7 @@ impl PrefixCache {
         };
 
         let slot = self.entries[victim_idx].cache_slot;
-        core.slot_spill(slot)?;
+        exec.slot_spill(slot)?;
         self.move_entry_tier(victim_idx, target_tier);
         if let Some(m) = metrics {
             m.record_prefix_spill();
@@ -477,13 +538,17 @@ impl PrefixCache {
     pub fn clear(
         &mut self,
         core: &mut CoreHandle,
-        mut drafter: Option<&mut DrafterHandle>,
+        drafter: Option<&mut DrafterHandle>,
     ) -> Result<(), AbiError> {
+        let mut exec = DirectSlotExecutor { core, drafter };
+        self.clear_exec(&mut exec)
+    }
+
+    /// Generic executor form of [`Self::clear`] (supports multi-rank lockstep).
+    pub fn clear_exec<E: KvSlotExecutor>(&mut self, exec: &mut E) -> Result<(), AbiError> {
         while let Some(entry) = self.entries.pop() {
-            core.slot_free(entry.cache_slot)?;
-            if let Some(d) = drafter.as_deref_mut() {
-                let _ = d.reset_slot(entry.cache_slot);
-            }
+            exec.slot_free(entry.cache_slot)?;
+            let _ = exec.draft_reset_slot(entry.cache_slot);
         }
         self.usage = TierUsage::default();
         Ok(())
@@ -495,8 +560,8 @@ impl PrefixCache {
             return;
         }
         let bytes = self.entries[idx].estimated_bytes;
-        self.sub_tier_bytes(old_tier, bytes);
-        self.add_tier_bytes(new_tier, bytes);
+        self.adjust_tier_bytes(old_tier, bytes, false);
+        self.adjust_tier_bytes(new_tier, bytes, true);
         if old_tier == KvTier::Device && new_tier != KvTier::Device {
             self.usage.spilled_entries += 1;
         } else if old_tier != KvTier::Device && new_tier == KvTier::Device {
@@ -505,33 +570,16 @@ impl PrefixCache {
         self.entries[idx].tier = new_tier;
     }
 
-    fn add_tier_bytes(&mut self, tier: KvTier, bytes: u64) {
-        match tier {
-            KvTier::Device => {
-                self.usage.device_bytes_used = self.usage.device_bytes_used.saturating_add(bytes);
-            }
-            KvTier::HostRam => {
-                self.usage.host_ram_bytes_used =
-                    self.usage.host_ram_bytes_used.saturating_add(bytes);
-            }
-            KvTier::Nvme => {
-                self.usage.nvme_bytes_used = self.usage.nvme_bytes_used.saturating_add(bytes);
-            }
-        }
-    }
-
-    fn sub_tier_bytes(&mut self, tier: KvTier, bytes: u64) {
-        match tier {
-            KvTier::Device => {
-                self.usage.device_bytes_used = self.usage.device_bytes_used.saturating_sub(bytes);
-            }
-            KvTier::HostRam => {
-                self.usage.host_ram_bytes_used =
-                    self.usage.host_ram_bytes_used.saturating_sub(bytes);
-            }
-            KvTier::Nvme => {
-                self.usage.nvme_bytes_used = self.usage.nvme_bytes_used.saturating_sub(bytes);
-            }
-        }
+    fn adjust_tier_bytes(&mut self, tier: KvTier, bytes: u64, add: bool) {
+        let target = match tier {
+            KvTier::Device => &mut self.usage.device_bytes_used,
+            KvTier::HostRam => &mut self.usage.host_ram_bytes_used,
+            KvTier::Nvme => &mut self.usage.nvme_bytes_used,
+        };
+        *target = if add {
+            target.saturating_add(bytes)
+        } else {
+            target.saturating_sub(bytes)
+        };
     }
 }

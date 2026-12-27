@@ -2,8 +2,8 @@
 
 use crate::state::{
     DEFAULT_KV_PAGE_TOKENS, DEFAULT_MAX_BATCH_SLOTS, DEFAULT_MAX_SEQ_LEN, MAX_ALLOWED_BATCH_SLOTS,
-    MAX_ALLOWED_SEQ_LEN, MOCK_MAX_DRAFT_WIDTH, MOCK_VOCAB_SIZE, MockCoreState, clear_thread_error,
-    set_thread_error, thread_error_ptr,
+    MAX_ALLOWED_SEQ_LEN, MOCK_MAX_DRAFT_WIDTH, MOCK_VOCAB_SIZE, MockCoreState, MockTopology,
+    clear_thread_error, set_thread_error, thread_error_ptr,
 };
 use core::ffi::{CStr, c_char};
 use core::mem::size_of;
@@ -133,7 +133,15 @@ pub(crate) unsafe extern "C" fn mock_core_create(
         set_thread_error("invalid SfCoreCreateParams header");
         return code;
     }
-    if p.device_index != 0 {
+    // SAFETY: Non-null `p.topology` validated inside `MockTopology::from_raw`.
+    let topology = match unsafe { MockTopology::from_raw(p.topology) } {
+        Ok(topo) => topo,
+        Err((code, msg)) => {
+            set_thread_error(msg);
+            return code;
+        }
+    };
+    if topology.world_size == 1 && p.device_index != 0 {
         set_thread_error("mock CPU core only supports device_index 0");
         return SF_ERR_INVALID_ARG;
     }
@@ -156,7 +164,12 @@ pub(crate) unsafe extern "C" fn mock_core_create(
         return SF_ERR_INVALID_ARG;
     }
 
-    let state = Box::new(MockCoreState::new(p.device_index, max_slots, max_seq));
+    let state = Box::new(MockCoreState::new(
+        p.device_index,
+        max_slots,
+        max_seq,
+        topology,
+    ));
     // SAFETY: `out_core` is non-null.
     unsafe {
         *out_core = Box::into_raw(state).cast::<SfCore>();

@@ -1,5 +1,5 @@
 //! Speculative decoding controller: Option B (`PairState` + `LiveWindow`),
-//! `Vl3Calibrator` over `{1, 3, 5, 7, 10, 14}`, `CopyIndex` + `graft_tail`,
+//! `Vl3Calibrator` over `{1, 3, 5, 7, 10, 14, 15}`, `CopyIndex` + `graft_tail`,
 //! and zero-allocation water-filling batch width allocation.
 
 pub use crate::copy_index::CopyIndex;
@@ -7,8 +7,8 @@ pub use crate::verify_budget::{
     VERIFY_ROW_BUCKETS, VerifyLatencyCurve, allocate_batch_widths_marginal,
 };
 
-/// Canonical discrete speculative draft width ladder.
-pub const VL3_LADDER: [u32; 6] = [1, 3, 5, 7, 10, 14];
+/// Canonical discrete speculative draft width ladder (bounded by `max_draft_width.min(15)`).
+pub const VL3_LADDER: [u32; 7] = [1, 3, 5, 7, 10, 14, 15];
 
 const NUM_CONF_BINS: usize = 16;
 
@@ -339,7 +339,7 @@ impl PairState {
     }
 }
 
-/// 16-bin confidence calibrator selecting discrete draft width over `{1, 3, 5, 7, 10, 14}`.
+/// 16-bin confidence calibrator selecting discrete draft width over `{1, 3, 5, 7, 10, 14, 15}`.
 #[derive(Debug, Clone, Copy)]
 pub struct Vl3Calibrator {
     bin_accept_ema: [f32; NUM_CONF_BINS],
@@ -567,5 +567,20 @@ mod tests {
         // Slot 1 is capped at rem-1 = 2; slots 0 and 2 split the remaining 7 -> (4, 2, 3).
         assert_eq!(out, [4, 2, 3]);
         assert!(out.iter().map(|&w| (w + 1) as usize).sum::<usize>() <= 12);
+    }
+
+    #[test]
+    fn vl3_ladder_reaches_width_15_when_drafter_supports_it() {
+        let mut pair15 = PairState::new(15, 14, 25);
+        assert_eq!(pair15.select_width(64, true), 14);
+        pair15.observe(14, 14, 20.0, 100.0);
+        assert_eq!(pair15.select_width(64, false), 15);
+        let mut pair16 = PairState::new(16, 16, 25);
+        assert_eq!(pair16.select_width(64, true), 15);
+        let cal = Vl3Calibrator::new();
+        let confs = [0.99f32; 16];
+        assert_eq!(cal.select_width(&confs, 15, 64, 15), 15);
+        assert_eq!(cal.select_width(&confs, 16, 64, 16), 15);
+        assert_eq!(cal.select_width(&confs, 14, 64, 14), 14);
     }
 }

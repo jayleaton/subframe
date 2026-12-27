@@ -94,6 +94,7 @@ pub struct TokenizerConfig {
     pub eos_token_ids: Vec<u32>,
     /// Token string -> numeric ID entries extracted from `added_tokens_decoder`.
     pub added_token_ids: Vec<(String, u32)>,
+    add_bos_token_explicit: Option<bool>,
     explicit_config: bool,
 }
 
@@ -127,6 +128,13 @@ impl TokenizerConfig {
     /// Mark this configuration as explicitly loaded (preventing synthetic mock template fallback).
     pub fn mark_explicit_config(&mut self) {
         self.explicit_config = true;
+    }
+
+    /// Returns `Some(b)` when `tokenizer_config.json` explicitly set `"add_bos_token": b`,
+    /// or `None` when omitted so callers may fall back to `tokenizer.json` `post_processor`.
+    #[must_use]
+    pub const fn add_bos_token_explicit(&self) -> Option<bool> {
+        self.add_bos_token_explicit
     }
 
     /// Read and parse `tokenizer_config.json`, falling back to sibling `chat_template.jinja`
@@ -195,10 +203,8 @@ impl TokenizerConfig {
         let eos_token = extract_token_str(doc.get("eos_token"));
         let bos_token = extract_token_str(doc.get("bos_token"));
         let bos_token_id = extract_single_token_id(doc.get("bos_token_id"));
-        let add_bos_token = doc
-            .get("add_bos_token")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let add_bos_token_explicit = doc.get("add_bos_token").and_then(Value::as_bool);
+        let add_bos_token = add_bos_token_explicit.unwrap_or(false);
         let pad_token = extract_token_str(doc.get("pad_token"));
         let (chat_template, chat_templates) = parse_chat_templates(doc.get("chat_template"));
         let think_tags = doc.get("think_tags").and_then(|v| {
@@ -234,6 +240,7 @@ impl TokenizerConfig {
             think_tags,
             eos_token_ids: Vec::new(),
             added_token_ids,
+            add_bos_token_explicit,
             explicit_config: true,
         };
         for id in eos_token_ids.drain(..) {

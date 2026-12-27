@@ -1,255 +1,22 @@
-//! SSE streaming adapters and active-request / client-disconnect accounting.
+//! Coalesced step-level SSE streaming adapters for `/v1/completions` and `/v1/chat/completions`.
 
-use crate::backend::{InferenceStream, TokenEvent};
+pub(crate) use crate::sse_emit::{ActiveCounterGuard, SseContext, finish_reason_str};
+
+use crate::backend::{CoalescedEvent, InferenceStream};
+use crate::sse_emit::{
+    CancellableSseStream, STREAM_OPEN, SseEmitter, TerminalStats, drain_after_disconnect,
+    drain_after_stop,
+};
 use crate::stop::StopStringMatcher;
 use crate::tools::{StreamToolDelta, StreamingToolParser, TokenHasher, ToolCallOutput};
-use crate::types::{PromptTokensDetails, UsageInfo};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures_core::Stream;
 use rk_scheduler::FinishReason;
-use rk_telemetry::MetricsRegistry;
-use rk_tokenizer::{StreamingDetokenizer, ThinkSplitter, ThinkTags, Tokenizer};
+use rk_tokenizer::{StreamingDetokenizer, ThinkSplitter, Tokenizer};
 use serde_json::{Value, json};
-use std::convert::Infallible;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::AtomicU8;
 use tokio::sync::mpsc;
-
-const STREAM_OPEN: u8 = 0;
-const STREAM_TASK_DONE: u8 = 1;
-const STREAM_CLIENT_DROPPED: u8 = 2;
-
-pub(crate) fn finish_reason_str(reason: FinishReason) -> &'static str {
-    match reason {
-        FinishReason::Stop => "stop",
-        FinishReason::Length => "length",
-        FinishReason::ToolCalls => "tool_calls",
-        FinishReason::Cancelled => "stop",
-    }
-}
-
-pub(crate) struct ActiveCounterGuard {
-    metrics: Arc<MetricsRegistry>,
-    is_chat: bool,
-}
-
-impl ActiveCounterGuard {
-    pub(crate) fn enter(metrics: Arc<MetricsRegistry>, is_chat: bool) -> Self {
-        if is_chat {
-            metrics.load.inc_chat_active();
-        } else {
-            metrics.load.inc_completions_active();
-        }
-        Self { metrics, is_chat }
-    }
-}
-
-impl Drop for ActiveCounterGuard {
-    fn drop(&mut self) {
-        if self.is_chat {
-            self.metrics.load.dec_chat_active();
-        } else {
-            self.metrics.load.dec_completions_active();
-        }
-    }
-}
-
-/// SSE response stream that flips the scheduler's `cancel_flag` and ensures
-/// `rk:client_disconnections_total` increments exactly once if dropped before `[DONE]`.
-struct CancellableSseStream {
-    rx: mpsc::Receiver<String>,
-    cancel_flag: Arc<AtomicBool>,
-    metrics: Arc<MetricsRegistry>,
-    handoff: Arc<AtomicU8>,
-    completed: bool,
-    _guard: ActiveCounterGuard,
-}
-
-impl Stream for CancellableSseStream {
-    type Item = Result<Event, Infallible>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(payload)) => {
-                if payload == "[DONE]" {
-                    self.completed = true;
-                }
-                Poll::Ready(Some(Ok(Event::default().data(payload))))
-            }
-            Poll::Ready(None) => {
-                self.completed = true;
-                Poll::Ready(None)
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl Drop for CancellableSseStream {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.cancel_flag.store(true, Ordering::Release);
-            if self
-                .handoff
-                .compare_exchange(
-                    STREAM_OPEN,
-                    STREAM_CLIENT_DROPPED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                self.metrics.record_disconnect();
-            }
-        }
-    }
-}
-
-pub(crate) struct SseContext {
-    pub(crate) req_id: String,
-    pub(crate) created: u64,
-    pub(crate) model_name: String,
-    pub(crate) prompt_len: usize,
-    pub(crate) include_usage: bool,
-    pub(crate) allow_tools: bool,
-    pub(crate) stop_token_ids: Vec<u32>,
-    pub(crate) stop_sequences: Vec<String>,
-    pub(crate) think_tags: Option<ThinkTags>,
-    pub(crate) think_open_in_prompt: bool,
-    pub(crate) tokenizer: Arc<dyn Tokenizer>,
-    pub(crate) metrics: Arc<MetricsRegistry>,
-    pub(crate) guard: ActiveCounterGuard,
-}
-
-struct SseEmitter {
-    tx: mpsc::Sender<String>,
-    handoff: Arc<AtomicU8>,
-    metrics: Arc<MetricsRegistry>,
-    req_id: String,
-    created: u64,
-    model_name: String,
-    prompt_len: usize,
-    include_usage: bool,
-}
-
-impl SseEmitter {
-    fn from_ctx(
-        tx: mpsc::Sender<String>,
-        handoff: Arc<AtomicU8>,
-        metrics: Arc<MetricsRegistry>,
-        ctx: &SseContext,
-    ) -> Self {
-        Self {
-            tx,
-            handoff,
-            metrics,
-            req_id: ctx.req_id.clone(),
-            created: ctx.created,
-            model_name: ctx.model_name.clone(),
-            prompt_len: ctx.prompt_len,
-            include_usage: ctx.include_usage,
-        }
-    }
-
-    async fn send_completion_delta(&self, text: &str) -> bool {
-        let chunk = json!({
-            "id": self.req_id,
-            "object": "text_completion",
-            "created": self.created,
-            "model": self.model_name,
-            "choices": [{"index": 0, "text": text, "finish_reason": Value::Null}],
-        });
-        self.tx.send(chunk.to_string()).await.is_ok()
-    }
-
-    async fn send_chat_delta(&self, delta_obj: serde_json::Map<String, Value>) -> bool {
-        let chunk = json!({
-            "id": self.req_id,
-            "object": "chat.completion.chunk",
-            "created": self.created,
-            "model": self.model_name,
-            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": Value::Null}],
-        });
-        self.tx.send(chunk.to_string()).await.is_ok()
-    }
-
-    async fn send_final_chunk(&self, mut final_chunk: Value, stats: &TerminalStats) {
-        if self.include_usage
-            && let Some(obj) = final_chunk.as_object_mut()
-        {
-            let usage = UsageInfo {
-                prompt_tokens: self.prompt_len,
-                completion_tokens: stats.completion_tokens,
-                total_tokens: self.prompt_len + stats.completion_tokens,
-                prompt_tokens_details: PromptTokensDetails {
-                    cached_tokens: stats.cached_tokens,
-                },
-            };
-            obj.insert(
-                "usage".to_string(),
-                serde_json::to_value(&usage).unwrap_or(Value::Null),
-            );
-        }
-        let sent_ok = self.tx.send(final_chunk.to_string()).await.is_ok()
-            && self.tx.send("[DONE]".to_string()).await.is_ok();
-        if sent_ok {
-            finalize_task_handoff(&self.handoff, stats.finish_reason, &self.metrics);
-        } else if stats.finish_reason != FinishReason::Cancelled {
-            self.metrics.record_disconnect();
-        }
-    }
-
-    async fn send_completion_final(&self, tail: &str, stats: TerminalStats) {
-        let chunk = json!({
-            "id": self.req_id,
-            "object": "text_completion",
-            "created": self.created,
-            "model": self.model_name,
-            "choices": [{"index": 0, "text": tail, "finish_reason": finish_reason_str(stats.finish_reason)}],
-            "subframe": {"token_sha": stats.token_sha, "token_sha256": stats.token_sha256},
-        });
-        self.send_final_chunk(chunk, &stats).await;
-    }
-
-    async fn send_chat_final(&self, sent_role: bool, stats: TerminalStats) {
-        let final_delta = if !sent_role {
-            json!({"role": "assistant"})
-        } else {
-            json!({})
-        };
-        let chunk = json!({
-            "id": self.req_id,
-            "object": "chat.completion.chunk",
-            "created": self.created,
-            "model": self.model_name,
-            "choices": [{"index": 0, "delta": final_delta, "finish_reason": finish_reason_str(stats.finish_reason)}],
-            "subframe": {"token_sha": stats.token_sha, "token_sha256": stats.token_sha256},
-        });
-        self.send_final_chunk(chunk, &stats).await;
-    }
-
-    async fn send_error(&self, msg: String) {
-        let err_chunk = json!({"error": {"message": msg, "type": "server_error"}});
-        let _ = self.tx.send(err_chunk.to_string()).await;
-        let _ = self.handoff.compare_exchange(
-            STREAM_OPEN,
-            STREAM_TASK_DONE,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-}
-
-struct TerminalStats {
-    finish_reason: FinishReason,
-    token_sha: String,
-    token_sha256: String,
-    completion_tokens: usize,
-    cached_tokens: usize,
-}
 
 fn tool_calls_delta_json(calls: &[(usize, ToolCallOutput)]) -> Value {
     Value::Array(
@@ -316,48 +83,57 @@ fn process_chat_piece(
     Some(delta_obj)
 }
 
-async fn drain_after_disconnect(mut stream: InferenceStream, metrics: &MetricsRegistry) {
-    stream.cancel();
-    let mut scheduler_recorded = false;
-    while let Some(ev) = stream.recv().await {
-        if let TokenEvent::Done { finish_reason, .. } = ev {
-            if finish_reason == FinishReason::Cancelled {
-                scheduler_recorded = true;
+/// Stateful batch decoder collapsing one speculative step's tokens into a single safe text chunk.
+struct CoalescedDecoder {
+    tokenizer: Arc<dyn Tokenizer>,
+    stop_token_ids: Vec<u32>,
+    detok: StreamingDetokenizer,
+    stop_matcher: StopStringMatcher,
+    hasher: TokenHasher,
+    matched_tokens: usize,
+}
+
+impl CoalescedDecoder {
+    fn new(
+        tokenizer: Arc<dyn Tokenizer>,
+        stop_token_ids: Vec<u32>,
+        stop_sequences: Vec<String>,
+    ) -> Self {
+        Self {
+            tokenizer,
+            stop_token_ids,
+            detok: StreamingDetokenizer::new(),
+            stop_matcher: StopStringMatcher::new(stop_sequences),
+            hasher: TokenHasher::new(),
+            matched_tokens: 0,
+        }
+    }
+
+    fn decode_batch(&mut self, token_batch: &[u32], out_text: &mut String) -> bool {
+        out_text.clear();
+        for &id in token_batch {
+            self.matched_tokens += 1;
+            self.hasher.push_token(id);
+            if self.stop_token_ids.contains(&id) {
+                continue;
             }
-            break;
+            let piece = self.detok.push_token(self.tokenizer.as_ref(), id);
+            let (safe, hit) = self.stop_matcher.push(&piece);
+            out_text.push_str(&safe);
+            if hit {
+                return true;
+            }
         }
+        false
     }
-    if !scheduler_recorded {
-        metrics.record_disconnect();
-    }
-}
 
-async fn drain_after_stop(mut stream: InferenceStream) -> usize {
-    stream.stop();
-    while let Some(ev) = stream.recv().await {
-        if let TokenEvent::Done { cached_tokens, .. } = ev {
-            return cached_tokens;
+    fn finish_tail(&mut self) -> String {
+        let tail = self.detok.finish();
+        let (mut out_tail, hit) = self.stop_matcher.push(&tail);
+        if !hit {
+            out_tail.push_str(&self.stop_matcher.finish());
         }
-    }
-    0
-}
-
-fn finalize_task_handoff(
-    handoff: &AtomicU8,
-    finish_reason: FinishReason,
-    metrics: &MetricsRegistry,
-) {
-    if handoff
-        .compare_exchange(
-            STREAM_OPEN,
-            STREAM_TASK_DONE,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-        && finish_reason != FinishReason::Cancelled
-    {
-        metrics.record_disconnect();
+        out_tail
     }
 }
 
@@ -376,28 +152,21 @@ pub(crate) fn completion_sse_response(mut stream: InferenceStream, ctx: SseConte
     } = ctx;
 
     tokio::spawn(async move {
-        let mut detok = StreamingDetokenizer::new();
-        let mut stop_matcher = StopStringMatcher::new(stop_sequences);
-        let mut hasher = TokenHasher::new();
-        let mut matched_tokens = 0usize;
+        let mut dec = CoalescedDecoder::new(tokenizer, stop_token_ids, stop_sequences);
+        let mut token_batch = Vec::with_capacity(16);
+        let mut chunk_text = String::new();
 
-        while let Some(ev) = stream.recv().await {
+        while let Some(ev) = stream.recv_coalesced(&mut token_batch).await {
             match ev {
-                TokenEvent::Token(id) => {
-                    matched_tokens += 1;
-                    hasher.push_token(id);
-                    if stop_token_ids.contains(&id) {
-                        continue;
-                    }
-                    let piece = detok.push_token(tokenizer.as_ref(), id);
-                    let (text, hit) = stop_matcher.push(&piece);
-                    if !text.is_empty() && !emitter.send_completion_delta(&text).await {
+                CoalescedEvent::Tokens => {
+                    let hit = dec.decode_batch(&token_batch, &mut chunk_text);
+                    if !chunk_text.is_empty() && !emitter.send_completion_delta(&chunk_text).await {
                         drain_after_disconnect(stream, &emitter.metrics).await;
                         return;
                     }
                     if hit {
                         let cached_tokens = drain_after_stop(stream).await;
-                        let digest = hasher.digest();
+                        let digest = dec.hasher.digest();
                         emitter
                             .send_completion_final(
                                 "",
@@ -405,7 +174,7 @@ pub(crate) fn completion_sse_response(mut stream: InferenceStream, ctx: SseConte
                                     finish_reason: FinishReason::Stop,
                                     token_sha: digest.hex12(),
                                     token_sha256: digest.hex64(),
-                                    completion_tokens: matched_tokens,
+                                    completion_tokens: dec.matched_tokens,
                                     cached_tokens,
                                 },
                             )
@@ -413,19 +182,15 @@ pub(crate) fn completion_sse_response(mut stream: InferenceStream, ctx: SseConte
                         return;
                     }
                 }
-                TokenEvent::Done {
+                CoalescedEvent::Done {
                     finish_reason,
                     token_sha,
                     token_sha256,
                     completion_tokens,
                     cached_tokens,
                 } => {
-                    let tail = detok.finish();
-                    let (mut out_tail, hit) = stop_matcher.push(&tail);
-                    if !hit {
-                        out_tail.push_str(&stop_matcher.finish());
-                    }
-                    let effective_finish = if stop_matcher.is_matched() {
+                    let out_tail = dec.finish_tail();
+                    let effective_finish = if dec.stop_matcher.is_matched() {
                         FinishReason::Stop
                     } else {
                         finish_reason
@@ -444,7 +209,7 @@ pub(crate) fn completion_sse_response(mut stream: InferenceStream, ctx: SseConte
                         .await;
                     return;
                 }
-                TokenEvent::Error(msg) => {
+                CoalescedEvent::Error(msg) => {
                     emitter.send_error(msg).await;
                     return;
                 }
@@ -482,34 +247,31 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
     } = ctx;
 
     tokio::spawn(async move {
-        let mut detok = StreamingDetokenizer::new();
-        let mut stop_matcher = StopStringMatcher::new(stop_sequences);
+        let mut dec = CoalescedDecoder::new(tokenizer, stop_token_ids, stop_sequences);
         let mut think = ThinkSplitter::from_option_in_think(think_tags, think_open_in_prompt);
         let mut tool_parser = StreamingToolParser::new(allow_tools);
-        let mut hasher = TokenHasher::new();
-        let mut matched_tokens = 0usize;
         let mut sent_role = false;
+        let mut token_batch = Vec::with_capacity(16);
+        let mut chunk_text = String::new();
 
-        while let Some(ev) = stream.recv().await {
+        while let Some(ev) = stream.recv_coalesced(&mut token_batch).await {
             match ev {
-                TokenEvent::Token(id) => {
-                    matched_tokens += 1;
-                    hasher.push_token(id);
-                    if stop_token_ids.contains(&id) {
-                        continue;
-                    }
-                    let piece = detok.push_token(tokenizer.as_ref(), id);
-                    let (safe, hit) = stop_matcher.push(&piece);
-                    if let Some(delta_obj) =
-                        process_chat_piece(&safe, hit, &mut think, &mut tool_parser, &mut sent_role)
-                        && !emitter.send_chat_delta(delta_obj).await
+                CoalescedEvent::Tokens => {
+                    let hit = dec.decode_batch(&token_batch, &mut chunk_text);
+                    if let Some(delta_obj) = process_chat_piece(
+                        &chunk_text,
+                        hit,
+                        &mut think,
+                        &mut tool_parser,
+                        &mut sent_role,
+                    ) && !emitter.send_chat_delta(delta_obj).await
                     {
                         drain_after_disconnect(stream, &emitter.metrics).await;
                         return;
                     }
                     if hit {
                         let cached_tokens = drain_after_stop(stream).await;
-                        let digest = hasher.digest();
+                        let digest = dec.hasher.digest();
                         let effective_finish = if tool_parser.has_tool_calls() {
                             FinishReason::ToolCalls
                         } else {
@@ -522,7 +284,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                                     finish_reason: effective_finish,
                                     token_sha: digest.hex12(),
                                     token_sha256: digest.hex64(),
-                                    completion_tokens: matched_tokens,
+                                    completion_tokens: dec.matched_tokens,
                                     cached_tokens,
                                 },
                             )
@@ -530,18 +292,14 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                         return;
                     }
                 }
-                TokenEvent::Done {
+                CoalescedEvent::Done {
                     finish_reason,
                     token_sha,
                     token_sha256,
                     completion_tokens,
                     cached_tokens,
                 } => {
-                    let tail = detok.finish();
-                    let (mut safe, hit) = stop_matcher.push(&tail);
-                    if !hit {
-                        safe.push_str(&stop_matcher.finish());
-                    }
+                    let safe = dec.finish_tail();
                     if let Some(delta_obj) = process_chat_piece(
                         &safe,
                         true,
@@ -557,7 +315,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                     }
                     let effective_finish = if tool_parser.has_tool_calls() {
                         FinishReason::ToolCalls
-                    } else if stop_matcher.is_matched() {
+                    } else if dec.stop_matcher.is_matched() {
                         FinishReason::Stop
                     } else {
                         finish_reason
@@ -576,7 +334,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                         .await;
                     return;
                 }
-                TokenEvent::Error(msg) => {
+                CoalescedEvent::Error(msg) => {
                     emitter.send_error(msg).await;
                     return;
                 }

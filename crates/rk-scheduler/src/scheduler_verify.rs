@@ -378,19 +378,24 @@ impl Scheduler {
             }
 
             let mut done_reason = None;
+            let mut emitted_any = false;
             for j in 0..commit_count {
                 let tok = self.scratch.out_tokens[out_offset + j];
                 if let Some(slot) = self.active[idx].as_mut() {
                     slot.pos += 1;
                     slot.anchor_token = tok;
                 }
-                done_reason = self.emit_token(idx, tok);
+                emitted_any = true;
+                let is_step_end = j + 1 == commit_count;
+                done_reason = self.emit_token_inner(idx, tok, is_step_end, false);
                 if done_reason.is_some() {
                     break;
                 }
             }
             if let Some(reason) = done_reason {
                 self.finish_slot(idx, reason)?;
+            } else if emitted_any && let Some(slot) = self.active[idx].as_ref() {
+                slot.sender.notify();
             }
 
             out_offset += k + 1;

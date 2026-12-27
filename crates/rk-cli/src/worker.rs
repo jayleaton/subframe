@@ -133,7 +133,7 @@ pub(crate) fn cmd_worker(args: &[String]) -> Result<String, String> {
         .clone()
         .or_else(|| manifest.and_then(|m| m.model.clone()))
         .unwrap_or_else(|| "mock/weights".to_string());
-    let aux_dir = cfg
+    let mut aux_dir = cfg
         .aux_dir
         .clone()
         .or_else(|| manifest.and_then(|m| m.aux_dir.clone()));
@@ -165,6 +165,17 @@ pub(crate) fn cmd_worker(args: &[String]) -> Result<String, String> {
         .clone()
         .or_else(|| manifest.and_then(|m| m.drafter.clone()))
         .or_else(|| profile.as_ref().and_then(|p| p.drafter.clone()));
+    if spec_mode == SpecMode::Mtp
+        && aux_dir.is_none()
+        && let Some(spec) = drafter_raw.as_deref().filter(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("none")
+                && !trimmed.eq_ignore_ascii_case("mock")
+        })
+    {
+        aux_dir = Some(spec.to_string());
+    }
 
     if core_spec != "mock" && !Path::new(&core_spec).exists() {
         let hint = manifest.map_or("make / cargo build / zig build", Manifest::build_hint);

@@ -22,6 +22,9 @@ pub(crate) fn build_jinja_env<'a>() -> Environment<'a> {
             Err(JinjaError::new(JinjaErrorKind::InvalidOperation, msg))
         },
     );
+    env.add_function("strftime_now", |fmt: String| -> String {
+        crate::strftime::strftime_now(&fmt)
+    });
     env.add_filter("tojson", python_tojson_filter);
     env.add_filter("dictsort", python_dictsort_filter);
     env

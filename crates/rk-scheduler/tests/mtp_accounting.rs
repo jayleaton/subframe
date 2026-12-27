@@ -1,5 +1,5 @@
-//! Unit tests for native in-model MTP tail fallback (`remaining <= max_draft_width`)
-//! and honest speculative draft-token accounting (`max_draft_width` upper bound).
+//! Unit tests for native in-model MTP tail handling (`remaining > 1` keeps MTP active,
+//! plain decode fallback only at `remaining == 1`) and honest speculative draft-token accounting.
 
 use rk_abi::{
     CoreCreateConfig, CoreLibrary, SF_OK, SF_STEP_DECODE, SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL,
@@ -121,9 +121,38 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
 
     let prompt = vec![10u32, 20, 30, 40, 50];
 
-    // Case 1: max_tokens <= max_draft_width + 1 (prefill emits 1 token, leaving remaining <= 14).
-    // Scheduler must fall back to plain DECODE for every decode step (zero USE_MTP calls).
-    for max_tokens in [5u32, 14, 15] {
+    // Case 1: max_tokens == 2 (prefill emits 1 token, leaving remaining == 1).
+    // Scheduler falls back to plain DECODE when only 1 token remains (zero USE_MTP calls).
+    {
+        TAIL_MTP_STEPS.store(0, Ordering::Relaxed);
+        TAIL_PLAIN_DECODE_STEPS.store(0, Ordering::Relaxed);
+        TAIL_DESYNC_COUNT.store(0, Ordering::Relaxed);
+
+        let mtp_res = mtp_engine
+            .submit(SubmitRequest::new(prompt.clone(), greedy_params(2, true)))
+            .expect("submit mtp")
+            .collect()
+            .expect("collect mtp");
+        let plain_res = plain_engine
+            .submit(SubmitRequest::new(prompt.clone(), greedy_params(2, true)))
+            .expect("submit plain")
+            .collect()
+            .expect("collect plain");
+
+        assert_eq!(mtp_res.reason, FinishReason::Length);
+        assert_eq!(mtp_res.tokens, plain_res.tokens);
+        assert_eq!(
+            TAIL_MTP_STEPS.load(Ordering::Relaxed),
+            0,
+            "max_tokens=2 (remaining == 1) must fall back to plain decode"
+        );
+        assert_eq!(TAIL_PLAIN_DECODE_STEPS.load(Ordering::Relaxed), 1);
+        assert_eq!(TAIL_DESYNC_COUNT.load(Ordering::Relaxed), 0);
+    }
+
+    // Case 2: 1 < remaining <= max_draft_width keeps MTP active, clamps emission to max_tokens,
+    // and finishes cleanly without slot/core state desync or overshoot.
+    for max_tokens in [3u32, 5, 14, 15] {
         TAIL_MTP_STEPS.store(0, Ordering::Relaxed);
         TAIL_PLAIN_DECODE_STEPS.store(0, Ordering::Relaxed);
         TAIL_DESYNC_COUNT.store(0, Ordering::Relaxed);
@@ -146,16 +175,13 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
             .expect("collect plain");
 
         assert_eq!(mtp_res.reason, FinishReason::Length);
+        assert_eq!(mtp_res.tokens.len(), max_tokens as usize);
         assert_eq!(mtp_res.tokens, plain_res.tokens);
-        assert_eq!(
-            TAIL_MTP_STEPS.load(Ordering::Relaxed),
-            0,
-            "max_tokens={max_tokens}: remaining <= max_draft_width must fall back to plain decode"
+        assert!(
+            TAIL_MTP_STEPS.load(Ordering::Relaxed) > 0,
+            "max_tokens={max_tokens}: remaining > 1 must stay on MTP"
         );
-        assert_eq!(
-            TAIL_PLAIN_DECODE_STEPS.load(Ordering::Relaxed),
-            u64::from(max_tokens - 1)
-        );
+        assert!(mtp_res.mtp_bonus_emitted >= mtp_res.mtp_bonus_delivered);
         assert_eq!(
             TAIL_DESYNC_COUNT.load(Ordering::Relaxed),
             0,
@@ -163,8 +189,8 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
         );
     }
 
-    // Case 2: max_tokens > max_draft_width + 1 exercises MTP on early steps and plain DECODE on
-    // the tail (remaining <= max_draft_width), maintaining zero overshoot and exact parity.
+    // Case 3: max_tokens > max_draft_width + 1 stays on MTP throughout (falling back to plain
+    // decode only if a final 1-token remainder occurs), maintaining zero overshoot and parity.
     for max_tokens in [16u32, 21, 32] {
         TAIL_MTP_STEPS.store(0, Ordering::Relaxed);
         TAIL_PLAIN_DECODE_STEPS.store(0, Ordering::Relaxed);
@@ -188,14 +214,15 @@ fn native_mtp_falls_back_to_plain_decode_near_max_tokens_without_state_desync() 
             .expect("collect plain");
 
         assert_eq!(mtp_res.reason, FinishReason::Length);
+        assert_eq!(mtp_res.tokens.len(), max_tokens as usize);
         assert_eq!(mtp_res.tokens, plain_res.tokens);
         assert!(
             TAIL_MTP_STEPS.load(Ordering::Relaxed) > 0,
-            "max_tokens={max_tokens}: expected early steps to use MTP"
+            "max_tokens={max_tokens}: expected MTP steps"
         );
         assert!(
-            TAIL_PLAIN_DECODE_STEPS.load(Ordering::Relaxed) > 0,
-            "max_tokens={max_tokens}: expected tail steps to fall back to plain DECODE"
+            TAIL_PLAIN_DECODE_STEPS.load(Ordering::Relaxed) <= 1,
+            "max_tokens={max_tokens}: plain decode fallback should only occur for remaining == 1"
         );
         assert_eq!(
             TAIL_DESYNC_COUNT.load(Ordering::Relaxed),
@@ -286,13 +313,17 @@ fn native_mtp_records_honest_proposed_upper_bound_not_fake_100_percent() {
     assert_eq!(
         m.speculative_mtp_bonus_delivered_total
             .load(Ordering::Relaxed),
-        expected_bonus
+        res.mtp_bonus_delivered
+    );
+    assert!(
+        res.mtp_bonus_delivered > 0 && res.mtp_bonus_delivered <= expected_bonus,
+        "delivered bonus ({}) must be in 1..={expected_bonus}",
+        res.mtp_bonus_delivered
     );
     assert_eq!(res.spec_drafted, 0);
     assert_eq!(res.spec_accepted, 0);
     assert_eq!(res.mtp_capacity_tokens, mtp_steps * MOCK_DRAFT_WIDTH);
     assert_eq!(res.mtp_bonus_emitted, expected_bonus);
-    assert_eq!(res.mtp_bonus_delivered, expected_bonus);
     engine.shutdown().expect("shutdown");
 
     // 2. Zero-bonus MTP core (accepted_count = 1, bonus = 0): capacity & steps still record

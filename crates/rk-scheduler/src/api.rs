@@ -183,6 +183,7 @@ pub struct SubmitRequest {
     pub vision_inputs: Vec<VisionPayload>,
     pub sampling: SamplingParams,
     pub min_p: f32,
+    pub top_k: Option<u32>,
     pub stop_token_ids: Vec<u32>,
     pub allow_speculation: bool,
     pub expected_generation: Option<u64>,
@@ -198,6 +199,7 @@ impl SubmitRequest {
             vision_inputs: Vec::new(),
             sampling,
             min_p: 0.0,
+            top_k: None,
             stop_token_ids: Vec::new(),
             allow_speculation: true,
             expected_generation: None,
@@ -255,7 +257,7 @@ pub struct RequestStream {
     request_id: RequestId,
     cancel_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    rx: Receiver<TokenEvent>,
+    rx: Receiver<(TokenEvent, bool)>,
 }
 
 impl RequestStream {
@@ -263,7 +265,7 @@ impl RequestStream {
         request_id: RequestId,
         cancel_flag: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
-        rx: Receiver<TokenEvent>,
+        rx: Receiver<(TokenEvent, bool)>,
     ) -> Self {
         Self {
             request_id,
@@ -295,17 +297,23 @@ impl RequestStream {
     }
 
     pub fn recv(&self) -> Result<TokenEvent, RecvError> {
-        self.rx.recv()
+        self.rx.recv().map(|(ev, _)| ev)
     }
 
     pub fn try_recv(&self) -> Result<TokenEvent, TryRecvError> {
+        self.rx.try_recv().map(|(ev, _)| ev)
+    }
+
+    /// Non-blocking receive returning `(event, is_step_end)` so streaming shells can coalesce
+    /// tokens accepted in one speculative step without merging across separate engine steps.
+    pub fn try_recv_with_step_end(&self) -> Result<(TokenEvent, bool), TryRecvError> {
         self.rx.try_recv()
     }
 
     /// Drain all tokens until `TokenEvent::Finished` or `TokenEvent::Error`.
     pub fn collect(self) -> Result<CompletedGeneration, EngineError> {
         let mut tokens = Vec::new();
-        while let Ok(event) = self.rx.recv() {
+        while let Ok((event, _)) = self.rx.recv() {
             match event {
                 TokenEvent::Token { token_id, .. } => tokens.push(token_id),
                 TokenEvent::Finished {
@@ -430,8 +438,10 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
+pub(crate) type StreamItem = (TokenEvent, bool);
+
 pub(crate) fn bounded_token_channel(
     capacity: usize,
-) -> (mpsc::SyncSender<TokenEvent>, Receiver<TokenEvent>) {
+) -> (mpsc::SyncSender<StreamItem>, Receiver<StreamItem>) {
     mpsc::sync_channel(capacity.max(8))
 }

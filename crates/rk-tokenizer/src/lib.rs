@@ -5,6 +5,7 @@ pub mod chat_template;
 pub mod hf;
 mod jinja_compat;
 pub mod stream;
+mod strftime;
 
 pub use chat_template::{
     ChatFormatOptions, ChatMessage, DEFAULT_MOCK_CHAT_TEMPLATE, TokenizerConfig, ToolCallRef,
@@ -497,6 +498,12 @@ fn finalize_loaded_config(config: &mut TokenizerConfig, tok: &HfTokenizer) {
         && tok.token_id("</think>").is_some()
     {
         config.think_tags = Some(ThinkTags::angle_think());
+    }
+    if config.add_bos_token_explicit().is_none() && tok.add_bos_token() {
+        config.add_bos_token = true;
+    }
+    if config.bos_token_id.is_none() {
+        config.bos_token_id = tok.bos_token_id();
     }
     for id in tok.eos_token_ids() {
         if !config.eos_token_ids.contains(&id) {

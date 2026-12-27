@@ -405,3 +405,159 @@ fn auto_detects_think_tags_and_loads_tokenizer_compat_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn detects_add_bos_from_tokenizer_json_post_processor_and_respects_explicit_false() {
+    let make_tok_json = |post_processor: serde_json::Value| {
+        let mut doc: serde_json::Value = serde_json::from_str(&minimal_bpe_tokenizer_json(&[
+            added_tok(10, "<s>"),
+            added_tok(11, "</s>"),
+        ]))
+        .expect("valid base json");
+        doc["post_processor"] = post_processor;
+        doc.to_string()
+    };
+
+    let template_pp = json!({
+        "type": "TemplateProcessing",
+        "single": [
+            {"SpecialToken": {"id": "<s>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}}
+        ],
+        "pair": [],
+        "special_tokens": {
+            "<s>": {"id": "<s>", "ids": [10], "tokens": ["<s>"]}
+        }
+    });
+    let seq_pp = json!({
+        "type": "Sequence",
+        "processors": [
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+            template_pp.clone()
+        ]
+    });
+
+    // 1. Omitted add_bos_token in tokenizer_config.json -> detected from TemplateProcessing.
+    let dir1 = temp_dir("pp_bos_template");
+    std::fs::write(
+        dir1.join("tokenizer_config.json"),
+        json!({"bos_token": "<s>", "eos_token": "</s>"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir1.join("tokenizer.json"), make_tok_json(template_pp)).unwrap();
+    let (tok1, cfg1) = load_from_dir(&dir1).expect("load template pp");
+    assert!(tok1.add_bos_token());
+    assert!(cfg1.add_bos_token);
+    assert_eq!(tok1.bos_token_id(), Some(10));
+    assert_eq!(cfg1.bos_token_id, Some(10));
+    let _ = std::fs::remove_dir_all(&dir1);
+
+    // 2. Nested Sequence post_processor with no bos_token in config -> detected + bos_id resolved.
+    let dir2 = temp_dir("pp_bos_sequence");
+    std::fs::write(
+        dir2.join("tokenizer_config.json"),
+        json!({"eos_token": "</s>"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir2.join("tokenizer.json"), make_tok_json(seq_pp.clone())).unwrap();
+    let (tok2, cfg2) = load_from_dir(&dir2).expect("load sequence pp");
+    assert!(tok2.add_bos_token());
+    assert!(cfg2.add_bos_token);
+    assert_eq!(tok2.bos_token_id(), Some(10));
+    let _ = std::fs::remove_dir_all(&dir2);
+
+    // 3. Explicit `"add_bos_token": false` in tokenizer_config.json overrides post_processor.
+    let dir3 = temp_dir("pp_bos_explicit_false");
+    std::fs::write(
+        dir3.join("tokenizer_config.json"),
+        json!({"bos_token": "<s>", "eos_token": "</s>", "add_bos_token": false}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir3.join("tokenizer.json"), make_tok_json(seq_pp)).unwrap();
+    let (tok3, cfg3) = load_from_dir(&dir3).expect("load explicit false");
+    assert!(!tok3.add_bos_token());
+    assert!(!cfg3.add_bos_token);
+    let _ = std::fs::remove_dir_all(&dir3);
+
+    // 4. Vocab has both `<s>` and `<bos>`, config omits bos_token/bos_token_id,
+    // and TemplateProcessing prepends `<bos>` -> must resolve `<bos>`, not `<s>`.
+    let dir4 = temp_dir("pp_bos_prefers_post_processor_over_s_fallback");
+    std::fs::write(
+        dir4.join("tokenizer_config.json"),
+        json!({"eos_token": "</s>"}).to_string(),
+    )
+    .unwrap();
+    let mut doc4: serde_json::Value = serde_json::from_str(&minimal_bpe_tokenizer_json(&[
+        added_tok(10, "<s>"),
+        added_tok(11, "</s>"),
+        added_tok(12, "<bos>"),
+    ]))
+    .expect("valid base json");
+    doc4["post_processor"] = json!({
+        "type": "TemplateProcessing",
+        "single": [
+            {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}}
+        ],
+        "pair": [],
+        "special_tokens": {
+            "<bos>": {"id": "<bos>", "ids": [12], "tokens": ["<bos>"]}
+        }
+    });
+    std::fs::write(dir4.join("tokenizer.json"), doc4.to_string()).unwrap();
+    let (tok4, cfg4) = load_from_dir(&dir4).expect("load bos vs <s>");
+    assert!(tok4.add_bos_token());
+    assert!(cfg4.add_bos_token);
+    assert_eq!(tok4.bos_token_id(), Some(12));
+    assert_eq!(cfg4.bos_token_id, Some(12));
+    let _ = std::fs::remove_dir_all(&dir4);
+}
+
+#[test]
+fn chat_template_supports_strftime_now_and_kwargs_override() {
+    let cfg = TokenizerConfig::from_json_str(
+        &json!({
+            "chat_template": "Date: {{ current_date | default(strftime_now('%Y-%m-%d')) }} | {% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"
+        })
+        .to_string(),
+    )
+    .expect("parse cfg");
+    cfg.validate_chat_template().expect("compile template");
+    let msgs = vec![ChatMessage {
+        role: "user".to_string(),
+        content: "hello".to_string(),
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+    }];
+
+    // Default uses strftime_now('%Y-%m-%d').
+    let rendered = render_chat_prompt(
+        &msgs,
+        &ChatFormatOptions {
+            add_generation_prompt: true,
+            ..Default::default()
+        },
+        &cfg,
+    )
+    .expect("render with strftime_now");
+    assert!(rendered.starts_with("Date: 20"), "got {rendered:?}");
+    assert!(rendered.ends_with(" | user:hello"), "got {rendered:?}");
+    let date_part = &rendered["Date: ".len().."Date: ".len() + 10];
+    assert_eq!(&date_part[4..5], "-");
+    assert_eq!(&date_part[7..8], "-");
+
+    // chat_template_kwargs can override current_date explicitly.
+    let mut kwargs = serde_json::Map::new();
+    kwargs.insert("current_date".to_string(), json!("2026-04-01"));
+    let overridden = render_chat_prompt(
+        &msgs,
+        &ChatFormatOptions {
+            add_generation_prompt: true,
+            chat_template_kwargs: Some(kwargs),
+            ..Default::default()
+        },
+        &cfg,
+    )
+    .expect("render with kwargs");
+    assert_eq!(overridden, "Date: 2026-04-01 | user:hello");
+}

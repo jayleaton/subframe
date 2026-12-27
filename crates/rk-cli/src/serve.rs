@@ -49,6 +49,7 @@ struct ServeArgs {
     max_batch_size: Option<usize>,
     max_context_tokens: Option<usize>,
     max_pending_requests: Option<usize>,
+    prefill_chunk_cold: Option<usize>,
     device: Option<u32>,
     topology: TopologyCliArgs,
 }
@@ -79,18 +80,20 @@ fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
             "--port" => cfg.port = Some(parse_u16(next_arg(args, &mut i, f)?, f)?),
             "--allow-reload" => cfg.allow_reload = Some(true),
             "--allow-teacher-force" => cfg.allow_teacher_force = Some(true),
-            "--reload-allowed-dir" => {
-                cfg.reload_allowed_dirs
-                    .push(next_arg(args, &mut i, f)?.to_string());
-            }
+            "--reload-allowed-dir" => cfg
+                .reload_allowed_dirs
+                .push(next_arg(args, &mut i, f)?.to_string()),
             "--max-batch-size" => {
-                cfg.max_batch_size = Some(parse_usize(next_arg(args, &mut i, f)?, f)?);
+                cfg.max_batch_size = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
             }
             "--max-context-tokens" => {
-                cfg.max_context_tokens = Some(parse_usize(next_arg(args, &mut i, f)?, f)?);
+                cfg.max_context_tokens = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
             }
             "--max-pending-requests" => {
-                cfg.max_pending_requests = Some(parse_usize(next_arg(args, &mut i, f)?, f)?);
+                cfg.max_pending_requests = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
+            }
+            "--prefill-chunk-cold" => {
+                cfg.prefill_chunk_cold = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
             }
             "--device" => cfg.device = Some(parse_u32(next_arg(args, &mut i, f)?, f)?),
             "--help" | "-h" => return Ok(None),
@@ -165,6 +168,14 @@ fn resolve_serve_config(
     if args.max_pending_requests == Some(0) {
         return Err("--max-pending-requests must be >= 1".to_string());
     }
+    if args.prefill_chunk_cold == Some(0) {
+        return Err("--prefill-chunk-cold must be >= 1".to_string());
+    }
+    let spec_mode = args
+        .spec_mode
+        .or_else(|| manifest.and_then(|m| m.spec_mode))
+        .or_else(|| profile.and_then(|p| p.spec_mode))
+        .unwrap_or(SpecMode::Auto);
     let drafter_raw = opt_str(&args.drafter, manifest.and_then(|m| m.drafter.as_ref()))
         .or_else(|| profile.and_then(|p| p.drafter.clone()));
     let drafter_spec = match drafter_raw.as_deref() {
@@ -172,6 +183,12 @@ fn resolve_serve_config(
         Some(s) if s.trim().is_empty() || s.eq_ignore_ascii_case("none") => None,
         Some(other) => Some(other.to_string()),
     };
+    let mut aux_dir = opt_str(&args.aux_dir, manifest.and_then(|m| m.aux_dir.as_ref()));
+    if spec_mode == SpecMode::Mtp && aux_dir.is_none() {
+        aux_dir = drafter_spec
+            .clone()
+            .filter(|s| !s.trim().eq_ignore_ascii_case("mock"));
+    }
 
     Ok(ResolvedServeConfig {
         core: opt_str(&args.core, manifest.and_then(|m| m.core_library.as_ref()))
@@ -180,7 +197,7 @@ fn resolve_serve_config(
             .unwrap_or_else(|| "mock/weights".to_string()),
         tokenizer: opt_str(&args.tokenizer, manifest.and_then(|m| m.tokenizer.as_ref())),
         think_tags: args.think_tags.clone(),
-        aux_dir: opt_str(&args.aux_dir, manifest.and_then(|m| m.aux_dir.as_ref())),
+        aux_dir,
         spill_dir: opt_str(&args.spill_dir, manifest.and_then(|m| m.spill_dir.as_ref())),
         core_options_json: opt_str(
             &args.core_options_json,
@@ -215,16 +232,12 @@ fn resolve_serve_config(
         max_batch_size,
         max_context_tokens,
         max_pending_requests: args.max_pending_requests,
-        spec_mode: args
-            .spec_mode
-            .or_else(|| manifest.and_then(|m| m.spec_mode))
-            .or_else(|| profile.and_then(|p| p.spec_mode))
-            .unwrap_or(SpecMode::Auto),
+        spec_mode,
         drafter_spec,
-        prefill_chunk_cold: profile.map_or(
-            rk_scheduler::DEFAULT_PREFILL_CHUNK_COLD,
-            HardwareProfile::prefill_chunk_cold,
-        ),
+        prefill_chunk_cold: args
+            .prefill_chunk_cold
+            .or_else(|| profile.map(HardwareProfile::prefill_chunk_cold))
+            .unwrap_or(rk_scheduler::DEFAULT_PREFILL_CHUNK_COLD),
         prefill_chunk_mixed: profile.map_or(
             rk_scheduler::DEFAULT_PREFILL_CHUNK_MIXED,
             HardwareProfile::prefill_chunk_mixed,

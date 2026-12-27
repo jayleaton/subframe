@@ -325,7 +325,7 @@ async fn p0_3_rejects_multimodal_parts_and_unsupported_params_with_400() {
     }
 
     let bad_chat: [(&str, Value); 10] = [
-        ("top_k", json!(40)),
+        ("top_k", json!(-1)),
         ("repetition_penalty", json!(1.15)),
         ("logit_bias", json!({"1": 2.0})),
         ("response_format", json!({"type": "json_object"})),
@@ -351,13 +351,13 @@ async fn p0_3_rejects_multimodal_parts_and_unsupported_params_with_400() {
     let (st_ok, raw_ok) = post_json(
         srv.addr,
         "/v1/chat/completions",
-        json!({"model": "parity-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "response_format": {"type": "text"}, "parallel_tool_calls": true}),
+        json!({"model": "parity-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "top_k": 40, "response_format": {"type": "text"}, "parallel_tool_calls": true}),
     )
     .await;
     assert_eq!(st_ok, 200, "body={raw_ok}");
 
     for (field, val) in [
-        ("top_k", json!(20)),
+        ("top_k", json!(-5)),
         ("repetition_penalty", json!(1.2)),
         ("logit_bias", json!({"2": -1.0})),
         ("stop", json!(["1", "2", "3", "4", "5"])),

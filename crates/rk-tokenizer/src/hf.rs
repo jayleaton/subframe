@@ -83,13 +83,27 @@ impl HfTokenizer {
             eos_ids.push(fallback);
         }
         let eos_id = eos_ids[0];
-        let bos_id = config
+        let explicit_bos_id = config
             .bos_token
             .as_deref()
             .and_then(|s| inner.token_to_id(s))
-            .or(config.bos_token_id)
+            .or(config.bos_token_id);
+        let mut pp_bos_id = None;
+        let add_bos_token = if config.add_bos_token {
+            true
+        } else if config.add_bos_token_explicit() == Some(false) {
+            false
+        } else if let Some(detected) =
+            detect_post_processor_bos(root.get("post_processor"), &inner, config, explicit_bos_id)
+        {
+            pp_bos_id = detected;
+            true
+        } else {
+            false
+        };
+        let bos_id = explicit_bos_id
+            .or(pp_bos_id)
             .or_else(|| inner.token_to_id("<s>"));
-        let add_bos_token = config.add_bos_token;
 
         let pure_byte_level_decoder = root
             .get("decoder")
@@ -202,6 +216,50 @@ impl Tokenizer for HfTokenizer {
 
     fn prefers_stateful_streaming(&self) -> bool {
         !self.pure_byte_level_decoder
+    }
+}
+
+fn detect_post_processor_bos(
+    node: Option<&Value>,
+    inner: &tokenizers::Tokenizer,
+    config: &TokenizerConfig,
+    bos_id: Option<u32>,
+) -> Option<Option<u32>> {
+    let val = node?;
+    match val.get("type").and_then(Value::as_str) {
+        Some("TemplateProcessing") => {
+            let first = val.get("single").and_then(Value::as_array)?.first()?;
+            let tok_str = first
+                .get("SpecialToken")
+                .and_then(|st| st.get("id"))
+                .and_then(Value::as_str)?;
+            let pp_id = val
+                .get("special_tokens")
+                .and_then(|m| m.get(tok_str))
+                .and_then(|e| e.get("ids"))
+                .and_then(Value::as_array)
+                .and_then(|ids| ids.first())
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .or_else(|| inner.token_to_id(tok_str));
+            let matches_bos = match (config.bos_token.as_deref(), bos_id) {
+                (Some(cfg_bos), Some(cfg_id)) => tok_str == cfg_bos || pp_id == Some(cfg_id),
+                (Some(cfg_bos), None) => tok_str == cfg_bos,
+                (None, Some(cfg_id)) => pp_id == Some(cfg_id),
+                (None, None) => pp_id.is_some(),
+            };
+            matches_bos.then_some(pp_id)
+        }
+        Some("Sequence") => {
+            let procs = val.get("processors").and_then(Value::as_array)?;
+            for proc in procs {
+                if let Some(found) = detect_post_processor_bos(Some(proc), inner, config, bos_id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 

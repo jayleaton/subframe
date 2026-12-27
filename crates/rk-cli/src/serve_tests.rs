@@ -277,3 +277,98 @@ fn initial_probe_device_honors_cli_devices_before_fallback() {
     assert_eq!(initial_probe_device(Some(&[]), 1), 1);
     assert_eq!(initial_probe_device(None, 3), 3);
 }
+
+#[test]
+fn mtp_mode_forwards_drafter_to_aux_dir_when_aux_dir_unset() {
+    let cli = parse_args(&s(&[
+        "--core",
+        "mock",
+        "--spec-mode",
+        "mtp",
+        "--drafter",
+        "/opt/aux-mtp",
+    ]))
+    .expect("parse mtp drafter")
+    .expect("args");
+    let resolved = resolve_serve_config(&cli, None, None).expect("resolve");
+    assert_eq!(resolved.spec_mode, SpecMode::Mtp);
+    assert_eq!(resolved.aux_dir.as_deref(), Some("/opt/aux-mtp"));
+    assert!(build_drafter_config(resolved.spec_mode, resolved.drafter_spec.as_deref()).is_none());
+
+    // Explicit --aux-dir wins over --drafter under --spec-mode mtp.
+    let cli_explicit = parse_args(&s(&[
+        "--core",
+        "mock",
+        "--spec-mode",
+        "mtp",
+        "--aux-dir",
+        "/opt/explicit-aux",
+        "--drafter",
+        "/opt/aux-mtp",
+    ]))
+    .expect("parse explicit aux")
+    .expect("args");
+    let resolved_explicit = resolve_serve_config(&cli_explicit, None, None).expect("resolve");
+    assert_eq!(
+        resolved_explicit.aux_dir.as_deref(),
+        Some("/opt/explicit-aux")
+    );
+
+    // Sentinel `--drafter mock` is never forwarded into aux_dir under `--spec-mode mtp`.
+    let cli_mock = parse_args(&s(&[
+        "--core",
+        "mock",
+        "--spec-mode",
+        "mtp",
+        "--drafter",
+        "mock",
+    ]))
+    .expect("parse mtp mock drafter")
+    .expect("args");
+    let resolved_mock = resolve_serve_config(&cli_mock, None, None).expect("resolve");
+    assert_eq!(resolved_mock.spec_mode, SpecMode::Mtp);
+    assert_eq!(resolved_mock.aux_dir, None);
+
+    // Non-MTP mode does NOT forward --drafter into aux_dir.
+    let cli_draft = parse_args(&s(&[
+        "--core",
+        "mock",
+        "--spec-mode",
+        "draft",
+        "--drafter",
+        "/opt/ext-drafter",
+    ]))
+    .expect("parse draft")
+    .expect("args");
+    let resolved_draft = resolve_serve_config(&cli_draft, None, None).expect("resolve");
+    assert_eq!(resolved_draft.aux_dir, None);
+    assert_eq!(
+        resolved_draft.drafter_spec.as_deref(),
+        Some("/opt/ext-drafter")
+    );
+}
+
+#[test]
+fn prefill_chunk_cold_cli_flag_overrides_profile_and_rejects_zero() {
+    let prof = HardwareProfile::parse(
+        r#"
+            [scheduler]
+            prefill_chunk_cold = 4096
+            "#,
+    )
+    .unwrap();
+    let from_prof = resolve_serve_config(&ServeArgs::default(), None, Some(&prof)).unwrap();
+    assert_eq!(from_prof.prefill_chunk_cold, 4096);
+
+    let cli = parse_args(&s(&["--prefill-chunk-cold", "2048"]))
+        .expect("parse prefill-chunk-cold")
+        .expect("args");
+    let overridden = resolve_serve_config(&cli, None, Some(&prof)).unwrap();
+    assert_eq!(overridden.prefill_chunk_cold, 2048);
+
+    let zero_cli = parse_args(&s(&["--prefill-chunk-cold", "0"]))
+        .expect("parse 0")
+        .expect("args");
+    let err = resolve_serve_config(&zero_cli, None, None).unwrap_err();
+    assert!(err.contains("--prefill-chunk-cold must be >= 1"), "{err}");
+}

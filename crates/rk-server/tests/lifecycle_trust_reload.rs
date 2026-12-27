@@ -420,6 +420,7 @@ async fn t03_client_disconnect_mid_reload_still_publishes_tokenizer_and_generati
         temperature: 0.0,
         top_p: 1.0,
         min_p: 0.0,
+        top_k: None,
         seed: None,
         ignore_eos: false,
         eos_token_ids: vec![],

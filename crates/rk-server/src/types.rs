@@ -2,7 +2,7 @@
 
 pub use crate::validate::{
     extract_content_text, extract_prompt_text, normalize_messages, parse_chat_template_kwargs,
-    parse_stop_sequences, validate_common, validate_unsupported_params,
+    parse_stop_sequences, parse_top_k, validate_common, validate_unsupported_params,
 };
 
 use crate::backend::{BackendError, BackendErrorKind};
@@ -367,6 +367,7 @@ pub struct ValidatedSampling {
     pub temperature: f32,
     pub top_p: f32,
     pub min_p: f32,
+    pub top_k: Option<u32>,
     pub seed: Option<u64>,
     pub ignore_eos: bool,
 }

@@ -487,9 +487,12 @@ impl Scheduler {
             let first_tok = if sampled {
                 let slot = self.active[idx].as_mut().expect("active slot");
                 let base = k * top_k_usize;
+                let eff_k = slot
+                    .top_k
+                    .map_or(top_k_usize, |tk| (tk as usize).clamp(1, top_k_usize));
                 sample_from_topk(
-                    &self.scratch.out_top_ids[base..base + top_k_usize],
-                    &self.scratch.out_top_logits[base..base + top_k_usize],
+                    &self.scratch.out_top_ids[base..base + eff_k],
+                    &self.scratch.out_top_logits[base..base + eff_k],
                     self.scratch.out_row_lse[k],
                     slot.temperature,
                     slot.top_p,

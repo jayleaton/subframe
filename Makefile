@@ -93,7 +93,7 @@ templates-check:
 	$(MAKE) -C target/templates-check/cpp-core clean
 	$(MAKE) -C target/templates-check/cpp-core CXX="$(CXX)" BACKEND=metal
 	cd target/templates-check/cpp-core && $(SUBFRAME_ABS) check-abi
-	$(SUBFRAME_BIN) new rust-core --lang rust --backend cuda --dir target/templates-check/rust-core
+	$(SUBFRAME_BIN) new rust-core --backend cuda --dir target/templates-check/rust-core
 	cargo build --manifest-path target/templates-check/rust-core/Cargo.toml
 	cd target/templates-check/rust-core && $(SUBFRAME_ABS) check-abi
 	$(SUBFRAME_BIN) new zig-core --lang zig --backend metal --dir target/templates-check/zig-core

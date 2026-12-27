@@ -20,7 +20,6 @@ templ LandingPage(data apiclient.LandingView) {
 		<main id="main">
 			<section class="wrap hero">
 				<div>
-					<p class="label">0.x pre-freeze &nbsp;/&nbsp; Rust serving shell &nbsp;/&nbsp; C11 ABI v1.0-candidate</p>
 					<h1>
 						for index, line := range data.Brand.Headline {
 							if index > 0 {
@@ -31,7 +30,7 @@ templ LandingPage(data apiclient.LandingView) {
 						}
 					</h1>
 					<p class="intro">
-						Write your model’s <code>step()</code> function behind a <code>v1.0-candidate</code> C11 ABI. { data.Brand.Name } handles batching, Hugging Face tokenization, Jinja chat templates and SSE streaming over an OpenAI-compatible text API.
+						You write your model’s forward pass. { data.Brand.Name } handles batching, tokenization, streaming, and an OpenAI-compatible API out of the box.
 					</p>
 					@StarterBox(data.Scaffold)
 				</div>

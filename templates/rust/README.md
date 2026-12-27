@@ -1,6 +1,6 @@
 # {{NAME}} (SubFrame Rust `cdylib` Model Core)
 
-Generated with `subframe new {{NAME}} --lang rust`.
+Generated with `subframe new {{NAME}}`.
 
 ## Build & Verify
 

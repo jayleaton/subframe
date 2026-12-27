@@ -28,15 +28,15 @@ pub(crate) enum FlushState {
 /// `EventNotifier::notify()`, guaranteeing that no async consumer sleeping on a stream
 /// can ever hang if a slot is dropped on shutdown, error, or engine panic.
 pub(crate) struct NotifyingSender {
-    tx: Option<SyncSender<TokenEvent>>,
+    tx: Option<SyncSender<(TokenEvent, bool)>>,
     on_event: Option<EventNotifier>,
-    pending_first: Option<TokenEvent>,
-    pending_overflow: VecDeque<TokenEvent>,
+    pending_first: Option<(TokenEvent, bool)>,
+    pending_overflow: VecDeque<(TokenEvent, bool)>,
 }
 
 impl NotifyingSender {
     #[inline]
-    pub(crate) fn new(tx: SyncSender<TokenEvent>, on_event: Option<EventNotifier>) -> Self {
+    pub(crate) fn new(tx: SyncSender<(TokenEvent, bool)>, on_event: Option<EventNotifier>) -> Self {
         Self {
             tx: Some(tx),
             on_event,
@@ -98,32 +98,44 @@ impl NotifyingSender {
     /// `pending_overflow` (for multi-token speculative bursts) and returns `true`.
     #[inline]
     pub(crate) fn try_enqueue(&mut self, ev: TokenEvent) -> bool {
-        if self.pending_first.is_some() {
-            self.pending_overflow.push_back(ev);
-            self.notify();
-            return true;
-        }
-        let Some(tx) = &self.tx else {
-            return false;
+        self.try_enqueue_step(ev, true, true)
+    }
+
+    /// Enqueue an event tagged with whether it concludes the current engine step (`step_end`),
+    /// optionally deferring consumer wakeup until the step's last token is enqueued.
+    #[inline]
+    pub(crate) fn try_enqueue_step(
+        &mut self,
+        ev: TokenEvent,
+        step_end: bool,
+        notify_now: bool,
+    ) -> bool {
+        let item = (ev, step_end);
+        let ok = if self.pending_first.is_some() {
+            self.pending_overflow.push_back(item);
+            true
+        } else if let Some(tx) = &self.tx {
+            match tx.try_send(item) {
+                Ok(()) => true,
+                Err(TrySendError::Full(item)) => {
+                    self.pending_first = Some(item);
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        } else {
+            false
         };
-        match tx.try_send(ev) {
-            Ok(()) => {
-                self.notify();
-                true
-            }
-            Err(TrySendError::Full(ev)) => {
-                self.pending_first = Some(ev);
-                self.notify();
-                true
-            }
-            Err(TrySendError::Disconnected(_)) => false,
+        if ok && notify_now {
+            self.notify();
         }
+        ok
     }
 
     /// Best-effort non-blocking send for cancellation or waiting-queue terminal events.
     pub(crate) fn try_send_best_effort(&self, ev: TokenEvent) {
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(ev);
+            let _ = tx.try_send((ev, true));
         }
         self.notify();
     }
@@ -176,6 +188,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) temperature: f32,
     pub(crate) top_p: f32,
     pub(crate) min_p: f32,
+    pub(crate) top_k: Option<u32>,
     pub(crate) ignore_eos: bool,
     pub(crate) stop_token_ids: Vec<u32>,
     pub(crate) allow_speculation: bool,
@@ -232,6 +245,7 @@ impl WaitingRequest {
             temperature: self.req.sampling.temperature,
             top_p: self.req.sampling.top_p,
             min_p: self.req.min_p,
+            top_k: self.req.top_k,
             ignore_eos: self.req.sampling.ignore_eos,
             stop_token_ids: self.req.stop_token_ids,
             allow_speculation,

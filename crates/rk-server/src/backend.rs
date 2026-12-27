@@ -1,19 +1,19 @@
 //! Pluggable `InferenceBackend` seam and `SchedulerBackend` wired directly onto `rk-scheduler::EngineHandle`.
 
+pub(crate) use crate::stream::CoalescedEvent;
+pub use crate::stream::{InferenceStream, TokenEvent};
+
 use rk_abi::{CoreCreateConfig, CoreLibrary, CoreMetadata, WeightLoadConfig};
 use rk_scheduler::{
     CoordinatorRendezvous, DrafterLoadConfig, EngineConfig, EngineError, EngineHandle,
-    EngineHealth, EventNotifier, FinishReason, ReloadConfig, RequestStream, SamplingParams,
-    SubmitRequest, TeacherForceMode, TeacherForceRequest as SchedTeacherForceRequest,
-    TokenEvent as SchedTokenEvent,
+    EngineHealth, EventNotifier, ReloadConfig, SamplingParams, SubmitRequest, TeacherForceMode,
+    TeacherForceRequest as SchedTeacherForceRequest,
 };
-use rk_telemetry::{LoadSnapshot, MetricsRegistry, TokenHashDigest};
+use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::TryRecvError;
-use tokio::sync::{Notify, mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
 
 /// Classification of backend failures for accurate HTTP status mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,132 +116,11 @@ pub struct InferenceRequest {
     pub temperature: f32,
     pub top_p: f32,
     pub min_p: f32,
+    pub top_k: Option<u32>,
     pub seed: Option<u64>,
     pub ignore_eos: bool,
     pub eos_token_ids: Vec<u32>,
     pub expected_generation: Option<u64>,
-}
-
-/// Incremental token events streamed back to HTTP/SSE handlers.
-#[derive(Debug, Clone)]
-pub enum TokenEvent {
-    Token(u32),
-    Done {
-        finish_reason: FinishReason,
-        token_sha: String,
-        token_sha256: String,
-        completion_tokens: usize,
-        cached_tokens: usize,
-    },
-    Error(String),
-}
-
-enum StreamInner {
-    Scheduler {
-        stream: RequestStream,
-        notify: Arc<Notify>,
-    },
-    Channel {
-        rx: tokio_mpsc::UnboundedReceiver<TokenEvent>,
-        cancel_flag: Arc<AtomicBool>,
-    },
-}
-
-/// Async token stream handle returned by `InferenceBackend::submit`.
-///
-/// Dropping `InferenceStream` flips the underlying cancel flag immediately so `rk-scheduler`
-/// stops scheduling the request at the next chunk/step boundary.
-pub struct InferenceStream {
-    inner: StreamInner,
-}
-
-impl InferenceStream {
-    #[must_use]
-    pub fn from_scheduler(stream: RequestStream, notify: Arc<Notify>) -> Self {
-        Self {
-            inner: StreamInner::Scheduler { stream, notify },
-        }
-    }
-
-    #[must_use]
-    pub fn from_channel(
-        rx: tokio_mpsc::UnboundedReceiver<TokenEvent>,
-        cancel_flag: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            inner: StreamInner::Channel { rx, cancel_flag },
-        }
-    }
-
-    /// Shared atomic cancel flag observed by the backend at chunk/step boundaries.
-    #[must_use]
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        match &self.inner {
-            StreamInner::Scheduler { stream, .. } => stream.cancel_flag(),
-            StreamInner::Channel { cancel_flag, .. } => Arc::clone(cancel_flag),
-        }
-    }
-
-    /// Trigger cooperative chunk/step-boundary cancellation (client disconnect).
-    pub fn cancel(&self) {
-        match &self.inner {
-            StreamInner::Scheduler { stream, .. } => stream.cancel(),
-            StreamInner::Channel { cancel_flag, .. } => {
-                cancel_flag.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    /// Trigger cooperative chunk/step-boundary stop (e.g., text stop sequence matched)
-    /// without recording a client disconnect in scheduler metrics.
-    pub fn stop(&self) {
-        match &self.inner {
-            StreamInner::Scheduler { stream, .. } => stream.stop(),
-            StreamInner::Channel { cancel_flag, .. } => {
-                cancel_flag.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    /// Await the next streamed token or terminal lifecycle event.
-    pub async fn recv(&mut self) -> Option<TokenEvent> {
-        match &mut self.inner {
-            StreamInner::Scheduler { stream, notify } => loop {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                match stream.try_recv() {
-                    Ok(ev) => return Some(convert_scheduler_event(ev)),
-                    Err(TryRecvError::Empty) => notified.await,
-                    Err(TryRecvError::Disconnected) => return None,
-                }
-            },
-            StreamInner::Channel { rx, .. } => rx.recv().await,
-        }
-    }
-}
-
-fn convert_scheduler_event(ev: SchedTokenEvent) -> TokenEvent {
-    match ev {
-        SchedTokenEvent::Token { token_id, .. } => TokenEvent::Token(token_id),
-        SchedTokenEvent::Finished {
-            reason,
-            cached_tokens,
-            generated_tokens,
-            token_sha256,
-            ..
-        } => {
-            let digest = TokenHashDigest(token_sha256);
-            TokenEvent::Done {
-                finish_reason: reason,
-                token_sha: digest.hex12(),
-                token_sha256: digest.hex64(),
-                completion_tokens: generated_tokens as usize,
-                cached_tokens: cached_tokens as usize,
-            }
-        }
-        SchedTokenEvent::Error(msg) => TokenEvent::Error(msg),
-    }
 }
 
 /// Request payload for `POST /v1/internal/teacher_force`.
@@ -405,6 +284,7 @@ fn build_submit_request(req: InferenceRequest) -> (SubmitRequest, Arc<Notify>) {
         },
     );
     submit_req.min_p = req.min_p;
+    submit_req.top_k = req.top_k;
     submit_req.expected_generation = req.expected_generation;
     if !req.ignore_eos {
         for id in req.eos_token_ids {

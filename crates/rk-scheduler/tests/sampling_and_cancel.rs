@@ -379,3 +379,85 @@ fn chunk_and_step_boundary_cancellation_frees_slots_cleanly() {
     sched.shutdown().expect("shutdown");
     assert_eq!(sched.core_slot_stats().expect("stats").active_slots, 0);
 }
+
+#[test]
+fn per_request_top_k_restricts_stochastic_sampling_and_top_k_1_matches_greedy() {
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
+    let engine = EngineHandle::spawn(
+        lib,
+        CoreCreateConfig {
+            device_index: 0,
+            max_batch_slots: 8,
+            max_seq_len: 1024,
+            ..Default::default()
+        },
+        WeightLoadConfig {
+            model_dir: "mock/weights".to_string(),
+            ..Default::default()
+        },
+        None,
+        default_engine_cfg(),
+        Arc::new(MetricsRegistry::new()),
+    )
+    .expect("spawn engine");
+    let prompt = vec![11u32, 22, 33, 44, 55];
+
+    let greedy = engine
+        .submit(SubmitRequest::new(
+            prompt.clone(),
+            SamplingParams {
+                max_tokens: 16,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: None,
+                ignore_eos: true,
+            },
+        ))
+        .expect("submit greedy")
+        .collect()
+        .expect("collect greedy");
+
+    let mut top_k_1_req = SubmitRequest::new(
+        prompt.clone(),
+        SamplingParams {
+            max_tokens: 16,
+            temperature: 1.2,
+            top_p: 1.0,
+            seed: Some(77),
+            ignore_eos: true,
+        },
+    );
+    top_k_1_req.top_k = Some(1);
+    let top_k_1 = engine
+        .submit(top_k_1_req)
+        .expect("submit top_k=1")
+        .collect()
+        .expect("collect top_k=1");
+    assert_eq!(
+        top_k_1.tokens, greedy.tokens,
+        "top_k=1 under temperature>0 must select rank-0 greedy tokens"
+    );
+
+    let mut top_k_wide_req = SubmitRequest::new(
+        prompt,
+        SamplingParams {
+            max_tokens: 16,
+            temperature: 1.2,
+            top_p: 1.0,
+            seed: Some(77),
+            ignore_eos: true,
+        },
+    );
+    top_k_wide_req.top_k = Some(32);
+    let top_k_wide = engine
+        .submit(top_k_wide_req)
+        .expect("submit top_k=32")
+        .collect()
+        .expect("collect top_k=32");
+    assert_ne!(
+        top_k_wide.tokens, greedy.tokens,
+        "top_k=32 under temperature=1.2 should sample beyond rank-0"
+    );
+
+    engine.shutdown().expect("shutdown");
+}

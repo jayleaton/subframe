@@ -17,6 +17,7 @@ pub fn validate_common(
     temperature_opt: Option<f32>,
     top_p_opt: Option<f32>,
     min_p_opt: Option<f32>,
+    top_k_opt: Option<&Value>,
     n_opt: Option<i64>,
     presence_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
@@ -117,31 +118,60 @@ pub fn validate_common(
             Some("min_p"),
         ));
     }
+    let top_k = parse_top_k(top_k_opt)?;
     Ok(ValidatedSampling {
         max_tokens,
         temperature,
         top_p,
         min_p,
+        top_k,
         seed,
         ignore_eos,
     })
 }
 
+/// Parse and validate optional `top_k` sampling cutoff (`0` or `null` means default/unrestricted).
+pub fn parse_top_k(top_k: Option<&Value>) -> Result<Option<u32>, ApiError> {
+    let Some(val) = top_k else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let Some(v) = n.as_i64() else {
+                return Err(ApiError::bad_request(
+                    "top_k must be a non-negative integer",
+                    Some("top_k"),
+                ));
+            };
+            if v < 0 {
+                return Err(ApiError::bad_request(
+                    "top_k must be a non-negative integer",
+                    Some("top_k"),
+                ));
+            }
+            if v == 0 {
+                return Ok(None);
+            }
+            u32::try_from(v)
+                .map(Some)
+                .map_err(|_| ApiError::bad_request("top_k exceeds u32 range", Some("top_k")))
+        }
+        _ => Err(ApiError::bad_request(
+            "top_k must be a non-negative integer",
+            Some("top_k"),
+        )),
+    }
+}
+
 /// Fail closed with HTTP 400 on unsupported OpenAI/serving request parameters.
 pub fn validate_unsupported_params(
-    top_k: Option<&Value>,
     repetition_penalty: Option<&Value>,
     logit_bias: Option<&Value>,
     response_format: Option<&Value>,
     tool_choice: Option<&Value>,
     parallel_tool_calls: Option<bool>,
 ) -> Result<(), ApiError> {
-    if top_k.is_some_and(|v| !v.is_null()) {
-        return Err(ApiError::bad_request(
-            "top_k is not supported",
-            Some("top_k"),
-        ));
-    }
     if repetition_penalty.is_some_and(|v| !v.is_null()) {
         return Err(ApiError::bad_request(
             "repetition_penalty is not supported",

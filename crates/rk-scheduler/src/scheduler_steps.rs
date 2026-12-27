@@ -54,7 +54,7 @@ impl Scheduler {
                 match self.config.spec_mode {
                     SpecMode::Off => self.scratch.decode_plain_idx.push(idx),
                     SpecMode::Mtp => {
-                        if mtp_w > 0 && remaining > mtp_w {
+                        if mtp_w > 0 && remaining > 1 {
                             self.scratch.decode_mtp_idx.push(idx);
                         } else {
                             self.scratch.decode_plain_idx.push(idx);
@@ -71,7 +71,7 @@ impl Scheduler {
                         if has_ext_drafter && verify_w > 0 {
                             self.scratch.decode_verify_idx.push(idx);
                         } else if !has_ext_drafter && mtp_w > 0 {
-                            if remaining > mtp_w {
+                            if remaining > 1 {
                                 self.scratch.decode_mtp_idx.push(idx);
                             } else {
                                 self.scratch.decode_plain_idx.push(idx);
@@ -208,7 +208,8 @@ impl Scheduler {
                     slot.anchor_token = tok;
                 }
                 actual_emitted += 1;
-                done_reason = self.emit_token(idx, tok);
+                let is_step_end = j + 1 == to_emit;
+                done_reason = self.emit_token_inner(idx, tok, is_step_end, false);
                 if done_reason.is_some() {
                     break;
                 }
@@ -228,6 +229,10 @@ impl Scheduler {
 
             if let Some(reason) = done_reason {
                 self.finish_slot(idx, reason)?;
+            } else if actual_emitted > 0
+                && let Some(slot) = self.active[idx].as_ref()
+            {
+                slot.sender.notify();
             }
             cursor += raw_emitted;
         }
@@ -381,9 +386,12 @@ impl Scheduler {
             let base = i * k_usize;
             let sampled_tok = {
                 let slot = self.active[idx].as_mut().expect("active slot");
+                let eff_k = slot
+                    .top_k
+                    .map_or(k_usize, |tk| (tk as usize).clamp(1, k_usize));
                 let tok = sample_from_topk(
-                    &self.scratch.out_top_ids[base..base + k_usize],
-                    &self.scratch.out_top_logits[base..base + k_usize],
+                    &self.scratch.out_top_ids[base..base + eff_k],
+                    &self.scratch.out_top_logits[base..base + eff_k],
                     self.scratch.out_row_lse[i],
                     slot.temperature,
                     slot.top_p,
@@ -416,7 +424,19 @@ impl Scheduler {
 
     #[inline]
     pub(crate) fn emit_token(&mut self, slot_idx: usize, token_id: u32) -> Option<FinishReason> {
+        self.emit_token_inner(slot_idx, token_id, true, true)
+    }
+
+    #[inline]
+    pub(crate) fn emit_token_inner(
+        &mut self,
+        slot_idx: usize,
+        token_id: u32,
+        step_end: bool,
+        notify_now: bool,
+    ) -> Option<FinishReason> {
         let is_stop = self.is_stop_token(slot_idx, token_id);
+        let max_seq = self.model_desc.max_seq_len;
         let slot = self.active[slot_idx].as_mut()?;
 
         slot.hasher.push_token(token_id);
@@ -434,21 +454,24 @@ impl Scheduler {
             m.tokens_generated_total.fetch_add(1, Ordering::Relaxed);
         }
 
+        let finish = if is_stop {
+            Some(FinishReason::Stop)
+        } else if slot.generated_tokens >= slot.max_tokens || slot.pos >= max_seq {
+            Some(FinishReason::Length)
+        } else {
+            None
+        };
         let ev = TokenEvent::Token {
             token_id,
             pos: emit_pos,
         };
-        if !slot.sender.try_enqueue(ev) {
+        if !slot
+            .sender
+            .try_enqueue_step(ev, step_end || finish.is_some(), notify_now)
+        {
             return Some(FinishReason::Cancelled);
         }
-
-        if is_stop {
-            return Some(FinishReason::Stop);
-        }
-        if slot.generated_tokens >= slot.max_tokens || slot.pos >= self.model_desc.max_seq_len {
-            return Some(FinishReason::Length);
-        }
-        None
+        finish
     }
 
     pub(crate) fn finish_slot(

@@ -57,6 +57,19 @@ fn resolve_request_eos_ids(tokenizer: &dyn Tokenizer, config: &TokenizerConfig) 
     ids
 }
 
+fn maybe_prepend_bos(
+    prompt_tokens: &mut Vec<u32>,
+    tokenizer: &dyn Tokenizer,
+    tokenizer_config: &TokenizerConfig,
+) {
+    if (tokenizer_config.add_bos_token || tokenizer.add_bos_token())
+        && let Some(bos_id) = tokenizer.bos_token_id().or(tokenizer_config.bos_token_id)
+        && prompt_tokens.first().copied() != Some(bos_id)
+    {
+        prompt_tokens.insert(0, bos_id);
+    }
+}
+
 pub(crate) async fn completions_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -80,6 +93,7 @@ pub(crate) async fn completions_handler(
         req.temperature,
         req.top_p,
         req.min_p,
+        req.top_k.as_ref(),
         req.n,
         req.presence_penalty,
         req.frequency_penalty,
@@ -89,7 +103,6 @@ pub(crate) async fn completions_handler(
         req.ignore_eos,
     )?;
     validate_unsupported_params(
-        req.top_k.as_ref(),
         req.repetition_penalty.as_ref(),
         req.logit_bias.as_ref(),
         None,
@@ -106,12 +119,7 @@ pub(crate) async fn completions_handler(
             Some("prompt"),
         ));
     }
-    if (tokenizer_config.add_bos_token || tokenizer.add_bos_token())
-        && let Some(bos_id) = tokenizer.bos_token_id().or(tokenizer_config.bos_token_id)
-        && prompt_tokens.first().copied() != Some(bos_id)
-    {
-        prompt_tokens.insert(0, bos_id);
-    }
+    maybe_prepend_bos(&mut prompt_tokens, tokenizer.as_ref(), &tokenizer_config);
     let max_ctx = state
         .config
         .scheduler
@@ -140,6 +148,7 @@ pub(crate) async fn completions_handler(
             temperature: sampling.temperature,
             top_p: sampling.top_p,
             min_p: sampling.min_p,
+            top_k: sampling.top_k,
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
             eos_token_ids,
@@ -232,6 +241,7 @@ pub(crate) async fn chat_completions_handler(
         req.temperature,
         req.top_p,
         req.min_p,
+        req.top_k.as_ref(),
         req.n,
         req.presence_penalty,
         req.frequency_penalty,
@@ -241,7 +251,6 @@ pub(crate) async fn chat_completions_handler(
         req.ignore_eos,
     )?;
     validate_unsupported_params(
-        req.top_k.as_ref(),
         req.repetition_penalty.as_ref(),
         req.logit_bias.as_ref(),
         req.response_format.as_ref(),
@@ -275,7 +284,8 @@ pub(crate) async fn chat_completions_handler(
         &tokenizer_config,
     )
     .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?;
-    let prompt_tokens = tokenizer.encode(&prompt_text);
+    let mut prompt_tokens = tokenizer.encode(&prompt_text);
+    maybe_prepend_bos(&mut prompt_tokens, tokenizer.as_ref(), &tokenizer_config);
     let think_open_in_prompt = think_tags
         .as_ref()
         .is_some_and(|t| prompt_text.trim_end().ends_with(&t.open));
@@ -307,6 +317,7 @@ pub(crate) async fn chat_completions_handler(
             temperature: sampling.temperature,
             top_p: sampling.top_p,
             min_p: sampling.min_p,
+            top_k: sampling.top_k,
             seed: sampling.seed,
             ignore_eos: sampling.ignore_eos,
             eos_token_ids,

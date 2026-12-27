@@ -90,16 +90,18 @@ mod tests {
             vision_span_free: None,
         };
         let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
+        // SAFETY: `validate_vtable_ptr` rejects this short vtable before dereferencing any fn ptrs.
         assert!(matches!(
-            CoreLibrary::from_static_vtable(static_ref),
+            unsafe { CoreLibrary::from_static(static_ref) },
             Err(AbiError::VtableTooSmall { .. })
         ));
 
         vt.struct_size = size_of::<SfCoreVtableV1>() as u32;
         vt.abi_version = 2u32 << 16;
         let bad_ver_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
+        // SAFETY: `validate_vtable_ptr` rejects this incompatible major version before any FFI call.
         assert!(matches!(
-            CoreLibrary::from_static_vtable(bad_ver_ref),
+            unsafe { CoreLibrary::from_static(bad_ver_ref) },
             Err(AbiError::AbiVersionMismatch {
                 found_major: 2,
                 found_minor: 0,

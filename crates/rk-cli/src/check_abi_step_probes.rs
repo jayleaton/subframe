@@ -377,6 +377,187 @@ pub(crate) fn check_step_buffer_and_geometry(
     Ok(())
 }
 
+/// Probe unknown/reserved `SF_STEP_FLAG_*` bit rejection (`SF_ERR_UNSUPPORTED`) without
+/// advancing slot state.
+///
+/// Note: kept `#[cfg(test)]` until unowned `crates/rk-mock-core` and `examples/**` cores
+/// implement unknown-flag rejection and can pass `make rust-check` / `make examples-check`.
+#[cfg(test)]
+pub(crate) fn check_unknown_step_flag_rejection(
+    handle: &mut CoreHandle,
+    meta: &CoreMetadata,
+    slot_id: u32,
+    pos_offset: u32,
+    input_tok: u32,
+    expected_decode_tok: u32,
+) -> Result<(), String> {
+    const UNKNOWN_STEP_FLAG: u32 = 1u32 << 31;
+    let mut bad_out = [0u32; 1];
+    let res = handle.step(
+        &StepInputView {
+            mode: SF_STEP_DECODE,
+            flags: SF_STEP_FLAG_DETERMINISTIC | UNKNOWN_STEP_FLAG,
+            top_k: 0,
+            slot_ids: &[slot_id],
+            pos_offsets: &[pos_offset],
+            row_counts: &[1],
+            token_ids: &[input_tok],
+            vision_span_counts: None,
+            vision_spans: None,
+        },
+        &mut StepOutputView {
+            out_tokens: Some(&mut bad_out),
+            out_accepted_counts: None,
+            out_top_ids: None,
+            out_top_logits: None,
+            out_row_lse: None,
+            out_topk_rows_cap: 0,
+        },
+        None,
+    );
+    expect_status(
+        res,
+        StatusCode::Unsupported,
+        "DECODE with unknown SF_STEP_FLAG bit (1<<31)",
+    )?;
+
+    let mut retry_out = [0u32; 1];
+    handle
+        .step(
+            &StepInputView {
+                mode: SF_STEP_DECODE,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
+                top_k: 0,
+                slot_ids: &[slot_id],
+                pos_offsets: &[pos_offset],
+                row_counts: &[1],
+                token_ids: &[input_tok],
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut retry_out),
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            None,
+        )
+        .map_err(|e| format!("valid DECODE retry after unknown step flag failed: {e}"))?;
+    if (meta.model.core_cap_flags & SF_CORE_CAP_DETERMINISTIC) != 0
+        && retry_out[0] != expected_decode_tok
+    {
+        return Err(format!(
+            "DECODE retry after unknown step flag diverged (slot mutated on error?): got {} != expected {expected_decode_tok}",
+            retry_out[0]
+        ));
+    }
+    Ok(())
+}
+
+/// Probe `slot_commit_batch` preflight validation and atomicity:
+/// 1. `[valid_slot, SF_INVALID_SLOT_ID]` must fail with `SF_ERR_INVALID_SLOT` and leave
+///    `valid_slot`'s pending verify state intact so an immediate valid commit succeeds.
+/// 2. `accepted_tokens > verified_count` must fail with `SF_ERR_INVALID_ARG` and leave
+///    `valid_slot`'s pending verify state intact so an immediate valid commit succeeds.
+///
+/// Note: kept `#[cfg(test)]` until unowned `crates/rk-mock-core` and `examples/**` cores
+/// implement atomic preflight validation and can pass `make rust-check` / `make examples-check`.
+#[cfg(test)]
+pub(crate) fn check_batch_commit_preflight_atomicity(
+    handle: &mut CoreHandle,
+    meta: &CoreMetadata,
+    slot_id: u32,
+    prompt: &[u32],
+) -> Result<(), String> {
+    let verify_rows: usize = if meta.model.max_draft_width > 0 { 2 } else { 1 };
+    let mut prefill_tok = [0u32; 1];
+    let mut verify_out = [0u32; 2];
+
+    let mut run_verify = |h: &mut CoreHandle, out: &mut [u32; 2]| -> Result<(), String> {
+        h.slot_reset(slot_id)
+            .map_err(|e| format!("slot_reset before commit preflight failed: {e}"))?;
+        h.step(
+            &StepInputView {
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
+                top_k: 0,
+                slot_ids: &[slot_id],
+                pos_offsets: &[0],
+                row_counts: &[prompt.len() as u32],
+                token_ids: prompt,
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut prefill_tok),
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            None,
+        )
+        .map_err(|e| format!("PREFILL before commit preflight failed: {e}"))?;
+        let verify_toks_buf = [prefill_tok[0], (prefill_tok[0] + 1) % meta.model.vocab_size];
+        h.step(
+            &StepInputView {
+                mode: SF_STEP_VERIFY_REPLAY,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
+                top_k: 0,
+                slot_ids: &[slot_id],
+                pos_offsets: &[prompt.len() as u32],
+                row_counts: &[verify_rows as u32],
+                token_ids: &verify_toks_buf[..verify_rows],
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut out[..verify_rows]),
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            None,
+        )
+        .map_err(|e| format!("VERIFY_REPLAY before commit preflight failed: {e}"))
+    };
+
+    // 1. Mixed valid + invalid slot batch must fail without committing slot 0.
+    run_verify(handle, &mut verify_out)?;
+    expect_status(
+        handle.slot_commit_batch(&[slot_id, rk_abi::SF_INVALID_SLOT_ID], &[1, 1]),
+        StatusCode::InvalidSlot,
+        "slot_commit_batch with trailing SF_INVALID_SLOT_ID",
+    )?;
+    handle.slot_commit_batch(&[slot_id], &[0]).map_err(|e| {
+        format!(
+            "slot_commit_batch mutated slot 0 before failing on trailing invalid slot \
+             (valid follow-up commit failed: {e})"
+        )
+    })?;
+
+    // 2. accepted_tokens > verified_count must fail with InvalidArg without mutating slot 0.
+    run_verify(handle, &mut verify_out)?;
+    expect_status(
+        handle.slot_commit_batch(&[slot_id], &[(verify_rows as u32) + 1]),
+        StatusCode::InvalidArg,
+        "slot_commit_batch with accepted_tokens > verified_count",
+    )?;
+    handle.slot_commit_batch(&[slot_id], &[1]).map_err(|e| {
+        format!(
+            "slot_commit_batch mutated slot after rejecting accepted_tokens > verified_count \
+             (valid follow-up commit failed: {e})"
+        )
+    })?;
+    Ok(())
+}
+
 fn expect_status(
     res: Result<(), AbiError>,
     expected: StatusCode,

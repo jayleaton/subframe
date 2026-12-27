@@ -174,7 +174,7 @@ static inline SfStatus sf_topo_validate(const SfTopologyConfig *topo) {
     if (topo == NULL) {
         return SF_ERR_INVALID_ARG;
     }
-    if (topo->struct_size != (uint32_t)sizeof(SfTopologyConfig)
+    if (topo->struct_size < (uint32_t)sizeof(SfTopologyConfig)
         || (topo->abi_version >> 16u) != SF_ABI_VERSION_MAJOR) {
         return SF_ERR_ABI_MISMATCH;
     }
@@ -445,7 +445,8 @@ static inline SfStatus sf_comm_ring_step_plan(
     const SfCommRingDesc *ring, uint32_t step_index, uint64_t total_bytes,
     SfCommRingStepPlan *out_plan
 ) {
-    if (ring == NULL || out_plan == NULL || step_index >= ring->total_steps) {
+    if (ring == NULL || out_plan == NULL || ring->group_size == 0u
+        || ring->local_rank >= ring->group_size || step_index >= ring->total_steps) {
         return SF_ERR_INVALID_ARG;
     }
     memset(out_plan, 0, sizeof(*out_plan));

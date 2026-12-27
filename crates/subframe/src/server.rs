@@ -53,11 +53,19 @@ impl fmt::Display for ServerError {
 impl std::error::Error for ServerError {}
 
 /// Source of a model core passed to [`Server::builder`].
+///
+/// Raw FFI vtable pointers cannot be passed safely; callers must construct a [`CoreSource`] via
+/// `unsafe` ([`CoreSource::from_static_vtable`], [`CoreSource::from_static_vtable_with_extensions`],
+/// [`CoreSource::dynamic`]) or supply an already-constructed `Arc<CoreLibrary>`:
+///
+/// ```compile_fail
+/// fn reject_safe_raw_vtable(vt: &'static subframe::SfCoreVtableV1) {
+///     let _ = subframe::Server::builder(vt);
+/// }
+/// ```
 pub enum CoreSource {
     /// An already-loaded `CoreLibrary` (static or dynamically opened via `dlopen`).
     Library(Arc<CoreLibrary>),
-    /// A statically linked C11/Rust v1 vtable reference (e.g. `my_core::vtable()`).
-    StaticVtable(&'static SfCoreVtableV1),
 }
 
 impl CoreSource {
@@ -77,13 +85,27 @@ impl CoreSource {
         Ok(Self::Library(lib))
     }
 
+    /// Construct a static core source from a statically linked v1 vtable reference.
+    ///
+    /// # Safety
+    /// Every function pointer in `vtable` must uphold the C11 `include/subframe_core.h` v1 ABI.
+    pub unsafe fn from_static_vtable(vtable: &'static SfCoreVtableV1) -> Result<Self, ServerError> {
+        // SAFETY: Caller upholds the static vtable ABI contract.
+        unsafe { Self::from_static_vtable_with_extensions(vtable, None) }
+    }
+
     /// Construct a static core source with an optional v1.x extension query callback
     /// (`sf_core_query_extension_v1` equivalent).
-    pub fn static_vtable_with_extensions(
+    ///
+    /// # Safety
+    /// Every function pointer in `vtable`, plus `query_extension` when present, must uphold
+    /// the C11 `include/subframe_core.h` v1 ABI contract.
+    pub unsafe fn from_static_vtable_with_extensions(
         vtable: &'static SfCoreVtableV1,
         query_extension: Option<SfCoreQueryExtensionV1Fn>,
     ) -> Result<Self, ServerError> {
-        let lib = CoreLibrary::from_static_vtable_with_extensions(vtable, query_extension)
+        // SAFETY: Caller upholds the static vtable and extension query ABI contract.
+        let lib = unsafe { CoreLibrary::from_static_with_extensions(vtable, query_extension) }
             .map_err(|err| ServerError::new(format!("invalid static core vtable: {err}")))?;
         Ok(Self::Library(lib))
     }
@@ -91,8 +113,6 @@ impl CoreSource {
     pub(crate) fn resolve(self) -> Result<Arc<CoreLibrary>, ServerError> {
         match self {
             Self::Library(lib) => Ok(lib),
-            Self::StaticVtable(vt) => CoreLibrary::from_static_vtable(vt)
-                .map_err(|err| ServerError::new(format!("invalid static core vtable: {err}"))),
         }
     }
 }
@@ -100,12 +120,6 @@ impl CoreSource {
 impl From<Arc<CoreLibrary>> for CoreSource {
     fn from(lib: Arc<CoreLibrary>) -> Self {
         Self::Library(lib)
-    }
-}
-
-impl From<&'static SfCoreVtableV1> for CoreSource {
-    fn from(vtable: &'static SfCoreVtableV1) -> Self {
-        Self::StaticVtable(vtable)
     }
 }
 

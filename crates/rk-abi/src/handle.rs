@@ -421,6 +421,12 @@ impl CoreHandle {
         // SAFETY: `stats` is initialized with `struct_size` and `abi_version`.
         let status = unsafe { f(self.inner.raw.as_ptr(), &mut stats) };
         self.inner.check(status)?;
+        validate_descriptor_header(
+            "SfSlotStats",
+            stats.struct_size,
+            size_of::<SfSlotStats>(),
+            stats.abi_version,
+        )?;
         Ok(stats)
     }
 
@@ -458,11 +464,18 @@ impl CoreHandle {
         };
         self.inner.check(status)?;
         let raw = NonNull::new(raw_drafter).ok_or(AbiError::NullOutputPointer("out_drafter"))?;
-        Ok(DrafterHandle {
+        let handle = DrafterHandle {
             raw,
             core: Rc::clone(&self.inner),
             desc,
-        })
+        };
+        validate_descriptor_header(
+            "SfDrafterDesc",
+            desc.struct_size,
+            size_of::<SfDrafterDesc>(),
+            desc.abi_version,
+        )?;
+        Ok(handle)
     }
 
     /// Pre-encode a multimodal vision span attached to this core.

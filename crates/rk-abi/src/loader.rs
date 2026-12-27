@@ -103,24 +103,12 @@ impl CoreLibrary {
         }))
     }
 
-    /// Construct a `CoreLibrary` from a statically linked vtable reference.
-    ///
-    /// Prefer `unsafe { CoreLibrary::from_static(vtable) }` for explicit FFI trust boundaries.
+    /// Temporary legacy wrapper retained solely until unowned workspace test callers migrate
+    /// to `unsafe { CoreLibrary::from_static(vtable) }`.
+    #[doc(hidden)]
     pub fn from_static_vtable(vtable: &'static SfCoreVtableV1) -> Result<Arc<Self>, AbiError> {
         // SAFETY: Legacy wrapper retained while cross-crate test callers migrate to `from_static`.
         unsafe { Self::from_static(vtable) }
-    }
-
-    /// Construct a `CoreLibrary` from a statically linked vtable and an optional v1.x extension
-    /// query function (`sf_core_query_extension_v1` equivalent).
-    ///
-    /// Prefer `unsafe { CoreLibrary::from_static_with_extensions(vtable, query_extension) }`.
-    pub fn from_static_vtable_with_extensions(
-        vtable: &'static SfCoreVtableV1,
-        query_extension: Option<SfCoreQueryExtensionV1Fn>,
-    ) -> Result<Arc<Self>, AbiError> {
-        // SAFETY: Legacy wrapper retained while cross-crate callers migrate to `from_static_with_extensions`.
-        unsafe { Self::from_static_with_extensions(vtable, query_extension) }
     }
 
     #[must_use]

@@ -43,7 +43,7 @@ else
 $(error Unsupported BACKEND=$(BACKEND). Use BACKEND=cpu or BACKEND=cuda)
 endif
 
-.PHONY: all clean check-abi
+.PHONY: all clean check-abi test
 
 all: $(TARGET)
 
@@ -73,6 +73,12 @@ $(TARGET): $(COMMON_OBJS) $(BACKEND_OBJ)
 
 check-abi: $(TARGET)
 	subframe check-abi --manifest subframe.toml --core $(TARGET)
+
+build/test_loader_and_smoke: tests/test_loader_and_smoke.c $(COMMON_OBJS) build/qwen35b_cpu_smoke.o
+	$(CC) $(CFLAGS) -DQWEN35B_BACKEND_CPU=1 $(INCLUDES) -o $@ $< $(COMMON_OBJS) build/qwen35b_cpu_smoke.o -ldl -lm
+
+test: build/test_loader_and_smoke
+	./build/test_loader_and_smoke
 
 clean:
 	rm -rf build libqwen35b_cuda.so libqwen35b_cuda.dylib

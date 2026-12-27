@@ -19,8 +19,10 @@ typedef struct CpuSlot {
     uint32_t occupied;
     uint32_t seq_len;
     uint32_t snap_len;
+    uint32_t verify_width;
     uint64_t state_hash;
     uint64_t snap_hash;
+    uint64_t verify_hashes[65];
 } CpuSlot;
 
 struct QwenBackend {
@@ -231,6 +233,7 @@ SfStatus qwen_backend_slot_reset(QwenBackend *be, uint32_t slot_id) {
     if (slot_id >= be->max_slots || be->slots[slot_id].occupied == 0u) return SF_ERR_INVALID_SLOT;
     be->slots[slot_id].seq_len = 0u;
     be->slots[slot_id].snap_len = 0u;
+    be->slots[slot_id].verify_width = 0u;
     be->slots[slot_id].state_hash = 0u;
     be->slots[slot_id].snap_hash = 0u;
     return SF_OK;
@@ -265,6 +268,7 @@ SfStatus qwen_backend_slot_snapshot(QwenBackend *be, uint32_t slot_id) {
     if (slot_id >= be->max_slots || be->slots[slot_id].occupied == 0u) return SF_ERR_INVALID_SLOT;
     be->slots[slot_id].snap_len = be->slots[slot_id].seq_len;
     be->slots[slot_id].snap_hash = be->slots[slot_id].state_hash;
+    be->slots[slot_id].verify_width = 0u;
     return SF_OK;
 }
 
@@ -277,11 +281,24 @@ SfStatus qwen_backend_slot_commit_batch(
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t id = slot_ids[i];
         if (id >= be->max_slots || be->slots[id].occupied == 0u) return SF_ERR_INVALID_SLOT;
-        if (accepted[i] == 0u) {
-            be->slots[id].seq_len = be->slots[id].snap_len;
-            be->slots[id].state_hash = be->slots[id].snap_hash;
+        const CpuSlot *s = &be->slots[id];
+        if (s->verify_width > 0u) {
+            if (accepted[i] > s->verify_width) return SF_ERR_INVALID_ARG;
+        } else if (accepted[i] > 0u && (s->seq_len < s->snap_len || accepted[i] > s->seq_len - s->snap_len)) {
+            return SF_ERR_INVALID_ARG;
+        }
+    }
+    for (uint32_t i = 0u; i < num_slots; ++i) {
+        CpuSlot *s = &be->slots[slot_ids[i]];
+        if (s->verify_width > 0u) {
+            s->seq_len = s->snap_len + accepted[i];
+            s->state_hash = s->verify_hashes[accepted[i]];
+            s->verify_width = 0u;
+        } else if (accepted[i] == 0u) {
+            s->seq_len = s->snap_len;
+            s->state_hash = s->snap_hash;
         } else {
-            be->slots[id].seq_len = be->slots[id].snap_len + accepted[i];
+            s->seq_len = s->snap_len + accepted[i];
         }
     }
     return SF_OK;
@@ -291,6 +308,7 @@ SfStatus qwen_backend_slot_rollback(QwenBackend *be, uint32_t slot_id) {
     if (slot_id >= be->max_slots || be->slots[slot_id].occupied == 0u) return SF_ERR_INVALID_SLOT;
     be->slots[slot_id].seq_len = be->slots[slot_id].snap_len;
     be->slots[slot_id].state_hash = be->slots[slot_id].snap_hash;
+    be->slots[slot_id].verify_width = 0u;
     return SF_OK;
 }
 
@@ -366,10 +384,17 @@ SfStatus qwen_backend_step(
         if (in->mode == SF_STEP_VERIFY_REPLAY) {
             s->snap_len = s->seq_len;
             s->snap_hash = s->state_hash;
+            s->verify_hashes[0] = s->state_hash;
+            s->verify_width = rc;
+        } else {
+            s->verify_width = 0u;
         }
         for (uint32_t r = 0u; r < rc; ++r) {
             uint32_t tok = in->token_ids[cursor + r];
             s->state_hash = mix_u64(s->state_hash ^ ((uint64_t)tok << 17u) ^ (uint64_t)(in->pos_offsets[i] + r));
+            if (in->mode == SF_STEP_VERIFY_REPLAY) {
+                s->verify_hashes[r + 1u] = s->state_hash;
+            }
             int is_last = (r + 1u == rc);
             if (in->mode == SF_STEP_VERIFY_REPLAY) {
                 uint32_t *dst_tok = (out->out_tokens != NULL && (cursor + r) < out->out_tokens_cap)

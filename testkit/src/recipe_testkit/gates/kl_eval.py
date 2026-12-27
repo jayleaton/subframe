@@ -53,8 +53,11 @@ def evaluate_kl_doc(
         return GateResult("kl_eval", False, "KL report missing finite non-negative mean_kl or peak_kl")
     tokens = doc.get("tokens_compared")
     problems: list[str] = []
-    if tokens is not None and (type(tokens) is not int or tokens < min_tokens):
-        problems.append(f"tokens_compared={tokens} < {min_tokens}")
+    if min_tokens > 0:
+        if type(tokens) is not int or tokens < min_tokens:
+            problems.append(f"tokens_compared={tokens} < {min_tokens}")
+    elif tokens is not None and (type(tokens) is not int or tokens < 0):
+        problems.append(f"tokens_compared={tokens} must be a non-negative integer")
     if mean_kl > max_mean_kl:
         problems.append(f"mean_kl {mean_kl:.5f} > {max_mean_kl:.5f}")
     if peak_kl > max_peak_kl:
@@ -62,12 +65,12 @@ def evaluate_kl_doc(
     metrics = {
         "mean_kl": round(mean_kl, 6),
         "peak_kl": round(peak_kl, 6),
-        **({"tokens_compared": tokens} if isinstance(tokens, int) else {}),
+        **({"tokens_compared": tokens} if type(tokens) is int else {}),
         **({"top1_match_rate": doc["top1_match_rate"]} if isinstance(doc.get("top1_match_rate"), (int, float)) else {}),
         **({"backend": doc["backend"]} if isinstance(doc.get("backend"), str) else {}),
     }
     base = f"mean_kl={mean_kl:.5f} (<= {max_mean_kl:.5f}), peak_kl={peak_kl:.5f} (<= {max_peak_kl:.5f})"
-    if isinstance(tokens, int):
+    if type(tokens) is int:
         base += f", tokens={tokens}"
     line = base + ("; " + "; ".join(problems) if problems else "")
     return GateResult("kl_eval", not problems, line, metrics=metrics)

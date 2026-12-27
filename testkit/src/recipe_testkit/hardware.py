@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import platform
 import re
 import subprocess
@@ -128,6 +129,7 @@ def load(name: str, directory: Path = HARDWARE_DIR) -> Hardware:
             raise HardwareError(f"{path} [roofline]: record at least one metric ({', '.join(ROOFLINE_METRICS)})")
         if bad := [k for k, v in present.items() if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0]:
             raise HardwareError(f"{path} [roofline]: {', '.join(bad)} must be positive numbers")
+        _validate_roofline_receipt(path, directory, ref, present)
     for table, section in (
         ("memory", {k: memory[k] for k in ("floor_gib",) if k in memory}),
         ("thermal", thermal),
@@ -160,6 +162,33 @@ def load(name: str, directory: Path = HARDWARE_DIR) -> Hardware:
         dict(nvme),
         dict(roofline),
     )
+
+
+def _validate_roofline_receipt(profile_path: Path, directory: Path, ref: str, present: dict[str, object]) -> None:
+    ref_path = Path(ref)
+    candidates = [ref_path] if ref_path.is_absolute() else [directory.parent / ref_path, directory / ref_path]
+    receipt_path = next((c for c in candidates if c.is_file()), None)
+    if receipt_path is None:
+        raise HardwareError(f"{profile_path} [roofline]: receipt not found ({ref})")
+    try:
+        doc = json.loads(receipt_path.read_text())
+    except (OSError, ValueError) as err:
+        raise HardwareError(f"{profile_path} [roofline]: invalid receipt {ref}: {err}") from None
+    probe = doc.get("probe") if isinstance(doc, dict) else None
+    if (
+        not isinstance(doc, dict)
+        or doc.get("kind") != "roofline"
+        or doc.get("mock") is not False
+        or (isinstance(probe, dict) and probe.get("backend") == "mock")
+    ):
+        raise HardwareError(f"{profile_path} [roofline]: receipt {ref} must be a non-mock roofline-probe receipt")
+    ceilings = doc.get("ceilings")
+    if not isinstance(ceilings, dict):
+        raise HardwareError(f"{profile_path} [roofline]: receipt {ref} missing ceilings")
+    for k, val in present.items():
+        got = ceilings.get(k)
+        if not isinstance(got, (int, float)) or isinstance(got, bool) or abs(float(val) - float(got)) > 0.15:
+            raise HardwareError(f"{profile_path} [roofline]: {k}={val} does not match receipt {ref} ({got})")
 
 
 def probe_host() -> dict | None:

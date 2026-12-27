@@ -104,7 +104,8 @@ examples-check:
 	cargo build --bin subframe
 	@set -e; for dir in $(EXAMPLE_DIRS); do \
 		$(MAKE) -C "$$dir" clean; \
-		$(MAKE) -C "$$dir" CC="$(CC)" BACKEND=cpu; \
+		$(MAKE) -C "$$dir" CC="$(CC)" ZIG="$(ZIG)" BACKEND=cpu; \
+		$(MAKE) -C "$$dir" CC="$(CC)" ZIG="$(ZIG)" BACKEND=cpu test; \
 		lib="$$(awk -F'"' '/library/ {print $$2; exit}' "$$dir/subframe.toml" | sed -E 's/\.(so|dylib)$$/.$(LIB_EXT)/')"; \
 		(cd "$$dir" && $(SUBFRAME_ABS) check-abi --core "$$lib" && $(SUBFRAME_ABS) kl-eval --core "$$lib" --mode decode --tokens 8 --ref-core "$$lib" >/dev/null); \
 		$(MAKE) -C "$$dir" clean; \

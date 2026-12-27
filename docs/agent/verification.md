@@ -16,7 +16,7 @@ make check
 | **Static / Lint / Parity** | `abi-check` | `include/subframe_core.h` compiles cleanly under strict C11 & C++17 (`-Wall -Wextra -Werror -Wpedantic -Wpadded`) |
 | **Static / Lint / Parity** | `primitives-check` | All headers in `primitives/{common,cuda,hip,metal}` pass C11/C++17 syntax checks + host unit tests (`test_common`, `test_phase_timer_disabled`, `test_backends`, `test_cxx17`) |
 | **Starter & CPU Smoke** | `templates-check` | Scaffolds `c` (`cpu`+`cuda`), `cpp` (`cuda`+`hip`+`metal`), `rust`, and `zig` via `subframe new`, compiles each with its native toolchain (requires `zig`), runs `subframe check-abi`, and verifies `kl-eval` rejects cores without `SF_CORE_CAP_LOGITS_TOPK` |
-| **Starter & CPU Smoke** | `examples-check` | Compiles each `examples/*/Makefile` with `BACKEND=cpu`, runs `subframe check-abi`, and runs a self-reference `subframe kl-eval` (`--core lib --ref-core lib`, proving CPU plumbing & determinism — not cross-engine accuracy; real GPU accuracy requires an independent reference core) |
+| **Starter & CPU Smoke** | `examples-check` | Compiles each `examples/*/Makefile` with `BACKEND=cpu`, runs host/unit tests (`zig build test` for the Zig reference core; crafted-checkpoint & partial-accept replay C tests for the C11/CUDA reference core), runs `subframe check-abi`, and runs a self-reference `subframe kl-eval` (`--core lib --ref-core lib`). Proves CPU smoke, ABI, and loader/replay plumbing only — CUDA `.cu`/`.cuh` files are not built in CPU CI, and real accuracy requires an independent reference core |
 | **Web / Docs** | `web-check` | `gofmt`, `golangci-lint` (`depguard`/`forbidigo`/`mnd`), `namelint`, test-boundary & UI API-path checks, `go test -race ./...`, and static `CGO_ENABLED=0` `bin/server` build |
 | **Static / Lint / Parity** | `py-lint` | `uvx ruff@0.17.6 check` and `format --check` on `testkit` and `scripts` |
 | **Synthetic Selftest** | `py-test` | `PYTHONPATH=testkit/src pytest -q testkit/tests` |
@@ -64,9 +64,9 @@ subframe bench-decode --core ./libmy_core.so --steps 64 --warmup 8 --profile --j
 
 JSON fields: `mode` (`"plain_decode"` — direct `SF_STEP_DECODE` without speculation), `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, `phase_mean_us`.
 
-## 5. Exact Float64 Teacher-Forced KL Evaluation (`subframe kl-eval`)
+## 5. Float64 Top-K Truncated Teacher-Forced KL Approximation (`subframe kl-eval`)
 
-Requires `SF_CORE_CAP_LOGITS_TOPK` (`out_top_ids`, raw FP32 `out_top_logits`, full-vocab FP32 `out_row_lse`) and `vocab_size >= 4096` for the built-in deterministic probe sequence:
+Requires `SF_CORE_CAP_LOGITS_TOPK` (`out_top_ids`, raw FP32 `out_top_logits`, full-vocab FP32 `out_row_lse`) and `vocab_size >= 4096` for the built-in deterministic probe sequence. `kl-eval` computes a fail-closed float64 **top-K truncated KL approximation** (`estimator: "topk_truncated_kl_approx"`) with tail-mass accounting and missing-support tracking (`fallback_policy: "cand_min_log_prob_minus_2"`, `missing_support_count`, `missing_support_rows`, `ref_support_entries`), rejecting empty rows, mismatched widths, duplicate or out-of-range token IDs, non-finite/overflowing logits, and negative/non-finite KL:
 
 ```sh
 # In-process candidate core vs reference core (decode16 / decode / prefill)
@@ -78,7 +78,7 @@ subframe kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
   --mode prefill --tokens 256 --top-k 64 --out kl_prefill.json
 ```
 
-Self-consistency check (`--core mock --ref-core mock`) must report `mean_kl == 0.0`, `peak_kl == 0.0`, `top1_match_rate == 1.0`.
+Self-consistency check (`--core mock --ref-core mock`) must report `mean_kl == 0.0`, `peak_kl == 0.0`, `top1_match_rate == 1.0`, `missing_support_count == 0`. For real accuracy verification, always pair `--core`/`--url` with an independent `--ref-core`/`--ref-url` and gate the output JSON with `recipe_testkit` (`kl_eval` requires `tokens_compared >= min_tokens`).
 
 ## 6. Zero-Allocation Scheduler Receipt (`ZERO_ALLOC_SCHEDULER_RECEIPT`)
 
@@ -162,7 +162,7 @@ Record `subframe.token_sha` (12 lowercase hex) or `subframe.token_sha256` (64 lo
 
 ## 8. Roofline & ABBA Benchmarking (`recipe_testkit`)
 
-- **Measured roofline ceiling** (shipped `hardware/*.toml` profiles start without `[roofline]` sections; measure on your target host and never substitute vendor specs):
+- **Measured roofline ceiling** (shipped `hardware/*.toml` profiles start without `[roofline]` sections; measure on your target host and never substitute vendor specs — `--mock --write` is rejected and `hardware.load()` verifies that `[roofline]` references an existing non-mock receipt whose ceilings match):
   `PYTHONPATH=testkit/src python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml`
 - **Same-host ABBA comparison**:
   `PYTHONPATH=testkit/src python3 -m recipe_testkit abba --help` (and `decide` for recorded cell directories).

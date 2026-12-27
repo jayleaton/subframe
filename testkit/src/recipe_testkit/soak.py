@@ -153,16 +153,25 @@ class Soak:
         cancel_at = rng.randint(1, 20) if streamed and rng.random() < self.o.cancel_p else None
         timeout = rng.uniform(2, 5) if kind == "disconnect" else self.o.timeout
         body["stream"] = streamed
-        t0, text, content, calls, chunks = time.time(), "", "", 0, 0
+        t0, text, content, calls, chunks, saw_done = time.time(), "", "", 0, 0, False
         try:
             with self.post(body, timeout) as resp:
                 if not streamed:
-                    m = json.loads(resp.read())["choices"][0]["message"]
-                    content = m.get("content") or ""
-                    text, calls = content + (m.get("reasoning_content") or ""), len(m.get("tool_calls") or [])
+                    doc = json.loads(resp.read())
+                    if not isinstance(doc, dict):
+                        r["error"] = "non-object JSON reply"
+                    elif doc.get("error"):
+                        r["error"] = ("HTTP 200 error: " + str(doc["error"]))[:200]
+                    else:
+                        m = doc["choices"][0]["message"]
+                        content = m.get("content") or ""
+                        text, calls = content + (m.get("reasoning_content") or ""), len(m.get("tool_calls") or [])
                 for raw in resp if streamed else ():
                     line = raw.decode().strip()
-                    if not line.startswith("data:") or line == "data: [DONE]":
+                    if line == "data: [DONE]":
+                        saw_done = True
+                        break
+                    if not line.startswith("data:"):
                         continue
                     c = json.loads(line[5:])
                     if c.get("error"):
@@ -179,6 +188,8 @@ class Soak:
                     if cancel_at is not None and chunks >= cancel_at:
                         r["cancel"] = True
                         break
+                if streamed and r["error"] is None and not r["cancel"] and not saw_done:
+                    r["error"] = "truncated stream: missing [DONE] terminator"
         except urllib.error.HTTPError as err:
             with err:
                 r["error"] = f"HTTP {err.code}: " + err.read(400).decode(errors="replace")[:200]
@@ -187,7 +198,7 @@ class Soak:
                 r["cancel"] = True
             else:
                 r["error"] = f"timeout: {err}"
-        except (OSError, ValueError) as err:
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as err:
             r["error"] = f"{type(err).__name__}: {err}"[:200]
         r["total_s"] = round(time.time() - t0, 3)
         if r["error"] is None and not r["cancel"]:
@@ -400,6 +411,8 @@ def mock_meter(url: str):
 def verdict(record: dict, floors: Floors, expected: dict[str, str] | None = None) -> dict:
     """Return STABLE only when requests, probe hashes, drain, canary, cache parity, memory, and thermals all pass."""
     problems, unmeasured = [], []
+    if not record.get("probes"):
+        problems.append("no probes recorded")
     if record.get("rank_exit"):
         problems.append("a rank exited or /health failed")
     if record["errors"]:
@@ -474,6 +487,8 @@ def hot_s(record: dict, hard_c: float) -> float | None:
 
 def from_soak_sh(directory: Path) -> dict:
     """Replay a legacy soak log directory (probes.tsv, soak.tsv, errors.txt, soak.log) into a verdict record."""
+    if not directory.is_dir():
+        raise ValueError(f"soak replay directory not found: {directory}")
     names = {"fibonacci-raw": "decode.code.x1", "gpu-chat-no-think": "decode.chat.x1"}
     probes, temps = [], []
     for row in _rows(directory / "probes.tsv"):
@@ -488,6 +503,8 @@ def from_soak_sh(directory: Path) -> dict:
                 probe["hashes"][cell], probe["metrics"][cell] = sha, gpus.num(tps)
         probes.append(probe)
     rounds = _rows(directory / "soak.tsv")
+    if not probes:
+        raise ValueError(f"soak replay directory contains no probe rows in probes.tsv: {directory}")
     failed = [r for r in rounds if r[2] != "rc=0"]
     errors = (directory / "errors.txt").read_text().splitlines() if (directory / "errors.txt").is_file() else []
     log = (directory / "soak.log").read_text() if (directory / "soak.log").is_file() else ""

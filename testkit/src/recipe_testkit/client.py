@@ -34,6 +34,7 @@ class Reply:
     sha: str | None = None
     sha256: str | None = None
     tokens: int | None = None
+    prompt_tokens: int | None = None
     text: str = ""
     finish: str | None = None
     tool_calls: list = field(default_factory=list)
@@ -177,6 +178,7 @@ def _evidence(status, runtime, usage, text, finish, calls) -> Reply:
     runtime = runtime if isinstance(runtime, dict) else {}
     sha, sha256 = runtime.get("token_sha"), runtime.get("token_sha256")
     tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
     details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
     return Reply(
@@ -184,6 +186,7 @@ def _evidence(status, runtime, usage, text, finish, calls) -> Reply:
         sha=sha if isinstance(sha, str) and SHA.fullmatch(sha) else None,
         sha256=sha256 if isinstance(sha256, str) and SHA256.fullmatch(sha256) else None,
         tokens=tokens if type(tokens) is int and tokens >= 0 else None,
+        prompt_tokens=prompt_tokens if type(prompt_tokens) is int and prompt_tokens >= 0 else None,
         text=text if isinstance(text, str) else "",
         finish=finish,
         tool_calls=calls if isinstance(calls, list) else [],

@@ -2,7 +2,7 @@
 
 [**SubFrame**](https://subframe.sh) is an inference engine framework (`0.x` preview) for building custom model cores in **any language with C11 FFI** behind a zero-overhead `v1.0-candidate` (pre-freeze) C11 ABI ([`include/subframe_core.h`](include/subframe_core.h)), paired with a Rust HTTP/SSE serving shell, continuous-batching scheduler, strictly opt-in kernel primitives, and an engine-agnostic verification harness (`recipe_testkit`).
 
-> **Status (`0.x` pre-freeze):** The C11 ABI in [`include/subframe_core.h`](include/subframe_core.h) is **`v1.0-candidate` (0.x pre-freeze)** until a full-weight production model recipe is ported with reference parity. `SfTopologyConfig` (multi-rank topology) and `vision_encode` (multimodal hooks) are **experimental** (subject to change before 1.0 freeze; HTTP vision ingress and multi-rank launch orchestration are planned for v1.1).
+> **Status (`0.x` pre-freeze):** The C11 ABI in [`include/subframe_core.h`](include/subframe_core.h) is **`v1.0-candidate` (0.x pre-freeze)** until a full-weight production model recipe is ported with reference parity. `SfTopologyConfig` (multi-rank topology) and `vision_encode` (multimodal hooks) are **experimental** (subject to change before 1.0 freeze): HTTP vision ingress is planned for v1.1, while multi-rank control-plane orchestration (`subframe serve` / `subframe worker`) is implemented and mock-verified on loopback (GPU data-plane collectives remain core-owned and are not GPU-CI-verified).
 
 > **Using an AI coding agent?** Point it to [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), [docs/agent/](docs/agent/abi-contract.md), and [skills/](skills/subframe-new-core/SKILL.md).
 
@@ -96,7 +96,7 @@ Beyond the minimal `subframe new` starter templates, [`examples/`](examples/) sh
 | **Hybrid GQA + Gated DeltaNet Core** | Zig 0.17 (CPU) | 24-layer 3:1 hybrid backbone (18 recurrent Gated DeltaNet + 6 full GQA with output gating & partial NeoX RoPE); zero-copy POSIX `mmap` single/multi-shard `.safetensors` loader supporting BF16/F16/F32 dense and MLX affine 4-bit/8-bit quantized checkpoints; full `SF_CORE_CAP_LOGITS_TOPK` (FP64 LSE), `SF_CORE_CAP_SLOT_COW`, `SF_STATE_RECURRENT_REPLAY` partial-accept replay, phase profiling, and deterministic CPU smoke mode |
 | **Hybrid Sparse MoE Core** | C11 / CUDA (`BACKEND=cpu\|cuda`) | 40-layer hybrid backbone (30 Gated DeltaNet + 10 GQA, 256-expert top-8 Sparse MoE + shared expert, hashed n-gram Per-Layer Embedding); adopts opt-in `primitives/cuda/` and `primitives/common/` headers (`sf_cuda_loader`, `sf_cuda_caps`, `sf_cuda_graph_cache`, `sf_mmap_weights`, `sf_arena`, `sf_phase_timer`); dual CPU ABI smoke and CUDA FP8/BF16 builds |
 
-Build and ABI/KL smoke-test all reference cores on any CPU host (no checkpoint download or GPU required):
+Build, unit-test (`zig build test` and C loader/replay tests), and ABI/KL smoke-test all reference cores on any CPU host with `BACKEND=cpu` (no checkpoint download or GPU required; CUDA `.cu`/`.cuh` kernels are not built in CPU CI):
 
 ```sh
 ls examples/
@@ -120,7 +120,7 @@ Any language with C11 FFI can implement the same ABI; [Any-Language C11 ABI Spec
 
 ## `subframe` CLI & HTTP Surface
 
-- **CLI subcommands**: `new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`.
+- **CLI subcommands**: `new`, `check-abi`, `serve`, `worker`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`.
 - **Canonical HTTP/SSE endpoints**: `GET /health`, `GET /metrics`, `GET /v1/load`, `GET /v1/models`, `GET /v1/capabilities`, `POST /tokenize`, `POST /v1/completions`, `POST /v1/chat/completions`, `POST /v1/internal/teacher_force`, `POST /v1/internal/reload` (requires `--allow-reload`).
 
 ## Monorepo Layout

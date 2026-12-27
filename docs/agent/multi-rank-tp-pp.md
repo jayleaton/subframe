@@ -15,7 +15,7 @@ SubFrame preserves a hard boundary between **control-plane orchestration** (owne
 | Control-plane rendezvous & topology validation | SubFrame shell (`rk-abi`, `rk-cli`) | Validates `tp_size * pp_size * ep_size == world_size`, rank bounds, `SF_COMM_*` transport rules, and `SF_KV_GROUP_*` invariants before creating cores. |
 | Lockstep slot & batch dispatch | SubFrame shell (`rk-scheduler`) | Broadcasts identical `slot_alloc`, `slot_free`, `slot_reset`, `slot_clone_cow`, `slot_commit_batch`, and `step()` arguments (`slot_ids`, `pos_offsets`, `row_counts`, `token_ids`, `flags`) to every rank in lockstep. |
 | PP terminal-stage token & logit collection | SubFrame shell (`rk-scheduler`) | Collects final sampled/greedy `out_tokens` and optional `RETURN_TOPK` logits + `out_row_lse` from rank `0` when `pp_size == 1`, or from the designated terminal PP output rank (`pp_rank == pp_size - 1`, `tp_rank == 0`, `ep_rank == 0`, i.e. `global_rank = (pp_size - 1) * ep_size * tp_size`) when `pp_size > 1`; intermediate PP stages execute their layer range and forward activations without emitting vocabulary logits. |
-| Fail-closed health & teardown | SubFrame shell (`rk-scheduler`, `rk-server`) | Any rank failure, disconnect, rendezvous timeout, or ABI error tears down the worker group and fails requests closed instead of hanging or serving divergent KV state. |
+| Fail-closed health & teardown | SubFrame shell (`rk-scheduler`, `rk-server`) | Any rank failure, disconnect, failed distributed reload, rendezvous timeout, or ABI error tears down the worker group, marks the engine unavailable (`GET /health` returns HTTP `503`, `ready: false`), and fails requests closed instead of hanging or falling back to rank-0-only serving. |
 | Weight sharding & layer slicing | Model core (`core_load_weights`) | Reads `SfTopologyConfig` passed to `core_create()`, loads only its column/row TP shard, its KV head-group slice (`SF_KV_GROUP_*`), and its physical PP layer range `[layer_start, layer_end)`. |
 | Data-plane TP collectives | Model core (`step`) | Runs all-reduce / reduce-scatter / all-gather across its TP peer group via NCCL, RCCL, custom P2P kernels, RoCE RDMA, or opt-in helpers (`sf_comm_topo.h`, `sf_cuda_comm.h`, `sf_hip_comm.h`). |
 | Data-plane PP activation handoff | Model core (`step`) | Receives hidden-state activations from `pp_prev` (when `pp_rank > 0`) and sends post-stage activations to `pp_next` (when `pp_rank + 1 < pp_size`). |
@@ -135,7 +135,7 @@ Multi-GPU profiles under [`hardware/`](../../hardware/README.md) (`gb10x2.toml`,
 ## 6. Verification Checklist
 
 - Primitives & host unit tests (TP2/TP4/TP8, PP2/PP4/PP8, TP2×PP2, TP4×PP2, TP2×PP4, uneven KV splits, PP layer splits): `make primitives-check`
-- Distributed CLI & mock multi-rank orchestration tests: `cargo test -p rk-cli --test distributed_cli` and `subframe bench-decode --core mock --tp 2 --steps 16 --json`
+- Distributed CLI & mock multi-rank control-plane orchestration tests (loopback mock ranks; GPU data-plane collectives remain core-owned and require real multi-GPU hardware verification): `cargo test -p rk-cli --test distributed_cli` and `subframe bench-decode --core mock --tp 2 --steps 16 --json`
 - Core ABI contract: `subframe check-abi`
 - Numerical parity between multi-rank (TP/PP) and single-rank reference: `subframe kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081` (see [Verification](verification.md))
 - Live serving gates & soak: `subframe gate --url http://127.0.0.1:8080`

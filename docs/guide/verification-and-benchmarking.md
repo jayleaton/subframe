@@ -10,7 +10,7 @@ Before committing any change to `recipe-kit`, run:
 make check
 ```
 
-This runs all 14 checks in one command: Rust formatting/clippy/tests (`rust-check`), strict C11/C++17 ABI header compilation (`abi-check`), primitive header + host unit tests (`primitives-check`), scaffolding + building + ABI-checking all 4 `subframe new` templates (`templates-check`), CPU mock-mode ABI and self-reference KL smoke checks on reference cores (`examples-check`), Go web linting, boundary checks, race-tested docs/link verification, and static binary build (`web-check`), Python ruff lint/format (`py-lint`), `pytest` (`py-test`), `recipe_testkit selftest` (`selftest`), `publish-check` (`scrub`), `shellcheck` (`shell`), `real_names.py` (`names`), `max_lines.py 600` (`lines`), and `git diff --check` (`whitespace`).
+This runs all 14 checks in one command: Rust formatting/clippy/tests (`rust-check`), strict C11/C++17 ABI header compilation (`abi-check`), primitive header + host unit tests (`primitives-check`), scaffolding + building + ABI-checking all 4 `subframe new` templates (`templates-check`), CPU `BACKEND=cpu` builds, host unit tests (`zig build test` and C loader/replay tests), ABI checks, and self-reference KL smoke checks on reference cores (`examples-check`; CUDA `.cu`/`.cuh` files are not built in CPU CI), Go web linting, boundary checks, race-tested docs/link verification, and static binary build (`web-check`), Python ruff lint/format (`py-lint`), `pytest` (`py-test`), `recipe_testkit selftest` (`selftest`), `publish-check` (`scrub`), `shellcheck` (`shell`), `real_names.py` (`names`), `max_lines.py 600` (`lines`), and `git diff --check` (`whitespace`).
 
 Before opening a pull request, also scan full commit history:
 
@@ -33,7 +33,7 @@ subframe bench-decode --core ./libmy_core.so --model /path/to/weights \
 ```
 Measures plain-decode throughput directly through `CoreHandle` with zero HTTP/tokenizer noise, reporting `mode: "plain_decode"`, `tokens_per_sec`, `ms_per_token`, `host_overhead_p50_us`, `host_overhead_p99_us`, `gpu_step_mean_us`, and per-phase `phase_mean_us`.
 
-### Teacher-Forced Float64 KL Divergence (`subframe kl-eval`)
+### Teacher-Forced Float64 Top-K Truncated KL Approximation (`subframe kl-eval`)
 Once your core advertises `SF_CORE_CAP_LOGITS_TOPK` and populates `out_top_ids`, raw FP32 `out_top_logits`, and full-vocab `out_row_lse`:
 
 ```sh
@@ -46,7 +46,7 @@ subframe kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
   --mode prefill --tokens 256 --top-k 64 --out kl_prefill.json
 ```
 
-`--mode` supports `decode`, `decode16`, and `prefill`. The output JSON reports `mean_kl`, `peak_kl`, `p95_kl`, `p99_kl`, and `top1_match_rate`.
+`--mode` supports `decode`, `decode16`, and `prefill`. The fail-closed output JSON reports `estimator` (`"topk_truncated_kl_approx"`), `fallback_policy`, `missing_support_count`, `missing_support_rows`, `ref_support_entries`, `tokens_compared`, `mean_kl`, `peak_kl`, `p95_kl`, `p99_kl`, and `top1_match_rate`.
 
 ## 3. Served Correctness Gates (`subframe gate` & `recipe_testkit`)
 

@@ -35,7 +35,7 @@ create -> load -> validate -> admit -> prefix lookup -> chunked prefill
    - Dropping `RequestStream` flips an `AtomicBool` cancel flag observed at the next chunk/step boundary; `finish_slot` rolls back any active verify state, calls `slot_free`, resets the drafter slot, emits `TokenEvent::Finished`, and updates `/v1/load` gauges.
 6. **Hot Reload (`EngineHandle::reload`)**:
    - Replacement `create_cfg` and `weight_cfg` are validated **before** draining or destroying the active core, so invalid reload configs leave live serving untouched.
-   - Valid reloads drain in-flight work and drop the old `CoreHandle` before loading replacement weights (no 2x VRAM peak). If replacement loading fails, the engine restores the prior working core and keeps the prior configuration intact.
+   - Valid reloads drain in-flight work and drop the old `CoreHandle` before loading replacement weights (no 2x VRAM peak). On single-rank launches, if replacement loading fails, the engine restores the prior working core and keeps the prior configuration intact; if restoration also fails, the engine is marked unavailable (`GET /health` returns HTTP `503`, `ready: false`). On multi-rank launches, if a worker reload or rank connection fails, the engine fails closed and marks itself unavailable rather than falling back to rank-0-only serving. Note that replacing a compiled `.so`/`.dylib` in-place requires a distinct library path because OS `dlopen` caches shared libraries by path.
 
 ## 2. Buffer Ownership & Error-Recovery Contract
 
@@ -44,7 +44,7 @@ create -> load -> validate -> admit -> prefix lookup -> chunked prefill
 
 ## 3. Precise Scope of Steady-State Zero-Allocation Guarantee
 
-The scheduler's zero-allocation invariant applies specifically to **steady-state decode/verify ticks on the dedicated engine thread** — after slots are admitted and prefilled, while no request is admitted or retired during the tick and no step carries more than 64 inline vision spans (`MAX_INLINE_VISION_SPANS`). Request admission (`Vec` prompt/stop-list ownership, vision encoding), completion (`TokenEvent::Finished` channel handoff), HTTP JSON/SSE framing (`rk-server`), and cold startup/reload allocate normally.
+The scheduler's zero-allocation invariant applies specifically to **steady-state decode/verify ticks on the dedicated engine thread** — after slots are admitted and prefilled, while no request is admitted or retired during the tick and no step carries more than 64 inline vision spans (`STACK_VISION_SPANS`). Request admission (`Vec` prompt/stop-list ownership, vision encoding), completion (`TokenEvent::Finished` channel handoff), HTTP JSON/SSE framing (`rk-server`), and cold startup/reload allocate normally.
 
 Verified continuously by:
 

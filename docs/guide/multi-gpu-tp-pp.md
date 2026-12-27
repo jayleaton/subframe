@@ -24,7 +24,7 @@ For the normative contract and rank-grid tables, see [Multi-Rank TP & PP Archite
             TP all-reduce / P2P / RoCE + PP stage sends
 ```
 
-- **SubFrame shell owns** worker spawning and external-worker rendezvous, topology validation, lockstep slot operations (`slot_alloc`, `slot_clone_cow`, `slot_commit_batch`, `slot_free`), lockstep `step()` batch arguments, collecting final tokens/top-K logits from rank `0` (`pp_size == 1`) or the terminal PP output rank (`pp_rank == pp_size - 1`, `tp_rank == 0`, `ep_rank == 0` when `pp_size > 1`), and fail-closed teardown if any rank dies.
+- **SubFrame shell owns** worker spawning and external-worker rendezvous, topology validation, lockstep slot operations (`slot_alloc`, `slot_clone_cow`, `slot_commit_batch`, `slot_free`), lockstep `step()` batch arguments, collecting final tokens/top-K logits from rank `0` (`pp_size == 1`) or the terminal PP output rank (`pp_rank == pp_size - 1`, `tp_rank == 0`, `ep_rank == 0` when `pp_size > 1`), and fail-closed teardown (`GET /health` returns HTTP `503` `ready: false` and requests fail closed if any rank dies or fails distributed reload, never falling back to rank-0-only serving).
 - **Your model core owns** weight sharding during `core_load_weights()`, TP collectives inside `step()`, and PP activation recv/send across stage boundaries. You can use NCCL, RCCL, custom P2P/IPC kernels, RoCE RDMA verbs, or opt into SubFrame's header-only comm primitives.
 
 ## 2. Launching Single-Node Multi-GPU Configurations
@@ -188,7 +188,7 @@ if (sf_hip_pp_stage_has_next(&pp_ring)) {
    ```sh
    make primitives-check
    ```
-2. **Multi-rank CLI & mock decode smoke check**:
+2. **Multi-rank CLI & mock decode smoke check** (verifies shell control-plane orchestration on loopback with mock ranks; GPU data-plane collectives require real multi-GPU hardware verification):
    ```sh
    subframe bench-decode --core mock --tp 2 --steps 16 --json
    subframe bench-decode --core mock --tp 2 --pp 2 --steps 16 --json

@@ -8,13 +8,51 @@ from pathlib import Path
 from recipe_testkit import betterbench, cli, hardware, receipt, results, roofline, seesa
 
 
-def test_roofline_probe_mock_and_evaluate_bench(tmp_path: Path):
+def test_roofline_probe_mock_rejects_write_and_evaluate_bench(tmp_path: Path, monkeypatch):
+    from recipe_testkit import roofline_probe
+
     hw_file = tmp_path / "demo.toml"
-    hw_file.write_text('[chip]\narch = 120\ngpu = "Demo GPU"\nranks = 1\n[comm]\ntransport = "none"\n')
-    rec = tmp_path / "roofline-demo.json"
-    assert cli.main(["roofline-probe", "--mock", "--receipt", str(rec), "--write", str(hw_file)]) == 0
-    doc = receipt.verify(rec)
+    original = '[chip]\narch = 120\ngpu = "Demo GPU"\nranks = 1\n[comm]\ntransport = "none"\n'
+    hw_file.write_text(original)
+    mock_rec = tmp_path / "roofline-mock.json"
+    assert cli.main(["roofline-probe", "--mock", "--receipt", str(mock_rec), "--write", str(hw_file)]) == 2
+    assert hw_file.read_text() == original
+
+    repo_hw = tmp_path / "repo" / "hardware"
+    repo_hw.mkdir(parents=True)
+    repo_hw_file = repo_hw / "demo.toml"
+    repo_hw_file.write_text(original)
+    outside_rec = tmp_path / "outside" / "roofline-demo.json"
+    assert cli.main(["roofline-probe", "--receipt", str(outside_rec), "--write", str(repo_hw_file)]) == 2
+    assert repo_hw_file.read_text() == original
+    assert not outside_rec.exists()
+
+    ceilings = {"dram_gbps": 1800.0, "bf16_tflops": 1000.0, "fp8_tflops": 1500.0, "fp4_tflops": 2000.0}
+    monkeypatch.setattr(
+        roofline_probe, "probe_gpu", lambda backend="auto", device=0: (dict(ceilings), {"backend": "cuda", "device": 0})
+    )
+    inside_rec = tmp_path / "repo" / "receipts" / "roofline-demo.json"
+    assert cli.main(["roofline-probe", "--receipt", str(inside_rec), "--write", str(repo_hw_file)]) == 0
+    assert hardware.load("demo", repo_hw).roofline["receipt"] == "receipts/roofline-demo.json"
+
+    assert cli.main(["roofline-probe", "--mock", "--receipt", str(mock_rec)]) == 0
+    doc = receipt.verify(mock_rec)
     assert doc["kind"] == "roofline"
+    assert doc["mock"] is True
+
+    measured_rec = tmp_path / "roofline-measured.json"
+    receipt.write(
+        measured_rec,
+        "roofline",
+        {
+            "kit": "recipe-kit-0.1.0",
+            "dev": False,
+            "recipe": "hardware-profile",
+            "machine": {"gpu_sku": "Demo GPU", "gpu_count": 1, "card_topology": "single", "tp": 1, "pp": 1},
+        },
+        {"mock": False, "ceilings": ceilings, "probe": {"backend": "cuda", "samples": 3}},
+    )
+    roofline_probe.write_hardware_roofline(hw_file, ceilings, measured_rec.name, receipt_path=measured_rec)
 
     hw = hardware.load("demo", tmp_path)
     model_roof = roofline.ModelRoofline(

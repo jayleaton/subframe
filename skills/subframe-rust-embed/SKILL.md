@@ -51,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:8080").await?;
 
     let running = Server::builder(my_core::vtable())
-        .model_dir("path/to/weights")          // loads tokenizer.json if present, else MockTokenizer
+        .model_dir("path/to/weights")          // requires tokenizer.json for real dirs; MockTokenizer only for mock sentinels or .tokenizer(...)
         .model_name("my-embedded-model")       // overrides /v1/models ID (default: core model_id)
         .device(0)
         .max_batch_size(16)                    // >= 1

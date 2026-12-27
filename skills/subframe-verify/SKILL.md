@@ -22,7 +22,7 @@ subframe capabilities --core ./libmy_core.so --model /path/to/weights
 subframe bench-decode --core ./libmy_core.so --model /path/to/weights \
   --batch-size 1 --prompt-tokens 64 --steps 64 --warmup 8 --profile --json
 
-# 4. Exact float64 Top-and-KLD (requires SF_CORE_CAP_LOGITS_TOPK and vocab_size >= 4096)
+# 4. Fail-closed float64 top-K truncated KL approximation (requires SF_CORE_CAP_LOGITS_TOPK and vocab_size >= 4096)
 subframe kl-eval --core ./libmy_core.so --ref-core ./libref_core.so \
   --model /path/to/weights --mode decode16 --tokens 256 --top-k 64 --out kl_decode16.json
 ```
@@ -108,7 +108,7 @@ make check
 PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
 ```
 
-All 13 `make check` targets (`rust-check`, `abi-check`, `primitives-check`, `templates-check`, `examples-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`) and `publish-check --history .` must exit `0`.
+All 14 `make check` targets (`rust-check`, `abi-check`, `primitives-check`, `templates-check`, `examples-check`, `web-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`) and `publish-check --history .` must exit `0`.
 
 ## 5. Troubleshooting
 

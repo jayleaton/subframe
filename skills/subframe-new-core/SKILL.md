@@ -45,7 +45,7 @@ Consult [`docs/agent/abi-contract.md`](../../docs/agent/abi-contract.md) for exa
 
 1. **Single export**: `const SfCoreVtableV1 *sf_core_export_v1(void)` returning a static vtable (`struct_size == 216`, `abi_version == SF_ABI_VERSION`).
 2. **All 18 required vtable pointers non-NULL**: `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, `core_capabilities_json`, `core_destroy`, `core_last_error`, `slot_alloc`, `slot_free`, `slot_reset`, `slot_clone_cow`, `slot_snapshot`, `slot_commit_batch`, `slot_rollback`, `slot_spill`, `slot_restore`, `slot_stats`, `step`.
-3. **Optional groups are all-or-nothing**: set all 6 `draft_*` pointers (and both `vision_*` pointers) either all non-NULL or all `NULL`. Note that `vision_encode` / `vision_span_free` and `SfTopologyConfig` are **experimental (subject to change before 1.0 freeze)** and ABI-level only — HTTP multimodal ingress (`image_url`, `input_audio`) and multi-rank orchestration are planned for v1.1 (the HTTP server currently fails closed with HTTP `400` on image/audio parts).
+3. **Optional groups are all-or-nothing**: set all 6 `draft_*` pointers (and both `vision_*` pointers) either all non-NULL or all `NULL`. Note that `vision_encode` / `vision_span_free` and `SfTopologyConfig` are **experimental (subject to change before 1.0 freeze)**: HTTP multimodal ingress (`image_url`, `input_audio`) is planned for v1.1 (currently fails closed with HTTP `400`), while multi-rank control-plane orchestration exists in `subframe serve`/`worker` (mock-verified on loopback; GPU data-plane collectives remain core-owned).
 4. **Error contract**: `core_last_error(core)` never returns `NULL` (return `""` when clear; return thread-local buffer when `core == NULL`).
 5. **Capabilities JSON**: `core_capabilities_json()` must write a valid JSON **object**, always set `*out_len`, and return `SF_ERR_BUFFER_TOO_SMALL` if `buf == NULL || buf_cap < len + 1`.
 6. **Unsupported flags**: if you do not advertise `SF_CORE_CAP_LOGITS_TOPK`, `step()` MUST return `SF_ERR_UNSUPPORTED` when `SF_STEP_FLAG_RETURN_TOPK` is set. Same for `SF_CORE_CAP_IN_MODEL_MTP` + `SF_STEP_FLAG_USE_MTP`.
@@ -54,7 +54,7 @@ Consult [`docs/agent/abi-contract.md`](../../docs/agent/abi-contract.md) for exa
 
 ## 4. Enable `subframe kl-eval` & Seeded Sampling (Recommended)
 
-To support exact float64 Top-and-KLD (`subframe kl-eval`) and host stochastic sampling (`temperature > 0`):
+To support fail-closed float64 top-K truncated KL approximation (`subframe kl-eval`) and host stochastic sampling (`temperature > 0`):
 - Advertise `SF_CORE_CAP_LOGITS_TOPK` in `SfModelDesc.core_cap_flags`.
 - On `SF_STEP_FLAG_RETURN_TOPK`: write descending token IDs to `out_top_ids`, descending **raw FP32 logits** (not softmaxed) to `out_top_logits`, and exact full-vocab FP32 log-sum-exp to `out_row_lse` (`log_prob = (double)logit - (double)lse`).
 - On `SF_STEP_PREFILL | SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_ALL_ROW_LOGITS`: emit all `total_tokens` rows.
@@ -65,5 +65,5 @@ To support exact float64 Top-and-KLD (`subframe kl-eval`) and host stochastic sa
 - [ ] `subframe check-abi --json` exits `0` with zero slot leaks.
 - [ ] `subframe capabilities` outputs expected ISA, device, model geometry, and `core_capabilities`.
 - [ ] `subframe bench-decode --steps 64 --warmup 8 --profile --json` reports positive `tokens_per_sec` and clean phase waterfall.
-- [ ] If `SF_CORE_CAP_LOGITS_TOPK` is set: `subframe kl-eval --mode decode16 --tokens 64` succeeds.
+- [ ] If `SF_CORE_CAP_LOGITS_TOPK` is set: verify plumbing with self-reference `subframe kl-eval --core ./libmy_core.so --ref-core ./libmy_core.so --mode decode16 --tokens 64`, AND verify real numerical parity against an independent reference (`subframe kl-eval --core ./libmy_core.so --ref-core ./libref_core.so --mode decode16 --tokens 256 --out kl.json`, or `--url`/`--ref-url`) gated by `recipe_testkit` (`mean_kl`, `peak_kl`, `tokens_compared`).
 - [ ] `subframe serve --port 8080` answers `GET /health` and `POST /v1/chat/completions` (`stream: false` and `stream: true`).

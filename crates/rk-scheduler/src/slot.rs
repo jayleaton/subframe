@@ -7,8 +7,94 @@ use rk_kv::VisionHashSpan;
 use rk_telemetry::TokenHasher;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::Instant;
+
+/// RAII token-event sender paired with its wake notifier.
+///
+/// Dropping `NotifyingSender` always drops the channel sender FIRST and then invokes
+/// `EventNotifier::notify()`, guaranteeing that no async consumer sleeping on a stream
+/// can ever hang if a slot is dropped on shutdown, error, or engine panic.
+pub(crate) struct NotifyingSender {
+    tx: Option<SyncSender<TokenEvent>>,
+    on_event: Option<EventNotifier>,
+}
+
+impl NotifyingSender {
+    #[inline]
+    pub(crate) fn new(tx: SyncSender<TokenEvent>, on_event: Option<EventNotifier>) -> Self {
+        Self {
+            tx: Some(tx),
+            on_event,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn notify(&self) {
+        if let Some(n) = &self.on_event {
+            n.notify();
+        }
+    }
+
+    /// Send a token event, blocking only if the bounded stream is temporarily full.
+    /// Returns `false` when the consumer has disconnected.
+    #[inline]
+    pub(crate) fn send_token(&self, ev: TokenEvent) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        match tx.try_send(ev) {
+            Ok(()) => {
+                self.notify();
+                true
+            }
+            Err(TrySendError::Full(ev)) => {
+                self.notify();
+                if tx.send(ev).is_err() {
+                    return false;
+                }
+                self.notify();
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Send a terminal `Finished` event and wake the consumer.
+    pub(crate) fn send_terminal(&self, ev: TokenEvent, block_if_full: bool) {
+        if let Some(tx) = &self.tx {
+            match tx.try_send(ev) {
+                Ok(()) => {}
+                Err(TrySendError::Full(ev)) if block_if_full => {
+                    self.notify();
+                    let _ = tx.send(ev);
+                }
+                Err(_) => {}
+            }
+        }
+        self.notify();
+    }
+
+    /// Best-effort send a terminal `Error` event and wake the consumer.
+    pub(crate) fn try_send_error(&self, msg: String) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(TokenEvent::Error(msg));
+        }
+        self.notify();
+    }
+}
+
+impl Drop for NotifyingSender {
+    fn drop(&mut self) {
+        // Drop the sender BEFORE waking so the receiver observes Disconnected immediately.
+        drop(self.tx.take());
+        if let Some(n) = self.on_event.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                n.notify();
+            }));
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlotPhase {
@@ -48,8 +134,7 @@ pub(crate) struct ActiveSlot {
     pub(crate) spec_accept_ema: f32,
     pub(crate) cancel_flag: Arc<AtomicBool>,
     pub(crate) stop_flag: Arc<AtomicBool>,
-    pub(crate) tx: SyncSender<TokenEvent>,
-    pub(crate) on_event: Option<EventNotifier>,
+    pub(crate) sender: NotifyingSender,
     pub(crate) submitted_at: Instant,
     pub(crate) recorded_ttft: bool,
 }
@@ -59,7 +144,7 @@ pub(crate) struct WaitingRequest {
     pub(crate) req: SubmitRequest,
     pub(crate) cancel_flag: Arc<AtomicBool>,
     pub(crate) stop_flag: Arc<AtomicBool>,
-    pub(crate) tx: SyncSender<TokenEvent>,
+    pub(crate) sender: NotifyingSender,
     pub(crate) submitted_at: Instant,
 }
 
@@ -105,8 +190,7 @@ impl WaitingRequest {
             spec_accept_ema: 0.65,
             cancel_flag: self.cancel_flag,
             stop_flag: self.stop_flag,
-            tx: self.tx,
-            on_event: self.req.on_event,
+            sender: self.sender,
             submitted_at: self.submitted_at,
             recorded_ttft: false,
         }

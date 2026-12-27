@@ -10,7 +10,6 @@ use rk_abi::{
 };
 use rk_telemetry::{MetricsRegistry, PhaseRing};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::TrySendError;
 use std::time::Instant;
 
 impl Scheduler {
@@ -439,24 +438,8 @@ impl Scheduler {
             token_id,
             pos: emit_pos,
         };
-        match slot.tx.try_send(ev) {
-            Ok(()) => {
-                if let Some(n) = &slot.on_event {
-                    n.notify();
-                }
-            }
-            Err(TrySendError::Full(ev)) => {
-                if let Some(n) = &slot.on_event {
-                    n.notify();
-                }
-                if slot.tx.send(ev).is_err() {
-                    return Some(FinishReason::Cancelled);
-                }
-                if let Some(n) = &slot.on_event {
-                    n.notify();
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => return Some(FinishReason::Cancelled),
+        if !slot.sender.send_token(ev) {
+            return Some(FinishReason::Cancelled);
         }
 
         if is_stop {
@@ -476,16 +459,32 @@ impl Scheduler {
         let Some(mut slot) = self.active[slot_idx].take() else {
             return Ok(());
         };
-        self.cluster.release_vision_spans(&mut slot.vision_spans);
-        if slot.in_verify {
-            let _ = self.cluster.slot_rollback(slot.core_slot_id);
-        }
-        self.cluster.slot_free(slot.core_slot_id)?;
-        let _ = self.cluster.draft_reset_slot(slot.core_slot_id);
+        // Retire scheduler accounting BEFORE fallible teardown so `active_count` never stays > 0
+        // with an empty slot entry if `slot_free` fails.
         self.active_count = self.active_count.saturating_sub(1);
         self.active_context_tokens = self
             .active_context_tokens
             .saturating_sub(slot.prompt_tokens.len());
+
+        self.cluster.release_vision_spans(&mut slot.vision_spans);
+        if slot.in_verify {
+            let _ = self.cluster.slot_rollback(slot.core_slot_id);
+        }
+        if let Err(err) = self.cluster.slot_free(slot.core_slot_id) {
+            let err_msg = format!("slot {} free failed: {err}", slot.core_slot_id);
+            let _ = self.cluster.draft_reset_slot(slot.core_slot_id);
+            self.physical_slot_state_uncertain = Some(err_msg.clone());
+            if let Some(h) = &self.health {
+                h.set_unavailable(err_msg.clone());
+            }
+            if let Some(m) = &self.metrics {
+                m.requests_failed_total.fetch_add(1, Ordering::Relaxed);
+            }
+            self.sync_load_gauges();
+            slot.sender.try_send_error(err_msg);
+            return Err(err.into());
+        }
+        let _ = self.cluster.draft_reset_slot(slot.core_slot_id);
 
         let digest = slot.hasher.digest();
         let ev = TokenEvent::Finished {
@@ -501,19 +500,8 @@ impl Scheduler {
             mtp_bonus_emitted: slot.mtp_bonus_emitted,
             mtp_bonus_delivered: slot.mtp_bonus_delivered,
         };
-        match slot.tx.try_send(ev) {
-            Ok(()) => {}
-            Err(TrySendError::Full(ev)) if reason != FinishReason::Cancelled => {
-                if let Some(n) = &slot.on_event {
-                    n.notify();
-                }
-                let _ = slot.tx.send(ev);
-            }
-            Err(_) => {}
-        }
-        if let Some(n) = &slot.on_event {
-            n.notify();
-        }
+        slot.sender
+            .send_terminal(ev, reason != FinishReason::Cancelled);
 
         if let Some(m) = &self.metrics {
             m.requests_completed_total.fetch_add(1, Ordering::Relaxed);

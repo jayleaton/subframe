@@ -5,21 +5,40 @@ use crate::api::{
     TeacherForceRequest, TeacherForceResponse,
 };
 use crate::dist_rendezvous::CoordinatorRendezvous;
-use crate::scheduler::Scheduler;
-use rk_abi::{
-    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, SfSlotStats,
-    WeightLoadConfig,
+use crate::engine_reload::{
+    build_scheduler, handle_reload, handle_tick_error, init_distributed_scheduler,
+    sync_scheduler_health,
 };
+use crate::health::{EngineHealth, EngineHealthTracker};
+use crate::scheduler::Scheduler;
+use rk_abi::{CoreCreateConfig, CoreLibrary, CoreMetadata, SfSlotStats, WeightLoadConfig};
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
+
+pub(crate) enum SubmitReply {
+    Sync(SyncSender<Result<RequestStream, EngineError>>),
+    Callback(Box<dyn FnOnce(Result<RequestStream, EngineError>) + Send>),
+}
+
+impl SubmitReply {
+    pub(crate) fn send(self, res: Result<RequestStream, EngineError>) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(res);
+            }
+            Self::Callback(cb) => cb(res),
+        }
+    }
+}
 
 enum EngineCommand {
     Submit {
         req: SubmitRequest,
-        reply: SyncSender<Result<RequestStream, EngineError>>,
+        reply: SubmitReply,
     },
     TeacherForce {
         req: TeacherForceRequest,
@@ -37,15 +56,17 @@ enum EngineCommand {
     },
 }
 
-struct EngineRuntimeState {
-    library: Arc<CoreLibrary>,
-    create_cfg: CoreCreateConfig,
-    weight_cfg: WeightLoadConfig,
-    drafter_cfg: Option<DrafterLoadConfig>,
-    engine_cfg: EngineConfig,
-    metrics: Arc<MetricsRegistry>,
-    shared_meta: Arc<RwLock<Arc<CoreMetadata>>>,
-    unavailable_reason: Option<String>,
+pub(crate) struct EngineRuntimeState {
+    pub(crate) library: Arc<CoreLibrary>,
+    pub(crate) create_cfg: CoreCreateConfig,
+    pub(crate) weight_cfg: WeightLoadConfig,
+    pub(crate) drafter_cfg: Option<DrafterLoadConfig>,
+    pub(crate) engine_cfg: EngineConfig,
+    pub(crate) metrics: Arc<MetricsRegistry>,
+    pub(crate) shared_meta: Arc<RwLock<Arc<CoreMetadata>>>,
+    pub(crate) health: Arc<EngineHealthTracker>,
+    pub(crate) is_distributed: bool,
+    pub(crate) unavailable_reason: Option<String>,
 }
 
 /// Thread-safe (`Send + Sync` via internal channel/Arc) handle to the dedicated `!Sync` engine thread.
@@ -53,7 +74,8 @@ pub struct EngineHandle {
     cmd_tx: SyncSender<EngineCommand>,
     metadata: Arc<RwLock<Arc<CoreMetadata>>>,
     metrics: Arc<MetricsRegistry>,
-    join: Option<JoinHandle<()>>,
+    health: Arc<EngineHealthTracker>,
+    join: Option<JoinHandle<Result<(), EngineError>>>,
 }
 
 impl EngineHandle {
@@ -108,7 +130,8 @@ impl EngineHandle {
         metrics: Arc<MetricsRegistry>,
         rendezvous: Option<CoordinatorRendezvous>,
     ) -> Result<Self, EngineError> {
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EngineCommand>(256);
+        let cmd_cap = engine_cfg.max_pending_requests.clamp(32, 1024);
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EngineCommand>(cmd_cap);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Arc<CoreMetadata>, EngineError>>(1);
         let thread_metrics = Arc::clone(&metrics);
         let metadata = Arc::new(RwLock::new(Arc::new(CoreMetadata {
@@ -119,6 +142,13 @@ impl EngineHandle {
             features: Default::default(),
         })));
         let thread_meta = Arc::clone(&metadata);
+        let health = Arc::new(EngineHealthTracker::new_ready());
+        let thread_health = Arc::clone(&health);
+        let is_distributed = rendezvous.is_some()
+            || create_cfg
+                .topology
+                .as_ref()
+                .is_some_and(|t| t.is_distributed());
 
         let join = thread::Builder::new()
             .name("rk-engine".to_string())
@@ -131,9 +161,26 @@ impl EngineHandle {
                     engine_cfg,
                     metrics: thread_metrics,
                     shared_meta: thread_meta,
+                    health: Arc::clone(&thread_health),
+                    is_distributed,
                     unavailable_reason: None,
                 };
-                engine_thread_main(state, rendezvous, ready_tx, cmd_rx);
+                match catch_unwind(AssertUnwindSafe(move || {
+                    engine_thread_main(state, rendezvous, ready_tx, cmd_rx)
+                })) {
+                    Ok(()) => {
+                        thread_health.set_dead("engine thread stopped".to_string());
+                        Ok(())
+                    }
+                    Err(payload) => {
+                        let msg = format!(
+                            "engine thread panicked: {}",
+                            panic_payload_message(&payload)
+                        );
+                        thread_health.set_dead(msg.clone());
+                        Err(EngineError::Execution(msg))
+                    }
+                }
             })
             .map_err(|err| EngineError::ThreadSpawn(err.to_string()))?;
 
@@ -144,7 +191,10 @@ impl EngineHandle {
                 return Err(err);
             }
             Err(_) => {
-                let _ = join.join();
+                let join_res = join.join();
+                if let Ok(Err(err)) = join_res {
+                    return Err(err);
+                }
                 return Err(EngineError::EngineStopped);
             }
         };
@@ -156,6 +206,7 @@ impl EngineHandle {
             cmd_tx,
             metadata,
             metrics,
+            health,
             join: Some(join),
         })
     }
@@ -167,6 +218,26 @@ impl EngineHandle {
             .read()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
+    /// Live readiness and liveness state of the dedicated engine thread.
+    #[must_use]
+    pub fn health(&self) -> EngineHealth {
+        self.health.snapshot()
+    }
+
+    /// Lock-free readiness check (`true` only when `EngineHealth::Ready`).
+    #[inline]
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.health.is_ready()
+    }
+
+    /// Current monotonic model generation (incremented on every successful hot-reload).
+    #[inline]
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.health.generation()
     }
 
     /// Shared lock-free telemetry registry.
@@ -181,16 +252,75 @@ impl EngineHandle {
         self.metrics.load_snapshot()
     }
 
-    /// Submit an inference request and receive a streaming `RequestStream`.
+    fn check_admit_ready(&self) -> Result<(), EngineError> {
+        if self.health.is_ready() {
+            return Ok(());
+        }
+        Err(self.stopped_or_unavailable_err())
+    }
+
+    fn stopped_or_unavailable_err(&self) -> EngineError {
+        match self.health.snapshot() {
+            EngineHealth::Ready => EngineError::EngineStopped,
+            EngineHealth::Reloading => {
+                EngineError::Unavailable("engine reload in progress".to_string())
+            }
+            EngineHealth::Unavailable(reason) | EngineHealth::Dead(reason) => {
+                EngineError::Unavailable(reason)
+            }
+        }
+    }
+
+    /// Submit an inference request and wait synchronously for admission.
     pub fn submit(&self, req: SubmitRequest) -> Result<RequestStream, EngineError> {
+        self.check_admit_ready()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.cmd_tx
-            .send(EngineCommand::Submit {
+            .try_send(EngineCommand::Submit {
                 req,
-                reply: reply_tx,
+                reply: SubmitReply::Sync(reply_tx),
             })
-            .map_err(|_| EngineError::EngineStopped)?;
-        reply_rx.recv().map_err(|_| EngineError::EngineStopped)?
+            .map_err(|err| match err {
+                TrySendError::Full(_) => {
+                    EngineError::Overloaded("engine command queue full".to_string())
+                }
+                TrySendError::Disconnected(_) => self.stopped_or_unavailable_err(),
+            })?;
+        reply_rx
+            .recv()
+            .map_err(|_| self.stopped_or_unavailable_err())?
+    }
+
+    /// Submit an inference request without blocking the caller thread (safe on Tokio workers).
+    ///
+    /// Fast-fails immediately when the engine is reloading/unavailable/dead or the command
+    /// channel is saturated.
+    pub fn submit_with_callback(
+        &self,
+        req: SubmitRequest,
+        on_reply: impl FnOnce(Result<RequestStream, EngineError>) + Send + 'static,
+    ) {
+        if let Err(err) = self.check_admit_ready() {
+            on_reply(Err(err));
+            return;
+        }
+        let cmd = EngineCommand::Submit {
+            req,
+            reply: SubmitReply::Callback(Box::new(on_reply)),
+        };
+        if let Err(err) = self.cmd_tx.try_send(cmd) {
+            match err {
+                TrySendError::Full(EngineCommand::Submit { reply, .. }) => {
+                    reply.send(Err(EngineError::Overloaded(
+                        "engine command queue full".to_string(),
+                    )));
+                }
+                TrySendError::Disconnected(EngineCommand::Submit { reply, .. }) => {
+                    reply.send(Err(self.stopped_or_unavailable_err()));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Execute `/v1/internal/teacher_force` on the engine thread.
@@ -198,14 +328,17 @@ impl EngineHandle {
         &self,
         req: TeacherForceRequest,
     ) -> Result<TeacherForceResponse, EngineError> {
+        self.check_admit_ready()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.cmd_tx
             .send(EngineCommand::TeacherForce {
                 req,
                 reply: reply_tx,
             })
-            .map_err(|_| EngineError::EngineStopped)?;
-        reply_rx.recv().map_err(|_| EngineError::EngineStopped)?
+            .map_err(|_| self.stopped_or_unavailable_err())?;
+        reply_rx
+            .recv()
+            .map_err(|_| self.stopped_or_unavailable_err())?
     }
 
     /// Query live core slot pool statistics on the engine thread.
@@ -213,8 +346,10 @@ impl EngineHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.cmd_tx
             .send(EngineCommand::SlotStats { reply: reply_tx })
-            .map_err(|_| EngineError::EngineStopped)?;
-        reply_rx.recv().map_err(|_| EngineError::EngineStopped)?
+            .map_err(|_| self.stopped_or_unavailable_err())?;
+        reply_rx
+            .recv()
+            .map_err(|_| self.stopped_or_unavailable_err())?
     }
 
     /// Hot-reload the model core / weights / drafter on the dedicated engine thread.
@@ -225,21 +360,38 @@ impl EngineHandle {
                 cfg,
                 reply: reply_tx,
             })
-            .map_err(|_| EngineError::EngineStopped)?;
-        reply_rx.recv().map_err(|_| EngineError::EngineStopped)?
+            .map_err(|_| self.stopped_or_unavailable_err())?;
+        reply_rx
+            .recv()
+            .map_err(|_| self.stopped_or_unavailable_err())?
     }
 
-    /// Gracefully shut down the engine thread, freeing all core/cached slots and joining it.
+    /// Gracefully shut down the engine thread, propagating cleanup and thread-join errors.
     pub fn shutdown(mut self) -> Result<(), EngineError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let _ = self
+        let reply_res = match self
             .cmd_tx
-            .send(EngineCommand::Shutdown { reply: reply_tx });
-        let res = reply_rx.recv().unwrap_or(Ok(()));
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
-        }
-        res
+            .send(EngineCommand::Shutdown { reply: reply_tx })
+        {
+            Ok(()) => match reply_rx.recv() {
+                Ok(res) => res,
+                Err(_) => Err(EngineError::EngineStopped),
+            },
+            Err(_) => Err(EngineError::EngineStopped),
+        };
+        let join_res = if let Some(handle) = self.join.take() {
+            match handle.join() {
+                Ok(thread_res) => thread_res,
+                Err(payload) => Err(EngineError::Execution(format!(
+                    "engine thread panicked: {}",
+                    panic_payload_message(&payload)
+                ))),
+            }
+        } else {
+            Ok(())
+        };
+        join_res?;
+        reply_res
     }
 }
 
@@ -255,47 +407,14 @@ impl Drop for EngineHandle {
     }
 }
 
-fn init_local_core_and_drafter(
-    library: Arc<CoreLibrary>,
-    create_cfg: &CoreCreateConfig,
-    weight_cfg: &WeightLoadConfig,
-    drafter_cfg: Option<&DrafterLoadConfig>,
-) -> Result<(CoreHandle, Option<rk_abi::DrafterHandle>), EngineError> {
-    create_cfg.validate()?;
-    weight_cfg.validate()?;
-    let mut core = CoreHandle::create(library, create_cfg)?;
-    core.load_weights(weight_cfg)?;
-    let drafter = match drafter_cfg {
-        Some(cfg) => {
-            let meta = core.snapshot_metadata()?;
-            if !meta.features.ext_drafter {
-                return Err(AbiError::CapabilityMismatch {
-                    capability: "SF_CORE_CAP_EXT_DRAFTER",
-                    detail: "external drafter requested for core without SF_CORE_CAP_EXT_DRAFTER",
-                }
-                .into());
-            }
-            Some(core.load_drafter(&cfg.drafter_dir, cfg.max_draft_width, cfg.flags)?)
-        }
-        None => None,
-    };
-    Ok((core, drafter))
-}
-
-fn build_scheduler(state: &EngineRuntimeState) -> Result<Scheduler, EngineError> {
-    let (core, drafter) = init_local_core_and_drafter(
-        Arc::clone(&state.library),
-        &state.create_cfg,
-        &state.weight_cfg,
-        state.drafter_cfg.as_ref(),
-    )?;
-    Scheduler::new_distributed(
-        core,
-        drafter,
-        None,
-        state.engine_cfg.clone(),
-        Some(Arc::clone(&state.metrics)),
-    )
+fn panic_payload_message(payload: &Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
 }
 
 fn engine_thread_main(
@@ -310,15 +429,18 @@ fn engine_thread_main(
     };
 
     let mut scheduler = match init {
-        Ok(sched) => {
+        Ok(mut sched) => {
+            sched.set_health_tracker(Arc::clone(&state.health));
             let meta = Arc::clone(sched.metadata());
             if let Ok(mut guard) = state.shared_meta.write() {
                 *guard = Arc::clone(&meta);
             }
+            state.health.set_ready();
             let _ = ready_tx.send(Ok(meta));
             Some(sched)
         }
         Err(err) => {
+            state.health.set_dead(err.to_string());
             let _ = ready_tx.send(Err(err));
             return;
         }
@@ -370,190 +492,17 @@ fn engine_thread_main(
             && sched.has_pending_work()
             && let Err(err) = sched.tick()
         {
-            // Surface unexpected core/cluster errors cleanly to both active and waiting callers.
-            let err_msg = err.to_string();
-            for slot_opt in &mut sched.active {
-                if let Some(mut slot) = slot_opt.take() {
-                    let _ = slot
-                        .tx
-                        .try_send(crate::api::TokenEvent::Error(err_msg.clone()));
-                    if let Some(n) = &slot.on_event {
-                        n.notify();
-                    }
-                    sched.cluster.release_vision_spans(&mut slot.vision_spans);
-                    let _ = sched.cluster.slot_free(slot.core_slot_id);
-                    let _ = sched.cluster.draft_reset_slot(slot.core_slot_id);
-                    sched.active_count = sched.active_count.saturating_sub(1);
-                    sched.active_context_tokens = sched
-                        .active_context_tokens
-                        .saturating_sub(slot.prompt_tokens.len());
-                }
-            }
-            while let Some(w) = sched.waiting.pop_front() {
-                let _ =
-                    w.tx.try_send(crate::api::TokenEvent::Error(err_msg.clone()));
-                if let Some(n) = &w.req.on_event {
-                    n.notify();
-                }
-            }
-            if let Some(m) = &sched.metrics {
-                m.requests_failed_total.fetch_add(1, Ordering::Relaxed);
-            }
-            sched.sync_load_gauges();
-        }
-    }
-}
-
-fn handle_reload(
-    scheduler: &mut Option<Scheduler>,
-    state: &mut EngineRuntimeState,
-    cfg: ReloadConfig,
-) -> Result<Arc<CoreMetadata>, EngineError> {
-    let reload_model_dir = cfg.model_dir.clone();
-    let reload_core_path = cfg.core_path.clone();
-    let next_lib = cfg.library.unwrap_or_else(|| Arc::clone(&state.library));
-    let next_create = cfg.create_cfg.unwrap_or_else(|| state.create_cfg.clone());
-    let mut next_weight = cfg.weight_cfg.unwrap_or_else(|| state.weight_cfg.clone());
-    if let Some(dir) = cfg.model_dir {
-        next_weight.model_dir = dir;
-    }
-    let next_drafter = cfg.drafter_cfg.unwrap_or_else(|| state.drafter_cfg.clone());
-
-    // Validate replacement launch configuration BEFORE draining or tearing down the live core.
-    next_create.validate()?;
-    next_weight.validate()?;
-
-    // Drain in-flight requests and drop the old CoreHandle before loading new weights
-    // so device memory never peaks at 2x weights during hot-reload.
-    let mut coord = if let Some(mut old_sched) = scheduler.take() {
-        while old_sched.has_pending_work() {
-            if old_sched.tick().is_err() {
-                break;
-            }
-        }
-        let coord = old_sched.shutdown_keep_cluster();
-        drop(old_sched);
-        coord
-    } else {
-        None
-    };
-
-    if let Some(c) = coord.as_mut() {
-        c.broadcast_reload_start(reload_model_dir.as_deref(), reload_core_path.as_deref())?;
-    }
-
-    let local_res = init_local_core_and_drafter(
-        Arc::clone(&next_lib),
-        &next_create,
-        &next_weight,
-        next_drafter.as_ref(),
-    );
-    let reload_res = match local_res {
-        Ok((core, drafter)) => {
-            if let Some(c) = coord.as_mut()
-                && let Err(err) = c.wait_reload_ready()
-            {
-                Err(err)
-            } else {
-                Scheduler::new_distributed(
-                    core,
-                    drafter,
-                    coord.take(),
-                    state.engine_cfg.clone(),
-                    Some(Arc::clone(&state.metrics)),
-                )
-            }
-        }
-        Err(err) => {
-            if let Some(c) = coord.as_mut() {
-                let _ = c.wait_reload_ready();
-            }
-            Err(err)
-        }
-    };
-
-    match reload_res {
-        Ok(next_sched) => {
-            let meta = install_scheduler(scheduler, state, next_sched);
-            state.library = next_lib;
-            state.create_cfg = next_create;
-            state.weight_cfg = next_weight;
-            state.drafter_cfg = next_drafter;
-            Ok(meta)
-        }
-        Err(load_err) => {
-            if coord.is_none() {
-                match build_scheduler(state) {
-                    Ok(restored) => {
-                        install_scheduler(scheduler, state, restored);
-                    }
-                    Err(restore_err) => {
-                        state.unavailable_reason = Some(format!(
-                            "reload failed ({load_err}); previous weights failed to restore ({restore_err})"
-                        ));
-                    }
-                }
-            } else {
-                state.unavailable_reason = Some(format!("distributed reload failed ({load_err})"));
-            }
-            Err(load_err)
-        }
-    }
-}
-
-fn install_scheduler(
-    slot: &mut Option<Scheduler>,
-    state: &mut EngineRuntimeState,
-    sched: Scheduler,
-) -> Arc<CoreMetadata> {
-    let meta = Arc::clone(sched.metadata());
-    sched.sync_load_gauges();
-    *slot = Some(sched);
-    state.unavailable_reason = None;
-    if let Ok(mut guard) = state.shared_meta.write() {
-        *guard = Arc::clone(&meta);
-    }
-    meta
-}
-
-fn init_distributed_scheduler(
-    state: &EngineRuntimeState,
-    rdv: CoordinatorRendezvous,
-) -> Result<Scheduler, EngineError> {
-    let accepted = rdv.accept_all(
-        state.drafter_cfg.is_some(),
-        state.create_cfg.max_batch_slots,
-        state.create_cfg.max_seq_len,
-    )?;
-    match init_local_core_and_drafter(
-        Arc::clone(&state.library),
-        &state.create_cfg,
-        &state.weight_cfg,
-        state.drafter_cfg.as_ref(),
-    ) {
-        Ok((core, drafter)) => {
-            let coord = accepted.wait_all_ready()?;
-            Scheduler::new_distributed(
-                core,
-                drafter,
-                Some(coord),
-                state.engine_cfg.clone(),
-                Some(Arc::clone(&state.metrics)),
-            )
-        }
-        Err(err) => {
-            accepted.abort_startup();
-            Err(err)
+            handle_tick_error(sched, &mut state, &err);
         }
     }
 }
 
 fn unavailable_err(state: &EngineRuntimeState) -> EngineError {
-    EngineError::Execution(
+    EngineError::Unavailable(
         state
             .unavailable_reason
             .clone()
-            .unwrap_or_else(|| "engine core unavailable after failed reload".to_string()),
+            .unwrap_or_else(|| "engine core unavailable".to_string()),
     )
 }
 
@@ -564,22 +513,36 @@ fn handle_command(
 ) -> bool {
     match cmd {
         EngineCommand::Submit { req, reply } => {
-            let res = scheduler
-                .as_mut()
-                .map_or_else(|| Err(unavailable_err(state)), |s| s.submit(req));
-            let _ = reply.send(res);
+            let res = match scheduler.as_mut() {
+                Some(s) => {
+                    let r = s.submit(req);
+                    sync_scheduler_health(s, state);
+                    r
+                }
+                None => Err(unavailable_err(state)),
+            };
+            reply.send(res);
         }
         EngineCommand::TeacherForce { req, reply } => {
-            let res = scheduler
-                .as_mut()
-                .map_or_else(|| Err(unavailable_err(state)), |s| s.teacher_force(req));
+            let res = match scheduler.as_mut() {
+                Some(s) => {
+                    let r = s.teacher_force(req);
+                    sync_scheduler_health(s, state);
+                    r
+                }
+                None => Err(unavailable_err(state)),
+            };
             let _ = reply.send(res);
         }
         EngineCommand::SlotStats { reply } => {
-            let res = scheduler.as_ref().map_or_else(
-                || Err(unavailable_err(state)),
-                |s| s.core_slot_stats().map_err(EngineError::from),
-            );
+            let res = match scheduler.as_ref() {
+                Some(s) => {
+                    let r = s.core_slot_stats().map_err(EngineError::from);
+                    sync_scheduler_health(s, state);
+                    r
+                }
+                None => Err(unavailable_err(state)),
+            };
             let _ = reply.send(res);
         }
         EngineCommand::Reload { cfg, reply } => {

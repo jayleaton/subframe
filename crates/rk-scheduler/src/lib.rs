@@ -11,8 +11,11 @@ mod dist_follower_ops;
 mod dist_proto;
 mod dist_rendezvous;
 pub mod engine;
+mod engine_reload;
+pub mod health;
 pub mod sampler;
 pub mod scheduler;
+mod scheduler_admit;
 mod scheduler_prefill;
 mod scheduler_steps;
 mod scheduler_verify;
@@ -24,9 +27,9 @@ mod verify_budget;
 pub use api::{
     CompletedGeneration, DEFAULT_PREFILL_CHUNK_COLD, DEFAULT_PREFILL_CHUNK_MIXED,
     DEFAULT_SAMPLING_TOP_K, DrafterLoadConfig, EngineConfig, EngineError, EventNotifier,
-    FinishReason, ReloadConfig, RequestId, RequestStream, SamplingParams, SchedulerConfig,
-    SpecMode, SubmitRequest, TeacherForceMode, TeacherForceRequest, TeacherForceResponse,
-    TokenEvent, VisionPayload,
+    FinishReason, MAX_TEACHER_FORCE_ENTRIES, ReloadConfig, RequestId, RequestStream,
+    SamplingParams, SchedulerConfig, SpecMode, SubmitRequest, TeacherForceMode,
+    TeacherForceRequest, TeacherForceResponse, TokenEvent, VisionPayload,
 };
 pub use dist_coordinator::CoordinatorCluster;
 pub use dist_follower::{FollowerConfig, run_follower};
@@ -35,6 +38,7 @@ pub use dist_rendezvous::{
     DEFAULT_RENDEZVOUS_TIMEOUT,
 };
 pub use engine::EngineHandle;
+pub use health::EngineHealth;
 pub use sampler::{DEFAULT_SAMPLING_SEED, SplitMix64, sample_from_topk};
 pub use scheduler::Scheduler;
 pub use scratch::{SamplingPolicy, SpeculationLimits, StepScratchBuffers};

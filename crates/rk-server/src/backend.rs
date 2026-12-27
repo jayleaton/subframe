@@ -3,8 +3,8 @@
 use rk_abi::{CoreCreateConfig, CoreLibrary, CoreMetadata, WeightLoadConfig};
 use rk_scheduler::{
     CoordinatorRendezvous, DrafterLoadConfig, EngineConfig, EngineError, EngineHandle,
-    EventNotifier, FinishReason, ReloadConfig, RequestStream, SamplingParams, SubmitRequest,
-    TeacherForceMode, TeacherForceRequest as SchedTeacherForceRequest,
+    EngineHealth, EventNotifier, FinishReason, ReloadConfig, RequestStream, SamplingParams,
+    SubmitRequest, TeacherForceMode, TeacherForceRequest as SchedTeacherForceRequest,
     TokenEvent as SchedTokenEvent,
 };
 use rk_telemetry::{LoadSnapshot, MetricsRegistry, TokenHashDigest};
@@ -15,11 +15,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use tokio::sync::{Notify, mpsc as tokio_mpsc, oneshot};
 
+/// Classification of backend failures for accurate HTTP status mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendErrorKind {
+    InvalidRequest,
+    Forbidden,
+    Overloaded,
+    Unavailable,
+    NotImplemented,
+    Internal,
+}
+
 /// Backend execution error.
 #[derive(Debug, Clone)]
 pub struct BackendError {
     pub message: String,
     pub invalid_request: bool,
+    pub kind: BackendErrorKind,
 }
 
 impl BackendError {
@@ -28,6 +40,43 @@ impl BackendError {
         Self {
             message: msg.into(),
             invalid_request: true,
+            kind: BackendErrorKind::InvalidRequest,
+        }
+    }
+
+    #[must_use]
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            invalid_request: false,
+            kind: BackendErrorKind::Forbidden,
+        }
+    }
+
+    #[must_use]
+    pub fn overloaded(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            invalid_request: false,
+            kind: BackendErrorKind::Overloaded,
+        }
+    }
+
+    #[must_use]
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            invalid_request: false,
+            kind: BackendErrorKind::Unavailable,
+        }
+    }
+
+    #[must_use]
+    pub fn not_implemented(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            invalid_request: false,
+            kind: BackendErrorKind::NotImplemented,
         }
     }
 
@@ -36,6 +85,7 @@ impl BackendError {
         Self {
             message: msg.into(),
             invalid_request: false,
+            kind: BackendErrorKind::Internal,
         }
     }
 }
@@ -51,6 +101,9 @@ impl std::error::Error for BackendError {}
 fn map_engine_error(err: EngineError) -> BackendError {
     match err {
         EngineError::InvalidRequest(msg) => BackendError::invalid(msg),
+        EngineError::Overloaded(msg) => BackendError::overloaded(msg),
+        EngineError::Unavailable(msg) => BackendError::unavailable(msg),
+        EngineError::EngineStopped => BackendError::unavailable("engine thread stopped"),
         other => BackendError::internal(other.to_string()),
     }
 }
@@ -66,6 +119,7 @@ pub struct InferenceRequest {
     pub seed: Option<u64>,
     pub ignore_eos: bool,
     pub eos_token_ids: Vec<u32>,
+    pub expected_generation: Option<u64>,
 }
 
 /// Incremental token events streamed back to HTTP/SSE handlers.
@@ -239,7 +293,21 @@ pub struct ReloadRequest {
 pub trait InferenceBackend: Send + Sync {
     fn metadata(&self) -> Arc<CoreMetadata>;
     fn load_snapshot(&self) -> LoadSnapshot;
+    fn health(&self) -> EngineHealth {
+        EngineHealth::Ready
+    }
+    fn generation(&self) -> u64 {
+        0
+    }
     fn submit(&self, req: InferenceRequest) -> Result<InferenceStream, BackendError>;
+    fn submit_async(
+        &self,
+        req: InferenceRequest,
+    ) -> oneshot::Receiver<Result<InferenceStream, BackendError>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(self.submit(req));
+        rx
+    }
     fn teacher_force(
         &self,
         req: TeacherForceRequest,
@@ -323,6 +391,32 @@ impl SchedulerBackend {
     }
 }
 
+fn build_submit_request(req: InferenceRequest) -> (SubmitRequest, Arc<Notify>) {
+    let notify = Arc::new(Notify::new());
+    let wake = Arc::clone(&notify);
+    let mut submit_req = SubmitRequest::new(
+        req.prompt_tokens,
+        SamplingParams {
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            top_p: req.top_p,
+            seed: req.seed,
+            ignore_eos: req.ignore_eos,
+        },
+    );
+    submit_req.min_p = req.min_p;
+    submit_req.expected_generation = req.expected_generation;
+    if !req.ignore_eos {
+        for id in req.eos_token_ids {
+            if !submit_req.stop_token_ids.contains(&id) {
+                submit_req.stop_token_ids.push(id);
+            }
+        }
+    }
+    submit_req.on_event = Some(EventNotifier::new(move || wake.notify_one()));
+    (submit_req, notify)
+}
+
 impl InferenceBackend for SchedulerBackend {
     fn metadata(&self) -> Arc<CoreMetadata> {
         self.engine.metadata()
@@ -332,31 +426,33 @@ impl InferenceBackend for SchedulerBackend {
         self.engine.load_snapshot()
     }
 
-    fn submit(&self, req: InferenceRequest) -> Result<InferenceStream, BackendError> {
-        let notify = Arc::new(Notify::new());
-        let wake = Arc::clone(&notify);
-        let mut submit_req = SubmitRequest::new(
-            req.prompt_tokens,
-            SamplingParams {
-                max_tokens: req.max_tokens,
-                temperature: req.temperature,
-                top_p: req.top_p,
-                seed: req.seed,
-                ignore_eos: req.ignore_eos,
-            },
-        );
-        submit_req.min_p = req.min_p;
-        if !req.ignore_eos {
-            for id in req.eos_token_ids {
-                if !submit_req.stop_token_ids.contains(&id) {
-                    submit_req.stop_token_ids.push(id);
-                }
-            }
-        }
-        submit_req.on_event = Some(EventNotifier::new(move || wake.notify_one()));
+    fn health(&self) -> EngineHealth {
+        self.engine.health()
+    }
 
+    fn generation(&self) -> u64 {
+        self.engine.generation()
+    }
+
+    fn submit(&self, req: InferenceRequest) -> Result<InferenceStream, BackendError> {
+        let (submit_req, notify) = build_submit_request(req);
         let req_stream = self.engine.submit(submit_req).map_err(map_engine_error)?;
         Ok(InferenceStream::from_scheduler(req_stream, notify))
+    }
+
+    fn submit_async(
+        &self,
+        req: InferenceRequest,
+    ) -> oneshot::Receiver<Result<InferenceStream, BackendError>> {
+        let (tx, rx) = oneshot::channel();
+        let (submit_req, notify) = build_submit_request(req);
+        self.engine.submit_with_callback(submit_req, move |res| {
+            let mapped = res
+                .map(|stream| InferenceStream::from_scheduler(stream, notify))
+                .map_err(map_engine_error);
+            let _ = tx.send(mapped);
+        });
+        rx
     }
 
     fn teacher_force(

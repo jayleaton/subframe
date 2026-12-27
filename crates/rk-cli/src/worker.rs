@@ -4,10 +4,9 @@ use crate::manifest::Manifest;
 use crate::profile::HardwareProfile;
 use crate::topology::{TopologyCliArgs, resolve_topology, try_parse_topology_flag};
 use crate::{help, load_core_library, next_arg, parse_u32, parse_usize};
-use rk_abi::SF_BACKEND_CPU_MOCK;
-use rk_scheduler::{DrafterLoadConfig, SpecMode};
+use rk_abi::{CoreCreateConfig, CoreLaunchConfig, SF_BACKEND_CPU_MOCK, WeightLoadConfig};
+use rk_scheduler::{DrafterLoadConfig, FollowerConfig, SpecMode, run_follower};
 use std::path::Path;
-use subframe::Worker;
 
 const DEFAULT_MAX_BATCH_SIZE: usize = 16;
 const DEFAULT_MAX_CONTEXT_TOKENS: usize = 49_152;
@@ -202,26 +201,28 @@ pub(crate) fn cmd_worker(args: &[String]) -> Result<String, String> {
         .rendezvous_addr
         .expect("worker rendezvous must be present");
 
-    let mut builder = Worker::builder(lib)
-        .model_dir(model_dir)
-        .device(resolved_topo.device_for_rank)
-        .max_batch_size(max_batch_size)
-        .max_context_tokens(max_context_tokens)
-        .topology(topo)
-        .rendezvous(rdv);
-    if let Some(aux) = aux_dir {
-        builder = builder.aux_dir(aux);
-    }
-    if let Some(spill) = spill_dir {
-        builder = builder.spill_dir(spill);
-    }
-    if let Some(opts) = core_options_json {
-        builder = builder.core_options_json(opts);
-    }
-    if let Some(drafter) = build_drafter_config(spec_mode, drafter_raw.as_deref()) {
-        builder = builder.drafter(drafter);
-    }
-
-    builder.run().map_err(|e| e.to_string())?;
+    let launch = CoreLaunchConfig {
+        create: CoreCreateConfig {
+            device_index: resolved_topo.device_for_rank,
+            max_batch_slots: max_batch_size.min(u32::MAX as usize) as u32,
+            max_seq_len: max_context_tokens.min(u32::MAX as usize) as u32,
+            topology: Some(topo),
+            core_options_json,
+            ..Default::default()
+        },
+        weights: WeightLoadConfig {
+            model_dir,
+            aux_dir,
+            spill_dir,
+            flags: 0,
+        },
+    };
+    launch
+        .validate()
+        .map_err(|e| format!("invalid worker launch config: {e}"))?;
+    let mut follower_cfg = FollowerConfig::new(lib, launch.create, launch.weights, rdv)
+        .with_token(resolved_topo.rendezvous_token);
+    follower_cfg.drafter_cfg = build_drafter_config(spec_mode, drafter_raw.as_deref());
+    run_follower(follower_cfg).map_err(|e| e.to_string())?;
     Ok(String::new())
 }

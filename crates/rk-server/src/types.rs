@@ -5,6 +5,7 @@ pub use crate::validate::{
     parse_stop_sequences, validate_common, validate_unsupported_params,
 };
 
+use crate::backend::{BackendError, BackendErrorKind};
 use crate::tools::ToolCallOutput;
 use axum::Json;
 use axum::http::StatusCode;
@@ -54,6 +55,68 @@ impl ApiError {
             error_type: "server_error",
             param: None,
             code: None,
+        }
+    }
+
+    #[must_use]
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: message.into(),
+            error_type: "rate_limit_error",
+            param: None,
+            code: Some("engine_overloaded"),
+        }
+    }
+
+    #[must_use]
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+            error_type: "server_error",
+            param: None,
+            code: Some("engine_unavailable"),
+        }
+    }
+
+    #[must_use]
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            message: message.into(),
+            error_type: "invalid_request_error",
+            param: None,
+            code: Some("unsupported_media_type"),
+        }
+    }
+
+    #[must_use]
+    pub fn not_implemented(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_IMPLEMENTED,
+            message: message.into(),
+            error_type: "invalid_request_error",
+            param: None,
+            code: Some("not_implemented"),
+        }
+    }
+
+    #[must_use]
+    pub fn from_backend(err: BackendError) -> Self {
+        match err.kind {
+            BackendErrorKind::InvalidRequest => Self::bad_request(err.message, None),
+            BackendErrorKind::Forbidden => Self::forbidden(err.message, "forbidden"),
+            BackendErrorKind::Overloaded => Self::too_many_requests(err.message),
+            BackendErrorKind::Unavailable => Self::service_unavailable(err.message),
+            BackendErrorKind::NotImplemented => Self::not_implemented(err.message),
+            BackendErrorKind::Internal => {
+                if err.invalid_request {
+                    Self::bad_request(err.message, None)
+                } else {
+                    Self::internal(err.message)
+                }
+            }
         }
     }
 }

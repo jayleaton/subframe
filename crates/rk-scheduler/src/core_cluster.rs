@@ -227,6 +227,14 @@ impl CoreCluster {
         }
     }
 
+    #[inline]
+    #[must_use]
+    pub(crate) fn poisoned_reason(&self) -> Option<&str> {
+        self.coordinator
+            .as_ref()
+            .and_then(CoordinatorCluster::poisoned_reason)
+    }
+
     pub(crate) fn take_coordinator(&mut self) -> Option<CoordinatorCluster> {
         self.coordinator.take()
     }

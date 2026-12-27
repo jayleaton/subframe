@@ -1,7 +1,8 @@
 //! Chunked prefill execution, vision span encoding, and teacher-force diagnostics.
 
 use crate::api::{
-    EngineError, TeacherForceMode, TeacherForceRequest, TeacherForceResponse, VisionPayload,
+    EngineError, MAX_TEACHER_FORCE_ENTRIES, TeacherForceMode, TeacherForceRequest,
+    TeacherForceResponse, VisionPayload,
 };
 use crate::core_cluster::{CoreCluster, TrackedVisionSpan};
 use crate::sampler::sample_from_topk;
@@ -42,6 +43,12 @@ impl Scheduler {
             return Err(EngineError::InvalidRequest(format!(
                 "teacher_force top_k {} outside 1..={}",
                 req.top_k, self.model_desc.vocab_size
+            )));
+        }
+        let entries = req.token_ids.len().saturating_mul(req.top_k as usize);
+        if entries > MAX_TEACHER_FORCE_ENTRIES {
+            return Err(EngineError::InvalidRequest(format!(
+                "teacher_force rows * top_k ({entries}) exceeds limit {MAX_TEACHER_FORCE_ENTRIES}"
             )));
         }
         let top_k = req.top_k;

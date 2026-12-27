@@ -64,7 +64,7 @@ func (app *UI) Routes(mux Mux) {
 		mux.Handle(pattern, app.route(policy, handler))
 	}
 	action := func(policy apiclient.Policy, pattern string, handler handlerFunc) {
-		mux.Handle(pattern, app.csrf.Handler(app.route(policy, handler)))
+		mux.Handle(pattern, app.csrf.Handler(app.actionForm(app.route(policy, handler))))
 	}
 
 	mux.Handle("GET "+routes.Static, static.Handler())

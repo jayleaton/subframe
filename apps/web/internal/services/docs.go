@@ -121,7 +121,11 @@ const (
 	maxMetaDescription  = 200
 	metaDescriptionTrim = 197
 	frontmatterGroups   = 3
-	markdownLinkGroups  = 2
+	linkFullEnd         = 1
+	linkHrefStart       = 2
+	linkHrefEnd         = 3
+	linkTitleStart      = 4
+	linkTitleEnd        = 5
 )
 
 var (
@@ -138,7 +142,7 @@ var (
 	acronyms           = map[string]string{"abi": "ABI", "cli": "CLI"}
 	entityPattern      = regexp.MustCompile(`&#?\w+;`)
 	schemePattern      = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
-	mdLinkPattern      = regexp.MustCompile(`\]\(([^)\s]+)\)`)
+	mdLinkPattern      = regexp.MustCompile(`\]\(([^)\s]+)([ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\)`)
 	fileExtPattern     = regexp.MustCompile(`\.\w+$|LICENSE$`)
 	frontmatterFieldRe = regexp.MustCompile(`^(\w+):\s*"?(.*?)"?$`)
 	firstParaPattern   = regexp.MustCompile(`<p>([\s\S]*?)</p>`)
@@ -395,23 +399,37 @@ func parseFrontmatter(text string) (string, map[string]string) {
 }
 
 func rewriteMarkdown(store ContentStore, source, text string, pages map[string]string, options DocsOptions) (string, error) {
-	var rewriteErr error
-	rewritten := mdLinkPattern.ReplaceAllStringFunc(text, func(raw string) string {
-		if rewriteErr != nil {
-			return raw
+	codeRanges := markdownCodeRanges([]byte(text))
+	matches := mdLinkPattern.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return text, nil
+	}
+	var builder strings.Builder
+	builder.Grow(len(text))
+	cursor := 0
+	for _, match := range matches {
+		fullStart, fullEnd := match[0], match[linkFullEnd]
+		if overlapsRanges(fullStart, fullEnd, codeRanges) {
+			continue
 		}
-		match := mdLinkPattern.FindStringSubmatch(raw)
-		if len(match) < markdownLinkGroups {
-			return raw
-		}
-		resolved, err := resolveLink(store, source, match[1], pages, options)
+		href := text[match[linkHrefStart]:match[linkHrefEnd]]
+		resolved, err := resolveLink(store, source, href, pages, options)
 		if err != nil {
-			rewriteErr = err
-			return raw
+			return "", err
 		}
-		return "](" + resolved + ")"
-	})
-	return rewritten, rewriteErr
+		titleSuffix := ""
+		if match[linkTitleStart] >= 0 {
+			titleSuffix = text[match[linkTitleStart]:match[linkTitleEnd]]
+		}
+		builder.WriteString(text[cursor:fullStart])
+		builder.WriteString("](")
+		builder.WriteString(resolved)
+		builder.WriteString(titleSuffix)
+		builder.WriteByte(')')
+		cursor = fullEnd
+	}
+	builder.WriteString(text[cursor:])
+	return builder.String(), nil
 }
 
 func resolveLink(store ContentStore, source, href string, pages map[string]string, options DocsOptions) (string, error) {

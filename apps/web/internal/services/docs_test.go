@@ -3,6 +3,8 @@ package services_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -226,5 +228,131 @@ func TestDocsServiceTrimsMultibyteMetaDescriptionSafely(test *testing.T) {
 	}
 	if runeCount := utf8.RuneCountInString(overview.Description); runeCount > 200 {
 		test.Fatalf("expected truncated description <= 200 runes, got %d", runeCount)
+	}
+}
+
+func TestDocsServicePreservesCodeFencesAndInlineCode(test *testing.T) {
+	test.Parallel()
+	files, dirs := baseFixtureDocs()
+	files["README.md"] = strings.Join([]string{
+		"# SubFrame",
+		"",
+		"Read [ABI](docs/agent/abi-contract.md), [`slot_commit_batch`](docs/agent/abi-contract.md), and [Header](include/subframe_core.h \"ABI Header\").",
+		"",
+		"Inline examples: `rc = vtable[op](ctx);`, `table[0](std::ptr::null())`, and `` `[Missing](docs/nope.md)` ``.",
+		"",
+		"```c",
+		"rc = vtable[op](ctx);",
+		"table[0](std::ptr::null());",
+		"// [Broken](docs/nope.md) and [Bad](javascript:alert(1))",
+		"```",
+		"",
+		"~~~cpp",
+		"auto result = dispatch[idx](std::move(state));",
+		"~~~",
+		"",
+		"    indented = handlers[slot](ctx);",
+		"",
+	}, "\n")
+	store := setupFixtureStore(test, files, dirs)
+
+	service, err := services.NewDocsService(store, services.DocsOptions{
+		RepoURL:     "https://github.com/jayleaton/recipe-kit",
+		RepoPrivate: true,
+		VerifyLinks: true,
+	})
+	if err != nil {
+		test.Fatalf("NewDocsService failed on code-fenced link-like text: %v", err)
+	}
+
+	overview, err := service.GetPage(context.Background(), "/docs/")
+	if err != nil {
+		test.Fatalf("GetPage(/docs/) failed: %v", err)
+	}
+	for _, want := range []string{
+		`href="/docs/agent/abi-contract/"`,
+		`<code>slot_commit_batch</code>`,
+		`title="ABI Header"`,
+		`https://github.com/jayleaton/recipe-kit/blob/main/include/subframe_core.h`,
+	} {
+		if !strings.Contains(overview.HTML, want) {
+			test.Fatalf("expected %q in rendered HTML: %s", want, overview.HTML)
+		}
+	}
+	for _, verbatim := range []string{
+		"rc = vtable[op](ctx);",
+		"table[0](std::ptr::null());",
+		"// [Broken](docs/nope.md) and [Bad](javascript:alert(1))",
+		"auto result = dispatch[idx](std::move(state));",
+		"indented = handlers[slot](ctx);",
+		"`rc = vtable[op](ctx);`",
+		"`table[0](std::ptr::null())`",
+	} {
+		if !strings.Contains(overview.Markdown, verbatim) {
+			test.Fatalf("code snippet %q was rewritten or lost in Markdown:\n%s", verbatim, overview.Markdown)
+		}
+	}
+	for _, forbidden := range []string{
+		"github.com/jayleaton/recipe-kit/tree/main/ctx",
+		"github.com/jayleaton/recipe-kit/blob/main/docs/nope.md",
+	} {
+		if strings.Contains(overview.Markdown, forbidden) || strings.Contains(overview.HTML, forbidden) {
+			test.Fatalf("code snippet was erroneously rewritten to %q", forbidden)
+		}
+	}
+}
+
+func TestDocsServiceRejectsUnsafeReferenceLinks(test *testing.T) {
+	test.Parallel()
+	files, dirs := baseFixtureDocs()
+	files["README.md"] = "# Bad\n\n[Click][bad]\n\n[bad]: javascript:alert(1)\n"
+	store := setupFixtureStore(test, files, dirs)
+
+	if _, err := services.NewDocsService(store, services.DocsOptions{VerifyLinks: true}); err == nil {
+		test.Fatal("expected unsafe reference-style javascript: link to fail")
+	}
+}
+
+type testDirStore struct {
+	root string
+}
+
+func (store testDirStore) ReadFile(relativePath string) ([]byte, error) {
+	return os.ReadFile(filepath.Join(store.root, filepath.FromSlash(relativePath)))
+}
+
+func (store testDirStore) ReadDir(relativePath string) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(store.root, filepath.FromSlash(relativePath)))
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names, nil
+}
+
+func (store testDirStore) Exists(relativePath string) bool {
+	_, err := os.Stat(filepath.Join(store.root, filepath.FromSlash(relativePath)))
+	return err == nil
+}
+
+func TestDocsServiceLoadsRepositoryDocs(test *testing.T) {
+	test.Parallel()
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
+	if err != nil {
+		test.Fatalf("resolve repo root: %v", err)
+	}
+	service, err := services.NewDocsService(testDirStore{root: repoRoot}, services.DocsOptions{
+		RepoURL:     "https://github.com/jayleaton/recipe-kit",
+		RepoPrivate: true,
+		VerifyLinks: true,
+	})
+	if err != nil {
+		test.Fatalf("NewDocsService failed on repository docs: %v", err)
+	}
+	if len(service.ListPages(context.Background())) == 0 {
+		test.Fatal("expected repository docs to load at least one page")
 	}
 }

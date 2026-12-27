@@ -23,6 +23,8 @@ import (
 const (
 	shutdownTimeout   = 15 * time.Second
 	readHeaderTimeout = 10 * time.Second
+	readTimeout       = 15 * time.Second
+	writeTimeout      = 30 * time.Second
 	idleTimeout       = 2 * time.Minute
 	exitUsage         = 2
 )
@@ -95,6 +97,8 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		Addr:              cfg.Addr,
 		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       idleTimeout,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}

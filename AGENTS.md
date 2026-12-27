@@ -11,7 +11,7 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 | `include/subframe_core.h` | Zero-dependency C11/C++17 Model Core ABI `v1.0-candidate` (`0.x` pre-freeze; `sf_core_export_v1`, `SfCoreVtableV1`, `sf_core_query_extension_v1`) |
 | `crates/subframe/` | Rust umbrella crate exposing library-mode `subframe::Server::builder(core)` and shell re-exports |
 | `crates/rk-abi/` | Safe Rust wrapper, dynamic/static `CoreLibrary` loader, `!Send + !Sync` `CoreHandle`, zero-alloc `step()` |
-| `crates/rk-cli/` | `subframe` CLI (`new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`) + `subframe.toml` loader |
+| `crates/rk-cli/` | `subframe` CLI (`new`, `check-abi`, `serve`, `worker`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`) + `subframe.toml` loader |
 | `crates/rk-scheduler/` | Dedicated engine-thread continuous batching, speculative decode (`Auto`/`Off`/`Mtp`/`Draft`), CopyIndex, zero-alloc steady-state tick |
 | `crates/rk-server/` | Axum OpenAI-compatible HTTP/SSE shell (`/health`, `/metrics`, `/v1/load`, `/v1/models`, `/v1/capabilities`, `/tokenize`, `/v1/completions`, `/v1/chat/completions`, `/v1/internal/teacher_force`, `/v1/internal/reload`) |
 | `crates/rk-kv/`, `rk-tokenizer/`, `rk-weights/`, `rk-telemetry/`, `rk-mock-core/` | KV prefix cache metadata & spill hooks, Hugging Face `tokenizers` + `minijinja` Jinja chat templates, Rust safetensors header/index reader (`subframe inspect`), Prometheus/phase telemetry, reference mock core |
@@ -22,9 +22,9 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 | `testkit/` | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (gates with planted faults, ABBA, soak, roofline-probe, `publish-check`) |
 | `apps/web/` | `subframe.sh` Go + Datastar + `templ` web app (`cmd/server`, layered `internal/`, `ui/`) |
 | `packages/uikit/` | Shared `templ` components and blueprint design tokens (`theme.css`, `base.css`) |
-| `docs/agent/` | Agent-first specs: [ABI contract](docs/agent/abi-contract.md), [any-language ABI](docs/agent/any-language-abi.md), [CLI & manifest](docs/agent/cli-and-manifest.md), [request lifecycle](docs/agent/request-lifecycle.md), [extensibility recipes](docs/agent/extensibility-recipes.md), [failure modes](docs/agent/failure-modes.md), [verification](docs/agent/verification.md) |
+| `docs/agent/` | Agent-first specs: [ABI contract](docs/agent/abi-contract.md), [any-language ABI](docs/agent/any-language-abi.md), [CLI & manifest](docs/agent/cli-and-manifest.md), [multi-rank TP/PP](docs/agent/multi-rank-tp-pp.md), [request lifecycle](docs/agent/request-lifecycle.md), [extensibility recipes](docs/agent/extensibility-recipes.md), [failure modes](docs/agent/failure-modes.md), [verification](docs/agent/verification.md) |
 | `skills/*/SKILL.md` | Drop-in agent skills (`subframe-new-core`, `subframe-verify`, `subframe-primitives`, `subframe-rust-embed`) |
-| `docs/guide/` | Human walkthroughs for building cores, embedding in Rust, adopting primitives, and running gates/benchmarks |
+| `docs/guide/` | Human walkthroughs for building cores, embedding in Rust, adopting primitives, [multi-GPU TP/PP](docs/guide/multi-gpu-tp-pp.md), and running gates/benchmarks |
 
 ## Core Engineering Rules
 

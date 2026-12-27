@@ -4,15 +4,15 @@ A hardware profile holds the hardware-only facts shared by every recipe targetin
 chip architecture, rank count, interconnect transport metadata, memory floors, NVMe cache budget, thermal and power
 limits, and an optional `[roofline]` section populated on-host by `roofline-probe`.
 
-> **Measured `[roofline]` receipts:** Shipped profiles in `hardware/*.toml` do **not** include pre-populated `[roofline]` sections (0 of 12 ship with `[roofline]`), because measured ceilings must come from real hardware runs rather than vendor spec sheets. Run `python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml` on your target machine to capture measured `[roofline]` receipts into a profile.
+> **Measured `[roofline]` receipts:** Shipped profiles in `hardware/*.toml` do **not** include pre-populated `[roofline]` sections (0 of 13 ship with `[roofline]`), because measured ceilings must come from real hardware runs rather than vendor spec sheets. Run `python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml` on your target machine to capture measured `[roofline]` receipts into a profile.
 
-> **`[comm]` metadata:** `subframe serve` (`rk-cli`) parses scalar keys from `[chip]`, `[memory]`, `[nvme]`, and optional `[scheduler]`/`[serve]`. Inline tables under `[comm]` (such as `env` / `multi_card_env` and `@name` placeholders) are hardware-transport metadata for external multi-rank launchers; multi-rank launch and placeholder resolution are experimental / planned for v1.1.
+> **`[comm]` metadata:** `subframe serve` and `subframe worker` (`rk-cli`) parse scalar keys from `[chip]`, `[memory]`, `[nvme]`, and optional `[scheduler]`/`[serve]`, and skip `[comm]` inline tables (`env` / `multi_card_env`) and `@name` placeholders (`crates/rk-cli/src/profile.rs`). `[comm]` remains declarative hardware-transport metadata for external multi-rank launchers, host scripts, and `recipe_testkit.hardware` — never model tuning switches. Multi-rank `subframe` launches configure transport and rendezvous directly via `--comm-transport` and `--rendezvous` (see [docs/agent/multi-rank-tp-pp.md](../docs/agent/multi-rank-tp-pp.md)).
 
 Profiles in this directory:
 [`gb10`](gb10.toml), [`gb10x1`](gb10x1.toml), [`gb10x2`](gb10x2.toml),
 [`rtx6000`](rtx6000.toml), [`rtx6000x1`](rtx6000x1.toml), [`rtx6000x2`](rtx6000x2.toml),
 [`rtx6000x3`](rtx6000x3.toml), [`rtx5070tix1`](rtx5070tix1.toml),
-[`r9700`](r9700.toml), [`r9700x1`](r9700x1.toml),
+[`r9700`](r9700.toml), [`r9700x1`](r9700x1.toml), [`r9700x2`](r9700x2.toml),
 [`apple_m5`](apple_m5.toml), and [`apple-silicon`](apple-silicon.toml).
 
 ```toml

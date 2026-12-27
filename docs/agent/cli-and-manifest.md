@@ -4,7 +4,7 @@ Source of truth: [`crates/rk-cli/src/`](../../crates/rk-cli/src/main.rs) and [`c
 
 ## 1. CLI Subcommands (`subframe`)
 
-Exit code is `0` on success (including `-h` / `--help` on `subframe` and all 9 subcommands), `2` on usage/runtime error. Run `subframe --version` (`-V`) or `subframe <subcommand> --help` (`-h`).
+Exit code is `0` on success (including `-h` / `--help` on `subframe` and all 10 subcommands), `2` on usage/runtime error. Run `subframe --version` (`-V`) or `subframe <subcommand> --help` (`-h`).
 
 ### `subframe new` — Scaffold a starter core + `subframe.toml` + `include/subframe_core.h`
 ```sh
@@ -26,26 +26,44 @@ subframe check-abi [--core <path|mock>] [--model <dir>] [--device <idx>] [--mani
 ### `subframe serve` — Boot OpenAI-compatible HTTP/SSE server
 ```sh
 subframe serve [--manifest <subframe.toml>] [--core <path|mock>] [--model <dir>] \
+          [--tokenizer <path>] [--think-tags <open,close|none>] \
           [--aux-dir <dir>] [--spill-dir <dir>] [--core-options-json <json>] \
           [--model-name <name>] [--profile <hardware.toml>] \
           [--drafter <path|mock|none>] [--spec-mode <auto|off|mtp|draft>] \
           [--host <addr>] [--port <port>] [--allow-reload] \
-          [--max-batch-size <n>] [--max-context-tokens <n>] [--device <idx>]
+          [--max-batch-size <n>] [--max-context-tokens <n>] [--device <idx>] \
+          [--tp <n>] [--pp <n>] [--ep <n>] [--rank <r>] [--devices <d0,d1,...>] \
+          [--comm-transport <kind>] [--rendezvous <host:port>] [--external-workers]
 ```
-- Defaults: `--core mock`, `--model mock/weights`, `--host 127.0.0.1`, `--port 8080`, `--device 0`, `--max-batch-size 16`, `--max-context-tokens 49152`, `--spec-mode auto`, `--allow-reload` off (`false`).
+- Defaults: `--core mock`, `--model mock/weights`, `--host 127.0.0.1`, `--port 8080`, `--device 0`, `--max-batch-size 16`, `--max-context-tokens 49152`, `--spec-mode auto`, `--allow-reload` off (`false`), `--tp 1`, `--pp 1`, `--ep 1`, `--rank 0`.
+- When `world_size = tp * pp * ep > 1`, `--comm-transport` defaults to `pcie_p2p` and `--rendezvous` defaults to `127.0.0.1:0` (auto-spawning local `subframe worker` child ranks on `--devices`, or `0..world_size-1` on GPU backends / all `0` on `mock`). With `--external-workers`, `--rendezvous` defaults to `0.0.0.0:29500` and waits for remote `subframe worker` processes. See [Multi-Rank TP & PP](multi-rank-tp-pp.md).
 - Precedence (highest wins): **CLI flag > `subframe.toml` > `--profile hardware/*.toml` > built-in default**.
 - `--spec-mode` values: `auto` (drafter -> MTP -> CopyIndex), `off` (also accepts `none`), `mtp`, `draft`.
 - `--allow-reload` enables `POST /v1/internal/reload` (otherwise HTTP `403 reload_disabled`).
+
+### `subframe worker` — Headless multi-rank follower (ranks `1..world_size-1`)
+```sh
+subframe worker --tp <n> [--pp <n>] [--ep <n>] --rank <r> --rendezvous <host:port> \
+          [--manifest <subframe.toml> | --no-manifest] [--core <path|mock>] [--model <dir>] \
+          [--aux-dir <dir>] [--spill-dir <dir>] [--core-options-json <json>] \
+          [--profile <hardware.toml>] [--drafter <path|mock|none>] [--spec-mode <auto|off|mtp|draft>] \
+          [--max-batch-size <n>] [--max-context-tokens <n>] \
+          [--device <idx>] [--devices <d0,d1,...>] [--comm-transport <kind>]
+```
+- Requires `world_size > 1`, `1 <= --rank < world_size`, and a non-zero `--rendezvous <host:port>`. `--comm-transport` defaults to `pcie_p2p`.
+- Drives its local core in lockstep with coordinator rank 0 over the control-plane rendezvous link and exits cleanly on coordinator shutdown.
 
 ### `subframe bench-decode` — In-process decode microbenchmark directly over `CoreHandle`
 ```sh
 subframe bench-decode [--manifest <subframe.toml>] [--core <path|mock>] [--model <dir>] \
                  [--batch-size <n>] [--prompt-tokens <n>] [--steps <n>] \
-                 [--warmup <n>] [--profile] [--device <idx>] [--json]
+                 [--warmup <n>] [--profile] [--device <idx>] \
+                 [--tp <n>] [--pp <n>] [--ep <n>] [--devices <d0,d1,...>] \
+                 [--comm-transport <kind>] [--rendezvous <host:port>] [--external-workers] [--json]
 ```
-- Defaults: `--batch-size 1`, `--prompt-tokens 64`, `--steps 64`, `--warmup 8`.
+- Defaults: `--batch-size 1`, `--prompt-tokens 64`, `--steps 64`, `--warmup 8`, `--tp 1`, `--pp 1`, `--ep 1`.
 - `--profile` sets `SF_STEP_FLAG_CAPTURE_PHASE` (up to 64 phase samples per step) and aggregates `phase_mean_us` per phase.
-- `--json` reports `mode` (`"plain_decode"`), `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us` (falling back to `wall_step_ns - gpu_step_ns` when a core leaves `core_host_ns == 0`), `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, and `phase_mean_us`. Text output likewise includes `mode=plain_decode`.
+- `--json` reports `mode` (`"plain_decode"`), `topology` (`tp_size`, `pp_size`, `ep_size`, `world_size`, `comm_transport`), `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us` (falling back to `wall_step_ns - gpu_step_ns` when a core leaves `core_host_ns == 0`), `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, and `phase_mean_us`. Text output likewise includes `mode=plain_decode`.
 
 ### `subframe kl-eval` — Exact float64 Top-and-KLD teacher-forced KL evaluation
 ```sh
@@ -108,7 +126,7 @@ device = 0                        # u32 device index
 drafter = "none"                  # optional drafter dir, "mock", "none", or ""
 spec_mode = "auto"                # "auto" | "off" | "mtp" | "draft"
 
-[topology]                        # EXPERIMENTAL (subject to change before 1.0 freeze; single-rank plumbing only, multi-rank launch planned in v1.1)
+[topology]                        # Multi-rank TP/PP/EP defaults (CLI flags override; see multi-rank-tp-pp.md)
 tp_size = 1                       # u32 >= 1; tp_size * pp_size * ep_size == world_size
 pp_size = 1                       # u32 >= 1
 ep_size = 1                       # u32 >= 1
@@ -138,7 +156,7 @@ allow_reload = false              # bool
 
 ## 3. Hardware Profiles (`--profile hardware/<name>.toml`)
 
-`subframe serve` reads scalar keys from `[chip]` (`sku`, `memory_gib`, `unified`), `[memory]` (`floor_gib`), `[nvme]` (`capacity_gib`, `ram_cache_gib`), and optional `[scheduler]` / `[serve]` (`max_batch_size`, `max_context_tokens`, `prefill_chunk_cold`, `prefill_chunk_mixed`, `spec_mode`, `drafter`) to compute `KvBudget` and scheduler defaults. Inline tables in `[comm]` are ignored by the single-rank shell (hardware-transport metadata for future multi-rank launchers). Shipped profiles do not include `[roofline]` sections; run `roofline-probe --write hardware/<name>.toml` on the target machine to record measured ceilings.
+`subframe serve` and `subframe worker` read scalar keys from `[chip]` (`sku`, `memory_gib`, `unified`), `[memory]` (`floor_gib`), `[nvme]` (`capacity_gib`, `ram_cache_gib`), and optional `[scheduler]` / `[serve]` (`max_batch_size`, `max_context_tokens`, `prefill_chunk_cold`, `prefill_chunk_mixed`, `spec_mode`, `drafter`) to compute `KvBudget` and scheduler defaults. Inline tables in `[comm]` (`env`/`multi_card_env` and `@name` placeholders) are skipped by `rk-cli` (`crates/rk-cli/src/profile.rs`) and remain declarative hardware-transport metadata for external launchers, host scripts, or `recipe_testkit.hardware`. Shipped profiles do not include `[roofline]` sections; run `roofline-probe --write hardware/<name>.toml` on the target machine to record measured ceilings.
 
 ## 4. Canonical HTTP/SSE Endpoints
 
@@ -146,11 +164,11 @@ Exposed identically by `subframe serve` and Rust `subframe::Server`:
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /health` | Readiness JSON (`status`, `ready`, `model`, `backend`) |
+| `GET /health` | Readiness JSON (`status`, `ready`, `model`, `backend`, `topology`) |
 | `GET /metrics` | Prometheus text exposition (`0.0.4`, `rk:` prefix; verified draft counters `rk:speculative_draft_{tokens,accepted,delivered}_total` kept separate from native MTP counters `rk:speculative_mtp_{capacity_tokens,bonus_emitted,bonus_delivered,steps}_total`) |
 | `GET /v1/load` | Active running/waiting scheduler & HTTP counts |
-| `GET /v1/models` | OpenAI model list |
-| `GET /v1/capabilities` | Merged ISA, device, model, and core capabilities JSON |
+| `GET /v1/models` | OpenAI model list (includes `topology` and `capabilities` on each entry) |
+| `GET /v1/capabilities` | Merged ISA, device, model, `topology`, and core capabilities JSON |
 | `POST /tokenize` | Tokenize `prompt`, `text`, or `messages` (Hugging Face `tokenizers` + `minijinja` Jinja chat template) |
 | `POST /v1/completions` | OpenAI text completions (JSON + SSE streaming, emitting token hashes under `"subframe"`) |
 | `POST /v1/chat/completions` | OpenAI text chat completions (JSON + SSE streaming, Hugging Face `tokenizers` + `minijinja` templates, tool calls, `"subframe"` token hashes; fails closed with HTTP `400` on unsupported multimodal parts such as `image_url`/`input_audio` or unsupported schema/sampling fields) |

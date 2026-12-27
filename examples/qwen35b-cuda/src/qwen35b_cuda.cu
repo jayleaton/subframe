@@ -250,6 +250,7 @@ SfStatus qwen_backend_slot_snapshot(QwenBackend *be, uint32_t slot_id) {
     be->slots[slot_id].snap_ple_ctx[0] = be->slots[slot_id].ple_ctx[0];
     be->slots[slot_id].snap_ple_ctx[1] = be->slots[slot_id].ple_ctx[1];
     be->slots[slot_id].has_snap = 1u;
+    be->slots[slot_id].verify_rc = 0u;
     if (be->has_real_weights != 0u) {
         size_t gdn = be->num_gdn_layers, hc_dim = (size_t)be->cfg.hidden_size * be->cfg.hc_count;
         size_t ssm_b = gdn * 32u * 128u * 128u * sizeof(float);
@@ -267,6 +268,7 @@ SfStatus qwen_backend_slot_rollback(QwenBackend *be, uint32_t slot_id) {
     be->slots[slot_id].seq_len = be->slots[slot_id].snap_len;
     be->slots[slot_id].ple_ctx[0] = be->slots[slot_id].snap_ple_ctx[0];
     be->slots[slot_id].ple_ctx[1] = be->slots[slot_id].snap_ple_ctx[1];
+    be->slots[slot_id].verify_rc = 0u;
     if (be->has_real_weights != 0u && be->slots[slot_id].has_snap != 0u) {
         size_t gdn = be->num_gdn_layers, hc_dim = (size_t)be->cfg.hidden_size * be->cfg.hc_count;
         size_t ssm_b = gdn * 32u * 128u * 128u * sizeof(float);
@@ -434,6 +436,8 @@ SfStatus qwen_backend_step(
                 be->slots[sid].verify_rc = 1u;
                 be->slots[sid].verify_pos0 = in->pos_offsets[b];
                 be->slots[sid].verify_tokens[0] = in->token_ids[b];
+            } else {
+                be->slots[sid].verify_rc = 0u;
             }
             be->h_meta->slot_ids[b] = sid;
             be->h_meta->pos[b] = in->pos_offsets[b];
@@ -491,6 +495,8 @@ SfStatus qwen_backend_step(
                 be->slots[sid].verify_rc = rc;
                 be->slots[sid].verify_pos0 = pos0;
                 memcpy(be->slots[sid].verify_tokens, in->token_ids + cursor, (size_t)rc * 4u);
+            } else {
+                be->slots[sid].verify_rc = 0u;
             }
 
             for (uint32_t off = 0u; off < rc; off += QWEN_PREFILL_CHUNK) {

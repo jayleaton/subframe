@@ -58,9 +58,10 @@ let server = Server::builder(core)
 ## 3. Configuring Budgets, Speculation & Tokenizer
 
 ```rust
-use subframe::{DrafterLoadConfig, KvBudget, Server, SpecMode};
+use subframe::{CoreSource, DrafterLoadConfig, KvBudget, Server, SpecMode};
 
-let server = Server::builder(my_core::vtable())
+let core = unsafe { CoreSource::from_static_vtable(my_core::vtable()) }?;
+let server = Server::builder(core)
     .model_dir("weights/my-model")
     .aux_dir("weights/aux")
     .spill_dir("/tmp/kv-spill")

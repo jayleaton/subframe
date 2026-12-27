@@ -8,12 +8,12 @@ Exit code is `0` on success (including `-h` / `--help` on `subframe` and all 9 s
 
 ### `subframe new` — Scaffold a starter core + `subframe.toml` + `include/subframe_core.h`
 ```sh
-subframe new <name> [--lang <c|cpp|rust|zig>] [--backend <cpu|cuda|hip|metal>] [--dir <path>] [--force]
+subframe new <name> [--lang <rust|c|cpp|zig>] [--backend <cpu|cuda|hip|metal>] [--dir <path>] [--force]
 ```
 - `<name>` must start with an ASCII letter and contain only `[A-Za-z0-9_-]`.
 - Short flags: `-l` (`--lang`), `-b` (`--backend`), `-o` (`--dir`).
-- Defaults: `--lang c`, `--backend cpu`, `--dir ./<name>`.
-- `--lang c` allows `--backend cpu|cuda`; `cpp`, `rust`, `zig` allow `cpu|cuda|hip|metal`.
+- Defaults: `--lang rust`, `--backend cpu`, `--dir ./<name>`.
+- `--lang c` allows `--backend cpu|cuda`; `rust`, `cpp`, `zig` allow `cpu|cuda|hip|metal`.
 - Refuses to overwrite an existing directory without `--force`.
 
 ### `subframe check-abi` — Validate core against `include/subframe_core.h` (`v1.0-candidate`, `0.x` pre-freeze)

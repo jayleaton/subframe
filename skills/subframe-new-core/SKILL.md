@@ -9,13 +9,14 @@ Use this skill when creating a new inference model core for SubFrame (`subframe 
 
 ## 1. Scaffold with `subframe new`
 
-Choose language (`c`, `cpp`, `rust`, `zig`) and backend (`cpu`, `cuda`, `hip`, `metal`; note `--lang c` accepts `cpu` or `cuda`):
+`subframe new` defaults to Rust (`--lang rust`) and `--backend cpu`. Choose language (`rust`, `c`, `cpp`, `zig`) and backend (`cpu`, `cuda`, `hip`, `metal`; note `--lang c` accepts `cpu` or `cuda`):
 
 ```sh
-subframe new my-core --lang c --backend cpu
+subframe new my-core                       # Rust + CPU (default)
 # or:
+subframe new my-core --backend cuda        # Rust + CUDA
+subframe new my-core --lang c --backend cpu
 subframe new my-core --lang cpp --backend cuda
-subframe new my-core --lang rust --backend cuda
 subframe new my-core --lang zig --backend metal
 ```
 

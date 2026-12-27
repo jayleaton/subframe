@@ -7,7 +7,7 @@ pub(crate) fn usage() -> String {
         "Usage: subframe <subcommand> [options]",
         "",
         "Subcommands:",
-        "  new            Scaffold a new C, C++, Rust, or Zig model core with subframe.toml",
+        "  new            Scaffold a new Rust, C, C++, or Zig model core with subframe.toml",
         "  check-abi      Validate a model core against include/subframe_core.h v1",
         "  serve          Boot OpenAI-compatible HTTP/SSE server (reads ./subframe.toml if present)",
         "  bench-decode   Run in-process decode microbenchmark directly over CoreHandle",
@@ -43,7 +43,7 @@ pub(crate) fn new_help() -> String {
         format!(
             "  -l, --lang <lang>        Core language: {} (default: {})",
             langs_csv.join(", "),
-            langs_csv[0]
+            crate::new_cmd::DEFAULT_LANG.as_str()
         ),
         format!(
             "  -b, --backend <backend>  Target backend: {backends_csv} (default: cpu){restrictions}"

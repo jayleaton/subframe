@@ -41,9 +41,18 @@ pub(crate) struct LangSpec {
     pub(crate) build_cmd: &'static str,
 }
 
+pub(crate) const DEFAULT_LANG: Lang = Lang::Rust;
+
 pub(crate) const ALL_BACKENDS: &[&str] = &["cpu", "cuda", "hip", "metal"];
 
 pub(crate) const LANG_SPECS: &[LangSpec] = &[
+    LangSpec {
+        lang: Lang::Rust,
+        canonical: "rust",
+        aliases: &["rust", "rs"],
+        backends: ALL_BACKENDS,
+        build_cmd: "cargo build",
+    },
     LangSpec {
         lang: Lang::C,
         canonical: "c",
@@ -57,13 +66,6 @@ pub(crate) const LANG_SPECS: &[LangSpec] = &[
         aliases: &["cpp", "c++", "cxx"],
         backends: ALL_BACKENDS,
         build_cmd: "make",
-    },
-    LangSpec {
-        lang: Lang::Rust,
-        canonical: "rust",
-        aliases: &["rust", "rs"],
-        backends: ALL_BACKENDS,
-        build_cmd: "cargo build",
     },
     LangSpec {
         lang: Lang::Zig,
@@ -116,7 +118,7 @@ impl Lang {
         }
         Err(format!(
             "unsupported --lang `{raw}` (expected {})\n  \
-             fix: e.g. `subframe new my-core --lang c`",
+             fix: e.g. `subframe new my-core --lang rust` (or omit `--lang` for rust)",
             LANG_SPECS
                 .iter()
                 .map(|s| s.canonical)
@@ -125,7 +127,7 @@ impl Lang {
         ))
     }
 
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::C => "c",
             Self::Cpp => "cpp",
@@ -197,7 +199,7 @@ fn validate_backend(lang: Lang, backend: &str) -> Result<String, String> {
 
 fn parse_args(args: &[String]) -> Result<Option<NewArgs>, String> {
     let mut name: Option<String> = None;
-    let mut lang = Lang::C;
+    let mut lang = DEFAULT_LANG;
     let mut backend = "cpu".to_string();
     let mut dir: Option<PathBuf> = None;
     let mut force = false;
@@ -227,7 +229,8 @@ fn parse_args(args: &[String]) -> Result<Option<NewArgs>, String> {
 
     let name = name.ok_or_else(|| {
         format!(
-            "missing project name\n  fix: run `subframe new <name> --lang <{}>`",
+            "missing project name\n  fix: run `subframe new <name>` (default: {}) or pass `--lang <{}>`",
+            DEFAULT_LANG.as_str(),
             lang_choices_pipe()
         )
     })?;
@@ -432,9 +435,31 @@ mod tests {
     }
 
     #[test]
+    fn default_lang_is_rust_without_flag() {
+        let root = tmp_root("sf_new_default_rust");
+        let dir = root.join("my-core");
+        let args = vec![
+            "my-core".to_string(),
+            "--dir".to_string(),
+            dir.display().to_string(),
+        ];
+        let out = cmd_new(&args).expect("default scaffold succeeds");
+        assert!(out.contains("created SubFrame rust core `my-core`"));
+        assert!(out.contains("cargo build"));
+        assert!(dir.join("Cargo.toml").is_file());
+        assert!(dir.join("src/lib.rs").is_file());
+        assert!(dir.join("src/abi.rs").is_file());
+        let manifest = fs::read_to_string(dir.join("subframe.toml")).unwrap();
+        assert!(manifest.contains("language = \"rust\""));
+        assert!(manifest.contains("backend = \"cpu\""));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn lang_specs_table_matches_help_and_backend_validation() {
         let help_text = help::new_help();
         assert!(help_text.contains(&format!("--lang <{}>", lang_choices_pipe())));
+        assert!(help_text.contains(&format!("(default: {})", DEFAULT_LANG.as_str())));
         assert!(help_text.contains(&format!("--backend <{}>", backend_choices_pipe())));
         for spec in LANG_SPECS {
             for &alias in spec.aliases {

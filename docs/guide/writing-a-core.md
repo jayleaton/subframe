@@ -18,7 +18,7 @@ Everything inside `step()` runs synchronously on the shell's single dedicated en
 
 ## 2. Lifecycle & Discovery (Cold Path)
 
-Start from a scaffolded template (`subframe new my-core --lang <c|cpp|rust|zig>`). Every core implements these 7 cold-path functions:
+Start from a scaffolded template (`subframe new my-core` defaults to Rust; pass `--lang <rust|c|cpp|zig>` for another language). Every core implements these 7 cold-path functions:
 
 1. **`probe_caps(device_index, out_isa, out_dev)`**: Inspect hardware before core creation. Populate `struct_size`, `abi_version = SF_ABI_VERSION`, `backend_kind`, `arch_id`, `wave_size`, `feature_flags` (`SfIsaCaps`), and VRAM / UMA carveout / L2 / runtime flags (`SfDeviceCaps`). Never branch on `device_name` — it is for logs only.
 2. **`core_create(params, out_core)`**: Validate `params->struct_size` and `(params->abi_version >> 16) == SF_ABI_VERSION_MAJOR`. Allocate your `SfCore` state, device context/streams, KV/recurrent slot pools, and scratch arenas up front so `step()` never calls `malloc`. Parse optional `params->core_options_json` if your core exposes core-specific options.

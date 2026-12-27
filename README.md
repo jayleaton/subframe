@@ -35,10 +35,10 @@ Scaffold a shared-library core in **C, C++, Rust, or Zig**, compile it with its 
 # Build the SubFrame CLI
 cargo build --bin subframe
 
-# Scaffold, compile, validate, and benchmark a starter C11 core
-./target/debug/subframe new my-core --lang c --backend cpu
+# Scaffold, compile, validate, and benchmark a starter Rust core (default)
+./target/debug/subframe new my-core
 cd my-core
-make
+cargo build
 ../target/debug/subframe check-abi
 ../target/debug/subframe capabilities
 ../target/debug/subframe bench-decode --steps 64 --profile
@@ -111,9 +111,9 @@ These four starter templates (`c`, `cpp`, `rust`, `zig`) are scaffolded, compile
 
 | Language | Command | Supported `--backend` | Build Command | Output Library |
 | --- | --- | --- | --- | --- |
+| **Rust** (default) | `subframe new my-core` | `cpu`, `cuda`, `hip`, `metal` | `cargo build` | `target/debug/libmy_core.{so,dylib}` |
 | **C11** | `subframe new my-core --lang c` | `cpu`, `cuda` | `make` (`make BACKEND=cuda`) | `./libmy_core.{so,dylib}` |
 | **C++17** | `subframe new my-core --lang cpp` | `cpu`, `cuda`, `hip`, `metal` | `make` (`make BACKEND=hip`) | `./libmy_core.{so,dylib}` |
-| **Rust** | `subframe new my-core --lang rust` | `cpu`, `cuda`, `hip`, `metal` | `cargo build` | `target/debug/libmy_core.{so,dylib}` |
 | **Zig** | `subframe new my-core --lang zig` | `cpu`, `cuda`, `hip`, `metal` | `zig build` | `zig-out/lib/libmy_core.{so,dylib}` |
 
 Any language with C11 FFI can implement the same ABI; [Any-Language C11 ABI Spec](docs/agent/any-language-abi.md) includes unverified FFI checklists for Go, Swift, Mojo, and Python/Cython (not tested in CI).

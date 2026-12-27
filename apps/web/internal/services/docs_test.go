@@ -38,7 +38,7 @@ func setupFixtureStore(test *testing.T, files map[string]string, dirs map[string
 func baseFixtureDocs() (map[string]string, map[string][]string) {
 	files := map[string]string{
 		"README.md":                       "# SubFrame\n\nOverview paragraph with [ABI](docs/agent/abi-contract.md) and [Header](include/subframe_core.h).\n",
-		"docs/guide/getting-started.md":   "# Getting Started\n\nRun `subframe new my-core --lang rust`.\n\n## Next Steps\n\n```rust\nfn main() {}\n```\n",
+		"docs/guide/getting-started.md":   "# Getting Started\n\nRun `subframe new my-core`.\n\n## Next Steps\n\n```rust\nfn main() {}\n```\n",
 		"docs/agent/abi-contract.md":      "# ABI Contract\n\n## Core Lifecycle\n\nUse `slot_commit_batch` carefully.\n\n| Flag | Value |\n| --- | --- |\n| A | 1 |\n",
 		"skills/subframe-verify/SKILL.md": "---\ndescription: Verify cores with kl-eval.\n---\n# SubFrame Verify\n\nRun `kl-eval` on every core.\n",
 		"llms.txt":                        "# SubFrame Index\n\n- [ABI](docs/agent/abi-contract.md)\n",

@@ -91,12 +91,12 @@ func NewCatalogService(options CatalogOptions) *CatalogService {
 		Kind:        "inference engine framework",
 		HeaderFile:  cliName + "_core.h",
 		Headline:    []string{"The Inference", "Engine", "Framework"},
-		Description: "The inference engine framework (0.x pre-freeze): a Rust serving shell, a zero-overhead C11 v1.0-candidate step() ABI, opt-in GPU primitives and verification gates. You write the model core.",
+		Description: "The inference engine framework. You write your model's forward pass; SubFrame handles batching, tokenization, streaming, and an OpenAI-compatible API.",
 		RepoURL:     options.RepoURL,
 		RepoPrivate: options.RepoPrivate,
 	}
 	languages := []Language{
-		{ID: "rust", Label: "Rust", Command: cliName + " new my-core --lang rust", Build: "cargo build", Library: "target/debug/libmy_core.so"},
+		{ID: "rust", Label: "Rust", Command: cliName + " new my-core", Build: "cargo build", Library: "target/debug/libmy_core.so"},
 		{ID: "c", Label: "C", Command: cliName + " new my-core --lang c", Build: "make", Library: "./libmy_core.so"},
 		{ID: "cpp", Label: "C++", Command: cliName + " new my-core --lang cpp", Build: "make", Library: "./libmy_core.so"},
 		{ID: "zig", Label: "Zig", Command: cliName + " new my-core --lang zig", Build: "zig build", Library: "zig-out/lib/libmy_core.so"},

@@ -26,7 +26,7 @@ func TestCatalogServiceLanding(test *testing.T) {
 	if landing.Scaffold.ActiveID != "rust" {
 		test.Fatalf("expected default scaffold rust, got %q", landing.Scaffold.ActiveID)
 	}
-	if landing.Scaffold.Command != "subframe new my-core --lang rust" {
+	if landing.Scaffold.Command != "subframe new my-core" {
 		test.Fatalf("unexpected default command %q", landing.Scaffold.Command)
 	}
 	if len(landing.Scaffold.Languages) != 4 {
@@ -49,7 +49,7 @@ func TestCatalogServiceSelectScaffold(test *testing.T) {
 		wantID  string
 		wantCmd string
 	}{
-		{input: "rust", wantID: "rust", wantCmd: "subframe new my-core --lang rust"},
+		{input: "rust", wantID: "rust", wantCmd: "subframe new my-core"},
 		{input: "C", wantID: "c", wantCmd: "subframe new my-core --lang c"},
 		{input: " cpp ", wantID: "cpp", wantCmd: "subframe new my-core --lang cpp"},
 		{input: "zig", wantID: "zig", wantCmd: "subframe new my-core --lang zig"},

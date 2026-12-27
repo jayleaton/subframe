@@ -26,27 +26,27 @@ cargo build --bin subframe
 
 ## 2. Scaffold a Starter Core (`subframe new`)
 
-Pick your language (`c`, `cpp`, `rust`, or `zig`) and target backend (`cpu`, `cuda`, `hip`, or `metal`; note `--lang c` supports `cpu` and `cuda`):
+`subframe new` defaults to Rust (`--lang rust`) and `--backend cpu`. Pass `--lang c`, `--lang cpp`, or `--lang zig` for other starter languages, and `--backend cpu|cuda|hip|metal` (note `--lang c` supports `cpu` and `cuda`):
 
 ```sh
-./target/debug/subframe new my-core --lang c --backend cpu
+./target/debug/subframe new my-core
 cd my-core
 ```
 
 `subframe new` generates a self-contained project:
 - `include/subframe_core.h` — vendored copy of the zero-dependency C11 ABI `v1.0-candidate` (`0.x` pre-freeze) header.
 - `subframe.toml` — project manifest discovered automatically by `subframe check-abi`, `subframe serve`, `subframe bench-decode`, `subframe kl-eval`, and `subframe capabilities`.
-- `src/core.c` + `Makefile` (or `src/core.cpp`, `Cargo.toml` + `src/lib.rs` + `src/abi.rs`, or `build.zig` + `src/core.zig`).
+- `Cargo.toml` + `src/lib.rs` + `src/abi.rs` (or `src/core.c` + `Makefile`, `src/core.cpp` + `Makefile`, or `build.zig` + `src/core.zig`).
 
 ## 3. Compile, Validate the ABI & Inspect Capabilities
 
 Compile using your language's native toolchain, validate the ABI contract, and inspect the merged hardware + core capability JSON:
 
 ```sh
-# C / C++:
-make
-# Rust: cargo build
-# Zig:  zig build
+# Rust (default):
+cargo build
+# C / C++: make
+# Zig:     zig build
 
 ../target/debug/subframe check-abi
 ../target/debug/subframe capabilities
@@ -55,7 +55,7 @@ make
 `subframe check-abi` prints:
 
 ```text
-abi v1.0: ok (core=./libmy_core.so, backend=cpu_mock, model=my-core, vocab=32768, slots=4)
+abi v1.0: ok (core=target/debug/libmy_core.so, backend=cpu_mock, model=my-core, vocab=32768, slots=4)
 ```
 
 It exercises `probe_caps`, `core_create`, `core_load_weights`, `core_describe`, `core_capabilities_json`, slot allocation/stats, `PREFILL`, `DECODE`, `slot_snapshot`/`slot_rollback`, `VERIFY_REPLAY` + `slot_commit_batch`, explicit `SF_ERR_UNSUPPORTED` rejection of unadvertised optional flags, and zero-leak `slot_free`. Pass `--json` for structured output.

@@ -135,7 +135,7 @@ func (app *UI) sitemapXML(writer http.ResponseWriter, request *http.Request, _ a
 }
 
 func (app *UI) searchDocs(writer http.ResponseWriter, request *http.Request, _ apiclient.Caller) {
-	query := request.PostFormValue("query")
+	query := request.PostForm.Get("query")
 	response, err := app.api.SearchDocs(request.Context(), apiclient.SearchDocs{Query: query})
 	if err != nil {
 		var validationErr *apiclient.ValidationError
@@ -164,7 +164,7 @@ func (app *UI) searchDocs(writer http.ResponseWriter, request *http.Request, _ a
 }
 
 func (app *UI) selectScaffold(writer http.ResponseWriter, request *http.Request, _ apiclient.Caller) {
-	language := request.PostFormValue("lang")
+	language := request.PostForm.Get("lang")
 	selection, err := app.api.SelectScaffold(request.Context(), apiclient.SelectLanguage{Language: language})
 	if err != nil {
 		var validationErr *apiclient.ValidationError

@@ -140,19 +140,41 @@ linters:
             - pkg: github.com/jayleaton/recipe-kit/apps/web/internal/api/mocks
               desc: mocks are for tests; production code never imports them
   exclusions:
-    generated: lax
+    generated: disable
     presets:
       - std-error-handling
     rules:
+      # Keep depguard and forbidigo active on generated templ views and mocks;
+      # only exempt code-style linters on those known generated artifact paths.
+      - path: (_templ\.go$|apps/web/internal/(api|services)/mocks/.*\.go$)
+        linters:
+          - errcheck
+          - govet
+          - ineffassign
+          - staticcheck
+          - unused
+          - bodyclose
+          - copyloopvar
+          - errorlint
+          - intrange
+          - misspell
+          - mnd
+          - nilerr
+          - noctx
+          - paralleltest
+          - tparallel
+          - unconvert
+          - usestdlibvars
+          - wastedassign
       - path: _test\.go
         linters: [noctx]
       - path-except: _test\.go
         linters: [forbidigo]
         text: tests never sleep
-      - path-except: apps/web/ui/
+      - path-except: (apps/web/ui|packages/uikit)/
         linters: [forbidigo]
         text: the browser never talks to the JSON API
-      - path-except: apps/web/ui/
+      - path-except: (apps/web/ui|packages/uikit)/
         linters: [forbidigo]
         text: never makes outbound HTTP requests
       - path: apps/web/(internal/api|ui)/route\.go
@@ -163,6 +185,11 @@ formatters:
   enable:
     - gofmt
     - goimports
+  exclusions:
+    generated: disable
+    paths:
+      - _templ\.go$
+      - apps/web/internal/(api|services)/mocks/.*\.go$
   settings:
     goimports:
       local-prefixes:

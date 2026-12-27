@@ -30,6 +30,11 @@ const (
 	anchorTagGroups   = 4
 )
 
+type byteRange struct {
+	start int
+	stop  int
+}
+
 var (
 	languageAliases = map[string]string{
 		"sh":   "bash",
@@ -63,6 +68,86 @@ type docRenderer struct {
 	seen     map[string]int
 }
 
+func markdownCodeRanges(source []byte) []byteRange {
+	engine := goldmark.New(goldmark.WithExtensions(extension.GFM))
+	doc := engine.Parser().Parse(text.NewReader(source))
+	var ranges []byteRange
+	_ = ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch current := node.(type) {
+		case *ast.FencedCodeBlock:
+			if current.Info != nil {
+				ranges = append(ranges, byteRange{start: current.Info.Segment.Start, stop: current.Info.Segment.Stop})
+			}
+			lines := current.Lines()
+			for index := range lines.Len() {
+				seg := lines.At(index)
+				ranges = append(ranges, byteRange{start: seg.Start, stop: seg.Stop})
+			}
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeBlock:
+			lines := current.Lines()
+			for index := range lines.Len() {
+				seg := lines.At(index)
+				ranges = append(ranges, byteRange{start: seg.Start, stop: seg.Stop})
+			}
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeSpan:
+			minStart, maxStop := -1, -1
+			for child := current.FirstChild(); child != nil; child = child.NextSibling() {
+				if textNode, ok := child.(*ast.Text); ok {
+					if minStart < 0 || textNode.Segment.Start < minStart {
+						minStart = textNode.Segment.Start
+					}
+					if textNode.Segment.Stop > maxStop {
+						maxStop = textNode.Segment.Stop
+					}
+				}
+			}
+			if minStart >= 0 && maxStop > minStart {
+				ranges = append(ranges, byteRange{start: minStart, stop: maxStop})
+			}
+			return ast.WalkSkipChildren, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	return ranges
+}
+
+func overlapsRanges(start, stop int, ranges []byteRange) bool {
+	for _, span := range ranges {
+		if start < span.stop && stop > span.start {
+			return true
+		}
+	}
+	return false
+}
+
+func validateASTLinks(doc ast.Node) error {
+	return ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		var dest string
+		switch current := node.(type) {
+		case *ast.Link:
+			dest = string(current.Destination)
+		case *ast.Image:
+			dest = string(current.Destination)
+		default:
+			return ast.WalkContinue, nil
+		}
+		if schemePattern.MatchString(dest) {
+			if err := assertSafeURL(dest); err != nil {
+				return ast.WalkStop, err
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+}
+
 func renderMarkdown(source string) (string, []Heading, error) {
 	state := &docRenderer{seen: map[string]int{}}
 	engine := goldmark.New(
@@ -71,8 +156,13 @@ func renderMarkdown(source string) (string, []Heading, error) {
 			renderer.WithNodeRenderers(util.Prioritized(state, renderPriority)),
 		),
 	)
+	src := []byte(source)
+	doc := engine.Parser().Parse(text.NewReader(src))
+	if err := validateASTLinks(doc); err != nil {
+		return "", nil, err
+	}
 	var out bytes.Buffer
-	if err := engine.Convert([]byte(source), &out); err != nil {
+	if err := engine.Renderer().Render(&out, src, doc); err != nil {
 		return "", nil, err
 	}
 	return out.String(), state.headings, nil

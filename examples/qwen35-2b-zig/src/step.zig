@@ -5,6 +5,13 @@ const weights = @import("weights.zig");
 const kv = @import("kv.zig");
 const layers = @import("layers.zig");
 
+const SUPPORTED_STEP_FLAGS: u32 =
+    abi.SF_STEP_FLAG_DETERMINISTIC |
+    abi.SF_STEP_FLAG_RETURN_TOPK |
+    abi.SF_STEP_FLAG_CAPTURE_PHASE |
+    abi.SF_STEP_FLAG_ALL_ROW_LOGITS |
+    abi.SF_STEP_FLAG_PREFILL_NO_LOGITS;
+
 pub fn writeCStr(dst: []u8, src: []const u8) void {
     @memset(dst, 0);
     const n = @min(src.len, dst.len - 1);
@@ -142,8 +149,8 @@ pub fn executeStep(
     {
         return fail(last_error, abi.SF_ERR_INVALID_ARG, "unknown SfStepMode");
     }
-    if ((inp.flags & abi.SF_STEP_FLAG_USE_MTP) != 0) {
-        return fail(last_error, abi.SF_ERR_UNSUPPORTED, "SF_STEP_FLAG_USE_MTP not supported");
+    if ((inp.flags & ~SUPPORTED_STEP_FLAGS) != 0) {
+        return fail(last_error, abi.SF_ERR_UNSUPPORTED, "unsupported or unknown SF_STEP_FLAG_* bit");
     }
 
     if (inp.num_slots == 0) {

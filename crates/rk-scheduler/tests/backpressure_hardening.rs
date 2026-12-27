@@ -69,7 +69,7 @@ fn collect_within(
 
 #[test]
 fn stalled_consumer_does_not_block_sibling_requests_reload_or_shutdown() {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap();
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap();
     let engine = EngineHandle::spawn(
         lib,
         CoreCreateConfig {
@@ -162,7 +162,7 @@ fn fault_vtable() -> &'static SfCoreVtableV1 {
 #[test]
 fn teacher_force_slot_free_failure_marks_engine_unavailable() {
     FAIL_SLOT_FREE.store(false, Ordering::Release);
-    let lib = CoreLibrary::from_static_vtable(fault_vtable()).unwrap();
+    let lib = unsafe { CoreLibrary::from_static(fault_vtable()) }.unwrap();
     let engine = EngineHandle::spawn(
         lib,
         CoreCreateConfig {

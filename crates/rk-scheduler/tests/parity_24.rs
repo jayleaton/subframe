@@ -266,7 +266,7 @@ fn run_parity_suite(label: &str, lib: Arc<CoreLibrary>) {
 
 #[test]
 fn parity_24_prompts_static_and_dynamic_with_negative_control() {
-    let static_lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let static_lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
     run_parity_suite("static", static_lib);
 
     let cdylib = locate_mock_cdylib();

@@ -37,7 +37,7 @@ fn test_sched_cfg() -> SchedulerConfig {
 }
 
 fn mock_metadata() -> Arc<CoreMetadata> {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock lib");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock lib");
     let core = CoreHandle::create(
         lib,
         &CoreCreateConfig {
@@ -426,7 +426,7 @@ async fn p0_3_stop_strings_match_identically_in_json_and_sse_for_completions_and
 #[tokio::test]
 async fn p0_3_scheduler_stop_sequence_does_not_increment_client_disconnections() {
     let sched_cfg = test_sched_cfg();
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap();
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap();
     let metrics = Arc::new(MetricsRegistry::new());
     let mut engine_cfg = EngineConfig::from_scheduler(sched_cfg);
     engine_cfg.spec_mode = SpecMode::Off;

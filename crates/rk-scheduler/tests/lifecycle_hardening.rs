@@ -105,11 +105,11 @@ static FAULT_VTABLE: SfCoreVtableV1 = SfCoreVtableV1 {
 };
 
 fn fault_lib() -> Arc<CoreLibrary> {
-    CoreLibrary::from_static_vtable(&FAULT_VTABLE).expect("fault vtable")
+    unsafe { CoreLibrary::from_static(&FAULT_VTABLE) }.expect("fault vtable")
 }
 
 fn mock_lib() -> Arc<CoreLibrary> {
-    CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock vtable")
+    unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock vtable")
 }
 
 fn base_cfg(max_batch_size: usize) -> EngineConfig {

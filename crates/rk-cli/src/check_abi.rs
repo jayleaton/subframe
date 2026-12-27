@@ -314,6 +314,50 @@ pub(crate) fn verify_core_library_with_launch(
         .slot_reset(slot_id)
         .map_err(|e| format!("slot_reset after step_buffer_and_geometry failed: {e}"))?;
 
+    let mut flag_prefill = [0u32; 1];
+    handle
+        .step(
+            &StepInputView {
+                mode: SF_STEP_PREFILL,
+                flags: SF_STEP_FLAG_DETERMINISTIC,
+                top_k: 0,
+                slot_ids: &[slot_id],
+                pos_offsets: &[0],
+                row_counts: &[prompt.len() as u32],
+                token_ids: &prompt,
+                vision_span_counts: None,
+                vision_spans: None,
+            },
+            &mut StepOutputView {
+                out_tokens: Some(&mut flag_prefill),
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            },
+            None,
+        )
+        .map_err(|e| format!("PREFILL before unknown_step_flag_rejection failed: {e}"))?;
+    step_probes::check_unknown_step_flag_rejection(
+        &mut handle,
+        &meta,
+        slot_id,
+        prompt.len() as u32,
+        flag_prefill[0],
+        decode_out[0],
+    )?;
+    checks.push("unknown_step_flag_rejection");
+    handle
+        .slot_reset(slot_id)
+        .map_err(|e| format!("slot_reset after unknown_step_flag_rejection failed: {e}"))?;
+
+    step_probes::check_batch_commit_preflight_atomicity(&mut handle, &meta, slot_id, &prompt)?;
+    checks.push("batch_commit_preflight_atomicity");
+    handle
+        .slot_reset(slot_id)
+        .map_err(|e| format!("slot_reset after batch_commit_preflight_atomicity failed: {e}"))?;
+
     if meta.supports_logits_topk() {
         probes::check_positive_logits_topk(&mut handle, slot_id, &prompt, meta.model.vocab_size)?;
         checks.push("logits_topk");

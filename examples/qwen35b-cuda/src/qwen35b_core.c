@@ -328,8 +328,13 @@ static SfStatus core_step(
         && in->mode != SF_STEP_VERIFY_REPLAY) {
         return fail_core(core, SF_ERR_INVALID_ARG, "unknown SfStepMode");
     }
-    if ((in->flags & SF_STEP_FLAG_USE_MTP) != 0u) {
-        return fail_core(core, SF_ERR_UNSUPPORTED, "SF_STEP_FLAG_USE_MTP not supported");
+    const uint32_t supported_flags = SF_STEP_FLAG_DETERMINISTIC
+                                   | SF_STEP_FLAG_RETURN_TOPK
+                                   | SF_STEP_FLAG_CAPTURE_PHASE
+                                   | SF_STEP_FLAG_ALL_ROW_LOGITS
+                                   | SF_STEP_FLAG_PREFILL_NO_LOGITS;
+    if ((in->flags & ~supported_flags) != 0u) {
+        return fail_core(core, SF_ERR_UNSUPPORTED, "unsupported or unknown SF_STEP_FLAG_* bit");
     }
     if (in->num_slots > 0u
         && (in->slot_ids == NULL || in->pos_offsets == NULL || in->row_counts == NULL)) {

@@ -285,6 +285,15 @@ SfStatus qwen_backend_slot_commit_batch(
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t sid = slot_ids[i];
         if (sid >= be->max_slots || be->slots[sid].occupied == 0u) return SF_ERR_INVALID_SLOT;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (slot_ids[j] == sid) return SF_ERR_INVALID_ARG;
+        }
+        const QwenSlotHost *sl = &be->slots[sid];
+        if (sl->verify_rc == 0u) return SF_ERR_STATE_NOT_REPLAYABLE;
+        if (accepted[i] > sl->verify_rc) return SF_ERR_INVALID_ARG;
+        if (sl->snap_len > be->max_seq_len || accepted[i] > be->max_seq_len - sl->snap_len) {
+            return SF_ERR_INVALID_ARG;
+        }
     }
     int need_sync = 0;
     for (uint32_t i = 0u; i < num_slots; ++i) {
@@ -376,6 +385,13 @@ SfStatus qwen_backend_step(
         uint32_t cursor = 0u, tk_row = 0u;
         for (uint32_t i = 0u; i < in->num_slots; ++i) {
             uint32_t sid = in->slot_ids[i], rc = in->row_counts[i];
+            if (is_verify_mode) {
+                be->slots[sid].snap_len = be->slots[sid].seq_len;
+                be->slots[sid].verify_rc = rc;
+                be->slots[sid].verify_pos0 = in->pos_offsets[i];
+            } else {
+                be->slots[sid].verify_rc = 0u;
+            }
             if (!no_logits && out->out_tokens != NULL && i < out->out_tokens_cap) {
                 out->out_tokens[i] = (in->token_ids[cursor + rc - 1u] + 1u) % be->cfg.vocab_size;
             }

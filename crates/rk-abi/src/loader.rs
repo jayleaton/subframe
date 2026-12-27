@@ -103,14 +103,6 @@ impl CoreLibrary {
         }))
     }
 
-    /// Temporary legacy wrapper retained solely until unowned workspace test callers migrate
-    /// to `unsafe { CoreLibrary::from_static(vtable) }`.
-    #[doc(hidden)]
-    pub fn from_static_vtable(vtable: &'static SfCoreVtableV1) -> Result<Arc<Self>, AbiError> {
-        // SAFETY: Legacy wrapper retained while cross-crate test callers migrate to `from_static`.
-        unsafe { Self::from_static(vtable) }
-    }
-
     #[must_use]
     pub fn has_extension_query(&self) -> bool {
         self.query_extension.is_some()

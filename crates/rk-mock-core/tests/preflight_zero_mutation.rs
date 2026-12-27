@@ -10,7 +10,8 @@ use rk_abi::{
 };
 
 fn open_mock() -> CoreHandle {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("valid mock vtable");
+    let lib =
+        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("valid mock vtable");
     let mut handle = CoreHandle::create(
         lib,
         &CoreCreateConfig {

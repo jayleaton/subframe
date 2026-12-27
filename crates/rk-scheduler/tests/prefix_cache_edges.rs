@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 fn leak_vtable(vt: SfCoreVtableV1) -> Arc<CoreLibrary> {
     let static_ref: &'static SfCoreVtableV1 = Box::leak(Box::new(vt));
-    CoreLibrary::from_static_vtable(static_ref).expect("valid vtable")
+    unsafe { CoreLibrary::from_static(static_ref) }.expect("valid vtable")
 }
 
 fn spawn_engine(
@@ -128,7 +128,7 @@ fn paged_prefix_cache_never_dispatches_zero_prefill_rows_and_matches_uncached() 
     vt.step = Some(checking_step);
     let cached = spawn_engine(leak_vtable(vt), true, false, 16, 16);
     let baseline = spawn_engine(
-        CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap(),
+        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap(),
         false,
         false,
         16,
@@ -248,7 +248,7 @@ fn paged_prefix_cache_never_dispatches_zero_prefill_rows_and_matches_uncached() 
 
 #[test]
 fn hybrid_ssm_whole_state_clone_and_exact_boundaries() {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap();
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap();
     let cached = spawn_engine(Arc::clone(&lib), true, true, 16, 16);
     let baseline = spawn_engine(lib, false, true, 16, 16);
 

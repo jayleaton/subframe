@@ -36,21 +36,22 @@ use subframe::{
 ## 2. Choose a `CoreSource`
 
 `Server::builder(core)` accepts anything implementing `Into<CoreSource>`:
-- **Static vtable (zero `dlopen`)**: pass `&'static SfCoreVtableV1` (e.g. `my_core::vtable()`, or `rk_mock_core::vtable()` when `rk-mock-core` is added above).
+- **Static vtable (zero `dlopen`)**: `let src = unsafe { subframe::CoreSource::from_static_vtable(my_core::vtable()) }?;` (or `rk_mock_core::vtable()` when `rk-mock-core` is added above).
 - **Dynamic shared library**: `let src = unsafe { subframe::CoreSource::dynamic("./libmy_core.so") }?;`
 - **Pre-loaded `Arc<CoreLibrary>`**: pass `Arc<subframe::CoreLibrary>`.
 
 ## 3. Configure & Boot `subframe::Server`
 
 ```rust
-use subframe::{DrafterLoadConfig, KvBudget, Server, SpecMode};
+use subframe::{CoreSource, DrafterLoadConfig, KvBudget, Server, SpecMode};
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:8080").await?;
+    let core = unsafe { CoreSource::from_static_vtable(my_core::vtable()) }?;
 
-    let running = Server::builder(my_core::vtable())
+    let running = Server::builder(core)
         .model_dir("path/to/weights")          // requires tokenizer.json for real dirs; MockTokenizer only for mock sentinels or .tokenizer(...)
         .model_name("my-embedded-model")       // overrides /v1/models ID (default: core model_id)
         .device(0)

@@ -488,7 +488,7 @@ fn run_prefix_cache_suite(lib: Arc<CoreLibrary>) {
 
 #[test]
 fn prefix_cache_suite_static_and_dynamic() {
-    let static_lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let static_lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
     run_prefix_cache_suite(static_lib);
 
     let cdylib = locate_mock_cdylib();

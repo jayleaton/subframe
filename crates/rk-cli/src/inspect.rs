@@ -195,7 +195,8 @@ mod tests {
 
         let mut vt = *rk_mock_core::vtable();
         vt.probe_caps = Some(probe_custom_backend);
-        let lib = CoreLibrary::from_static_vtable(Box::leak(Box::new(vt))).expect("valid vtable");
+        let lib =
+            unsafe { CoreLibrary::from_static(Box::leak(Box::new(vt))) }.expect("valid vtable");
 
         let mut handle = CoreHandle::create(
             Arc::clone(&lib),

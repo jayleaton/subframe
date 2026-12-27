@@ -467,7 +467,7 @@ fn scheduler_with_high_acceptance_drafter_reaches_target_width_14() {
         }
     }
 
-    let lib = CoreLibrary::from_static_vtable(perfect_vtable()).expect("perfect lib");
+    let lib = unsafe { CoreLibrary::from_static(perfect_vtable()) }.expect("perfect lib");
     let mut core = CoreHandle::create(
         lib,
         &CoreCreateConfig {
@@ -533,7 +533,7 @@ fn prefill_absorb_drafter_absorbs_each_concurrent_slot_immediately() {
     MAX_ABSORB_SLOTS_ON_PREFILL.store(0, Ordering::Release);
     ABSORB_CALLS.store(0, Ordering::Release);
 
-    let lib = CoreLibrary::from_static_vtable(perfect_vtable()).expect("perfect lib");
+    let lib = unsafe { CoreLibrary::from_static(perfect_vtable()) }.expect("perfect lib");
     let mut core = CoreHandle::create(
         lib,
         &CoreCreateConfig {

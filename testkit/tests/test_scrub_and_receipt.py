@@ -90,6 +90,8 @@ def test_scrub_tightened_rules_and_negative_controls(tmp_path: Path):
     safe.write_text(
         "Loopback 127.0.0.1, /home/user/demo, threading.local(), .check-public.local\n"
         '{"bos_token": "<|begin_of_sentence|>", "eos_token": "<|end_of_sentence|>"}\n'
+        "self.auth_token = token.filter(|t| !t.is_empty());\n"
+        "self.auth_token = config.auth_token.filter(|t| !t.is_empty());\n"
         "Public contact: 1234+dev@users.noreply.github.com and demo@example.com\n"
     )
     assert scrub.check(tmp_path).findings == {}

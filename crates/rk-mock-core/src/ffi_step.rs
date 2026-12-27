@@ -7,12 +7,19 @@ use crate::state::{
 };
 use core::mem::size_of;
 use rk_abi::{
-    SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_OK, SF_STEP_DECODE,
-    SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_PREFILL_NO_LOGITS,
-    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, SfCore,
-    SfPhaseSample, SfStatus, SfStepInput, SfStepOutput, SfStepTelemetry, SfVisionSpan,
-    write_fixed_c_str,
+    SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_ERR_UNSUPPORTED, SF_OK,
+    SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_CAPTURE_PHASE,
+    SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK,
+    SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, SfCore, SfPhaseSample, SfStatus,
+    SfStepInput, SfStepOutput, SfStepTelemetry, SfVisionSpan, write_fixed_c_str,
 };
+
+const KNOWN_STEP_FLAGS: u32 = SF_STEP_FLAG_DETERMINISTIC
+    | SF_STEP_FLAG_USE_MTP
+    | SF_STEP_FLAG_RETURN_TOPK
+    | SF_STEP_FLAG_CAPTURE_PHASE
+    | SF_STEP_FLAG_ALL_ROW_LOGITS
+    | SF_STEP_FLAG_PREFILL_NO_LOGITS;
 use std::time::Instant;
 
 #[inline]
@@ -98,6 +105,9 @@ pub(crate) unsafe extern "C" fn mock_step(
         ) {
             return fail_core(c, code, "invalid SfStepTelemetry header");
         }
+    }
+    if (inp.flags & !KNOWN_STEP_FLAGS) != 0 {
+        return fail_core(c, SF_ERR_UNSUPPORTED, "unknown SF_STEP_FLAG_* bit");
     }
 
     let n = inp.num_slots as usize;

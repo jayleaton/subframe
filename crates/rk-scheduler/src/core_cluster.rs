@@ -342,12 +342,12 @@ mod tests {
 
     #[test]
     fn core_cluster_drops_coordinator_before_core_and_recovers_slot_free_error() {
-        let mock_lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap();
+        let mock_lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap();
         let tracked_vtable: &'static SfCoreVtableV1 = Box::leak(Box::new(SfCoreVtableV1 {
             core_destroy: Some(tracked_core_destroy),
             ..*rk_mock_core::vtable()
         }));
-        let tracked_lib = CoreLibrary::from_static_vtable(tracked_vtable).unwrap();
+        let tracked_lib = unsafe { CoreLibrary::from_static(tracked_vtable) }.unwrap();
 
         let topo =
             TopologyConfig::from_dims(2, 1, 1, 0, SF_COMM_PCIE_P2P, Some("127.0.0.1".into()), 0)

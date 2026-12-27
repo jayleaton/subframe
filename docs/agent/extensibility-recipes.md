@@ -45,7 +45,7 @@ const void *sf_core_query_extension_v1(const char *ext_id);
 ```
 
 - Cores remain valid v1.0 libraries without exporting `sf_core_query_extension_v1`.
-- `CoreLibrary::load_dynamic` resolves the symbol optionally; static Rust cores pass it via `CoreLibrary::from_static_vtable_with_extensions` / `CoreSource::static_vtable_with_extensions`.
+- `CoreLibrary::load_dynamic` resolves the symbol optionally; static Rust cores pass it via `unsafe { CoreLibrary::from_static_with_extensions(...) }` / `unsafe { CoreSource::from_static_vtable_with_extensions(...) }`.
 - `CoreLibrary::query_extension_raw` checks `ext_id` NUL safety, non-NULL return, `struct_size >= min_size`, and major-version equality (`(abi_version >> 16) == SF_ABI_VERSION_MAJOR`).
 
 ## 4. Extensibility Matrix

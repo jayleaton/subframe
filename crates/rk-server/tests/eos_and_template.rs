@@ -166,7 +166,7 @@ async fn boot_hf_server(model_dir: &TempModelDir) -> LiveTestServer {
     assert!(tok_cfg.validate_chat_template().is_ok());
     let tokenizer: Arc<dyn Tokenizer> = Arc::from(tok);
 
-    let lib = CoreLibrary::from_static_vtable(scripted_vtable()).expect("scripted lib");
+    let lib = unsafe { CoreLibrary::from_static(scripted_vtable()) }.expect("scripted lib");
     let metrics = Arc::new(MetricsRegistry::new());
     let sched_cfg = SchedulerConfig {
         max_batch_size: 4,

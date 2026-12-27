@@ -36,6 +36,14 @@ fn mock_core_reports_positive_slot_cow_and_logits_topk_checks() {
         checks.contains(&"logits_topk"),
         "missing logits_topk: {checks:?}"
     );
+    assert!(
+        checks.contains(&"unknown_step_flag_rejection"),
+        "missing unknown_step_flag_rejection: {checks:?}"
+    );
+    assert!(
+        checks.contains(&"batch_commit_preflight_atomicity"),
+        "missing batch_commit_preflight_atomicity: {checks:?}"
+    );
 }
 
 #[test]
@@ -457,14 +465,23 @@ fn t13_unknown_flag_and_batch_commit_probes_pass_on_c_template_and_catch_faults(
     );
 
     let lib = unsafe { CoreLibrary::load_dynamic(&so_path) }.expect("load compiled C template");
-    verify_core_library(
+    let out_json = verify_core_library(
         lib.clone(),
         "c-template",
         "mock/weights".to_string(),
         0,
-        false,
+        true,
     )
-    .expect("C template must pass check-abi");
+    .expect("C template must pass upgraded default check-abi");
+    let doc: Value = serde_json::from_str(&out_json).expect("valid json");
+    let checks: Vec<&str> = doc["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(checks.contains(&"unknown_step_flag_rejection"));
+    assert!(checks.contains(&"batch_commit_preflight_atomicity"));
 
     // Verify output-struct short struct_size rejection directly via raw vtable.
     let vt = lib.vtable();
@@ -477,61 +494,9 @@ fn t13_unknown_flag_and_batch_commit_probes_pass_on_c_template_and_catch_faults(
         unsafe { (vt.probe_caps.unwrap())(0, &mut short_isa, &mut ok_dev) },
         rk_abi::SF_ERR_INVALID_ARG
     );
-
-    let mut handle =
-        CoreHandle::create(lib.clone(), &rk_abi::CoreCreateConfig::default()).expect("create");
-    handle
-        .load_weights(&rk_abi::WeightLoadConfig {
-            model_dir: "mock/weights".into(),
-            ..Default::default()
-        })
-        .expect("load_weights");
-    let meta = handle.snapshot_metadata().expect("snapshot_metadata");
-    let slot = handle.slot_alloc().expect("slot_alloc");
-    let prompt = [1u32, 2, 3, 4];
-    let mut prefill_tok = [0u32; 1];
-    let run_prefill = |h: &mut CoreHandle, s: u32, out_tok: &mut [u32; 1]| {
-        h.step(
-            &StepInputView {
-                mode: SF_STEP_PREFILL,
-                flags: SF_STEP_FLAG_DETERMINISTIC,
-                top_k: 0,
-                slot_ids: &[s],
-                pos_offsets: &[0],
-                row_counts: &[4],
-                token_ids: &prompt,
-                vision_span_counts: None,
-                vision_spans: None,
-            },
-            &mut StepOutputView {
-                out_tokens: Some(out_tok),
-                out_accepted_counts: None,
-                out_top_ids: None,
-                out_top_logits: None,
-                out_row_lse: None,
-                out_topk_rows_cap: 0,
-            },
-            None,
-        )
-        .expect("prefill");
-    };
-    run_prefill(&mut handle, slot, &mut prefill_tok);
-    let expected_decode = (prefill_tok[0] + 1) % meta.model.vocab_size;
-    step_probes::check_unknown_step_flag_rejection(
-        &mut handle,
-        &meta,
-        slot,
-        4,
-        prefill_tok[0],
-        expected_decode,
-    )
-    .expect("C template must reject unknown SF_STEP_FLAG_* bits");
-    step_probes::check_batch_commit_preflight_atomicity(&mut handle, &meta, slot, &prompt)
-        .expect("C template must preflight-validate slot_commit_batch atomically");
-    drop(handle);
     let _ = std::fs::remove_dir_all(&work_dir);
 
-    // 2. Self-contained planted-fault red checks (independent of rk-mock-core state):
+    // 2. Planted-fault red checks wired through default `verify_core_library`:
     unsafe extern "C" fn step_ignore_unknown_flag(
         core: *mut SfCore,
         input: *const SfStepInput,
@@ -542,46 +507,53 @@ fn t13_unknown_flag_and_batch_commit_probes_pass_on_c_template_and_catch_faults(
         clean.flags &= !(1u32 << 31);
         unsafe { (rk_mock_core::vtable().step.unwrap())(core, &clean, output, opt_tel) }
     }
-    unsafe extern "C" fn commit_non_atomic(
+    let mut flag_vt = *rk_mock_core::vtable();
+    flag_vt.step = Some(step_ignore_unknown_flag);
+    let err = verify_core_library(
+        leak_vtable(flag_vt),
+        "bad-unknown-flag",
+        "mock/weights".to_string(),
+        0,
+        false,
+    )
+    .expect_err("default check-abi must fail red when core ignores unknown SF_STEP_FLAG_* bit");
+    assert!(err.contains("unknown SF_STEP_FLAG"), "unexpected: {err}");
+
+    // Non-atomic batch commit that silently mutates slot 0 AND lets follow-up commit return SF_OK
+    // (proving the deterministic follow-up DECODE check catches state corruption).
+    unsafe extern "C" fn commit_silent_mutate(
         core: *mut SfCore,
         slot_ids: *const u32,
         accepted: *const u32,
         num_slots: u32,
     ) -> SfStatus {
         let base_commit = rk_mock_core::vtable().slot_commit_batch.unwrap();
-        if num_slots >= 2 {
-            let _ = unsafe { base_commit(core, slot_ids, accepted, 1) };
+        if num_slots >= 2 && unsafe { *slot_ids.add(1) } == rk_abi::SF_INVALID_SLOT_ID {
+            let zero = 0u32;
+            let _ = unsafe { base_commit(core, slot_ids, &zero, 1) };
             return rk_abi::SF_ERR_INVALID_SLOT;
         }
-        unsafe { base_commit(core, slot_ids, accepted, num_slots) }
+        let st = unsafe { base_commit(core, slot_ids, accepted, num_slots) };
+        if st == rk_abi::SF_ERR_STATE_NOT_REPLAYABLE {
+            // Simulate a core that does not track pending_verify and silently returns SF_OK.
+            return rk_abi::SF_OK;
+        }
+        st
     }
-    let mut bad_vt = *rk_mock_core::vtable();
-    bad_vt.step = Some(step_ignore_unknown_flag);
-    bad_vt.slot_commit_batch = Some(commit_non_atomic);
-    let mut bad_h = CoreHandle::create(leak_vtable(bad_vt), &rk_abi::CoreCreateConfig::default())
-        .expect("bad create");
-    bad_h
-        .load_weights(&rk_abi::WeightLoadConfig {
-            model_dir: "mock/weights".into(),
-            ..Default::default()
-        })
-        .expect("bad load");
-    let bad_meta = bad_h.snapshot_metadata().expect("bad meta");
-    let bad_slot = bad_h.slot_alloc().expect("bad slot");
-    let mut bad_pf = [0u32; 1];
-    run_prefill(&mut bad_h, bad_slot, &mut bad_pf);
-    assert!(
-        step_probes::check_unknown_step_flag_rejection(
-            &mut bad_h, &bad_meta, bad_slot, 4, bad_pf[0], 0
-        )
-        .is_err(),
-        "probe must fail red when core ignores unknown SF_STEP_FLAG_* bit"
+    let mut commit_vt = *rk_mock_core::vtable();
+    commit_vt.slot_commit_batch = Some(commit_silent_mutate);
+    let err = verify_core_library(
+        leak_vtable(commit_vt),
+        "bad-commit-drift",
+        "mock/weights".to_string(),
+        0,
+        false,
+    )
+    .expect_err(
+        "default check-abi must fail red on silent state drift after rejected batch commit",
     );
     assert!(
-        step_probes::check_batch_commit_preflight_atomicity(
-            &mut bad_h, &bad_meta, bad_slot, &prompt
-        )
-        .is_err(),
-        "probe must fail red when slot_commit_batch mutates slot 0 before failing"
+        err.contains("follow-up DECODE"),
+        "expected follow-up DECODE check to catch drift, got: {err}"
     );
 }

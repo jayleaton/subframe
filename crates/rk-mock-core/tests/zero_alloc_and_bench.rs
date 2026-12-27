@@ -119,7 +119,7 @@ fn setup_core(lib: Arc<CoreLibrary>) -> (CoreHandle, u32, u32) {
 
 #[test]
 fn steady_state_hot_path_performs_zero_heap_allocations() {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
     let (mut core, slot, mut tok) = setup_core(lib);
     let mut drafter = core.load_drafter("mock/drafter", 7, 0).expect("drafter");
     drafter.absorb(&[slot], &[4]).expect("initial absorb");
@@ -354,7 +354,7 @@ fn bench_ffi_latency(label: &str, lib: Arc<CoreLibrary>) {
 
 #[test]
 fn ffi_dispatch_overhead_is_under_5_microseconds() {
-    let static_lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static");
+    let static_lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
     bench_ffi_latency("static", static_lib);
 
     let cdylib_path = locate_mock_cdylib();

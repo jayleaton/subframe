@@ -35,7 +35,7 @@ struct ControllableBackend {
 
 impl ControllableBackend {
     fn new(reload_delay: Duration) -> Self {
-        let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap();
+        let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap();
         let mut core = rk_abi::CoreHandle::create(
             lib,
             &CoreCreateConfig {
@@ -264,7 +264,7 @@ fn t08_p1_b_p1_d_single_threaded_tokio_health_stays_responsive_and_queue_cap_ret
         .build()
         .unwrap();
     rt.block_on(async {
-        let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap();
+        let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.unwrap();
         let mut engine_cfg = EngineConfig::from_scheduler(SchedulerConfig {
             max_batch_size: 1,
             max_context_tokens: 256,

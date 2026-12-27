@@ -529,7 +529,7 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
 
 #[test]
 fn static_vtable_full_abi_contract() {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static vtable");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static vtable");
     run_full_abi_suite(lib);
 }
 

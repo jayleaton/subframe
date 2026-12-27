@@ -53,7 +53,7 @@ fn collect_stream(
 
 #[test]
 fn b1_max_seq_len_parity_and_sequential_positions_across_plain_verify_and_mtp() {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock vtable");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock vtable");
     let prompt: Vec<u32> = (10..30).collect(); // 20 tokens
     let max_seq_len = 25u32; // only 5 tokens can be emitted before max_seq_len!
     let params = SamplingParams {
@@ -148,7 +148,7 @@ fn b1_max_seq_len_parity_and_sequential_positions_across_plain_verify_and_mtp() 
 
 #[test]
 fn b5_vision_encode_failure_frees_slot_emits_error_and_allows_subsequent_request() {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock vtable");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock vtable");
     let metrics = Arc::new(MetricsRegistry::new());
     let mut cfg = base_engine_cfg(1, 128); // single slot to prove zero slot leak!
     cfg.spec_mode = SpecMode::Off;
@@ -353,7 +353,7 @@ fn reset_spies() {
 }
 
 fn make_spy_core(draft_width: u32) -> (CoreHandle, rk_abi::DrafterHandle) {
-    let lib = CoreLibrary::from_static_vtable(spy_vtable()).expect("spy lib");
+    let lib = unsafe { CoreLibrary::from_static(spy_vtable()) }.expect("spy lib");
     let mut core = CoreHandle::create(
         lib,
         &CoreCreateConfig {
@@ -532,7 +532,7 @@ fn s1_batched_final_prefill_respects_max_step_tokens_and_s3_clamps_draft_width()
 fn s6_reload_drops_old_core_before_loading_replacement_and_s8_teacher_force_pos0_prefill() {
     let _guard = SPY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset_spies();
-    let lib = CoreLibrary::from_static_vtable(spy_vtable()).expect("spy lib");
+    let lib = unsafe { CoreLibrary::from_static(spy_vtable()) }.expect("spy lib");
 
     let mut cfg = base_engine_cfg(4, 128);
     cfg.spec_mode = SpecMode::Off;

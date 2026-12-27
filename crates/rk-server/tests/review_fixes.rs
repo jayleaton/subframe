@@ -123,7 +123,7 @@ impl InferenceBackend for ScriptedBackend {
 }
 
 fn mock_metadata() -> Arc<CoreMetadata> {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock");
     let mut core = rk_abi::CoreHandle::create(lib, &CoreCreateConfig::default()).expect("create");
     core.load_weights(&WeightLoadConfig {
         model_dir: "mock/weights".to_string(),
@@ -394,7 +394,7 @@ async fn s7_done_tail_includes_assistant_role_and_load_reports_scheduler_running
 
 #[tokio::test]
 async fn s6_reload_refreshes_tokenizer_and_n4_rejects_unsupported_sampling_fields() {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock");
     let metrics = Arc::new(MetricsRegistry::new());
     let sched_cfg = SchedulerConfig {
         max_batch_size: 4,

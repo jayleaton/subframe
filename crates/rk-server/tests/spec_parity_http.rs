@@ -29,7 +29,8 @@ impl Drop for LiveServer {
 }
 
 async fn boot_server(spec_mode: SpecMode, with_drafter: bool) -> LiveServer {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("mock core vtable");
+    let lib =
+        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("mock core vtable");
     let metrics = Arc::new(MetricsRegistry::new());
     let sched_cfg = SchedulerConfig {
         max_batch_size: 16,

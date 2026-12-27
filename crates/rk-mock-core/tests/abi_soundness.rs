@@ -7,7 +7,7 @@ use rk_abi::{
 };
 
 fn make_core() -> CoreHandle {
-    let lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static vtable");
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static vtable");
     let mut core = CoreHandle::create(
         lib,
         &CoreCreateConfig {
@@ -166,7 +166,7 @@ fn step_rejects_foreign_vision_span_and_captures_safe_telemetry() {
 #[test]
 fn core_last_error_falls_back_to_thread_local_when_per_core_is_empty() {
     let vt = rk_mock_core::vtable();
-    let lib = CoreLibrary::from_static_vtable(vt).expect("static vtable");
+    let lib = unsafe { CoreLibrary::from_static(vt) }.expect("static vtable");
     let core = make_core();
 
     // Trigger a thread-local error without touching `core`'s own per-core `last_err`.

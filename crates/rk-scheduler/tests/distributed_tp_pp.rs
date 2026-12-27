@@ -14,7 +14,7 @@ use rk_kv::KvBudget;
 use rk_scheduler::{
     CoordinatorRendezvous, DrafterLoadConfig, EngineConfig, EngineError, EngineHandle,
     FollowerConfig, ReloadConfig, SamplingParams, SchedulerConfig, SpecMode, SubmitRequest,
-    TeacherForceMode, TeacherForceRequest, run_follower,
+    TeacherForceMode, TeacherForceRequest, VisionPayload, run_follower,
 };
 use rk_telemetry::MetricsRegistry;
 use std::io::{Read, Write};
@@ -205,27 +205,23 @@ fn run_single_rank_suite(spec_mode: SpecMode, use_drafter: bool) -> SuiteReceipt
     receipt
 }
 
-fn run_distributed_suite(
+fn spawn_cluster(
     tp: u32,
     pp: u32,
     ep: u32,
     spec_mode: SpecMode,
-    use_drafter: bool,
-) -> SuiteReceipt {
+    drafter_cfg: Option<DrafterLoadConfig>,
+) -> (
+    EngineHandle,
+    Vec<thread::JoinHandle<Result<(), EngineError>>>,
+) {
     let lib = mock_lib();
     let rank0_topo =
         TopologyConfig::from_dims(tp, pp, ep, 0, SF_COMM_PCIE_P2P, Some("127.0.0.1".into()), 0)
             .expect("valid rank0 topology");
     let rdv = CoordinatorRendezvous::bind(rank0_topo, Some("127.0.0.1:0"), Duration::from_secs(15))
         .expect("bind rendezvous");
-    let rdv_addr = rdv.local_addr().to_string();
-    let rdv_topo = rdv.topology().clone();
-    let drafter_cfg = use_drafter.then(|| DrafterLoadConfig {
-        drafter_dir: "mock/drafter".to_string(),
-        max_draft_width: 0,
-        flags: 0,
-    });
-
+    let (rdv_addr, rdv_topo) = (rdv.local_addr().to_string(), rdv.topology().clone());
     let mut followers = Vec::new();
     for rank in 1..rdv_topo.world_size {
         let (f_lib, f_topo, f_addr, f_drafter) = (
@@ -246,7 +242,6 @@ fn run_distributed_suite(
             run_follower(fcfg)
         }));
     }
-
     let engine = EngineHandle::spawn_distributed(
         lib,
         mock_create_cfg(0, 16, 1024, rdv_topo),
@@ -257,6 +252,22 @@ fn run_distributed_suite(
         rdv,
     )
     .expect("spawn distributed engine");
+    (engine, followers)
+}
+
+fn run_distributed_suite(
+    tp: u32,
+    pp: u32,
+    ep: u32,
+    spec_mode: SpecMode,
+    use_drafter: bool,
+) -> SuiteReceipt {
+    let drafter_cfg = use_drafter.then(|| DrafterLoadConfig {
+        drafter_dir: "mock/drafter".to_string(),
+        max_draft_width: 0,
+        flags: 0,
+    });
+    let (engine, followers) = spawn_cluster(tp, pp, ep, spec_mode, drafter_cfg);
 
     let meta = engine.metadata();
     let expected_topo = format!(
@@ -429,43 +440,7 @@ fn hybrid_tp2_pp2_and_tp4_pp2_match_single_rank() {
 #[test]
 fn distributed_hot_reload_tp2_pp2_preserves_parity() {
     let baseline = run_single_rank_suite(SpecMode::Off, false);
-    let lib = mock_lib();
-    let rank0_topo =
-        TopologyConfig::from_dims(2, 2, 1, 0, SF_COMM_PCIE_P2P, Some("127.0.0.1".into()), 0)
-            .unwrap();
-    let rdv = CoordinatorRendezvous::bind(rank0_topo, Some("127.0.0.1:0"), Duration::from_secs(15))
-        .unwrap();
-    let rdv_addr = rdv.local_addr().to_string();
-    let rdv_topo = rdv.topology().clone();
-
-    let mut followers = Vec::new();
-    for rank in 1..4 {
-        let (f_lib, f_topo, f_addr) = (
-            Arc::clone(&lib),
-            rdv_topo.for_rank(rank).unwrap(),
-            rdv_addr.clone(),
-        );
-        followers.push(thread::spawn(move || {
-            run_follower(FollowerConfig::new(
-                f_lib,
-                mock_create_cfg(rank, 16, 1024, f_topo),
-                mock_weight_cfg(),
-                f_addr,
-            ))
-        }));
-    }
-
-    let engine = EngineHandle::spawn_distributed(
-        lib,
-        mock_create_cfg(0, 16, 1024, rdv_topo),
-        mock_weight_cfg(),
-        None,
-        base_engine_cfg(SpecMode::Off),
-        Arc::new(MetricsRegistry::new()),
-        rdv,
-    )
-    .expect("spawn TP2xPP2 engine");
-
+    let (engine, followers) = spawn_cluster(2, 2, 1, SpecMode::Off, None);
     assert_eq!(execute_suite(&engine), baseline);
     engine
         .reload(ReloadConfig {
@@ -477,6 +452,42 @@ fn distributed_hot_reload_tp2_pp2_preserves_parity() {
     engine.shutdown().expect("shutdown");
     for h in followers {
         h.join().expect("join").expect("follower ok");
+    }
+}
+
+#[test]
+fn recoverable_vision_encode_error_keeps_tp2_and_pp2_healthy() {
+    let baseline = run_single_rank_suite(SpecMode::Off, false);
+    for (tp, pp) in [(2u32, 1u32), (1, 2)] {
+        let (engine, followers) = spawn_cluster(tp, pp, 1, SpecMode::Off, None);
+        let mut bad_req = SubmitRequest::new(vec![10, 20, 30, 40], greedy(4));
+        bad_req.vision_inputs.push(VisionPayload {
+            dtype: 999,
+            width: 4,
+            height: 4,
+            channels: 3,
+            insert_token_pos: 0,
+            data: vec![0u8; 16],
+        });
+        let err = engine
+            .submit(bad_req)
+            .expect("submit bad vision")
+            .collect()
+            .expect_err("invalid vision dtype must fail");
+        assert!(
+            matches!(err, EngineError::Execution(_)),
+            "TP{tp}xPP{pp} expected Execution error, got {err:?}"
+        );
+        // Cluster framing must remain synchronized after the recoverable error + slot_free cleanup.
+        assert_eq!(
+            execute_suite(&engine),
+            baseline,
+            "TP{tp}xPP{pp} healthy request failed or diverged after recoverable vision_encode error"
+        );
+        engine.shutdown().expect("shutdown");
+        for h in followers {
+            h.join().expect("join").expect("follower ok");
+        }
     }
 }
 

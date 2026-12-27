@@ -125,6 +125,7 @@ pub(crate) fn worker_help() -> String {
         "",
         "Options:",
         "  --manifest <path>        Explicit subframe.toml path (auto-discovers ./subframe.toml)",
+        "  --no-manifest            Disable automatic ./subframe.toml discovery",
         "  --core <path|mock>       Core shared library path or `mock`",
         "  --model <dir>            Model weights directory",
         "  --aux-dir <dir>          Optional auxiliary weights/assets directory",

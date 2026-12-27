@@ -5,6 +5,7 @@ use crate::{next_arg, parse_u32};
 use rk_abi::{SF_COMM_NONE, SF_COMM_PCIE_P2P, TopologyConfig, parse_comm_transport};
 use rk_scheduler::SpecMode;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -122,6 +123,17 @@ fn split_host_port(raw: &str) -> Result<(String, u16), String> {
         .parse::<u16>()
         .map_err(|_| format!("invalid port `{port_part}` in --rendezvous `{raw}`"))?;
     Ok((host.to_string(), port))
+}
+
+/// Select the device index to probe for backend capabilities before full topology resolution.
+///
+/// Honors `--devices <d0,...>` so `serve` / `bench-decode` do not prematurely probe device `0`
+/// when Rank 0 is explicitly assigned to a different GPU (e.g., `--devices 2,3`).
+#[must_use]
+pub(crate) fn initial_probe_device(cli_devices: Option<&[u32]>, fallback_device: u32) -> u32 {
+    cli_devices
+        .and_then(|devs| devs.first().copied())
+        .unwrap_or(fallback_device)
 }
 
 /// Merge CLI topology flags over `subframe.toml` `[topology]` and validate rank/device layout.
@@ -242,7 +254,11 @@ pub(crate) fn resolve_topology(
         u32::from(rdv_port),
     )
     .map_err(|e| e.to_string())?;
-    topo.kv_group_mode = m_topo.map_or(0, |t| t.kv_group_mode);
+    if let Some(mt) = m_topo {
+        topo.kv_group_mode = mt.kv_group_mode;
+        topo.kv_group_start = mt.kv_group_start;
+        topo.kv_group_count = mt.kv_group_count;
+    }
     topo.validate().map_err(|e| e.to_string())?;
 
     let worker_devices = if let Some(devs) = &cli.devices {
@@ -283,6 +299,7 @@ pub(crate) fn resolve_topology(
 
 /// Parameters forwarded to each auto-spawned local `subframe worker` child process.
 pub(crate) struct WorkerSpawnSpec<'a> {
+    pub(crate) manifest_path: Option<&'a Path>,
     pub(crate) core: &'a str,
     pub(crate) model: &'a str,
     pub(crate) aux_dir: Option<&'a str>,
@@ -295,6 +312,66 @@ pub(crate) struct WorkerSpawnSpec<'a> {
     pub(crate) topology: &'a TopologyConfig,
     pub(crate) worker_devices: &'a [u32],
     pub(crate) rendezvous_local_addr: SocketAddr,
+}
+
+/// Build the exact argv for an auto-spawned local `subframe worker` child process.
+///
+/// Explicitly isolates manifest discovery (`--manifest <path>` or `--no-manifest`) and always
+/// passes `--drafter <path|none>` so workers never silently drift onto a CWD `./subframe.toml`.
+pub(crate) fn build_worker_args(
+    spec: &WorkerSpawnSpec<'_>,
+    rank: u32,
+    dev: u32,
+    connect_addr: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "worker".to_string(),
+        "--core".to_string(),
+        spec.core.to_string(),
+        "--model".to_string(),
+        spec.model.to_string(),
+        "--tp".to_string(),
+        spec.topology.tp_size.to_string(),
+        "--pp".to_string(),
+        spec.topology.pp_size.to_string(),
+        "--ep".to_string(),
+        spec.topology.ep_size.to_string(),
+        "--rank".to_string(),
+        rank.to_string(),
+        "--device".to_string(),
+        dev.to_string(),
+        "--comm-transport".to_string(),
+        spec.topology.comm_transport_name().to_string(),
+        "--rendezvous".to_string(),
+        connect_addr.to_string(),
+        "--max-batch-size".to_string(),
+        spec.max_batch_size.to_string(),
+        "--max-context-tokens".to_string(),
+        spec.max_context_tokens.to_string(),
+        "--spec-mode".to_string(),
+        spec.spec_mode.as_str().to_string(),
+        "--drafter".to_string(),
+        spec.drafter.unwrap_or("none").to_string(),
+    ];
+    if let Some(path) = spec.manifest_path {
+        args.push("--manifest".to_string());
+        args.push(path.to_string_lossy().into_owned());
+    } else {
+        args.push("--no-manifest".to_string());
+    }
+    if let Some(aux) = spec.aux_dir {
+        args.push("--aux-dir".to_string());
+        args.push(aux.to_string());
+    }
+    if let Some(spill) = spec.spill_dir {
+        args.push("--spill-dir".to_string());
+        args.push(spill.to_string());
+    }
+    if let Some(opts) = spec.core_options_json {
+        args.push("--core-options-json".to_string());
+        args.push(opts.to_string());
+    }
+    args
 }
 
 /// RAII process group for single-node auto-spawned `subframe worker` child ranks `1..world_size-1`.
@@ -315,46 +392,10 @@ impl WorkerProcessGroup {
         for rank in 1..world_size {
             let dev = spec.worker_devices.get(rank as usize).copied().unwrap_or(0);
             let mut cmd = Command::new(&exe);
-            cmd.arg("worker")
-                .arg("--core")
-                .arg(spec.core)
-                .arg("--model")
-                .arg(spec.model)
-                .arg("--tp")
-                .arg(spec.topology.tp_size.to_string())
-                .arg("--pp")
-                .arg(spec.topology.pp_size.to_string())
-                .arg("--ep")
-                .arg(spec.topology.ep_size.to_string())
-                .arg("--rank")
-                .arg(rank.to_string())
-                .arg("--device")
-                .arg(dev.to_string())
-                .arg("--comm-transport")
-                .arg(spec.topology.comm_transport_name())
-                .arg("--rendezvous")
-                .arg(&connect_addr)
-                .arg("--max-batch-size")
-                .arg(spec.max_batch_size.to_string())
-                .arg("--max-context-tokens")
-                .arg(spec.max_context_tokens.to_string())
-                .arg("--spec-mode")
-                .arg(spec.spec_mode.as_str())
+            cmd.args(build_worker_args(spec, rank, dev, &connect_addr))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit());
-            if let Some(aux) = spec.aux_dir {
-                cmd.arg("--aux-dir").arg(aux);
-            }
-            if let Some(spill) = spec.spill_dir {
-                cmd.arg("--spill-dir").arg(spill);
-            }
-            if let Some(opts) = spec.core_options_json {
-                cmd.arg("--core-options-json").arg(opts);
-            }
-            if let Some(drafter) = spec.drafter {
-                cmd.arg("--drafter").arg(drafter);
-            }
 
             let child = cmd.spawn().map_err(|e| {
                 format!(
@@ -410,5 +451,100 @@ fn local_connect_addr(addr: SocketAddr) -> String {
         }
     } else {
         addr.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_abi::SF_KV_GROUP_UNEVEN_SPLIT;
+
+    #[test]
+    fn resolve_topology_preserves_manifest_uneven_split_kv_group_fields() {
+        let manifest = Manifest::parse_with_base(
+            r#"
+            [core]
+            library = "mock"
+            [topology]
+            tp_size = 2
+            world_size = 2
+            comm_transport = "pcie_p2p"
+            kv_group_mode = "uneven_split"
+            kv_group_start = 2
+            kv_group_count = 4
+            "#,
+            Path::new("."),
+        )
+        .expect("parse manifest");
+
+        let resolved = resolve_topology(
+            &TopologyCliArgs::default(),
+            Some(&manifest),
+            None,
+            0,
+            true,
+            false,
+        )
+        .expect("resolve uneven_split topology");
+        let topo = resolved.topology.expect("distributed topology");
+        assert_eq!(topo.kv_group_mode, SF_KV_GROUP_UNEVEN_SPLIT);
+        assert_eq!(topo.kv_group_start, 2);
+        assert_eq!(topo.kv_group_count, 4);
+    }
+
+    #[test]
+    fn build_worker_args_isolates_manifest_and_passes_explicit_drafter_none() {
+        let topo =
+            TopologyConfig::from_dims(2, 1, 1, 0, SF_COMM_PCIE_P2P, Some("127.0.0.1".into()), 9000)
+                .unwrap();
+        let addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+
+        let no_manifest_spec = WorkerSpawnSpec {
+            manifest_path: None,
+            core: "mock",
+            model: "mock/weights",
+            aux_dir: None,
+            spill_dir: None,
+            core_options_json: None,
+            drafter: None,
+            spec_mode: SpecMode::Auto,
+            max_batch_size: 8,
+            max_context_tokens: 1024,
+            topology: &topo,
+            worker_devices: &[0, 1],
+            rendezvous_local_addr: addr,
+        };
+        let argv = build_worker_args(&no_manifest_spec, 1, 1, "127.0.0.1:9000");
+        assert!(
+            argv.windows(2).any(|w| w == ["--drafter", "none"]),
+            "expected explicit `--drafter none` in {argv:?}"
+        );
+        assert!(
+            argv.iter().any(|a| a == "--no-manifest"),
+            "expected `--no-manifest` when Rank 0 has no manifest: {argv:?}"
+        );
+
+        let alt_manifest = Path::new("/opt/alt/subframe.toml");
+        let with_manifest_spec = WorkerSpawnSpec {
+            manifest_path: Some(alt_manifest),
+            drafter: Some("mock"),
+            ..no_manifest_spec
+        };
+        let argv2 = build_worker_args(&with_manifest_spec, 1, 1, "127.0.0.1:9000");
+        assert!(
+            argv2
+                .windows(2)
+                .any(|w| w == ["--manifest", "/opt/alt/subframe.toml"]),
+            "expected explicit `--manifest` forwarding in {argv2:?}"
+        );
+        assert!(!argv2.iter().any(|a| a == "--no-manifest"));
+        assert!(argv2.windows(2).any(|w| w == ["--drafter", "mock"]));
+    }
+
+    #[test]
+    fn initial_probe_device_honors_cli_devices_before_fallback() {
+        assert_eq!(initial_probe_device(Some(&[2, 3]), 0), 2);
+        assert_eq!(initial_probe_device(Some(&[]), 1), 1);
+        assert_eq!(initial_probe_device(None, 3), 3);
     }
 }

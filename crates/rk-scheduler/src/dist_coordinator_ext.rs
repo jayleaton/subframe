@@ -20,8 +20,8 @@ impl CoordinatorCluster {
         put_u32(&mut self.tx_buf, slot_id);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        drafter.reset_slot(slot_id)?;
-        self.recv_all_acks(None)
+        let res = drafter.reset_slot(slot_id);
+        self.finish_ack_op(res, |_| None)
     }
 
     pub fn draft_clone_slot(
@@ -38,8 +38,8 @@ impl CoordinatorCluster {
         put_u32(&mut self.tx_buf, prefix_tokens);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        drafter.clone_slot(src_slot_id, dst_slot_id, prefix_tokens)?;
-        self.recv_all_acks(None)
+        let res = drafter.clone_slot(src_slot_id, dst_slot_id, prefix_tokens);
+        self.finish_ack_op(res, |_| None)
     }
 
     pub fn draft_absorb(
@@ -55,7 +55,10 @@ impl CoordinatorCluster {
         put_u32_slice(&mut self.tx_buf, accepted_counts);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        drafter.absorb(slot_ids, accepted_counts)?;
+        if let Err(local_err) = drafter.absorb(slot_ids, accepted_counts) {
+            let _ = self.poison(format!("local rank 0 draft_absorb failed: {local_err}"));
+            return Err(local_err);
+        }
         self.poll_followers_nonblocking(None)
     }
 
@@ -103,7 +106,7 @@ impl CoordinatorCluster {
             }
         }
 
-        drafter.propose(
+        if let Err(local_err) = drafter.propose(
             slot_ids,
             pos_offsets,
             anchor_tokens,
@@ -112,7 +115,13 @@ impl CoordinatorCluster {
             out_draft_tokens,
             out_widths,
             out_confidences.as_deref_mut(),
-        )?;
+        ) {
+            if let Some(pp_idx) = self.pp_output_idx {
+                let _ = read_frame_into(&mut self.followers[pp_idx].stream, &mut self.rx_buf);
+            }
+            let _ = self.poison(format!("local rank 0 draft_propose failed: {local_err}"));
+            return Err(local_err);
+        }
 
         if let Some(pp_idx) = self.pp_output_idx {
             self.recv_pp_draft_output(pp_idx, out_draft_tokens, out_widths, out_confidences)?;
@@ -202,8 +211,8 @@ impl CoordinatorCluster {
         put_bytes_u32_len(&mut self.tx_buf, data);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        let handle = core.vision_encode(dtype, width, height, channels, insert_token_pos, data)?;
-        self.recv_all_acks(None)?;
+        let res = core.vision_encode(dtype, width, height, channels, insert_token_pos, data);
+        let handle = self.finish_ack_op(res, |_| None)?;
         Ok((span_id, handle))
     }
 

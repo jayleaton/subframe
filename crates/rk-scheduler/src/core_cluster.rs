@@ -19,11 +19,15 @@ pub(crate) struct TrackedVisionSpan {
     pub(crate) handle: VisionSpanHandle,
 }
 
-/// Engine-thread core + optional drafter + optional multi-rank coordinator.
+/// Engine-thread multi-rank coordinator + optional drafter + local core.
+///
+/// Field declaration order is load-bearing: Rust drops struct fields top-to-bottom, so
+/// `coordinator` MUST drop first (broadcasting `OP_SHUTDOWN` to followers) before `drafter`
+/// (`draft_destroy`) and `core` (`core_destroy`) tear down Rank 0's collectives.
 pub(crate) struct CoreCluster {
-    pub(crate) core: CoreHandle,
-    pub(crate) drafter: Option<DrafterHandle>,
     pub(crate) coordinator: Option<CoordinatorCluster>,
+    pub(crate) drafter: Option<DrafterHandle>,
+    pub(crate) core: CoreHandle,
 }
 
 impl CoreCluster {
@@ -34,9 +38,9 @@ impl CoreCluster {
         coordinator: Option<CoordinatorCluster>,
     ) -> Self {
         Self {
-            core,
-            drafter,
             coordinator,
+            drafter,
+            core,
         }
     }
 
@@ -295,5 +299,122 @@ impl KvSlotExecutor for CoreCluster {
     #[inline]
     fn draft_reset_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
         CoreCluster::draft_reset_slot(self, slot_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dist_follower::{FollowerConfig, run_follower};
+    use crate::dist_rendezvous::CoordinatorRendezvous;
+    use rk_abi::{
+        CoreCreateConfig, CoreLibrary, SF_COMM_PCIE_P2P, SfCore, SfCoreVtableV1, TopologyConfig,
+        WeightLoadConfig,
+    };
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    static SHUTDOWN_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+    static DESTROY_SAW_SHUTDOWN: Mutex<Option<bool>> = Mutex::new(None);
+
+    unsafe extern "C" fn tracked_core_destroy(core: *mut SfCore) {
+        let saw = SHUTDOWN_RX
+            .lock()
+            .unwrap()
+            .take()
+            .is_some_and(|rx| rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        *DESTROY_SAW_SHUTDOWN.lock().unwrap() = Some(saw);
+        if let Some(destroy_fn) = rk_mock_core::vtable().core_destroy {
+            // SAFETY: Delegates to mock core's original `core_destroy`.
+            unsafe { destroy_fn(core) };
+        }
+    }
+
+    #[test]
+    fn core_cluster_drops_coordinator_before_core_and_recovers_slot_free_error() {
+        let mock_lib = CoreLibrary::from_static_vtable(rk_mock_core::vtable()).unwrap();
+        let tracked_vtable: &'static SfCoreVtableV1 = Box::leak(Box::new(SfCoreVtableV1 {
+            core_destroy: Some(tracked_core_destroy),
+            ..*rk_mock_core::vtable()
+        }));
+        let tracked_lib = CoreLibrary::from_static_vtable(tracked_vtable).unwrap();
+
+        let topo =
+            TopologyConfig::from_dims(2, 1, 1, 0, SF_COMM_PCIE_P2P, Some("127.0.0.1".into()), 0)
+                .unwrap();
+        let rdv = CoordinatorRendezvous::bind(topo, Some("127.0.0.1:0"), Duration::from_secs(10))
+            .unwrap();
+        let addr = rdv.local_addr().to_string();
+        let rdv_topo = rdv.topology().clone();
+        let f_topo = rdv_topo.for_rank(1).unwrap();
+
+        let (tx, rx): (SyncSender<()>, Receiver<()>) = sync_channel(1);
+        *SHUTDOWN_RX.lock().unwrap() = Some(rx);
+        *DESTROY_SAW_SHUTDOWN.lock().unwrap() = None;
+
+        let follower = thread::spawn(move || {
+            let res = run_follower(FollowerConfig::new(
+                Arc::clone(&mock_lib),
+                CoreCreateConfig {
+                    device_index: 1,
+                    max_batch_slots: 8,
+                    max_seq_len: 128,
+                    topology: Some(f_topo),
+                    ..Default::default()
+                },
+                WeightLoadConfig {
+                    model_dir: "mock/weights".to_string(),
+                    ..Default::default()
+                },
+                addr,
+            ));
+            // Follower exits cleanly once OP_SHUTDOWN arrives from CoordinatorCluster::drop.
+            let _ = tx.send(());
+            res
+        });
+
+        let accepted = rdv.accept_all(false, 8, 128).unwrap();
+        let mut core = CoreHandle::create(
+            tracked_lib,
+            &CoreCreateConfig {
+                device_index: 0,
+                max_batch_slots: 8,
+                max_seq_len: 128,
+                topology: Some(rdv_topo),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.load_weights(&WeightLoadConfig {
+            model_dir: "mock/weights".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let coord = accepted.wait_all_ready().unwrap();
+        let mut cluster = CoreCluster::new(core, None, Some(coord));
+
+        // Verify Finding 1: invalid `slot_free` drains error ACKs without desyncing next call.
+        assert!(cluster.slot_free(9999).is_err());
+        let slot = cluster
+            .slot_alloc()
+            .expect("cluster stays healthy after slot_free error");
+        cluster
+            .slot_free(slot)
+            .expect("subsequent valid slot_free succeeds");
+
+        // Drop CoreCluster directly (without explicit shutdown): coordinator MUST broadcast
+        // OP_SHUTDOWN and let the follower exit before Rank 0's core_destroy executes.
+        drop(cluster);
+        follower
+            .join()
+            .expect("follower join")
+            .expect("follower ok");
+        assert_eq!(
+            *DESTROY_SAW_SHUTDOWN.lock().unwrap(),
+            Some(true),
+            "CoordinatorCluster::drop must broadcast OP_SHUTDOWN before CoreHandle::drop runs core_destroy"
+        );
     }
 }

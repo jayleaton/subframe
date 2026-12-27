@@ -3,7 +3,8 @@
 use crate::manifest::Manifest;
 use crate::profile::HardwareProfile;
 use crate::topology::{
-    TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, resolve_topology, try_parse_topology_flag,
+    TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, initial_probe_device, resolve_topology,
+    try_parse_topology_flag,
 };
 use crate::{help, load_core_library, next_arg, parse_u16, parse_u32, parse_usize};
 use rk_abi::SF_BACKEND_CPU_MOCK;
@@ -318,29 +319,29 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
 
     let lib = load_core_library(&resolved.core).map_err(|e| {
         format!(
-            "failed to load core `{}`: {e}\n  \
-             fix: verify the library with `subframe check-abi --core {}`",
+            "failed to load core `{}`: {e}\n  fix: run `subframe check-abi --core {}`",
             resolved.core, resolved.core
         )
     })?;
+    let probe_dev = initial_probe_device(cfg.topology.devices.as_deref(), resolved.device);
     let (isa_caps, dev_caps) = lib
-        .probe_caps(resolved.device)
-        .map_err(|e| format!("probe_caps failed: {e}"))?;
-    let is_mock_backend = isa_caps.backend_kind == SF_BACKEND_CPU_MOCK;
+        .probe_caps(probe_dev)
+        .map_err(|e| format!("probe_caps(device={probe_dev}) failed: {e}"))?;
     let resolved_topo = resolve_topology(
         &cfg.topology,
         manifest,
         cfg.device,
         resolved.device,
-        is_mock_backend,
+        isa_caps.backend_kind == SF_BACKEND_CPU_MOCK,
         false,
     )?;
     let rank0_device = resolved_topo.device_for_rank;
-    let (_, rank0_dev_caps) = if rank0_device == resolved.device {
-        (isa_caps, dev_caps)
+    let rank0_dev_caps = if rank0_device == probe_dev {
+        dev_caps
     } else {
         lib.probe_caps(rank0_device)
             .map_err(|e| format!("probe_caps(device={rank0_device}) failed: {e}"))?
+            .1
     };
     let kv_budget = match &profile {
         Some(prof) => prof.kv_budget(&rank0_dev_caps),
@@ -394,6 +395,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
         if !resolved_topo.external_workers {
             worker_group = Some(WorkerProcessGroup::spawn_local(&WorkerSpawnSpec {
+                manifest_path: manifest_opt.as_ref().map(|(p, _)| p.as_path()),
                 core: &resolved.core,
                 model: &resolved.model,
                 aux_dir: resolved.aux_dir.as_deref(),

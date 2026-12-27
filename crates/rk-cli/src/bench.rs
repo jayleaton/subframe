@@ -2,7 +2,8 @@
 
 use crate::manifest::Manifest;
 use crate::topology::{
-    TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, resolve_topology, try_parse_topology_flag,
+    TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, initial_probe_device, resolve_topology,
+    try_parse_topology_flag,
 };
 use crate::{
     help, load_core_library, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize,
@@ -157,8 +158,9 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         .unwrap_or(0);
 
     let probe_lib = load_core_library(&core_spec)?;
+    let probe_dev = initial_probe_device(cfg.topology.devices.as_deref(), default_device);
     let is_mock_backend = probe_lib
-        .probe_caps(0)
+        .probe_caps(probe_dev)
         .map(|(isa, _)| isa.backend_kind == SF_BACKEND_CPU_MOCK)
         .unwrap_or(core_spec == "mock");
     drop(probe_lib);
@@ -193,6 +195,7 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         let rdv_topo = rdv.topology().clone();
         if !resolved_topo.external_workers {
             worker_group = Some(WorkerProcessGroup::spawn_local(&WorkerSpawnSpec {
+                manifest_path: manifest_opt.as_ref().map(|(p, _)| p.as_path()),
                 core: &core_spec,
                 model: &model_dir,
                 aux_dir: launch.weights.aux_dir.as_deref(),

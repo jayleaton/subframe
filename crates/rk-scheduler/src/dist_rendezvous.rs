@@ -205,12 +205,19 @@ pub struct AcceptedFollowers {
 
 impl AcceptedFollowers {
     /// Wait for every follower to send `Ready` after creating its core and loading weights.
+    ///
+    /// Uses a single shared deadline across all followers and fails fast on the first
+    /// startup error so sibling ranks blocked in collective init are shut down immediately.
     pub fn wait_all_ready(mut self) -> Result<CoordinatorCluster, EngineError> {
         let mut rx_buf = Vec::with_capacity(INITIAL_BUF_CAP);
+        let deadline = Instant::now() + self.ready_timeout;
         let mut first_err: Option<String> = None;
 
         for peer in &mut self.followers {
-            let _ = peer.stream.set_read_timeout(Some(self.ready_timeout));
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(50));
+            let _ = peer.stream.set_read_timeout(Some(remaining));
             let _ = peer
                 .stream
                 .set_write_timeout(Some(DEFAULT_CONTROL_IO_TIMEOUT));
@@ -218,37 +225,33 @@ impl AcceptedFollowers {
                 Ok((OP_READY, _)) => match decode_status_payload(&rx_buf) {
                     Ok((SF_OK, _, _)) => {}
                     Ok((status, _, msg)) => {
-                        first_err.get_or_insert_with(|| {
-                            format!(
-                                "follower rank {} failed startup (status {status}): {msg}",
-                                peer.global_rank
-                            )
-                        });
+                        first_err = Some(format!(
+                            "follower rank {} failed startup (status {status}): {msg}",
+                            peer.global_rank
+                        ));
+                        break;
                     }
                     Err(e) => {
-                        first_err.get_or_insert_with(|| {
-                            format!(
-                                "follower rank {} invalid Ready frame: {e}",
-                                peer.global_rank
-                            )
-                        });
+                        first_err = Some(format!(
+                            "follower rank {} invalid Ready frame: {e}",
+                            peer.global_rank
+                        ));
+                        break;
                     }
                 },
                 Ok((op, _)) => {
-                    first_err.get_or_insert_with(|| {
-                        format!(
-                            "follower rank {} sent unexpected opcode 0x{op:02x} while awaiting Ready",
-                            peer.global_rank
-                        )
-                    });
+                    first_err = Some(format!(
+                        "follower rank {} sent unexpected opcode 0x{op:02x} while awaiting Ready",
+                        peer.global_rank
+                    ));
+                    break;
                 }
                 Err(e) => {
-                    first_err.get_or_insert_with(|| {
-                        format!(
-                            "follower rank {} disconnected before Ready: {e}",
-                            peer.global_rank
-                        )
-                    });
+                    first_err = Some(format!(
+                        "follower rank {} disconnected/timed out before Ready: {e}",
+                        peer.global_rank
+                    ));
+                    break;
                 }
             }
         }
@@ -364,4 +367,82 @@ fn validate_hello(
 
 fn io_err(err: std::io::Error) -> EngineError {
     EngineError::Execution(format!("malformed Hello frame: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dist_proto::{OP_READY, OP_SHUTDOWN, encode_status_frame, put_u32};
+    use rk_abi::{SF_COMM_PCIE_P2P, SF_ERR_INTERNAL};
+    use std::net::TcpStream;
+
+    fn send_hello_and_read_welcome(addr: &str, topo: &TopologyConfig) -> TcpStream {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        let mut tx = Vec::with_capacity(64);
+        begin_frame(&mut tx, OP_HELLO, 0);
+        tx.extend_from_slice(&PROTO_MAGIC);
+        put_u32(&mut tx, PROTO_VERSION);
+        put_u32(&mut tx, topo.tp_size);
+        put_u32(&mut tx, topo.pp_size);
+        put_u32(&mut tx, topo.ep_size);
+        put_u32(&mut tx, topo.world_size);
+        put_u32(&mut tx, topo.global_rank);
+        put_u32(&mut tx, topo.tp_rank);
+        put_u32(&mut tx, topo.pp_rank);
+        put_u32(&mut tx, topo.ep_rank);
+        finish_frame(&mut tx);
+        write_frame(&mut s, &tx).expect("write hello");
+        let mut rx = Vec::new();
+        let (op, _) = read_frame_into(&mut s, &mut rx).expect("read welcome");
+        assert_eq!(op, OP_WELCOME);
+        s
+    }
+
+    #[test]
+    fn wait_all_ready_fails_fast_on_first_error_without_waiting_for_stalled_peers() {
+        let topo =
+            TopologyConfig::from_dims(3, 1, 1, 0, SF_COMM_PCIE_P2P, Some("127.0.0.1".into()), 0)
+                .unwrap();
+        let rdv =
+            CoordinatorRendezvous::bind(topo, Some("127.0.0.1:0"), Duration::from_secs(5)).unwrap();
+        let addr = rdv.local_addr().to_string();
+        let rdv_topo = rdv.topology().clone();
+
+        let (a1, t1) = (addr.clone(), rdv_topo.for_rank(1).unwrap());
+        let h1 = thread::spawn(move || {
+            let mut s = send_hello_and_read_welcome(&a1, &t1);
+            let mut tx = Vec::new();
+            encode_status_frame(&mut tx, OP_READY, SF_ERR_INTERNAL, 0, "rank1 init boom");
+            write_frame(&mut s, &tx).expect("write error ready");
+        });
+
+        let (a2, t2) = (addr, rdv_topo.for_rank(2).unwrap());
+        let h2 = thread::spawn(move || {
+            let mut s = send_hello_and_read_welcome(&a2, &t2);
+            // Simulate a sibling rank blocked in collective init: never sends Ready,
+            // only unblocks when coordinator sends OP_SHUTDOWN.
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut rx = Vec::new();
+            let (op, _) = read_frame_into(&mut s, &mut rx).expect("rank2 receives shutdown");
+            assert_eq!(op, OP_SHUTDOWN);
+        });
+
+        let accepted = rdv.accept_all(false, 8, 256).expect("accept all");
+        let t0 = Instant::now();
+        let err = accepted
+            .wait_all_ready()
+            .err()
+            .expect("must fail when rank 1 reports startup error");
+        let elapsed = t0.elapsed();
+        assert!(
+            err.to_string().contains("rank1 init boom"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "wait_all_ready stalled ({elapsed:?}) instead of failing fast on rank 1 error"
+        );
+        h1.join().expect("rank1 join");
+        h2.join().expect("rank2 join");
+    }
 }

@@ -15,6 +15,7 @@ const DEFAULT_MAX_CONTEXT_TOKENS: usize = 49_152;
 #[derive(Debug, Clone, Default)]
 struct WorkerArgs {
     manifest: Option<String>,
+    no_manifest: bool,
     core: Option<String>,
     model: Option<String>,
     aux_dir: Option<String>,
@@ -35,6 +36,7 @@ fn parse_args(args: &[String]) -> Result<Option<WorkerArgs>, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--manifest" => cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
+            "--no-manifest" => cfg.no_manifest = true,
             "--core" => cfg.core = Some(next_arg(args, &mut i, "--core")?.to_string()),
             "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
             "--aux-dir" => cfg.aux_dir = Some(next_arg(args, &mut i, "--aux-dir")?.to_string()),
@@ -106,7 +108,11 @@ pub(crate) fn cmd_worker(args: &[String]) -> Result<String, String> {
     let Some(cfg) = parse_args(args)? else {
         return Ok(help::worker_help());
     };
-    let manifest_opt = Manifest::discover(cfg.manifest.as_deref())?;
+    let manifest_opt = if cfg.no_manifest {
+        None
+    } else {
+        Manifest::discover(cfg.manifest.as_deref())?
+    };
     let manifest = manifest_opt.as_ref().map(|(_, m)| m);
 
     let profile_path = cfg
@@ -168,8 +174,16 @@ pub(crate) fn cmd_worker(args: &[String]) -> Result<String, String> {
         ));
     }
     let lib = load_core_library(&core_spec)?;
+    let initial_probe_device = cfg
+        .device
+        .or_else(|| {
+            let r = cfg.topology.rank? as usize;
+            cfg.topology.devices.as_ref()?.get(r).copied()
+        })
+        .or_else(|| manifest.and_then(|m| m.device))
+        .unwrap_or(0);
     let is_mock_backend = lib
-        .probe_caps(0)
+        .probe_caps(initial_probe_device)
         .map(|(isa, _)| isa.backend_kind == SF_BACKEND_CPU_MOCK)
         .unwrap_or(core_spec == "mock");
 

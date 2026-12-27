@@ -166,10 +166,19 @@ impl CoordinatorCluster {
         begin_frame(&mut self.tx_buf, OP_SLOT_ALLOC, FLAG_REQUIRE_ACK);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        match core.slot_alloc() {
-            Ok(slot_id) => {
-                self.recv_all_acks(Some(slot_id))?;
-                Ok(slot_id)
+        let res = core.slot_alloc();
+        self.finish_ack_op(res, |&slot_id| Some(slot_id))
+    }
+
+    pub(crate) fn finish_ack_op<T>(
+        &mut self,
+        local_res: Result<T, AbiError>,
+        expected_val: impl FnOnce(&T) -> Option<u32>,
+    ) -> Result<T, AbiError> {
+        match local_res {
+            Ok(val) => {
+                self.recv_all_acks(expected_val(&val))?;
+                Ok(val)
             }
             Err(local_err) => {
                 let _ = self.drain_expected_error_acks(local_err.status_code());
@@ -188,7 +197,7 @@ impl CoordinatorCluster {
                         && Some(status) != exp_raw
                     {
                         self.poisoned = Some(format!(
-                            "follower rank {rank} diverged on slot error (status {status}): {msg}"
+                            "follower rank {rank} diverged on error ACK (status {status}): {msg}"
                         ));
                         return Err(());
                     }
@@ -208,8 +217,8 @@ impl CoordinatorCluster {
         put_u32(&mut self.tx_buf, slot_id);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        core.slot_free(slot_id)?;
-        self.recv_all_acks(None)
+        let res = core.slot_free(slot_id);
+        self.finish_ack_op(res, |_| None)
     }
 
     pub fn slot_reset(&mut self, core: &mut CoreHandle, slot_id: u32) -> Result<(), AbiError> {
@@ -218,8 +227,8 @@ impl CoordinatorCluster {
         put_u32(&mut self.tx_buf, slot_id);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        core.slot_reset(slot_id)?;
-        self.recv_all_acks(None)
+        let res = core.slot_reset(slot_id);
+        self.finish_ack_op(res, |_| None)
     }
 
     pub fn slot_clone_cow(
@@ -234,16 +243,8 @@ impl CoordinatorCluster {
         put_u32(&mut self.tx_buf, prefix_tokens);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        match core.slot_clone_cow(src_slot_id, prefix_tokens) {
-            Ok(dst) => {
-                self.recv_all_acks(Some(dst))?;
-                Ok(dst)
-            }
-            Err(local_err) => {
-                let _ = self.drain_expected_error_acks(local_err.status_code());
-                Err(local_err)
-            }
-        }
+        let res = core.slot_clone_cow(src_slot_id, prefix_tokens);
+        self.finish_ack_op(res, |&dst| Some(dst))
     }
 
     pub fn slot_snapshot(&mut self, core: &mut CoreHandle, slot_id: u32) -> Result<(), AbiError> {
@@ -252,8 +253,8 @@ impl CoordinatorCluster {
         put_u32(&mut self.tx_buf, slot_id);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        core.slot_snapshot(slot_id)?;
-        self.recv_all_acks(None)
+        let res = core.slot_snapshot(slot_id);
+        self.finish_ack_op(res, |_| None)
     }
 
     /// Hot-path batched commit: pipelined broadcast before local commit, zero RTT wait.
@@ -270,7 +271,12 @@ impl CoordinatorCluster {
         put_u32_slice(&mut self.tx_buf, accepted_tokens);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        core.slot_commit_batch(slot_ids, accepted_tokens)?;
+        if let Err(local_err) = core.slot_commit_batch(slot_ids, accepted_tokens) {
+            let _ = self.poison(format!(
+                "local rank 0 slot_commit_batch failed: {local_err}"
+            ));
+            return Err(local_err);
+        }
         self.poll_followers_nonblocking(None)
     }
 
@@ -280,8 +286,8 @@ impl CoordinatorCluster {
         put_u32(&mut self.tx_buf, slot_id);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        core.slot_rollback(slot_id)?;
-        self.recv_all_acks(None)
+        let res = core.slot_rollback(slot_id);
+        self.finish_ack_op(res, |_| None)
     }
 
     pub fn slot_spill(&mut self, core: &mut CoreHandle, slot_id: u32) -> Result<(), AbiError> {
@@ -290,8 +296,8 @@ impl CoordinatorCluster {
         put_u32(&mut self.tx_buf, slot_id);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        core.slot_spill(slot_id)?;
-        self.recv_all_acks(None)
+        let res = core.slot_spill(slot_id);
+        self.finish_ack_op(res, |_| None)
     }
 
     pub fn slot_restore(&mut self, core: &mut CoreHandle, slot_id: u32) -> Result<(), AbiError> {
@@ -300,8 +306,8 @@ impl CoordinatorCluster {
         put_u32(&mut self.tx_buf, slot_id);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
-        core.slot_restore(slot_id)?;
-        self.recv_all_acks(None)
+        let res = core.slot_restore(slot_id);
+        self.finish_ack_op(res, |_| None)
     }
 
     /// Hot-path lockstep `step()`: broadcasts to all followers *before* executing Rank 0's local
@@ -356,7 +362,13 @@ impl CoordinatorCluster {
             }
         }
 
-        core.step(input, output, telemetry)?;
+        if let Err(local_err) = core.step(input, output, telemetry) {
+            if let Some(pp_idx) = self.pp_output_idx {
+                let _ = read_frame_into(&mut self.followers[pp_idx].stream, &mut self.rx_buf);
+            }
+            let _ = self.poison(format!("local rank 0 step failed: {local_err}"));
+            return Err(local_err);
+        }
 
         if let Some(pp_idx) = self.pp_output_idx {
             self.recv_pp_step_output(pp_idx, input, output)?;

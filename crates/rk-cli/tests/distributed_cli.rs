@@ -385,3 +385,119 @@ fn cli_bench_decode_tp2_pp2_and_hybrid_json() {
         assert!(doc["tokens_per_sec"].as_f64().unwrap() > 0.0);
     }
 }
+
+#[cfg(unix)]
+fn wait_child_exit_with_stderr(
+    child: &mut ChildGuard,
+    label: &str,
+    timeout: Duration,
+) -> (std::process::ExitStatus, String) {
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.0.try_wait().expect("try_wait child") {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label} to exit after SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let mut stderr_text = String::new();
+    if let Some(mut err) = child.0.stderr.take() {
+        let _ = err.read_to_string(&mut stderr_text);
+    }
+    (status, stderr_text)
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_serve_external_workers_sigterm_graceful_shutdown() {
+    let http_port = free_port();
+    let rdv_port = free_port();
+    let rdv_addr = format!("127.0.0.1:{rdv_port}");
+
+    let mut srv = ChildGuard(
+        Command::new(bin())
+            .args([
+                "serve",
+                "--core",
+                "mock",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &http_port.to_string(),
+                "--spec-mode",
+                "off",
+                "--tp",
+                "2",
+                "--rank",
+                "0",
+                "--rendezvous",
+                &rdv_addr,
+                "--external-workers",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn coordinator serve"),
+    );
+
+    let mut worker = ChildGuard(
+        Command::new(bin())
+            .args([
+                "worker",
+                "--core",
+                "mock",
+                "--tp",
+                "2",
+                "--rank",
+                "1",
+                "--rendezvous",
+                &rdv_addr,
+                "--spec-mode",
+                "off",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn external worker"),
+    );
+
+    let health = wait_for_health(http_port, &mut srv);
+    assert_eq!(health["topology"]["world_size"], 2);
+    let _ = query_server_outputs(http_port);
+
+    let coord_pid = srv.0.id().to_string();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &coord_pid])
+        .status()
+        .expect("send SIGTERM to coordinator");
+    assert!(kill_status.success(), "kill -TERM failed: {kill_status}");
+
+    let (coord_status, coord_stderr) =
+        wait_child_exit_with_stderr(&mut srv, "coordinator", Duration::from_secs(10));
+    let (worker_status, worker_stderr) =
+        wait_child_exit_with_stderr(&mut worker, "external worker", Duration::from_secs(10));
+
+    assert_eq!(
+        coord_status.code(),
+        Some(0),
+        "coordinator must exit cleanly (code 0) on SIGTERM, got {coord_status}; stderr:\n{coord_stderr}"
+    );
+    assert_eq!(
+        worker_status.code(),
+        Some(0),
+        "external worker must exit cleanly (code 0) on coordinator SIGTERM, got {worker_status}; stderr:\n{worker_stderr}"
+    );
+    assert!(
+        !worker_stderr.contains("lost coordinator connection"),
+        "worker logged unexpected disconnect error on graceful SIGTERM:\n{worker_stderr}"
+    );
+    assert!(
+        !worker_stderr.contains("engine execution error"),
+        "worker logged unexpected engine error on graceful SIGTERM:\n{worker_stderr}"
+    );
+}

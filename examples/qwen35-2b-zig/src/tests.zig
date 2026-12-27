@@ -489,7 +489,7 @@ test "end-to-end real safetensors + config.json MLX 4-bit load and hybrid forwar
     try t.expectEqual(abi.SF_OK, vt.slot_free.?(core_ptr, slot_id));
 }
 
-fn appendBf16Mat(aa: std.mem.Allocator, list: *std.ArrayListUnmanaged(TensorEntry), name: []const u8, rows: usize, cols: usize, seed: u32) !void {
+pub fn appendBf16Mat(aa: std.mem.Allocator, list: *std.ArrayListUnmanaged(TensorEntry), name: []const u8, rows: usize, cols: usize, seed: u32) !void {
     const raw = try aa.alloc(u16, rows * cols);
     for (0..rows) |r| {
         for (0..cols) |c| {

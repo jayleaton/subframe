@@ -120,14 +120,18 @@ pub const ModelWeights = struct {
 
         const lm_head_w = blk: {
             if (!cfg.tie_word_embeddings) {
-                const lm_prefix = if (std.mem.startsWith(u8, prefix, "language_model."))
-                    "language_model.lm_head"
+                const candidates: []const []const u8 = if (std.mem.eql(u8, prefix, "language_model.model."))
+                    &.{ "language_model.lm_head", "lm_head" }
+                else if (std.mem.eql(u8, prefix, "model.language_model."))
+                    &.{ "lm_head", "model.language_model.lm_head" }
                 else
-                    "lm_head";
-                if (resolveLinear(&store, lm_prefix, cfg.vocab_size, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size)) |w| {
-                    trackFormat(w, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
-                    break :blk w;
-                } else |_| {}
+                    &.{"lm_head"};
+                for (candidates) |lm_name| {
+                    if (resolveLinear(&store, lm_name, cfg.vocab_size, cfg.hidden_size, cfg.quant_bits, cfg.quant_group_size)) |w| {
+                        trackFormat(w, &has_bf16, &has_f16, &has_f32, &has_mlx_4bit, &has_mlx_8bit);
+                        break :blk w;
+                    } else |_| {}
+                }
             }
             break :blk embed_w;
         };
@@ -333,8 +337,9 @@ pub const ModelWeights = struct {
     }
 };
 
-fn detectPrefix(store: *const st.ShardStore) ?[]const u8 {
+pub fn detectPrefix(store: *const st.ShardStore) ?[]const u8 {
     if (store.get("language_model.model.embed_tokens.weight") != null) return "language_model.model.";
+    if (store.get("model.language_model.embed_tokens.weight") != null) return "model.language_model.";
     if (store.get("model.embed_tokens.weight") != null) return "model.";
     return null;
 }

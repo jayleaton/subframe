@@ -24,6 +24,7 @@ pub(crate) fn cmd_capabilities(args: &[String]) -> Result<String, String> {
             "--device" => {
                 device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
             }
+            "--json" => {}
             "--help" | "-h" => return Ok(help::capabilities_help()),
             other => return Err(format!("unknown `subframe capabilities` option `{other}`")),
         }
@@ -227,5 +228,16 @@ mod tests {
         let report: Value = serde_json::from_str(&report_json).expect("json");
         assert_eq!(report["status"], "ok");
         assert_eq!(report["backend"], "unknown");
+    }
+
+    #[test]
+    fn capabilities_accepts_json_noop_flag() {
+        let args: Vec<String> = ["--core", "mock", "--json"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let out = cmd_capabilities(&args).expect("capabilities accepts --json");
+        let doc: Value = serde_json::from_str(&out).expect("valid capabilities JSON");
+        assert_eq!(doc["backend"], "cpu_mock");
     }
 }

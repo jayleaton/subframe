@@ -4,7 +4,7 @@ A hardware profile holds the hardware-only facts shared by every recipe targetin
 chip architecture, rank count, interconnect transport metadata, memory floors, NVMe cache budget, thermal and power
 limits, and an optional `[roofline]` section populated on-host by `roofline-probe`.
 
-> **Measured `[roofline]` receipts:** Shipped profiles in `hardware/*.toml` do **not** include pre-populated `[roofline]` sections (0 of 13 ship with `[roofline]`), because measured ceilings must come from real hardware runs rather than vendor spec sheets. Run `python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml` on your target machine to capture measured `[roofline]` receipts into a profile.
+> **Measured `[roofline]` receipts:** Shipped profiles in `hardware/*.toml` do **not** include pre-populated `[roofline]` sections (0 of 13 ship with `[roofline]`), because measured ceilings must come from real hardware runs rather than vendor spec sheets. Run `python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml` on your target machine to capture measured `[roofline]` receipts into a profile (`--mock --write` is rejected, and `recipe_testkit.hardware.load()` verifies that `[roofline]` references an existing non-mock receipt whose ceilings match).
 
 > **`[comm]` metadata:** `subframe serve` and `subframe worker` (`rk-cli`) parse scalar keys from `[chip]`, `[memory]`, `[nvme]`, and optional `[scheduler]`/`[serve]`, and skip `[comm]` inline tables (`env` / `multi_card_env`) and `@name` placeholders (`crates/rk-cli/src/profile.rs`). `[comm]` remains declarative hardware-transport metadata for external multi-rank launchers, host scripts, and `recipe_testkit.hardware` — never model tuning switches. Multi-rank `subframe` launches configure transport and rendezvous directly via `--comm-transport` and `--rendezvous` (see [docs/agent/multi-rank-tp-pp.md](../docs/agent/multi-rank-tp-pp.md)).
 
@@ -45,16 +45,16 @@ daily_gib = 512
 ram_cache_gib = 32
 read_gbps = 2.5
 
-[roofline]
-# Populated ONLY by `python3 -m recipe_testkit roofline-probe --write hardware/NAME.toml`.
-# Never copy numbers from vendor spec sheets.
-source = "measured"
-receipt = "receipts/roofline-rtx6000.json"
-fp4_tflops = 2000.0
-fp8_tflops = 1000.0
-bf16_tflops = 500.0
-dram_gbps = 1800.0
-l2_gbps = 6200.0
+# [roofline]
+# Populated ONLY by `python3 -m recipe_testkit roofline-probe --write hardware/NAME.toml`
+# (never copy vendor spec sheets, and `--mock --write` is refused). Illustrative schema:
+# source = "measured"
+# receipt = "receipts/roofline-NAME.json"
+# fp4_tflops = <measured-fp4-tflops>
+# fp8_tflops = <measured-fp8-tflops>
+# bf16_tflops = <measured-bf16-tflops>
+# dram_gbps = <measured-dram-gbps>
+# l2_gbps = <measured-l2-gbps>
 
 [thermal]
 pause_c = 85
@@ -74,4 +74,4 @@ note = "numbers from one host do not predict another host: publish same-host ABB
 - One file per hardware class (chip, count, and interconnect).
 - Hardware facts only: model and runtime tuning switches never belong here.
 - Zero private hostnames, IP addresses, usernames, paths, serials, or credentials (`publish-check` scans these files).
-- `[roofline]` is omitted until measured on-host; when present, it must always carry `source = "measured"` and a receipt path written by `roofline-probe`.
+- `[roofline]` is omitted until measured on-host; when present, it must always carry `source = "measured"` and a valid non-mock receipt path written by `roofline-probe` whose recorded ceilings match the profile.

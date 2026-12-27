@@ -244,5 +244,9 @@ SfStatus qwen_config_load(
         }
     }
     free(text);
+    if (cfg->vocab_size == 0u || cfg->num_layers == 0u || cfg->hidden_size == 0u || cfg->ple_embed_dim == 0u) {
+        set_cfg_err(err, err_cap, "config.json contains zero vocab_size, num_layers, hidden_size, or ple_embed_dim");
+        return SF_ERR_WEIGHTS;
+    }
     return SF_OK;
 }

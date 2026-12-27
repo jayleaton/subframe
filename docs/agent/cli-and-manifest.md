@@ -65,17 +65,17 @@ subframe bench-decode [--manifest <subframe.toml>] [--core <path|mock>] [--model
 - `--profile` sets `SF_STEP_FLAG_CAPTURE_PHASE` (up to 64 phase samples per step) and aggregates `phase_mean_us` per phase.
 - `--json` reports `mode` (`"plain_decode"`), `topology` (`tp_size`, `pp_size`, `ep_size`, `world_size`, `comm_transport`), `tokens_per_sec`, `ms_per_token`, `wall_step_p50_us`, `wall_step_p99_us`, `host_overhead_p50_us`, `host_overhead_p99_us` (falling back to `wall_step_ns - gpu_step_ns` when a core leaves `core_host_ns == 0`), `gpu_step_mean_us`, `graphs_replayed_total`, `graphs_replayed_per_step`, `launches_per_step`, and `phase_mean_us`. Text output likewise includes `mode=plain_decode`.
 
-### `subframe kl-eval` — Exact float64 Top-and-KLD teacher-forced KL evaluation
+### `subframe kl-eval` — Fail-closed float64 top-K truncated teacher-forced KL approximation
 ```sh
 subframe kl-eval [--manifest <subframe.toml>] [--core <path|mock>] [--ref-core <path|mock>] \
             [--url <http://host:port>] [--ref-url <http://host:port>] \
             [--mode <decode|decode16|prefill>] [--tokens <n>] [--top-k <k>] \
-            [--device <idx>] [--model <dir>] [--out <path>]
+            [--device <idx>] [--model <dir>] [--ref-model <dir>] [--out <path>]
 ```
 - Defaults: `--ref-core mock`, `--mode decode16`, `--tokens 256`, `--top-k 64`.
-- Requires `SF_CORE_CAP_LOGITS_TOPK` (`SF_STEP_FLAG_RETURN_TOPK` + `out_row_lse`) and `vocab_size >= 4096` for the built-in deterministic probe sequence.
+- Requires `SF_CORE_CAP_LOGITS_TOPK` (`SF_STEP_FLAG_RETURN_TOPK` + `out_row_lse`) and `vocab_size >= 4096` for the built-in deterministic probe sequence. Rejects empty rows, mismatched widths, duplicate/out-of-range IDs, non-finite/overflowing logits, and negative/non-finite KL.
 - `--url` / `--ref-url` evaluate live servers via `POST /v1/internal/teacher_force` (`http://` only).
-- Emits JSON with `mean_kl`, `peak_kl`, `p95_kl`, `p99_kl`, `top1_match_rate`, `tokens_compared`.
+- Emits JSON with `estimator` (`"topk_truncated_kl_approx"`), `fallback_policy`, `missing_support_count`, `missing_support_rows`, `ref_support_entries`, `mean_kl`, `peak_kl`, `p95_kl`, `p99_kl`, `top1_match_rate`, `tokens_compared`.
 
 ### `subframe capabilities` — Print merged ISA, device, model, and core capabilities JSON
 ```sh
@@ -164,7 +164,7 @@ Exposed identically by `subframe serve` and Rust `subframe::Server`:
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /health` | Readiness JSON (`status`, `ready`, `model`, `backend`, `topology`) |
+| `GET /health` | Readiness JSON (`status`, `ready`, `model`, `backend`, `topology`); returns HTTP `200` (`ready: true`) when serving and HTTP `503` (`ready: false`) when the engine is unavailable/poisoned or a distributed rank is lost |
 | `GET /metrics` | Prometheus text exposition (`0.0.4`, `rk:` prefix; verified draft counters `rk:speculative_draft_{tokens,accepted,delivered}_total` kept separate from native MTP counters `rk:speculative_mtp_{capacity_tokens,bonus_emitted,bonus_delivered,steps}_total`) |
 | `GET /v1/load` | Active running/waiting scheduler & HTTP counts |
 | `GET /v1/models` | OpenAI model list (includes `topology` and `capabilities` on each entry) |
@@ -178,7 +178,7 @@ Exposed identically by `subframe serve` and Rust `subframe::Server`:
 ### Internal Control Endpoint Payloads
 
 - **`POST /v1/internal/reload`** (requires `subframe serve --allow-reload`, else HTTP `403`):
-  - Request: `{}` (or `{"model_dir":"path/to/weights","core_path":"./libmy_core.so"}`, both optional).
+  - Request: `{}` (or `{"model_dir":"path/to/weights","core_path":"./libmy_core.so"}`, both optional). Note: replacing a compiled shared library in-place requires a distinct `core_path` because OS `dlopen` caches by path. In multi-rank mode, a failed worker reload marks the engine unavailable (`GET /health` returns HTTP `503`) rather than falling back to rank-0-only serving.
   - Response (`200 OK`): `{"status":"reloaded","model_id":"my-core","backend":"cpu_mock"}`.
 - **`POST /v1/internal/teacher_force`** (requires `SF_CORE_CAP_LOGITS_TOPK`):
   - Request: `{"token_ids":[1,2,3],"mode":"decode","top_k":64}` (`mode`: `"decode"`, `"decode16"`, or `"prefill"`; defaults: `"decode"`, `top_k: 64`).

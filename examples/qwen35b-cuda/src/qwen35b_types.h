@@ -100,6 +100,7 @@ typedef struct QwenStIndex {
     float          ple_weight_scale;
     uint32_t       _pad1;
     const uint8_t *ple_shards[QWEN_PLE_SHARDS];
+    uint64_t       ple_shard_row_counts[QWEN_PLE_SHARDS];
     int64_t        ple_multipliers[QWEN_NGRAM_SIZE];
     int64_t        ple_head_offsets[QWEN_PLE_HEADS];
     int64_t        ple_head_vocab_sizes[QWEN_PLE_HEADS];

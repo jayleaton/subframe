@@ -83,7 +83,7 @@ let server = Server::builder(my_core::vtable())
     .build()?;
 ```
 
-- **Automatic tokenizer loading**: if `<model_dir>/tokenizer.json` exists, `build()` loads it via Hugging Face `tokenizers` and renders chat templates (`tokenizer_config.json` / `chat_template.jinja`) with `minijinja` automatically (failing closed with HTTP `400` on unsupported multimodal/schema inputs). Otherwise it falls back to `MockTokenizer`. Pass `.tokenizer(arc_tok, tok_cfg)` to override.
+- **Automatic tokenizer loading**: if `<model_dir>/tokenizer.json` exists, `build()` loads it via Hugging Face `tokenizers` and renders chat templates (`tokenizer_config.json` / `chat_template.jinja`) with `minijinja` automatically (failing closed with HTTP `400` on unsupported multimodal/schema inputs). For real `model_dir` paths, `build()` fails closed if `tokenizer.json` is missing or invalid instead of silently falling back; `MockTokenizer` is used only for mock sentinel paths (`"mock"`, `"mock/weights"`, `""`) or when explicitly injected via `.tokenizer(arc_tok, tok_cfg)`.
 - **Metrics sharing**: pass `.metrics(Arc<MetricsRegistry>)` to combine SubFrame's Prometheus metrics with your own telemetry.
 
 ## 4. Running the Server (Three Patterns)

@@ -67,6 +67,49 @@ def test_kl_eval_thresholds_and_custom_command(tmp_path: Path):
     assert not bad_exit.passed
     assert "exited 3" in bad_exit.line
 
+    missing_tok = kl_eval.evaluate_kl_doc({"mean_kl": 0.0, "peak_kl": 0.0}, min_tokens=16)
+    assert not missing_tok.passed
+    assert "tokens_compared" in missing_tok.line
+
+    bool_tok = kl_eval.evaluate_kl_doc({"mean_kl": 0.0, "peak_kl": 0.0, "tokens_compared": True}, min_tokens=1)
+    assert not bool_tok.passed
+    assert "tokens_compared" in bool_tok.line
+
+    zero_min_ok = kl_eval.evaluate_kl_doc({"mean_kl": 0.0, "peak_kl": 0.0}, min_tokens=0)
+    assert zero_min_ok.passed
+
+
+def test_parity_gates_fail_closed_without_cache_or_prompt_evidence():
+    from recipe_testkit.client import Reply
+    from recipe_testkit.gates import parity
+
+    class _FakeClient:
+        def __init__(self, replies: list[Reply]):
+            self._replies = list(replies)
+
+        def post(self, *_args, **_kwargs) -> Reply:
+            return self._replies.pop(0)
+
+        def json(self, *_args, **_kwargs) -> dict:
+            return {}
+
+    r_same_no_cache = Reply(
+        status=200, sha="a" * 12, tokens=10, text="same output", cached_tokens=None, prompt_tokens=200
+    )
+    res_cache = parity.cache_parity(_FakeClient([r_same_no_cache, r_same_no_cache, r_same_no_cache]), tokens=16)
+    assert not res_cache.passed
+    assert "cached_tokens" in res_cache.line
+
+    r_short = Reply(status=200, sha="a" * 12, tokens=10, text="same output", cached_tokens=200, prompt_tokens=32)
+    res_short = parity.long_context_probe(_FakeClient([r_short, r_short]), sizes=[256], tokens=16)
+    assert not res_short.passed
+    assert "prompt_tokens" in res_short.line
+
+    r_no_cached = Reply(status=200, sha="a" * 12, tokens=10, text="same output", cached_tokens=None, prompt_tokens=240)
+    res_no_cached = parity.long_context_probe(_FakeClient([r_no_cached] * 3), sizes=[256], tokens=16)
+    assert not res_no_cached.passed
+    assert "cached_tokens" in res_no_cached.line
+
 
 def test_hashes_topology_layering():
     table = hashes.sample_table()

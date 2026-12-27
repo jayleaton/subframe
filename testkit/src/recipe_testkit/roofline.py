@@ -316,6 +316,10 @@ def add_parser(commands) -> None:
 
 
 def run_cli(args: argparse.Namespace) -> int:
+    if args.mock and args.write:
+        raise ValueError(
+            "refusing --mock with --write: synthetic ceilings cannot be written as measured hardware profiles"
+        )
     ceilings, probe_meta = (
         roofline_probe.probe_mock(args.device) if args.mock else roofline_probe.probe_gpu(args.backend, args.device)
     )
@@ -348,7 +352,7 @@ def run_cli(args: argparse.Namespace) -> int:
                 ref = receipt_path.name
         except ValueError:
             ref = receipt_path.name
-        roofline_probe.write_hardware_roofline(hw_path, ceilings, ref)
+        roofline_probe.write_hardware_roofline(hw_path, ceilings, ref, receipt_path=receipt_path)
         print(f"roofline-probe: updated {args.write} from {receipt_path}", file=sys.stderr)
     summary = ", ".join(f"{k}={v:.1f}" for k, v in ceilings.items())
     print(f"roofline-probe ({probe_meta['backend']}): {summary}")

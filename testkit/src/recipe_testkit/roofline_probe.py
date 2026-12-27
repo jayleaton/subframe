@@ -398,10 +398,34 @@ def _pick_backend(backend: str) -> str:
     raise ValueError("roofline-probe found neither nvcc nor hipcc in PATH (use --mock for non-GPU testing)")
 
 
-def write_hardware_roofline(hw_path: Path, ceilings: dict[str, float], receipt_ref: str) -> None:
+def write_hardware_roofline(
+    hw_path: Path,
+    ceilings: dict[str, float],
+    receipt_ref: str,
+    *,
+    receipt_path: Path | None = None,
+    source: str = "measured",
+) -> None:
     """Write or replace [roofline] in a hardware/*.toml file and re-validate via hardware.load()."""
     if not hw_path.is_file():
         raise ValueError(f"no hardware profile {hw_path}")
+    if source != "measured":
+        raise ValueError('refusing to write non-measured [roofline] block (source must be "measured")')
+    if receipt_path is not None:
+        if not receipt_path.is_file():
+            raise ValueError(f"roofline receipt not found: {receipt_path}")
+        try:
+            doc = json.loads(receipt_path.read_text())
+        except ValueError as err:
+            raise ValueError(f"invalid roofline receipt {receipt_path}: {err}") from None
+        probe = doc.get("probe") if isinstance(doc, dict) else None
+        if (
+            not isinstance(doc, dict)
+            or doc.get("kind") != "roofline"
+            or doc.get("mock") is not False
+            or (isinstance(probe, dict) and probe.get("backend") == "mock")
+        ):
+            raise ValueError(f"refusing to write synthetic/non-measured roofline receipt {receipt_path}")
     block_lines = [
         "[roofline]",
         'source = "measured"',

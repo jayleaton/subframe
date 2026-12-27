@@ -36,7 +36,13 @@ def cache_parity(client: Client, tokens: int = 32, seed: int = 1234) -> GateResu
             return GateResult("cache_parity", False, f"{label} request failed: {reply.error or 'no token hash'}")
         replies.append(reply)
     resumed = replies[-1]
-    if resumed.cached_tokens is not None and resumed.cached_tokens <= 0:
+    if resumed.cached_tokens is None:
+        return GateResult(
+            "cache_parity",
+            False,
+            "server omitted usage.prompt_tokens_details.cached_tokens; cannot verify prompt cache reuse",
+        )
+    if resumed.cached_tokens <= 0:
         return GateResult(
             "cache_parity",
             False,
@@ -48,8 +54,9 @@ def cache_parity(client: Client, tokens: int = 32, seed: int = 1234) -> GateResu
         n = min(len(f_sha), len(r_sha))
         if f_sha[:n] != r_sha[:n]:
             return GateResult("cache_parity", False, f"{label} {r_sha[:12]} differs from fresh {f_sha[:12]}")
-    hit = f"cached {resumed.cached_tokens} tokens" if resumed.cached_tokens is not None else "resumed"
-    return GateResult("cache_parity", True, f"resumed == fresh ({resumed.token_hash()[:12]}, {hit})")
+    return GateResult(
+        "cache_parity", True, f"resumed == fresh ({resumed.token_hash()[:12]}, cached {resumed.cached_tokens} tokens)"
+    )
 
 
 def _probe_words(client: Client, vocab: tuple[str, ...], room: int) -> int:
@@ -91,10 +98,17 @@ def long_context_probe(
         if fresh.error or not fresh.token_hash():
             bad.append(f"{size}: fresh failed ({fresh.error or 'no token hash'})")
             continue
+        min_prompt = max(16, int(max(16, size - tokens - 32) * 0.75))
+        if fresh.prompt_tokens is None or fresh.prompt_tokens < min_prompt:
+            bad.append(f"{size}: fresh prompt_tokens={fresh.prompt_tokens} < required {min_prompt}")
+            continue
         repeat = client.post(COMPLETIONS, req, stream=True)
         resumed = client.post(COMPLETIONS, req, stream=True) if not repeat.error else repeat
         if resumed.error or not resumed.token_hash():
             bad.append(f"{size}: resumed failed ({resumed.error or 'no token hash'})")
+            continue
+        if resumed.cached_tokens is None or resumed.cached_tokens <= 0:
+            bad.append(f"{size}: missing or zero cached_tokens ({resumed.cached_tokens}) on resumed long prompt")
             continue
         f_sha, r_sha = fresh.token_hash(), resumed.token_hash()
         n = min(len(f_sha), len(r_sha))

@@ -8,13 +8,35 @@ from pathlib import Path
 from recipe_testkit import betterbench, cli, hardware, receipt, results, roofline, seesa
 
 
-def test_roofline_probe_mock_and_evaluate_bench(tmp_path: Path):
+def test_roofline_probe_mock_rejects_write_and_evaluate_bench(tmp_path: Path):
+    from recipe_testkit import roofline_probe
+
     hw_file = tmp_path / "demo.toml"
-    hw_file.write_text('[chip]\narch = 120\ngpu = "Demo GPU"\nranks = 1\n[comm]\ntransport = "none"\n')
-    rec = tmp_path / "roofline-demo.json"
-    assert cli.main(["roofline-probe", "--mock", "--receipt", str(rec), "--write", str(hw_file)]) == 0
-    doc = receipt.verify(rec)
+    original = '[chip]\narch = 120\ngpu = "Demo GPU"\nranks = 1\n[comm]\ntransport = "none"\n'
+    hw_file.write_text(original)
+    mock_rec = tmp_path / "roofline-mock.json"
+    assert cli.main(["roofline-probe", "--mock", "--receipt", str(mock_rec), "--write", str(hw_file)]) == 2
+    assert hw_file.read_text() == original
+
+    assert cli.main(["roofline-probe", "--mock", "--receipt", str(mock_rec)]) == 0
+    doc = receipt.verify(mock_rec)
     assert doc["kind"] == "roofline"
+    assert doc["mock"] is True
+
+    ceilings = {"dram_gbps": 1800.0, "bf16_tflops": 1000.0, "fp8_tflops": 1500.0, "fp4_tflops": 2000.0}
+    measured_rec = tmp_path / "roofline-measured.json"
+    receipt.write(
+        measured_rec,
+        "roofline",
+        {
+            "kit": "recipe-kit-0.1.0",
+            "dev": False,
+            "recipe": "hardware-profile",
+            "machine": {"gpu_sku": "Demo GPU", "gpu_count": 1, "card_topology": "single", "tp": 1, "pp": 1},
+        },
+        {"mock": False, "ceilings": ceilings, "probe": {"backend": "cuda", "samples": 3}},
+    )
+    roofline_probe.write_hardware_roofline(hw_file, ceilings, measured_rec.name, receipt_path=measured_rec)
 
     hw = hardware.load("demo", tmp_path)
     model_roof = roofline.ModelRoofline(

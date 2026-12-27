@@ -22,12 +22,21 @@ PATTERNS = (
     ("private IPv4 10/8", r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"),
     ("private IPv4 172.16/12", r"\b172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b"),
     ("CGNAT / Tailscale IPv4", r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
-    ("Tailscale IPv6 or names", r"\bfd7[a]:115c:|\.ts\.net\b"),
+    (
+        "Tailscale or private IPv6",
+        r"\bfd7[a]:115c:|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?::[0-9a-f]{0,4}|[0-9a-f]{1,4}:[0-9a-f:]+)|\.ts\.net\b",
+    ),
     (
         "home directories",
-        r"/hom[e]/(?!(user|you|ubuntu|<[a-z]+>)/)[a-z0-9_.-]+/|/User[s]/[A-Za-z0-9_.-]+/|(^|[^\w.-])~/[a-z]",
+        r"/hom[e]/(?!(?:user|you|ubuntu|<[a-z]+>)(?:/|$|[^\w.-]))[a-z0-9_.-]+(?:/|\b)"
+        r"|/User[s]/(?!(?:user|you|ubuntu|<[a-z]+>)(?:/|$|[^\w.-]))[A-Za-z0-9_.-]+(?:/|\b)"
+        r"|(^|[^\w.-])~/[a-z]",
     ),
-    ("machine host names", r"\bdg[x]-?\d{1,2}\b|\bnod[e]-?\d{2}\b|\bgpu-?host-?\d{1,2}\b"),
+    (
+        "machine host names",
+        r"\bdg[x]-?\d{1,2}\b|\bnod[e]-?\d{2}\b|\bgpu-?host-?\d{1,2}\b"
+        r"|(?<![.\w-])[a-z0-9][a-z0-9-]*\.(?:loca[l]|la[n]|interna[l])(?![(\w-])",
+    ),
     ("MAC address", r"\b([0-9a-f]{2}:){5}[0-9a-f]{2}\b"),
     ("GPU or MIG UUID", r"\b(GP[U]|MI[G])-[0-9a-f]{8}-[0-9a-f]{4}"),
     ("SSH or private key", r"ssh-(ed25519|rsa|dss) AAA[A]|BEGI[N] [A-Z ]*PRIVATE KEY"),
@@ -36,10 +45,17 @@ PATTERNS = (
         r"\bh[f]_[A-Za-z0-9]{30,}|\bg[h][pousr]_[A-Za-z0-9]{30,}|githu[b]_pat_\w{20,}|\bs[k]-[\w-]{20,}"
         r"|\bAKI[A][0-9A-Z]{16}\b|xo[x][abprs]-[A-Za-z0-9-]{10,}|tske[y]-[a-z]+-[A-Za-z0-9-]{10,}",
     ),
-    ("credential assignments", r"""(api[_-]?key|token|secret|password)["']?\s*[:=]\s*["'][^"'\s]{12,}"""),
+    (
+        "credential assignments",
+        r"""\b(?:api[_-]?key|(?<!(?:bos|eos|pad|unk|sep|cls)_)(?<!mask_)token|secret|password|passwd)["']?\s*[:=]\s*"""
+        r"""["'](?!<\|[^|"'<>]+\|>)[^"'\s]{12,}["']"""
+        r"""|\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|secret|password|passwd)"""
+        r"""\s*[:=]\s*(?![<"'{(\[])[A-Za-z0-9_/+.:@-]{12,}\b""",
+    ),
     (
         "AI attribution trailers",
         r"^\s*co-author[e]d-by:|^\s*(ai-)?(assist[e]d|generat[e]d)-by:"
+        r"|^\s*signed-of[f]-by:.*(?:claud[e]|chatgp[t]|cod[e]x|copilo[t]|gemin[i])"
         r"|generat[e]d (with|by) .*(claud[e]|chatgp[t]|cod[e]x|copilo[t]|gemin[i]|an? ai\b)",
     ),
 )
@@ -127,6 +143,14 @@ def scan_text(report: Report, label: str, path: str, text: str, active: list[Rul
                 report.add("e-mail addresses", f"{label}{path}:{number}:{email[0]}")
 
 
+def _decode_text(data: bytes) -> str | None:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
+    if b"\0" in data[:8192]:
+        return None
+    return data.decode("utf-8", "replace")
+
+
 def scan_tree(root: Path, active: list[Rule], allow: re.Pattern[str] | None) -> Report:
     """Scan every tracked and untracked (not ignored) file except the two list files."""
     report = Report({})
@@ -136,9 +160,10 @@ def scan_tree(root: Path, active: list[Rule], allow: re.Pattern[str] | None) -> 
         report.scanned += 1
         if UNPUBLISHABLE.search(path):
             report.add("files that should not be published", path)
-        data = (root / path).read_bytes()
-        if b"\0" not in data[:8192]:
-            scan_text(report, "", path, data.decode("utf-8", "replace"), active, allow)
+        scan_text(report, "path ", path, path, active, allow)
+        text = _decode_text((root / path).read_bytes())
+        if text is not None:
+            scan_text(report, "", path, text, active, allow)
     return report
 
 
@@ -194,8 +219,10 @@ def _blobs(root: Path, selection: list[str]) -> Iterator[tuple[str, str]]:
         _, kind, size = batch[offset:header_end].decode().split()
         body = batch[header_end + 1 : header_end + 1 + int(size)]
         offset = header_end + 2 + int(size)
-        if kind == "blob" and b"\0" not in body[:8192]:
-            yield paths[sha], body.decode("utf-8", "replace")
+        if kind == "blob":
+            text = _decode_text(body)
+            if text is not None:
+                yield paths[sha], text
 
 
 def _list_lines(path: Path) -> Iterable[str]:

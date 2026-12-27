@@ -119,3 +119,60 @@ def test_soak_from_soak_sh_replay(tmp_path: Path):
     verdict = soak.verdict(rec, soak.Floors(hard_c=85))
     assert verdict["verdict"] == "STABLE"
     assert verdict["hashes"]["decode.code.x1"] == ["aaaaaaaaaaaa"]
+
+
+def test_soak_replay_fails_closed_on_missing_or_empty_dir(tmp_path: Path):
+    assert cli.main(["soak", "--replay", str(tmp_path / "nonexistent")]) != 0
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert cli.main(["soak", "--replay", str(empty)]) != 0
+    empty_verdict = soak.verdict({"probes": [], "requests": 0, "errors": 0}, soak.Floors())
+    assert empty_verdict["verdict"] == "UNSTABLE"
+    assert any("no probes" in w for w in empty_verdict["problems"])
+
+
+def test_soak_stream_requires_done_and_handles_http_200_error():
+    import http.server
+    import json
+    import random
+    import threading
+    import time
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            if body.get("stream"):
+                payload = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                payload = json.dumps({"error": {"message": "engine poisoned"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        runner = soak.Soak(f"http://127.0.0.1:{srv.server_address[1]}", "demo", soak.Options(cancel_p=0.0))
+        runner.t0 = time.time()
+        trunc = runner.one("code", random.Random(1))
+        assert trunc["error"] is not None
+        assert "missing [DONE]" in trunc["error"]
+
+        err200 = runner.one("nonstream", random.Random(1))
+        assert err200["error"] is not None
+        assert "engine poisoned" in err200["error"]
+    finally:
+        srv.shutdown()
+        srv.server_close()

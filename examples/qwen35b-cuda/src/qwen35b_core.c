@@ -110,6 +110,12 @@ static SfStatus core_load_weights(SfCore *core, const SfWeightLoadParams *params
     if (core == NULL || params == NULL || params->model_dir == NULL) {
         return fail_core(core, SF_ERR_INVALID_ARG, "core_load_weights received NULL argument");
     }
+    if (params->struct_size < (uint32_t)sizeof(SfWeightLoadParams)) {
+        return fail_core(core, SF_ERR_INVALID_ARG, "SfWeightLoadParams.struct_size too small");
+    }
+    if ((params->abi_version >> 16u) != SF_ABI_VERSION_MAJOR) {
+        return fail_core(core, SF_ERR_ABI_MISMATCH, "SfWeightLoadParams ABI major mismatch");
+    }
     core->last_error[0] = '\0';
     qwen_st_close(&core->st);
 

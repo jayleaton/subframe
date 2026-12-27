@@ -8,5 +8,8 @@ description = "Backend-agnostic C11 ABI bindings, dynamic loader, and safe handl
 [dependencies]
 libloading = "0.8"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

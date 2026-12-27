@@ -176,12 +176,19 @@ impl ThinkSplitter {
     /// Create an enabled splitter using explicit opening/closing tags.
     #[must_use]
     pub fn with_tags(tags: ThinkTags) -> Self {
+        Self::with_tags_in_think(tags, false)
+    }
+
+    /// Create an enabled splitter with explicit initial `in_think` state (e.g. `true` when
+    /// the rendered chat prompt ended with the opening `<think>` marker).
+    #[must_use]
+    pub fn with_tags_in_think(tags: ThinkTags, in_think: bool) -> Self {
         if tags.open.is_empty() || tags.close.is_empty() {
             return Self::disabled();
         }
         Self {
             tags: Some(tags),
-            in_think: false,
+            in_think,
             pending: String::new(),
         }
     }
@@ -189,8 +196,14 @@ impl ThinkSplitter {
     /// Create a splitter enabled when `tags` is `Some`, or disabled pass-through when `None`.
     #[must_use]
     pub fn from_option(tags: Option<ThinkTags>) -> Self {
+        Self::from_option_in_think(tags, false)
+    }
+
+    /// Create a splitter enabled when `tags` is `Some` with explicit initial `in_think` state.
+    #[must_use]
+    pub fn from_option_in_think(tags: Option<ThinkTags>, in_think: bool) -> Self {
         match tags {
-            Some(t) => Self::with_tags(t),
+            Some(t) => Self::with_tags_in_think(t, in_think),
             None => Self::disabled(),
         }
     }
@@ -264,10 +277,21 @@ impl ThinkSplitter {
 /// When `tags` is `None`, returns `(None, text.to_string())` with zero modifications.
 #[must_use]
 pub fn split_think_with_tags(text: &str, tags: Option<&ThinkTags>) -> (Option<String>, String) {
+    split_think_with_tags_in_think(text, tags, false)
+}
+
+/// One-shot reasoning separation with explicit `initial_in_think` state (e.g. `true` when
+/// the rendered chat prompt opened the reasoning block).
+#[must_use]
+pub fn split_think_with_tags_in_think(
+    text: &str,
+    tags: Option<&ThinkTags>,
+    initial_in_think: bool,
+) -> (Option<String>, String) {
     let Some(tags) = tags else {
         return (None, text.to_string());
     };
-    let mut splitter = ThinkSplitter::with_tags(tags.clone());
+    let mut splitter = ThinkSplitter::with_tags_in_think(tags.clone(), initial_in_think);
     let mut d1 = splitter.push(text);
     let d2 = splitter.finish();
     d1.reasoning.push_str(&d2.reasoning);
@@ -404,5 +428,33 @@ mod tests {
         let (r2, c2) = split_think("plain text");
         assert_eq!(r2, None);
         assert_eq!(c2, "plain text");
+    }
+
+    #[test]
+    fn think_splitter_handles_prompt_opened_think_state() {
+        let tags = ThinkTags::angle_think();
+        let (r, c) = split_think_with_tags_in_think(
+            "internal chain of thought</think>\nFinal answer.",
+            Some(&tags),
+            true,
+        );
+        assert_eq!(r.as_deref(), Some("internal chain of thought"));
+        assert_eq!(c, "\nFinal answer.");
+        assert!(!c.contains("</think>"));
+
+        let mut sp = ThinkSplitter::with_tags_in_think(tags, true);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for piece in ["step ", "1</th", "ink>clean ", "reply"] {
+            let d = sp.push(piece);
+            reasoning.push_str(&d.reasoning);
+            content.push_str(&d.content);
+        }
+        let tail = sp.finish();
+        reasoning.push_str(&tail.reasoning);
+        content.push_str(&tail.content);
+        assert_eq!(reasoning, "step 1");
+        assert_eq!(content, "clean reply");
+        assert!(!content.contains("</think>"));
     }
 }

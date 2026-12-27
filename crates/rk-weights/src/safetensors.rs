@@ -35,6 +35,12 @@ pub const fn dtype_name(dtype: SfDType) -> &'static str {
         SfDType::Int64 => "I64",
         SfDType::F64 => "F64",
         SfDType::Bool => "BOOL",
+        SfDType::Int16 => "I16",
+        SfDType::Uint8 => "U8",
+        SfDType::Uint16 => "U16",
+        SfDType::Uint32 => "U32",
+        SfDType::Uint64 => "U64",
+        SfDType::Fp8E8M0 => "F8_E8M0",
     }
 }
 
@@ -46,11 +52,17 @@ pub fn parse_safetensors_dtype(tag: &str) -> Result<(SfDType, u64), WeightError>
         "BF16" => Ok((SfDType::Bf16, 16)),
         "F8_E4M3" | "FP8_E4M3" => Ok((SfDType::Fp8E4M3, 8)),
         "F8_E5M2" | "FP8_E5M2" => Ok((SfDType::Fp8E5M2, 8)),
+        "F8_E8M0" | "FP8_E8M0" => Ok((SfDType::Fp8E8M0, 8)),
         "F4" | "FP4" | "F4_E2M1" => Ok((SfDType::Fp4E2M1, 4)),
-        "I8" | "U8" => Ok((SfDType::Int8, 8)),
+        "I8" => Ok((SfDType::Int8, 8)),
+        "U8" => Ok((SfDType::Uint8, 8)),
+        "I16" => Ok((SfDType::Int16, 16)),
+        "U16" => Ok((SfDType::Uint16, 16)),
         "I4" | "U4" => Ok((SfDType::Int4, 4)),
-        "I32" | "U32" => Ok((SfDType::Int32, 32)),
-        "I64" | "U64" => Ok((SfDType::Int64, 64)),
+        "I32" => Ok((SfDType::Int32, 32)),
+        "U32" => Ok((SfDType::Uint32, 32)),
+        "I64" => Ok((SfDType::Int64, 64)),
+        "U64" => Ok((SfDType::Uint64, 64)),
         "F64" => Ok((SfDType::F64, 64)),
         "BOOL" => Ok((SfDType::Bool, 8)),
         other => Err(WeightError::UnsupportedDtype(other.to_string())),
@@ -344,8 +356,15 @@ mod tests {
     fn supports_extended_safetensors_dtypes() {
         let cases = [
             ("F8_E5M2", SfDType::Fp8E5M2, 8u64, "F8_E5M2"),
+            ("F8_E8M0", SfDType::Fp8E8M0, 8u64, "F8_E8M0"),
+            ("I8", SfDType::Int8, 8u64, "I8"),
+            ("U8", SfDType::Uint8, 8u64, "U8"),
+            ("I16", SfDType::Int16, 16u64, "I16"),
+            ("U16", SfDType::Uint16, 16u64, "U16"),
             ("I32", SfDType::Int32, 32u64, "I32"),
+            ("U32", SfDType::Uint32, 32u64, "U32"),
             ("I64", SfDType::Int64, 64u64, "I64"),
+            ("U64", SfDType::Uint64, 64u64, "U64"),
             ("F64", SfDType::F64, 64u64, "F64"),
             ("BOOL", SfDType::Bool, 8u64, "BOOL"),
         ];
@@ -359,8 +378,14 @@ mod tests {
         let raw = encode_safetensors(
             &[
                 ("t.e5m2", "F8_E5M2", &[2], &[0x3cu8, 0x40]),
+                ("t.e8m0", "F8_E8M0", &[2], &[0x7fu8, 0x80]),
+                ("t.u8", "U8", &[2], &[1u8, 255]),
+                ("t.i16", "I16", &[1], &(-12i16).to_le_bytes()),
+                ("t.u16", "U16", &[1], &65000u16.to_le_bytes()),
                 ("t.i32", "I32", &[1], &42i32.to_le_bytes()),
+                ("t.u32", "U32", &[1], &42u32.to_le_bytes()),
                 ("t.i64", "I64", &[1], &(-7i64).to_le_bytes()),
+                ("t.u64", "U64", &[1], &7u64.to_le_bytes()),
                 ("t.f64", "F64", &[1], &1.5f64.to_le_bytes()),
                 ("t.bool", "BOOL", &[2], &[1u8, 0]),
             ],
@@ -370,8 +395,14 @@ mod tests {
         fs::write(&path, &raw).expect("write ext dtypes shard");
         let shard = SafetensorsShard::open(&path).expect("open ext dtypes shard");
         assert_eq!(shard.tensor_desc("t.e5m2").unwrap().dtype, SfDType::Fp8E5M2);
+        assert_eq!(shard.tensor_desc("t.e8m0").unwrap().dtype, SfDType::Fp8E8M0);
+        assert_eq!(shard.tensor_desc("t.u8").unwrap().dtype, SfDType::Uint8);
+        assert_eq!(shard.tensor_desc("t.i16").unwrap().dtype, SfDType::Int16);
+        assert_eq!(shard.tensor_desc("t.u16").unwrap().dtype, SfDType::Uint16);
         assert_eq!(shard.tensor_desc("t.i32").unwrap().dtype, SfDType::Int32);
+        assert_eq!(shard.tensor_desc("t.u32").unwrap().dtype, SfDType::Uint32);
         assert_eq!(shard.tensor_desc("t.i64").unwrap().dtype, SfDType::Int64);
+        assert_eq!(shard.tensor_desc("t.u64").unwrap().dtype, SfDType::Uint64);
         assert_eq!(shard.tensor_desc("t.f64").unwrap().dtype, SfDType::F64);
         assert_eq!(shard.tensor_desc("t.bool").unwrap().dtype, SfDType::Bool);
         let _ = fs::remove_file(path);

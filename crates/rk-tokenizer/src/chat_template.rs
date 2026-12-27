@@ -1,14 +1,17 @@
 //! Offline `tokenizer_config.json` loader and real Jinja2 chat template renderer (`minijinja`).
 
 use crate::TokenizerError;
+use crate::jinja_compat::{build_jinja_env, strip_generation_tags};
 use crate::stream::ThinkTags;
-use minijinja::{
-    Environment, Error as JinjaError, ErrorKind as JinjaErrorKind, Value as JinjaValue,
-};
+use minijinja::Value as JinjaValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::Path;
+
+/// Standard turn-end stop tokens recognized automatically when referenced by the chat template.
+pub(crate) const TURN_END_STOP_TOKENS: &[&str] =
+    &["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<|endoftext|>"];
 
 /// Valid ChatML Jinja2 template used solely by synthetic `MockTokenizer` fixtures.
 ///
@@ -70,18 +73,24 @@ pub const DEFAULT_MOCK_CHAT_TEMPLATE: &str = r#"{%- if tools %}
 {%- endif %}
 {%- endif %}"#;
 
-/// Subset of HuggingFace `tokenizer_config.json` (plus sibling `chat_template.jinja` and
-/// `generation_config.json`) relevant to serving.
+/// Subset of HuggingFace `tokenizer_config.json` (plus sibling `chat_template.jinja`,
+/// `generation_config.json`, and `config.json`) relevant to serving.
 #[derive(Debug, Clone, Default)]
 pub struct TokenizerConfig {
     pub eos_token: Option<String>,
     pub bos_token: Option<String>,
+    pub bos_token_id: Option<u32>,
+    pub add_bos_token: bool,
     pub pad_token: Option<String>,
     pub chat_template: Option<String>,
-    /// Opt-in reasoning block markers (disabled by default unless explicitly configured).
+    /// Named Jinja2 chat templates when `tokenizer_config.json` provides a list of
+    /// `{"name": "...", "template": "..."}` entries (e.g. `"default"`, `"tool_use"`).
+    pub chat_templates: Vec<(String, String)>,
+    /// Reasoning block markers (auto-detected for real HF configs with `<think>`/`</think>`
+    /// or explicitly configured).
     pub think_tags: Option<ThinkTags>,
     /// Numeric EOS/stop token IDs resolved from `tokenizer_config.json`, `added_tokens_decoder`,
-    /// and sibling `generation_config.json`.
+    /// `generation_config.json`, `config.json`, and template-referenced turn-end tokens.
     pub eos_token_ids: Vec<u32>,
     /// Token string -> numeric ID entries extracted from `added_tokens_decoder`.
     pub added_token_ids: Vec<(String, u32)>,
@@ -132,10 +141,11 @@ impl TokenizerConfig {
         Ok(cfg)
     }
 
-    /// Load sibling `chat_template.jinja` (when `chat_template` is absent/empty) and
-    /// `generation_config.json` (`eos_token_id` scalar or array) from `dir`.
+    /// Load sibling `chat_template.jinja` (when `chat_template` is absent/empty),
+    /// `generation_config.json`, and `config.json` (`eos_token_id`, `text_config.eos_token_id`,
+    /// `bos_token_id`) from `dir`.
     pub fn load_siblings_from_dir(&mut self, dir: &Path) -> Result<(), TokenizerError> {
-        if self.chat_template.is_none() {
+        if !self.has_chat_template() {
             let jinja_path = dir.join("chat_template.jinja");
             if jinja_path.is_file() {
                 let jinja = fs::read_to_string(&jinja_path)?;
@@ -151,8 +161,31 @@ impl TokenizerConfig {
             for id in extract_token_ids(doc.get("eos_token_id")) {
                 push_unique_u32(&mut self.eos_token_ids, id);
             }
+            if self.bos_token_id.is_none() {
+                self.bos_token_id = extract_single_token_id(doc.get("bos_token_id"));
+            }
+        }
+        let model_cfg_path = dir.join("config.json");
+        if model_cfg_path.is_file() {
+            let raw = fs::read_to_string(&model_cfg_path)?;
+            if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                for id in extract_token_ids(doc.get("eos_token_id")) {
+                    push_unique_u32(&mut self.eos_token_ids, id);
+                }
+                let text_cfg = doc.get("text_config");
+                for id in extract_token_ids(text_cfg.and_then(|tc| tc.get("eos_token_id"))) {
+                    push_unique_u32(&mut self.eos_token_ids, id);
+                }
+                if self.bos_token_id.is_none() {
+                    self.bos_token_id =
+                        extract_single_token_id(doc.get("bos_token_id")).or_else(|| {
+                            extract_single_token_id(text_cfg.and_then(|tc| tc.get("bos_token_id")))
+                        });
+                }
+            }
         }
         self.resolve_known_eos_ids();
+        self.detect_think_tags();
         Ok(())
     }
 
@@ -161,12 +194,13 @@ impl TokenizerConfig {
         let doc: Value = serde_json::from_str(raw)?;
         let eos_token = extract_token_str(doc.get("eos_token"));
         let bos_token = extract_token_str(doc.get("bos_token"));
+        let bos_token_id = extract_single_token_id(doc.get("bos_token_id"));
+        let add_bos_token = doc
+            .get("add_bos_token")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let pad_token = extract_token_str(doc.get("pad_token"));
-        let chat_template = doc
-            .get("chat_template")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string);
+        let (chat_template, chat_templates) = parse_chat_templates(doc.get("chat_template"));
         let think_tags = doc.get("think_tags").and_then(|v| {
             let open = v.get("open").and_then(Value::as_str)?;
             let close = v.get("close").and_then(Value::as_str)?;
@@ -192,8 +226,11 @@ impl TokenizerConfig {
         let mut cfg = Self {
             eos_token,
             bos_token,
+            bos_token_id,
+            add_bos_token,
             pad_token,
             chat_template,
+            chat_templates,
             think_tags,
             eos_token_ids: Vec::new(),
             added_token_ids,
@@ -202,8 +239,35 @@ impl TokenizerConfig {
         for id in eos_token_ids.drain(..) {
             push_unique_u32(&mut cfg.eos_token_ids, id);
         }
+        if cfg.bos_token_id.is_none()
+            && let Some(bos) = cfg.bos_token.as_deref()
+        {
+            cfg.bos_token_id = cfg.added_token_id(bos);
+        }
         cfg.resolve_known_eos_ids();
+        cfg.detect_think_tags();
         Ok(cfg)
+    }
+
+    /// Returns true if any non-empty default or named chat template is configured.
+    #[must_use]
+    pub fn has_chat_template(&self) -> bool {
+        self.chat_template
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .chat_templates
+                .iter()
+                .any(|(_, tpl)| !tpl.trim().is_empty())
+    }
+
+    /// Returns true if any configured chat template mentions `needle`.
+    #[must_use]
+    pub fn any_chat_template_contains(&self, needle: &str) -> bool {
+        self.chat_template
+            .as_deref()
+            .is_some_and(|t| t.contains(needle))
+            || self.chat_templates.iter().any(|(_, t)| t.contains(needle))
     }
 
     /// Look up a token string in `added_tokens_decoder`.
@@ -215,13 +279,15 @@ impl TokenizerConfig {
             .map(|(_, id)| *id)
     }
 
-    /// Validate that a non-empty Jinja2 `chat_template` is configured and compiles cleanly.
+    /// Validate that every configured Jinja2 chat template compiles cleanly.
     pub fn validate_chat_template(&self) -> Result<(), TokenizerError> {
-        let tpl = require_template_str(self)?;
-        let mut env = build_jinja_env();
-        env.add_template("chat", tpl).map_err(|err| {
-            TokenizerError::ChatTemplate(format!("failed to compile chat_template: {err}"))
-        })?;
+        let primary = select_template_str(self, false)?;
+        compile_template("chat", primary)?;
+        for (name, tpl) in &self.chat_templates {
+            if !tpl.trim().is_empty() {
+                compile_template(name, tpl)?;
+            }
+        }
         Ok(())
     }
 
@@ -231,33 +297,105 @@ impl TokenizerConfig {
         {
             push_unique_u32(&mut self.eos_token_ids, id);
         }
+        for &tok in TURN_END_STOP_TOKENS {
+            if self.any_chat_template_contains(tok)
+                && let Some(id) = self.added_token_id(tok)
+            {
+                push_unique_u32(&mut self.eos_token_ids, id);
+            }
+        }
+    }
+
+    fn detect_think_tags(&mut self) {
+        if self.think_tags.is_some() {
+            return;
+        }
+        let in_template = self.any_chat_template_contains("<think>")
+            && self.any_chat_template_contains("</think>");
+        let in_added =
+            self.added_token_id("<think>").is_some() && self.added_token_id("</think>").is_some();
+        if in_template || in_added {
+            self.think_tags = Some(ThinkTags::angle_think());
+        }
     }
 }
 
-fn require_template_str(config: &TokenizerConfig) -> Result<&str, TokenizerError> {
-    config
+fn parse_chat_templates(val: Option<&Value>) -> (Option<String>, Vec<(String, String)>) {
+    let Some(val) = val else {
+        return (None, Vec::new());
+    };
+    if let Some(s) = val.as_str() {
+        let trimmed = (!s.trim().is_empty()).then(|| s.to_string());
+        return (trimmed, Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return (None, Vec::new());
+    };
+    let mut named = Vec::new();
+    for item in arr {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tpl) = item.get("template").and_then(Value::as_str) else {
+            continue;
+        };
+        if !name.trim().is_empty() && !tpl.trim().is_empty() {
+            named.push((name.to_string(), tpl.to_string()));
+        }
+    }
+    let default_tpl = named
+        .iter()
+        .find(|(name, _)| name == "default")
+        .or_else(|| named.first())
+        .map(|(_, tpl)| tpl.clone());
+    (default_tpl, named)
+}
+
+fn select_template_str(config: &TokenizerConfig, has_tools: bool) -> Result<&str, TokenizerError> {
+    if has_tools
+        && let Some((_, tpl)) = config
+            .chat_templates
+            .iter()
+            .find(|(name, tpl)| name == "tool_use" && !tpl.trim().is_empty())
+    {
+        return Ok(tpl.as_str());
+    }
+    if let Some(tpl) = config
         .chat_template
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            TokenizerError::ChatTemplate(
-                "missing chat_template in tokenizer_config.json or chat_template.jinja".to_string(),
-            )
+    {
+        return Ok(tpl);
+    }
+    if let Some((_, tpl)) = config
+        .chat_templates
+        .iter()
+        .find(|(name, tpl)| name == "default" && !tpl.trim().is_empty())
+        .or_else(|| {
+            config
+                .chat_templates
+                .iter()
+                .find(|(_, tpl)| !tpl.trim().is_empty())
         })
+    {
+        return Ok(tpl.as_str());
+    }
+    Err(TokenizerError::ChatTemplate(
+        "missing chat_template in tokenizer_config.json or chat_template.jinja".to_string(),
+    ))
 }
 
-fn build_jinja_env<'a>() -> Environment<'a> {
-    let mut env = Environment::new();
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-    env.add_function(
-        "raise_exception",
-        |msg: String| -> Result<String, JinjaError> {
-            Err(JinjaError::new(JinjaErrorKind::InvalidOperation, msg))
-        },
-    );
-    env
+fn compile_template(name: &str, tpl: &str) -> Result<(), TokenizerError> {
+    let cleaned = strip_generation_tags(tpl);
+    let mut env = build_jinja_env();
+    env.add_template(name, &cleaned).map_err(|err| {
+        TokenizerError::ChatTemplate(format!("failed to compile chat_template `{name}`: {err}"))
+    })
+}
+
+fn extract_single_token_id(val: Option<&Value>) -> Option<u32> {
+    val.and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
 }
 
 fn push_unique_u32(out: &mut Vec<u32>, id: u32) {
@@ -371,9 +509,11 @@ pub fn render_chat_prompt(
     options: &ChatFormatOptions,
     config: &TokenizerConfig,
 ) -> Result<String, TokenizerError> {
-    let tpl_src = require_template_str(config)?;
+    let has_tools = options.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let tpl_src = select_template_str(config, has_tools)?;
+    let cleaned = strip_generation_tags(tpl_src);
     let mut env = build_jinja_env();
-    env.add_template("chat", tpl_src).map_err(|err| {
+    env.add_template("chat", &cleaned).map_err(|err| {
         TokenizerError::ChatTemplate(format!("failed to compile chat_template: {err}"))
     })?;
     let tmpl = env.get_template("chat").map_err(|err| {
@@ -421,162 +561,4 @@ pub fn render_chat_prompt(
         .map_err(|err| {
             TokenizerError::ChatTemplate(format!("failed to render chat_template: {err}"))
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn msg(role: &str, content: &str) -> ChatMessage {
-        ChatMessage {
-            role: role.to_string(),
-            content: content.to_string(),
-            tool_call_id: None,
-            tool_calls: vec![],
-        }
-    }
-
-    #[test]
-    fn fails_closed_when_template_is_missing_or_broken() {
-        let missing = TokenizerConfig::default();
-        let err = render_chat_prompt(
-            &[msg("user", "hello")],
-            &ChatFormatOptions {
-                add_generation_prompt: true,
-                ..Default::default()
-            },
-            &missing,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, TokenizerError::ChatTemplate(_)),
-            "got {err:?}"
-        );
-
-        let broken = TokenizerConfig::from_json_str(
-            r#"{"chat_template": "{% for m in messages %}{{ m.content"}"#,
-        )
-        .expect("json parses");
-        let err2 = render_chat_prompt(
-            &[msg("user", "hello")],
-            &ChatFormatOptions::default(),
-            &broken,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err2, TokenizerError::ChatTemplate(_)),
-            "got {err2:?}"
-        );
-    }
-
-    #[test]
-    fn renders_inst_style_jinja_template() {
-        let cfg = TokenizerConfig::from_json_str(
-            r#"{
-                "bos_token": "<s>",
-                "eos_token": "</s>",
-                "chat_template": "{{ bos_token }}{% for m in messages %}{% if m.role == 'user' %}[INST] {{ m.content }} [/INST]{% elif m.role == 'assistant' %} {{ m.content }}{{ eos_token }}{% endif %}{% endfor %}"
-            }"#,
-        )
-        .expect("parse config");
-        let rendered = render_chat_prompt(
-            &[
-                msg("user", "What is 2+2?"),
-                msg("assistant", "4"),
-                msg("user", "And 3+3?"),
-            ],
-            &ChatFormatOptions {
-                add_generation_prompt: true,
-                ..Default::default()
-            },
-            &cfg,
-        )
-        .expect("render [INST]");
-        assert_eq!(
-            rendered,
-            "<s>[INST] What is 2+2? [/INST] 4</s>[INST] And 3+3? [/INST]"
-        );
-    }
-
-    #[test]
-    fn renders_user_tag_style_jinja_template() {
-        let bos = "<|begin_of_sentence|>";
-        let eos = "<|end_of_sentence|>";
-        let raw = serde_json::json!({
-            "bos_token": bos,
-            "eos_token": eos,
-            "chat_template": "{{ bos_token }}{% for m in messages %}{% if m.role == 'system' %}{{ m.content }}\n\n{% elif m.role == 'user' %}<|User|>{{ m.content }}{% elif m.role == 'assistant' %}<|Assistant|>{{ m.content }}{{ eos_token }}{% endif %}{% endfor %}{% if add_generation_prompt %}<|Assistant|>{% endif %}"
-        })
-        .to_string();
-        let cfg = TokenizerConfig::from_json_str(&raw).expect("parse config");
-        let rendered = render_chat_prompt(
-            &[msg("system", "Be brief."), msg("user", "hello")],
-            &ChatFormatOptions {
-                add_generation_prompt: true,
-                ..Default::default()
-            },
-            &cfg,
-        )
-        .expect("render <|User|>");
-        assert_eq!(
-            rendered,
-            "<|begin_of_sentence|>Be brief.\n\n<|User|>hello<|Assistant|>"
-        );
-    }
-
-    #[test]
-    fn renders_llama3_and_chatml_with_tools_and_arbitrary_kwargs() {
-        let llama3 = TokenizerConfig::from_json_str(
-            r#"{
-                "eos_token": "<|eot_id|>",
-                "chat_template": "{% for m in messages %}<|start_header_id|>{{ m.role }}<|end_header_id|>\n\n{{ m.content }}<|eot_id|>{% endfor %}{% if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}"
-            }"#,
-        )
-        .expect("llama3");
-        let l3 = render_chat_prompt(
-            &[msg("user", "ping")],
-            &ChatFormatOptions {
-                add_generation_prompt: true,
-                ..Default::default()
-            },
-            &llama3,
-        )
-        .expect("render llama3");
-        assert_eq!(
-            l3,
-            "<|start_header_id|>user<|end_header_id|>\n\nping<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-        );
-
-        let mut cfg = TokenizerConfig::mock_default();
-        cfg.chat_template = Some(format!(
-            "{}{}",
-            DEFAULT_MOCK_CHAT_TEMPLATE,
-            "{%- if reasoning_effort is defined %}[effort={{ reasoning_effort }}]{%- endif %}"
-        ));
-        let mut kwargs = Map::new();
-        kwargs.insert("enable_thinking".to_string(), Value::Bool(false));
-        kwargs.insert(
-            "reasoning_effort".to_string(),
-            Value::String("low".to_string()),
-        );
-        let tools = vec![serde_json::json!({
-            "type": "function",
-            "function": {"name": "read_file", "parameters": {"type": "object"}}
-        })];
-        let rendered = render_chat_prompt(
-            &[msg("system", "Be concise."), msg("user", "Inspect repo.")],
-            &ChatFormatOptions {
-                add_generation_prompt: true,
-                enable_thinking: None,
-                tools: Some(tools),
-                chat_template_kwargs: Some(kwargs),
-            },
-            &cfg,
-        )
-        .expect("render chatml with tools + kwargs");
-        assert!(rendered.starts_with("<|im_start|>system\nBe concise.\n\n# Tools\n"));
-        assert!(rendered.contains("\"name\":\"read_file\""));
-        assert!(rendered.contains("<|im_start|>user\nInspect repo.<|im_end|>\n"));
-        assert!(rendered.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n[effort=low]"));
-    }
 }

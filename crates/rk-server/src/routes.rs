@@ -46,7 +46,7 @@ impl AppState {
         mut tokenizer_config: TokenizerConfig,
         metrics: Arc<MetricsRegistry>,
     ) -> Self {
-        if tokenizer_config.chat_template.is_none()
+        if !tokenizer_config.has_chat_template()
             && !tokenizer_config.is_explicit_config()
             && let Some(mock_tpl) = tokenizer.mock_chat_template()
         {
@@ -326,13 +326,24 @@ async fn reload_handler(State(state): State<AppState>, body: Bytes) -> Result<Re
         parse_json_body(&body)?
     };
     // Pre-load replacement tokenizer when the new model_dir carries a `tokenizer.json`
-    // so parse errors fail cleanly before tearing down the live backend.
+    // (or `tokenizer-compat/tokenizer.json`) so parse errors fail cleanly before tearing
+    // down the live backend.
     let pending_tokenizer = if let Some(dir) = req.model_dir.as_deref() {
         let dir_path = Path::new(dir);
-        if dir_path.join("tokenizer.json").is_file() {
+        if dir_path.join("tokenizer.json").is_file()
+            || dir_path
+                .join("tokenizer-compat")
+                .join("tokenizer.json")
+                .is_file()
+        {
             let (tok, cfg) = load_from_dir(dir_path).map_err(|e| {
                 ApiError::bad_request(format!("failed to load tokenizer: {e}"), Some("model_dir"))
             })?;
+            if cfg.has_chat_template() {
+                cfg.validate_chat_template().map_err(|e| {
+                    ApiError::bad_request(format!("invalid chat template: {e}"), Some("model_dir"))
+                })?;
+            }
             Some((Arc::from(tok) as Arc<dyn Tokenizer>, cfg))
         } else {
             None

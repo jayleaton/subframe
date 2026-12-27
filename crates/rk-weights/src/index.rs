@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Optional model metadata parsed from `config.json`.
+/// Optional model metadata parsed from `config.json` (including nested `text_config` on VLMs).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub model_type: Option<String>,
@@ -17,6 +17,48 @@ pub struct ModelConfig {
     pub hidden_size: Option<u64>,
     pub num_hidden_layers: Option<u64>,
     pub max_position_embeddings: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawTextConfig {
+    model_type: Option<String>,
+    #[serde(default)]
+    architectures: Vec<String>,
+    vocab_size: Option<u64>,
+    hidden_size: Option<u64>,
+    num_hidden_layers: Option<u64>,
+    max_position_embeddings: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawModelConfig {
+    model_type: Option<String>,
+    #[serde(default)]
+    architectures: Vec<String>,
+    vocab_size: Option<u64>,
+    hidden_size: Option<u64>,
+    num_hidden_layers: Option<u64>,
+    max_position_embeddings: Option<u64>,
+    text_config: Option<RawTextConfig>,
+}
+
+impl From<RawModelConfig> for ModelConfig {
+    fn from(raw: RawModelConfig) -> Self {
+        let tc = raw.text_config.unwrap_or_default();
+        let architectures = if raw.architectures.is_empty() {
+            tc.architectures
+        } else {
+            raw.architectures
+        };
+        Self {
+            model_type: raw.model_type.or(tc.model_type),
+            architectures,
+            vocab_size: raw.vocab_size.or(tc.vocab_size),
+            hidden_size: raw.hidden_size.or(tc.hidden_size),
+            num_hidden_layers: raw.num_hidden_layers.or(tc.num_hidden_layers),
+            max_position_embeddings: raw.max_position_embeddings.or(tc.max_position_embeddings),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -89,37 +131,60 @@ impl WeightStore {
         let config_path = path.join("config.json");
         let config = if config_path.is_file() {
             let text = fs::read_to_string(&config_path)?;
-            Some(serde_json::from_str::<ModelConfig>(&text)?)
+            Some(ModelConfig::from(serde_json::from_str::<RawModelConfig>(
+                &text,
+            )?))
         } else {
             None
         };
 
-        let index_path = path.join("model.safetensors.index.json");
-        if index_path.is_file() {
+        if let Some(index_path) = discover_index_manifest(path)? {
             return Self::open_indexed(path, &index_path, config);
         }
 
         let single_path = path.join("model.safetensors");
         if single_path.is_file() {
-            let shard = SafetensorsShard::open(&single_path)?;
-            let mut tensor_to_shard = BTreeMap::new();
-            for name in shard.tensors().keys() {
-                tensor_to_shard.insert(name.clone(), 0);
-            }
-            return Ok(Self {
-                root: path.to_path_buf(),
-                format: WeightFormat::Safetensors,
-                shards: vec![shard],
-                tensor_to_shard,
-                index_metadata: BTreeMap::new(),
-                config,
-            });
+            return Self::open_shards(path, vec![single_path], config);
+        }
+
+        let loose_shards = discover_safetensors_files(path)?;
+        if !loose_shards.is_empty() {
+            return Self::open_shards(path, loose_shards, config);
         }
 
         Err(WeightError::MissingManifest(format!(
-            "no model.safetensors.index.json or model.safetensors in {}",
+            "no model.safetensors.index.json, consolidated.safetensors.index.json, *.safetensors.index.json, or *.safetensors in {}",
             path.display()
         )))
+    }
+
+    fn open_shards(
+        root: &Path,
+        shard_paths: Vec<PathBuf>,
+        config: Option<ModelConfig>,
+    ) -> Result<Self, WeightError> {
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut tensor_to_shard = BTreeMap::new();
+        for (idx, shard_path) in shard_paths.into_iter().enumerate() {
+            let shard = SafetensorsShard::open(&shard_path)?;
+            for name in shard.tensors().keys() {
+                if tensor_to_shard.insert(name.clone(), idx).is_some() {
+                    return Err(WeightError::InvalidHeader(format!(
+                        "duplicate tensor `{name}` across safetensors shards in {}",
+                        root.display()
+                    )));
+                }
+            }
+            shards.push(shard);
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            format: WeightFormat::Safetensors,
+            shards,
+            tensor_to_shard,
+            index_metadata: BTreeMap::new(),
+            config,
+        })
     }
 
     fn open_indexed(
@@ -262,6 +327,49 @@ impl WeightStore {
     }
 }
 
+fn discover_index_manifest(dir: &Path) -> Result<Option<PathBuf>, WeightError> {
+    for preferred in [
+        "model.safetensors.index.json",
+        "consolidated.safetensors.index.json",
+    ] {
+        let candidate = dir.join(preferred);
+        if candidate.is_file() {
+            return Ok(Some(candidate));
+        }
+    }
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".safetensors.index.json"))
+        {
+            matches.push(path);
+        }
+    }
+    matches.sort();
+    Ok(matches.into_iter().next())
+}
+
+fn discover_safetensors_files(dir: &Path) -> Result<Vec<PathBuf>, WeightError> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".safetensors"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 fn validate_relative_shard_path(rel: &str) -> Result<(), WeightError> {
     if rel.is_empty() {
         return Err(WeightError::InvalidPath("empty shard filename".to_string()));
@@ -369,5 +477,66 @@ mod tests {
             Err(WeightError::InvalidPath(_))
         ));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discovers_consolidated_and_custom_manifests_and_nested_text_config() {
+        // 1. consolidated.safetensors.index.json + nested text_config in config.json
+        let dir1 = temp_dir("consolidated_idx");
+        fs::write(
+            dir1.join("consolidated-00001.safetensors"),
+            encode_safetensors(&[("scales", "F8_E8M0", &[4], &[1, 2, 3, 4])], None),
+        )
+        .expect("write shard");
+        fs::write(
+            dir1.join("consolidated.safetensors.index.json"),
+            r#"{"weight_map":{"scales":"consolidated-00001.safetensors"}}"#,
+        )
+        .expect("write consolidated index");
+        fs::write(
+            dir1.join("config.json"),
+            r#"{
+                "model_type": "vlm_wrapper",
+                "architectures": ["ExampleVlmForConditionalGeneration"],
+                "text_config": {
+                    "vocab_size": 128000,
+                    "hidden_size": 4096,
+                    "num_hidden_layers": 32,
+                    "max_position_embeddings": 131072
+                }
+            }"#,
+        )
+        .expect("write nested config");
+
+        let store1 = WeightStore::open(&dir1).expect("open consolidated index");
+        assert_eq!(store1.tensor_count(), 1);
+        assert_eq!(
+            store1.tensor_desc("scales").map(|d| d.dtype),
+            Some(SfDType::Fp8E8M0)
+        );
+        let cfg = store1.config().expect("nested config");
+        assert_eq!(cfg.vocab_size, Some(128000));
+        assert_eq!(cfg.hidden_size, Some(4096));
+        assert_eq!(cfg.num_hidden_layers, Some(32));
+        assert_eq!(cfg.max_position_embeddings, Some(131072));
+        assert_eq!(store1.summary().dtypes.get("F8_E8M0"), Some(&1));
+
+        // 2. Fallback discovery of single consolidated.safetensors without index json
+        let dir2 = temp_dir("single_custom");
+        fs::write(
+            dir2.join("consolidated.safetensors"),
+            encode_safetensors(&[("qweight", "U8", &[4], &[0, 1, 2, 3])], None),
+        )
+        .expect("write consolidated.safetensors");
+        let store2 = WeightStore::open(&dir2).expect("open fallback safetensors");
+        assert_eq!(store2.shard_count(), 1);
+        assert_eq!(
+            store2.tensor_desc("qweight").map(|d| d.dtype),
+            Some(SfDType::Uint8)
+        );
+        assert_eq!(store2.summary().dtypes.get("U8"), Some(&1));
+
+        let _ = fs::remove_dir_all(dir1);
+        let _ = fs::remove_dir_all(dir2);
     }
 }

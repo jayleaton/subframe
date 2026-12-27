@@ -172,3 +172,142 @@ async fn library_mode_router_merges_with_reexported_axum() {
     let _ = tx.send(());
     join.await.expect("join").expect("axum serve clean exit");
 }
+
+#[test]
+fn builder_rejects_zero_batch_and_context_limits_and_invalid_topology() {
+    let err = Server::builder(rk_mock_core::vtable())
+        .max_batch_size(0)
+        .build()
+        .err()
+        .expect("zero batch size should fail");
+    assert!(err.to_string().contains("max_batch_size"));
+
+    let err = Server::builder(rk_mock_core::vtable())
+        .max_context_tokens(0)
+        .build()
+        .err()
+        .expect("zero context should fail");
+    assert!(err.to_string().contains("max_context_tokens"));
+
+    let err = Server::builder(rk_mock_core::vtable())
+        .topology(subframe::abi::TopologyConfig {
+            tp_size: 2,
+            world_size: 2,
+            comm_transport: subframe::abi::SF_COMM_NONE,
+            ..Default::default()
+        })
+        .build()
+        .err()
+        .expect("invalid multi-rank topology should fail");
+    assert!(err.to_string().contains("topology.comm_transport"));
+}
+
+#[test]
+fn builder_initializes_from_static_vtable_and_library() {
+    let server = Server::builder(rk_mock_core::vtable())
+        .model_name("embedded-example")
+        .max_batch_size(4)
+        .max_context_tokens(1024)
+        .spec_mode(SpecMode::Off)
+        .build()
+        .expect("build from static vtable");
+    assert_eq!(server.state().config.model_name, "embedded-example");
+    assert_eq!(server.metadata().backend_name(), "cpu_mock");
+
+    let lib =
+        subframe::abi::CoreLibrary::from_static_vtable(rk_mock_core::vtable()).expect("static lib");
+    let server2 = Server::builder(lib)
+        .max_batch_size(2)
+        .build()
+        .expect("build from Arc<CoreLibrary>");
+    assert_eq!(server2.metadata().backend_name(), "cpu_mock");
+}
+
+fn write_minimal_tokenizer(path: &std::path::Path) {
+    let doc = json!({
+        "version": "1.0",
+        "added_tokens": [{
+            "id": 2,
+            "content": "<|im_end|>",
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }],
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        "model": {
+            "type": "BPE",
+            "vocab": {"h": 0, "i": 1},
+            "merges": []
+        }
+    });
+    std::fs::write(path, doc.to_string()).expect("write tokenizer.json");
+}
+
+#[test]
+fn builder_fails_closed_without_tokenizer_and_validates_chat_template_at_startup() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("sf_tok_failclosed_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    // 1. Real model_dir without tokenizer.json must fail closed (never MockTokenizer).
+    let err = Server::builder(rk_mock_core::vtable())
+        .model_dir(dir.to_string_lossy().to_string())
+        .build()
+        .err()
+        .expect("missing tokenizer.json must fail closed");
+    assert!(
+        err.to_string().contains("no tokenizer.json"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Providing tokenizer-compat/tokenizer.json unblocks loading automatically.
+    let compat = dir.join("tokenizer-compat");
+    std::fs::create_dir_all(&compat).expect("mkdir compat");
+    write_minimal_tokenizer(&compat.join("tokenizer.json"));
+    let server = Server::builder(rk_mock_core::vtable())
+        .model_dir(dir.to_string_lossy().to_string())
+        .think_tags(Some(subframe::tokenizer::ThinkTags::new("[T]", "[/T]")))
+        .build()
+        .expect("build with tokenizer-compat");
+    assert_eq!(
+        server.state().effective_think_tags(),
+        Some(subframe::tokenizer::ThinkTags::new("[T]", "[/T]"))
+    );
+
+    // 3. Explicit tokenizer_path works even when model_dir has no tokenizer at all.
+    let empty_dir =
+        std::env::temp_dir().join(format!("sf_tok_explicit_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
+    let server_explicit = Server::builder(rk_mock_core::vtable())
+        .model_dir(empty_dir.to_string_lossy().to_string())
+        .tokenizer_path(compat.join("tokenizer.json").to_string_lossy().to_string())
+        .think_tags(None)
+        .build()
+        .expect("build with explicit tokenizer_path");
+    assert_eq!(server_explicit.state().effective_think_tags(), None);
+
+    // 4. Broken chat_template.jinja fails fast at startup build(), not on first request.
+    std::fs::write(dir.join("chat_template.jinja"), "{% for m in messages %}{{")
+        .expect("write broken template");
+    let tpl_err = Server::builder(rk_mock_core::vtable())
+        .model_dir(dir.to_string_lossy().to_string())
+        .build()
+        .err()
+        .expect("broken chat template must fail at startup");
+    assert!(
+        tpl_err
+            .to_string()
+            .contains("invalid chat template at startup"),
+        "unexpected template err: {tpl_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&empty_dir);
+}

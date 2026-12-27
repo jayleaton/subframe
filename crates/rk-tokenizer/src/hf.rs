@@ -1,5 +1,6 @@
 //! HuggingFace `tokenizer.json` runtime backed by the official Rust `tokenizers` crate.
 
+use crate::chat_template::TURN_END_STOP_TOKENS;
 use crate::{Tokenizer, TokenizerConfig, TokenizerError};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -16,6 +17,7 @@ pub struct HfTokenizer {
     eos_id: u32,
     eos_ids: Vec<u32>,
     bos_id: Option<u32>,
+    add_bos_token: bool,
     pure_byte_level_decoder: bool,
     byte_level_decoder: bool,
     metaspace_replacement: Option<char>,
@@ -63,11 +65,19 @@ impl HfTokenizer {
         for &id in &config.eos_token_ids {
             push_eos(&mut eos_ids, id);
         }
+        for &tok in TURN_END_STOP_TOKENS {
+            if config.any_chat_template_contains(tok)
+                && let Some(id) = inner.token_to_id(tok)
+            {
+                push_eos(&mut eos_ids, id);
+            }
+        }
         if eos_ids.is_empty() {
             let fallback = inner
                 .token_to_id("<|endoftext|>")
                 .or_else(|| inner.token_to_id("<|im_end|>"))
                 .or_else(|| inner.token_to_id("<|eot_id|>"))
+                .or_else(|| inner.token_to_id("<end_of_turn>"))
                 .or_else(|| inner.token_to_id("</s>"))
                 .unwrap_or(0);
             eos_ids.push(fallback);
@@ -77,7 +87,9 @@ impl HfTokenizer {
             .bos_token
             .as_deref()
             .and_then(|s| inner.token_to_id(s))
+            .or(config.bos_token_id)
             .or_else(|| inner.token_to_id("<s>"));
+        let add_bos_token = config.add_bos_token;
 
         let pure_byte_level_decoder = root
             .get("decoder")
@@ -101,6 +113,7 @@ impl HfTokenizer {
             eos_id,
             eos_ids,
             bos_id,
+            add_bos_token,
             pure_byte_level_decoder,
             byte_level_decoder,
             metaspace_replacement,
@@ -141,6 +154,10 @@ impl Tokenizer for HfTokenizer {
 
     fn bos_token_id(&self) -> Option<u32> {
         self.bos_id
+    }
+
+    fn add_bos_token(&self) -> bool {
+        self.add_bos_token
     }
 
     fn decode_token_bytes(&self, token: u32) -> Vec<u8> {

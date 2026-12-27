@@ -3,6 +3,7 @@
 
 pub mod chat_template;
 pub mod hf;
+mod jinja_compat;
 pub mod stream;
 
 pub use chat_template::{
@@ -12,6 +13,7 @@ pub use chat_template::{
 pub use hf::HfTokenizer;
 pub use stream::{
     StreamingDetokenizer, ThinkDelta, ThinkSplitter, ThinkTags, split_think, split_think_with_tags,
+    split_think_with_tags_in_think,
 };
 
 use std::collections::HashMap;
@@ -40,6 +42,11 @@ pub trait Tokenizer: Send + Sync {
     /// Optional beginning-of-sequence token ID.
     fn bos_token_id(&self) -> Option<u32> {
         None
+    }
+
+    /// Whether raw text completions should prepend `bos_token_id()` when not already present.
+    fn add_bos_token(&self) -> bool {
+        false
     }
 
     /// Built-in Jinja2 chat template for synthetic mock tokenizers only. Real tokenizers
@@ -377,30 +384,124 @@ impl Tokenizer for MockTokenizer {
     }
 }
 
-/// Load a tokenizer from a model directory containing `tokenizer.json`
-/// (and optional `tokenizer_config.json`, `chat_template.jinja`, `generation_config.json`),
-/// returning both the tokenizer and config.
+/// Load a tokenizer from a model directory containing `tokenizer.json` (or fallback
+/// `tokenizer-compat/tokenizer.json`, plus optional `tokenizer_config.json`,
+/// `chat_template.jinja`, `generation_config.json`, `config.json`), returning both
+/// the tokenizer and config.
 pub fn load_from_dir(
     dir: impl AsRef<Path>,
 ) -> Result<(Box<dyn Tokenizer>, TokenizerConfig), TokenizerError> {
-    let dir = dir.as_ref();
-    let cfg_path = dir.join("tokenizer_config.json");
-    let config = if cfg_path.is_file() {
-        TokenizerConfig::from_file(&cfg_path)?
+    load_from_dir_with_extra(dir.as_ref(), None)
+}
+
+/// Load a tokenizer from either a directory or a direct `tokenizer.json` file path.
+pub fn load_from_path(
+    path: impl AsRef<Path>,
+) -> Result<(Box<dyn Tokenizer>, TokenizerConfig), TokenizerError> {
+    load_from_path_with_model_dir(path.as_ref(), None)
+}
+
+/// Load a tokenizer from an explicit directory or `tokenizer.json` file path, merging
+/// sibling metadata (`chat_template.jinja`, `generation_config.json`, `config.json`) from
+/// `model_dir` when absent from the tokenizer's own directory.
+pub fn load_from_path_with_model_dir(
+    path: impl AsRef<Path>,
+    model_dir: Option<&Path>,
+) -> Result<(Box<dyn Tokenizer>, TokenizerConfig), TokenizerError> {
+    let path = path.as_ref();
+    if path.is_dir() {
+        return load_from_dir_with_extra(path, model_dir);
+    }
+    if path.is_file() {
+        let tok_dir = path.parent();
+        let mut config = load_config_for_dirs(tok_dir, model_dir)?;
+        let tok = HfTokenizer::from_file(path, &config)?;
+        finalize_loaded_config(&mut config, &tok);
+        return Ok((Box::new(tok), config));
+    }
+    Err(TokenizerError::Unsupported(format!(
+        "tokenizer path does not exist: {}",
+        path.display()
+    )))
+}
+
+fn load_from_dir_with_extra(
+    dir: &Path,
+    extra_dir: Option<&Path>,
+) -> Result<(Box<dyn Tokenizer>, TokenizerConfig), TokenizerError> {
+    let root_tok = dir.join("tokenizer.json");
+    if root_tok.is_file() {
+        let mut config = load_config_for_dirs(Some(dir), extra_dir)?;
+        let tok = HfTokenizer::from_file(&root_tok, &config)?;
+        finalize_loaded_config(&mut config, &tok);
+        return Ok((Box::new(tok), config));
+    }
+
+    let compat_dir = dir.join("tokenizer-compat");
+    let compat_tok = compat_dir.join("tokenizer.json");
+    if compat_tok.is_file() {
+        eprintln!(
+            "subframe: root tokenizer.json absent in {}; using {}",
+            dir.display(),
+            compat_tok.display()
+        );
+        let mut config = load_config_for_dirs(Some(&compat_dir), Some(dir))?;
+        if let Some(extra) = extra_dir
+            && extra != dir
+            && extra != compat_dir
+        {
+            config.load_siblings_from_dir(extra)?;
+        }
+        let tok = HfTokenizer::from_file(&compat_tok, &config)?;
+        finalize_loaded_config(&mut config, &tok);
+        return Ok((Box::new(tok), config));
+    }
+
+    Err(TokenizerError::Unsupported(format!(
+        "no tokenizer.json (or tokenizer-compat/tokenizer.json) found in {} — pass `--tokenizer <path>` to specify a tokenizer directory or tokenizer.json file",
+        dir.display()
+    )))
+}
+
+fn load_config_for_dirs(
+    primary: Option<&Path>,
+    fallback: Option<&Path>,
+) -> Result<TokenizerConfig, TokenizerError> {
+    let primary_cfg = primary.map(|d| d.join("tokenizer_config.json"));
+    let fallback_cfg = fallback.map(|d| d.join("tokenizer_config.json"));
+    let mut config = if let Some(p) = primary_cfg.as_deref()
+        && p.is_file()
+    {
+        TokenizerConfig::from_file(p)?
+    } else if let Some(f) = fallback_cfg.as_deref()
+        && f.is_file()
+    {
+        TokenizerConfig::from_file(f)?
     } else {
-        let mut cfg = TokenizerConfig::without_template();
-        cfg.load_siblings_from_dir(dir)?;
-        cfg
+        TokenizerConfig::without_template()
     };
-    let tok_path = dir.join("tokenizer.json");
-    if tok_path.is_file() {
-        let tok = HfTokenizer::from_file(&tok_path, &config)?;
-        Ok((Box::new(tok), config))
-    } else {
-        Err(TokenizerError::Unsupported(format!(
-            "no tokenizer.json found in {}",
-            dir.display()
-        )))
+    if let Some(d) = primary {
+        config.load_siblings_from_dir(d)?;
+    }
+    if let Some(d) = fallback
+        && Some(d) != primary
+    {
+        config.load_siblings_from_dir(d)?;
+    }
+    Ok(config)
+}
+
+fn finalize_loaded_config(config: &mut TokenizerConfig, tok: &HfTokenizer) {
+    if config.think_tags.is_none()
+        && tok.token_id("<think>").is_some()
+        && tok.token_id("</think>").is_some()
+    {
+        config.think_tags = Some(ThinkTags::angle_think());
+    }
+    for id in tok.eos_token_ids() {
+        if !config.eos_token_ids.contains(&id) {
+            config.eos_token_ids.push(id);
+        }
     }
 }
 

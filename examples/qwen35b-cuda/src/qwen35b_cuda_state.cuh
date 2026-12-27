@@ -399,6 +399,29 @@ static inline int upload_experts_for_layer(
         qwen_set_err(err, err_cap, "OOM allocating BF16 expert tensors");
         return 0;
     }
+    snprintf(k, sizeof(k), "model.language_model.layers.%u.mlp.experts.gate_up_proj", L);
+    const QwenStTensor *tgu = qwen_st_find(st, k);
+    snprintf(k, sizeof(k), "model.language_model.layers.%u.mlp.experts.down_proj", L);
+    const QwenStTensor *tdn = qwen_st_find(st, k);
+    if (tgu != NULL && tdn != NULL) {
+        const uint8_t *src_gu = (const uint8_t *)qwen_st_data(st, tgu);
+        const uint8_t *src_dn = (const uint8_t *)qwen_st_data(st, tdn);
+        if (tgu->dtype != QWEN_DTYPE_BF16 || tdn->dtype != QWEN_DTYPE_BF16
+            || src_gu == NULL || src_dn == NULL
+            || tgu->data_bytes != (size_t)E * 2u * w_each || tdn->data_bytes != (size_t)E * w_each
+            || cudaMemcpyAsync(lw->exp_down_bf16, src_dn, (size_t)E * w_each, cudaMemcpyHostToDevice, be->stream) != cudaSuccess) {
+            snprintf(err, err_cap, "failed uploading fused 3D BF16 experts for layer %u", L);
+            return 0;
+        }
+        for (uint32_t e = 0u; e < E; ++e) {
+            if (cudaMemcpyAsync(lw->exp_gate_bf16 + (size_t)e * I * H, src_gu + (size_t)e * 2u * w_each, w_each, cudaMemcpyHostToDevice, be->stream) != cudaSuccess
+                || cudaMemcpyAsync(lw->exp_up_bf16 + (size_t)e * I * H, src_gu + ((size_t)e * 2u + 1u) * w_each, w_each, cudaMemcpyHostToDevice, be->stream) != cudaSuccess) {
+                snprintf(err, err_cap, "failed uploading fused 3D BF16 gate_up layer %u expert %u", L, e);
+                return 0;
+            }
+        }
+        return 1;
+    }
     for (uint32_t e = 0u; e < E; ++e) {
         const char *projs[3] = { "gate_proj", "up_proj", "down_proj" };
         __nv_bfloat16 *wdst[3] = {

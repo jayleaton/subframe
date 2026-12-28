@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 16 16" role="img" aria-labelledby="subframe-mark-title">
+  <title id="subframe-mark-title">SubFrame</title>
+  <path fill="#80b4ff" d="M2 0H15A1 1 0 0 1 16 1V2A1 1 0 0 1 15 3H4A1 1 0 0 0 3 4V15A1 1 0 0 1 2 16H1A1 1 0 0 1 0 15V2A2 2 0 0 1 2 0Z"/>
+  <path fill="#ff6028" d="M7 5H14A2 2 0 0 1 16 7V14A2 2 0 0 1 14 16H7A2 2 0 0 1 5 14V7A2 2 0 0 1 7 5Z M8 8.8V12.2A0.8 0.8 0 0 0 8.8 13H12.2A0.8 0.8 0 0 0 13 12.2V8.8A0.8 0.8 0 0 0 12.2 8H8.8A0.8 0.8 0 0 0 8 8.8Z"/>
+</svg>

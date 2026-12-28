@@ -2,13 +2,16 @@
 
 pub mod executor;
 pub mod prefix_cache;
+mod prefix_cache_tier;
 pub mod prefix_key;
+pub mod spill_store;
 
 pub use executor::KvSlotExecutor;
 pub use prefix_cache::PrefixCache;
 pub use prefix_key::{
     CachedPrefixInfo, PrefixCacheConfig, PrefixKey, PrefixMatch, common_prefix_len_with_vision,
 };
+pub use spill_store::{CoreKvSpillStore, KvSlotSpillOps, KvSpillRecord, KvSpillStore};
 
 use rk_telemetry::Sha256;
 

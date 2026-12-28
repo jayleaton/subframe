@@ -1,8 +1,9 @@
 //! Public request, sampling, configuration, streaming, and teacher-force types.
 
+use crate::policy::SchedulerPolicy;
 use core::fmt;
 use rk_abi::{AbiError, CoreCreateConfig, CoreLibrary, WeightLoadConfig};
-use rk_kv::{KvBudget, PrefixCacheConfig};
+use rk_kv::{KvBudget, KvSpillStore, PrefixCacheConfig};
 use rk_telemetry::TokenHashDigest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,7 +125,7 @@ impl fmt::Debug for EventNotifier {
 }
 
 /// Extended engine-thread scheduler configuration wrapping `SchedulerConfig`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EngineConfig {
     pub scheduler: SchedulerConfig,
     pub prefill_chunk_cold: usize,
@@ -142,6 +143,39 @@ pub struct EngineConfig {
     pub copy_history_len: usize,
     pub burst_coalesce_window: Duration,
     pub prefix_cache_override: Option<PrefixCacheConfig>,
+    pub kv_spill_store: Option<Arc<dyn KvSpillStore>>,
+    pub scheduler_policy: Option<Arc<dyn SchedulerPolicy>>,
+}
+
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("scheduler", &self.scheduler)
+            .field("prefill_chunk_cold", &self.prefill_chunk_cold)
+            .field("prefill_chunk_mixed", &self.prefill_chunk_mixed)
+            .field("enable_speculation", &self.enable_speculation)
+            .field("spec_mode", &self.spec_mode)
+            .field("enable_prefix_cache", &self.enable_prefix_cache)
+            .field("enable_copy_draft", &self.enable_copy_draft)
+            .field("sampling_top_k", &self.sampling_top_k)
+            .field("eos_token_ids", &self.eos_token_ids)
+            .field("capture_phase", &self.capture_phase)
+            .field("phase_ring_capacity", &self.phase_ring_capacity)
+            .field("token_channel_capacity", &self.token_channel_capacity)
+            .field("max_pending_requests", &self.max_pending_requests)
+            .field("copy_history_len", &self.copy_history_len)
+            .field("burst_coalesce_window", &self.burst_coalesce_window)
+            .field("prefix_cache_override", &self.prefix_cache_override)
+            .field(
+                "kv_spill_store",
+                &self.kv_spill_store.as_ref().map(|_| "<custom>"),
+            )
+            .field(
+                "scheduler_policy",
+                &self.scheduler_policy.as_ref().map(|_| "<custom>"),
+            )
+            .finish()
+    }
 }
 
 impl EngineConfig {
@@ -166,6 +200,8 @@ impl EngineConfig {
             copy_history_len: 4096,
             burst_coalesce_window: Duration::from_millis(DEFAULT_BURST_COALESCE_MS),
             prefix_cache_override: None,
+            kv_spill_store: None,
+            scheduler_policy: None,
         }
     }
 }

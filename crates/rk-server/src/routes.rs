@@ -2,6 +2,7 @@
 
 use crate::ServerConfig;
 use crate::backend::{InferenceBackend, ReloadRequest, TeacherForceRequest};
+use crate::codec::{DefaultOutputCodec, OutputCodec};
 use crate::handlers::{chat_completions_handler, completions_handler};
 use crate::reload::execute_serialized_reload;
 use crate::types::{
@@ -19,7 +20,9 @@ use rk_abi::{
 };
 use rk_scheduler::{EngineHealth, MAX_TEACHER_FORCE_ENTRIES};
 use rk_telemetry::MetricsRegistry;
-use rk_tokenizer::{ChatFormatOptions, ThinkTags, Tokenizer, TokenizerConfig, render_chat_prompt};
+use rk_tokenizer::{
+    ChatFormatOptions, JinjaPromptFormatter, PromptFormatter, ThinkTags, Tokenizer, TokenizerConfig,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -41,6 +44,8 @@ pub struct RuntimeSnapshot {
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub backend: Arc<dyn InferenceBackend>,
+    prompt_formatter: Arc<dyn PromptFormatter>,
+    output_codec: Arc<dyn OutputCodec>,
     runtime: Arc<RwLock<Arc<RuntimeSnapshot>>>,
     loaded_core_paths: Arc<RwLock<HashSet<PathBuf>>>,
     reload_lock: Arc<AsyncMutex<()>>,
@@ -76,12 +81,38 @@ impl AppState {
         Self {
             config: Arc::new(config),
             backend,
+            prompt_formatter: Arc::new(JinjaPromptFormatter),
+            output_codec: Arc::new(DefaultOutputCodec),
             runtime: Arc::new(RwLock::new(snapshot)),
             loaded_core_paths: Arc::new(RwLock::new(loaded_cores)),
             reload_lock: Arc::new(AsyncMutex::new(())),
             metrics,
             next_req_id: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Replace the active [`PromptFormatter`] adapter on this router state.
+    #[must_use]
+    pub fn with_prompt_formatter(mut self, formatter: Arc<dyn PromptFormatter>) -> Self {
+        self.prompt_formatter = formatter;
+        self
+    }
+
+    /// Replace the active [`OutputCodec`] adapter on this router state.
+    #[must_use]
+    pub fn with_output_codec(mut self, codec: Arc<dyn OutputCodec>) -> Self {
+        self.output_codec = codec;
+        self
+    }
+
+    #[must_use]
+    pub fn prompt_formatter(&self) -> Arc<dyn PromptFormatter> {
+        Arc::clone(&self.prompt_formatter)
+    }
+
+    #[must_use]
+    pub fn output_codec(&self) -> Arc<dyn OutputCodec> {
+        Arc::clone(&self.output_codec)
     }
 
     /// Capture one atomic `(generation, tokenizer, tokenizer_config)` snapshot for a request.
@@ -299,7 +330,9 @@ async fn load_handler(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let thinking_enabled = state.effective_think_tags().is_some();
+    let thinking_enabled = state
+        .output_codec
+        .supports_thinking(state.effective_think_tags().as_ref());
     Json(json!({
         "object": "list",
         "data": [{
@@ -393,17 +426,19 @@ async fn tokenize_handler(
             .and_then(Value::as_bool);
         let tools = req.tools.filter(|t| !t.is_empty());
         let normalized = normalize_messages(&msgs)?;
-        render_chat_prompt(
-            &normalized,
-            &ChatFormatOptions {
-                add_generation_prompt: true,
-                enable_thinking,
-                tools,
-                chat_template_kwargs,
-            },
-            tokenizer_config,
-        )
-        .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?
+        state
+            .prompt_formatter
+            .format_chat(
+                &normalized,
+                &ChatFormatOptions {
+                    add_generation_prompt: true,
+                    enable_thinking,
+                    tools,
+                    chat_template_kwargs,
+                },
+                tokenizer_config,
+            )
+            .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?
     } else {
         return Err(ApiError::bad_request(
             "expected one of `prompt`, `text`, or `messages`",

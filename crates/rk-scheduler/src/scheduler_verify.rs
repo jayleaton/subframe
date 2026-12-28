@@ -3,6 +3,7 @@
 //! single batched `slot_commit_batch`, and post-commit `draft_absorb`.
 
 use crate::api::EngineError;
+use crate::policy::DraftWidthContext;
 use crate::scheduler::Scheduler;
 use crate::scheduler_steps::record_step_telemetry_parts;
 use crate::spec::{allocate_batch_widths_marginal, allocate_batch_widths_with_draft};
@@ -37,7 +38,7 @@ impl Scheduler {
                 .max_tokens
                 .saturating_sub(slot.generated_tokens)
                 .min(max_seq.saturating_sub(slot.pos));
-            let desired = if n == 1 {
+            let default_width = if n == 1 {
                 self.pair_state.select_width(rem, slot.first_decode_step)
             } else if self.drafter_emits_confidences {
                 // Batched confidence-emitting drafters propose at step1_width in one GPU pass,
@@ -48,6 +49,21 @@ impl Scheduler {
                     .select_width(rem, slot.first_decode_step)
                     .min(batched_cap)
             };
+            let desired = self
+                .policy
+                .select_draft_width(&DraftWidthContext {
+                    request_id: slot.request_id,
+                    verify_batch_size: n,
+                    remaining_tokens: rem,
+                    first_decode_step: slot.first_decode_step,
+                    max_draft_width: max_w as u32,
+                    batched_cap,
+                    drafter_emits_confidences: self.drafter_emits_confidences,
+                    spec_accept_ema: slot.spec_accept_ema,
+                    default_width,
+                })
+                .min(max_w as u32)
+                .min(rem.saturating_sub(1));
             self.scratch.draft_slot_ids.push(slot.core_slot_id);
             self.scratch.draft_pos_offsets.push(slot.pos);
             self.scratch.draft_anchors.push(slot.anchor_token);
@@ -315,6 +331,8 @@ impl Scheduler {
                 .push(commit_count as u32);
 
             if k > 0 {
+                self.policy
+                    .on_verify_observation(k as u32, accepted_drafts as u32, n);
                 if n == 1 {
                     self.pair_state
                         .observe(k as u32, accepted_drafts as u32, draft_us, verify_us);

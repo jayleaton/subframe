@@ -14,6 +14,7 @@ pub mod engine;
 mod engine_loop;
 mod engine_reload;
 pub mod health;
+pub mod policy;
 pub mod sampler;
 pub mod scheduler;
 mod scheduler_admit;
@@ -40,6 +41,10 @@ pub use dist_rendezvous::{
 };
 pub use engine::EngineHandle;
 pub use health::EngineHealth;
+pub use policy::{
+    AdmissionContext, DecodeRoute, DecodeRouteContext, DefaultSchedulerPolicy, DraftWidthContext,
+    SchedulerPolicy, WaitingCandidate,
+};
 pub use sampler::{DEFAULT_SAMPLING_SEED, SplitMix64, sample_from_topk};
 pub use scheduler::Scheduler;
 pub use scratch::{SamplingPolicy, SpeculationLimits, StepScratchBuffers};

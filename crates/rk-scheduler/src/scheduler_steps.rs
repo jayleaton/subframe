@@ -1,6 +1,7 @@
 //! Hot-path zero-allocation decode, speculative verify-replay, native MTP, and seeded sampling steps.
 
-use crate::api::{EngineError, FinishReason, SpecMode, TokenEvent};
+use crate::api::{EngineError, FinishReason, TokenEvent};
+use crate::policy::{DecodeRoute, DecodeRouteContext, sanitize_decode_route};
 use crate::sampler::sample_from_topk;
 pub(crate) use crate::scheduler::record_step_telemetry_parts;
 use crate::scheduler::{Scheduler, SlotPhase};
@@ -42,58 +43,29 @@ impl Scheduler {
                 continue;
             }
 
-            let can_speculate = self.config.enable_speculation
-                && self.config.spec_mode != SpecMode::Off
-                && slot.allow_speculation
-                && remaining > 1;
-            let verify_w = self.spec_limits.verify_max_draft_width;
-            let mtp_w = self.spec_limits.mtp_max_draft_width;
-            let can_mtp_route = can_speculate
-                && mtp_w > 0
-                && match self.config.spec_mode {
-                    SpecMode::Mtp => true,
-                    SpecMode::Auto => !has_ext_drafter,
-                    SpecMode::Off | SpecMode::Draft => false,
-                };
-
-            if slot.temperature > 0.0 {
-                if can_mtp_route && self.core_supports_sampled_step {
-                    self.scratch.decode_mtp_idx.push(idx);
-                } else {
-                    self.scratch.decode_sampled_idx.push(idx);
-                }
-            } else if can_speculate {
-                match self.config.spec_mode {
-                    SpecMode::Off => self.scratch.decode_plain_idx.push(idx),
-                    SpecMode::Mtp => {
-                        if mtp_w > 0 {
-                            self.scratch.decode_mtp_idx.push(idx);
-                        } else {
-                            self.scratch.decode_plain_idx.push(idx);
-                        }
-                    }
-                    SpecMode::Draft => {
-                        if (has_ext_drafter || self.config.enable_copy_draft) && verify_w > 0 {
-                            self.scratch.decode_verify_idx.push(idx);
-                        } else {
-                            self.scratch.decode_plain_idx.push(idx);
-                        }
-                    }
-                    SpecMode::Auto => {
-                        if has_ext_drafter && verify_w > 0 {
-                            self.scratch.decode_verify_idx.push(idx);
-                        } else if !has_ext_drafter && mtp_w > 0 {
-                            self.scratch.decode_mtp_idx.push(idx);
-                        } else if !has_ext_drafter && self.config.enable_copy_draft && verify_w > 0
-                        {
-                            self.scratch.decode_verify_idx.push(idx);
-                        } else {
-                            self.scratch.decode_plain_idx.push(idx);
-                        }
-                    }
-                }
-            } else {
-                self.scratch.decode_plain_idx.push(idx);
+            let route_ctx = DecodeRouteContext {
+                request_id: slot.request_id,
+                active_batch_size: self.active_count,
+                remaining_tokens: remaining,
+                generated_tokens: slot.generated_tokens,
+                temperature: slot.temperature,
+                allow_speculation: slot.allow_speculation,
+                enable_speculation: self.config.enable_speculation,
+                spec_mode: self.config.spec_mode,
+                has_ext_drafter,
+                enable_copy_draft: self.config.enable_copy_draft,
+                verify_max_draft_width: self.spec_limits.verify_max_draft_width,
+                mtp_max_draft_width: self.spec_limits.mtp_max_draft_width,
+                core_supports_sampled_step: self.core_supports_sampled_step,
+                spec_accept_ema: slot.spec_accept_ema,
+            };
+            let route =
+                sanitize_decode_route(self.policy.select_decode_route(&route_ctx), &route_ctx);
+            match route {
+                DecodeRoute::Plain => self.scratch.decode_plain_idx.push(idx),
+                DecodeRoute::Sampled => self.scratch.decode_sampled_idx.push(idx),
+                DecodeRoute::NativeMtp => self.scratch.decode_mtp_idx.push(idx),
+                DecodeRoute::VerifyReplay => self.scratch.decode_verify_idx.push(idx),
             }
         }
 

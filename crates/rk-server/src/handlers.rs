@@ -1,12 +1,13 @@
 //! OpenAI `/v1/completions` and `/v1/chat/completions` JSON + SSE handlers.
 
 use crate::backend::{InferenceRequest, InferenceStream, TokenEvent};
+use crate::codec::OutputParseConfig;
 use crate::routes::{AppState, parse_json_body, require_json_content_type};
 use crate::sse::{
     ActiveCounterGuard, SseContext, chat_sse_response, completion_sse_response, finish_reason_str,
 };
 use crate::stop::StopStringMatcher;
-use crate::tools::{TokenHasher, extract_tool_calls};
+use crate::tools::TokenHasher;
 use crate::types::{
     ApiError, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatResponseMessage,
     CompletionChoice, CompletionRequest, CompletionResponse, PromptTokensDetails,
@@ -20,10 +21,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use rk_scheduler::FinishReason;
 use rk_telemetry::MetricsRegistry;
-use rk_tokenizer::{
-    ChatFormatOptions, StreamingDetokenizer, Tokenizer, TokenizerConfig, render_chat_prompt,
-    split_think_with_tags_in_think,
-};
+use rk_tokenizer::{ChatFormatOptions, StreamingDetokenizer, Tokenizer, TokenizerConfig};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -202,11 +200,9 @@ pub(crate) async fn completions_handler(
                 model_name,
                 prompt_len,
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
-                allow_tools: false,
                 stop_token_ids,
                 stop_sequences,
-                think_tags: None,
-                think_open_in_prompt: false,
+                output_codec_stream: None,
                 tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
@@ -305,25 +301,23 @@ pub(crate) async fn chat_completions_handler(
     let tokenizer = Arc::clone(&snap.tokenizer);
     let tokenizer_config = Arc::clone(&snap.tokenizer_config);
     let think_tags = state.effective_think_tags_for(&tokenizer_config);
+    let prompt_formatter = state.prompt_formatter();
+    let output_codec = state.output_codec();
     let normalized = normalize_messages(&req.messages)?;
-    let prompt_text = render_chat_prompt(
-        &normalized,
-        &ChatFormatOptions {
-            add_generation_prompt: true,
-            enable_thinking,
-            tools: prompt_tools,
-            chat_template_kwargs,
-        },
-        &tokenizer_config,
-    )
-    .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?;
+    let prompt_text = prompt_formatter
+        .format_chat(
+            &normalized,
+            &ChatFormatOptions {
+                add_generation_prompt: true,
+                enable_thinking,
+                tools: prompt_tools,
+                chat_template_kwargs,
+            },
+            &tokenizer_config,
+        )
+        .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?;
     let mut prompt_tokens = tokenizer.encode(&prompt_text);
     maybe_prepend_bos(&mut prompt_tokens, tokenizer.as_ref(), &tokenizer_config);
-    let think_open_in_prompt = think_tags.as_ref().is_some_and(|t| {
-        let open_trimmed = t.open.trim_end();
-        prompt_text.ends_with(&t.open)
-            || (!open_trimmed.is_empty() && prompt_text.trim_end().ends_with(open_trimmed))
-    });
     let max_ctx = state
         .config
         .scheduler
@@ -366,7 +360,14 @@ pub(crate) async fn chat_completions_handler(
     let created = unix_now();
     let model_name = state.config.model_name.clone();
 
+    let parse_cfg = OutputParseConfig {
+        allow_tools,
+        think_tags: think_tags.as_ref(),
+        prompt_text: &prompt_text,
+    };
+
     if req.stream {
+        let codec_stream = output_codec.new_stream(&parse_cfg);
         return Ok(chat_sse_response(
             stream,
             SseContext {
@@ -375,11 +376,9 @@ pub(crate) async fn chat_completions_handler(
                 model_name,
                 prompt_len,
                 include_usage: req.stream_options.is_some_and(|s| s.include_usage),
-                allow_tools,
                 stop_token_ids,
                 stop_sequences,
-                think_tags,
-                think_open_in_prompt,
+                output_codec_stream: Some(codec_stream),
                 tokenizer,
                 metrics: Arc::clone(&state.metrics),
                 guard,
@@ -396,18 +395,16 @@ pub(crate) async fn chat_completions_handler(
             stop_sequences,
         )
         .await?;
-    let (reasoning_content, visible) =
-        split_think_with_tags_in_think(&raw_text, think_tags.as_ref(), think_open_in_prompt);
-    let (clean_content, tool_calls) = extract_tool_calls(&visible, allow_tools);
-    let effective_finish = if !tool_calls.is_empty() {
+    let parsed = output_codec.parse_buffered(&raw_text, &parse_cfg);
+    let effective_finish = if !parsed.tool_calls.is_empty() {
         FinishReason::ToolCalls
     } else {
         finish_reason
     };
-    let content = if clean_content.is_empty() && !tool_calls.is_empty() {
+    let content = if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
         None
     } else {
-        Some(clean_content)
+        Some(parsed.content)
     };
 
     Ok(Json(ChatCompletionResponse {
@@ -420,8 +417,8 @@ pub(crate) async fn chat_completions_handler(
             message: ChatResponseMessage {
                 role: "assistant",
                 content,
-                reasoning_content,
-                tool_calls,
+                reasoning_content: parsed.reasoning_content,
+                tool_calls: parsed.tool_calls,
             },
             finish_reason: finish_reason_str(effective_finish),
         }],

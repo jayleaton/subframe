@@ -4,6 +4,7 @@
 pub mod chat_template;
 pub mod hf;
 mod jinja_compat;
+pub mod prompt_formatter;
 pub mod stream;
 mod strftime;
 
@@ -12,6 +13,7 @@ pub use chat_template::{
     ToolFunctionRef, render_chat_prompt,
 };
 pub use hf::HfTokenizer;
+pub use prompt_formatter::{JinjaPromptFormatter, PromptFormatter};
 pub use stream::{
     StreamingDetokenizer, ThinkDelta, ThinkSplitter, ThinkTags, split_think, split_think_with_tags,
     split_think_with_tags_in_think,

@@ -2,15 +2,16 @@
 
 use crate::api::EngineError;
 use crate::dist_proto::{
-    Decoder, FLAG_HAS_CONFIDENCES, FLAG_REQUIRE_ACK, FLAG_RETURN_OUTPUT, OP_ACK, OP_ASYNC_ERROR,
-    OP_DRAFT_OUTPUT, OP_STEP_OUTPUT, begin_frame, encode_status_frame, finish_frame,
-    put_bytes_u32_len, put_f32_slice, put_i32, put_u8, put_u32, put_u32_slice, write_frame,
+    Decoder, FLAG_HAS_CONFIDENCES, FLAG_HAS_SLOT_SAMPLING, FLAG_REQUIRE_ACK, FLAG_RETURN_OUTPUT,
+    OP_ACK, OP_ASYNC_ERROR, OP_DRAFT_OUTPUT, OP_STEP_OUTPUT, begin_frame, encode_status_frame,
+    finish_frame, put_bytes_u32_len, put_f32_slice, put_i32, put_u8, put_u32, put_u32_slice,
+    write_frame,
 };
 use rk_abi::{
     AbiError, CoreHandle, DrafterHandle, SF_ERR_INTERNAL, SF_OK, SF_STEP_DECODE,
     SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK,
-    SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, StepInputView, StepOutputView,
-    VisionSpanHandle,
+    SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, SfSlotSamplingParamsV1,
+    StepInputView, StepOutputView, VisionSpanHandle,
 };
 use std::collections::HashMap;
 use std::net::TcpStream;
@@ -35,6 +36,7 @@ pub(crate) struct FollowerScratch {
     pub(crate) draft_out_tokens: Vec<u32>,
     pub(crate) draft_out_widths: Vec<u32>,
     pub(crate) draft_out_confidences: Vec<f32>,
+    pub(crate) slot_sampling: Vec<SfSlotSamplingParamsV1>,
 }
 
 impl FollowerScratch {
@@ -63,6 +65,7 @@ impl FollowerScratch {
             draft_out_tokens: vec![0u32; slots * w],
             draft_out_widths: vec![0u32; slots],
             draft_out_confidences: vec![0.0f32; slots * w],
+            slot_sampling: Vec::with_capacity(slots),
         }
     }
 }
@@ -137,33 +140,49 @@ pub(crate) fn handle_step_cmd(
         }
     }
 
-    let step_res = core.step(
-        &StepInputView {
-            mode,
-            flags: step_flags,
-            top_k,
-            slot_ids: &scratch.slot_ids,
-            pos_offsets: &scratch.pos_offsets,
-            row_counts: &scratch.row_counts,
-            token_ids: &scratch.token_ids,
-            vision_span_counts: (num_vision_spans > 0).then_some(&scratch.vision_counts),
-            vision_spans: (num_vision_spans > 0).then_some(&vision_refs),
+    let has_slot_sampling = (flags & FLAG_HAS_SLOT_SAMPLING) != 0;
+    if has_slot_sampling {
+        scratch.slot_sampling.clear();
+        for _ in 0..num_slots {
+            scratch.slot_sampling.push(SfSlotSamplingParamsV1 {
+                temperature: dec.read_f32().map_err(proto_err)?,
+                top_p: dec.read_f32().map_err(proto_err)?,
+                min_p: dec.read_f32().map_err(proto_err)?,
+                top_k: dec.read_u32().map_err(proto_err)?,
+                seed: dec.read_u64().map_err(proto_err)?,
+            });
+        }
+    }
+
+    let step_in = StepInputView {
+        mode,
+        flags: step_flags,
+        top_k,
+        slot_ids: &scratch.slot_ids,
+        pos_offsets: &scratch.pos_offsets,
+        row_counts: &scratch.row_counts,
+        token_ids: &scratch.token_ids,
+        vision_span_counts: (num_vision_spans > 0).then_some(&scratch.vision_counts),
+        vision_spans: (num_vision_spans > 0).then_some(&vision_refs),
+    };
+    let mut step_out = StepOutputView {
+        out_tokens: (!no_logits && out_tokens_cap > 0)
+            .then_some(&mut scratch.out_tokens[..out_tokens_cap]),
+        out_accepted_counts: use_mtp.then_some(&mut scratch.out_accepted_counts[..num_slots]),
+        out_top_ids: return_topk.then_some(&mut scratch.out_top_ids[..topk_elems]),
+        out_top_logits: return_topk.then_some(&mut scratch.out_top_logits[..topk_elems]),
+        out_row_lse: return_topk.then_some(&mut scratch.out_row_lse[..out_topk_rows_cap]),
+        out_topk_rows_cap: if return_topk {
+            out_topk_rows_cap as u32
+        } else {
+            0
         },
-        &mut StepOutputView {
-            out_tokens: (!no_logits && out_tokens_cap > 0)
-                .then_some(&mut scratch.out_tokens[..out_tokens_cap]),
-            out_accepted_counts: use_mtp.then_some(&mut scratch.out_accepted_counts[..num_slots]),
-            out_top_ids: return_topk.then_some(&mut scratch.out_top_ids[..topk_elems]),
-            out_top_logits: return_topk.then_some(&mut scratch.out_top_logits[..topk_elems]),
-            out_row_lse: return_topk.then_some(&mut scratch.out_row_lse[..out_topk_rows_cap]),
-            out_topk_rows_cap: if return_topk {
-                out_topk_rows_cap as u32
-            } else {
-                0
-            },
-        },
-        None,
-    );
+    };
+    let step_res = if has_slot_sampling {
+        core.step_sampled(&step_in, &scratch.slot_sampling, &mut step_out, None)
+    } else {
+        core.step(&step_in, &mut step_out, None)
+    };
 
     if (flags & FLAG_RETURN_OUTPUT) != 0 {
         begin_frame(&mut scratch.tx_buf, OP_STEP_OUTPUT, 0);

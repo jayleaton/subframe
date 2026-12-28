@@ -1,11 +1,13 @@
 //! Lockstep drafter and vision-encoder coordination extensions on `CoordinatorCluster`.
 
+use crate::api::EngineError;
 use crate::dist_coordinator::CoordinatorCluster;
 use crate::dist_proto::{
     Decoder, FLAG_HAS_CONFIDENCES, FLAG_REQUIRE_ACK, FLAG_RETURN_OUTPUT, OP_DRAFT_ABSORB,
-    OP_DRAFT_CLONE_SLOT, OP_DRAFT_OUTPUT, OP_DRAFT_PROPOSE, OP_DRAFT_RESET_SLOT, OP_VISION_ENCODE,
-    OP_VISION_SPAN_FREE, begin_frame, finish_frame, put_bytes_u32_len, put_u32, put_u32_slice,
-    put_u64, read_frame_into, set_frame_flags, write_frame,
+    OP_DRAFT_CLONE_SLOT, OP_DRAFT_OUTPUT, OP_DRAFT_PROPOSE, OP_DRAFT_RESET_SLOT, OP_RELOAD,
+    OP_SHUTDOWN, OP_VISION_ENCODE, OP_VISION_SPAN_FREE, begin_frame, finish_frame,
+    put_bytes_u32_len, put_u8, put_u32, put_u32_slice, put_u64, read_frame_into, set_frame_flags,
+    write_frame,
 };
 use rk_abi::{AbiError, CoreHandle, DrafterHandle, SF_OK, VisionSpanHandle};
 
@@ -224,5 +226,47 @@ impl CoordinatorCluster {
         put_u64(&mut self.tx_buf, span_id);
         finish_frame(&mut self.tx_buf);
         let _ = self.broadcast_tx();
+    }
+
+    /// Broadcast `Reload` to followers BEFORE Rank 0 drops/reloads its own core so multi-rank
+    /// reload proceeds concurrently without collective deadlock.
+    pub fn broadcast_reload_start(
+        &mut self,
+        model_dir: Option<&str>,
+        core_path: Option<&str>,
+    ) -> Result<(), EngineError> {
+        self.check_healthy()?;
+        begin_frame(&mut self.tx_buf, OP_RELOAD, FLAG_REQUIRE_ACK);
+        match model_dir {
+            Some(dir) => {
+                put_u8(&mut self.tx_buf, 1);
+                put_bytes_u32_len(&mut self.tx_buf, dir.as_bytes());
+            }
+            None => put_u8(&mut self.tx_buf, 0),
+        }
+        match core_path {
+            Some(path) => {
+                put_u8(&mut self.tx_buf, 1);
+                put_bytes_u32_len(&mut self.tx_buf, path.as_bytes());
+            }
+            None => put_u8(&mut self.tx_buf, 0),
+        }
+        finish_frame(&mut self.tx_buf);
+        self.broadcast_tx().map_err(EngineError::from)
+    }
+
+    /// Wait for every follower to acknowledge `Reload` completion.
+    pub fn wait_reload_ready(&mut self) -> Result<(), EngineError> {
+        self.recv_all_acks(None).map_err(EngineError::from)
+    }
+
+    /// Broadcast `Shutdown` cleanly to all followers (best-effort; never panics).
+    pub fn shutdown(&mut self) {
+        begin_frame(&mut self.tx_buf, OP_SHUTDOWN, 0);
+        finish_frame(&mut self.tx_buf);
+        for peer in &mut self.followers {
+            let _ = write_frame(&mut peer.stream, &self.tx_buf);
+        }
+        self.followers.clear();
     }
 }

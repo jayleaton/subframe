@@ -1,7 +1,7 @@
 //! Pre-allocated flat scratch buffers and explicit scheduling/sampling policy limits
 //! for zero-allocation steady-state decode/verify steps.
 
-use rk_abi::SfPhaseSample;
+use rk_abi::{SfPhaseSample, SfSlotSamplingParamsV1};
 use rk_telemetry::MAX_PHASES_PER_STEP;
 
 /// Semantic speculation limits derived from the target `SfModelDesc` and any attached drafter.
@@ -89,6 +89,7 @@ pub struct StepScratchBuffers {
     pub row_counts: Vec<u32>,
     pub token_ids: Vec<u32>,
     pub vision_counts: Vec<u32>,
+    pub slot_sampling: Vec<SfSlotSamplingParamsV1>,
 
     // Core `step` outputs
     pub out_tokens: Vec<u32>,
@@ -155,6 +156,7 @@ impl StepScratchBuffers {
             row_counts: Vec::with_capacity(slots),
             token_ids: Vec::with_capacity(step_toks),
             vision_counts: Vec::with_capacity(slots),
+            slot_sampling: Vec::with_capacity(slots),
             out_tokens: vec![0u32; verify_tokens.max(slots * (draft_stride + 1))],
             out_accepted_counts: vec![0u32; slots],
             out_top_ids: vec![0u32; topk_rows.saturating_mul(top_k)],
@@ -195,6 +197,7 @@ impl StepScratchBuffers {
         self.row_counts.clear();
         self.token_ids.clear();
         self.vision_counts.clear();
+        self.slot_sampling.clear();
     }
 
     #[inline]

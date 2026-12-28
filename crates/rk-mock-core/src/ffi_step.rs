@@ -14,7 +14,7 @@ use rk_abi::{
     SfStepInput, SfStepOutput, SfStepTelemetry, SfVisionSpan, write_fixed_c_str,
 };
 
-const KNOWN_STEP_FLAGS: u32 = SF_STEP_FLAG_DETERMINISTIC
+pub(crate) const KNOWN_STEP_FLAGS: u32 = SF_STEP_FLAG_DETERMINISTIC
     | SF_STEP_FLAG_USE_MTP
     | SF_STEP_FLAG_RETURN_TOPK
     | SF_STEP_FLAG_CAPTURE_PHASE
@@ -38,7 +38,7 @@ fn vision_mix_for_pos(spans: &[*mut SfVisionSpan], pos: u32) -> u64 {
 }
 
 #[inline]
-fn emit_topk_into(
+pub(crate) fn emit_topk_into(
     state: u64,
     row_idx: usize,
     top_k: u32,
@@ -463,19 +463,28 @@ pub(crate) unsafe extern "C" fn mock_step(
         _ => return fail_core(c, SF_ERR_INVALID_ARG, "unknown SfStepMode"),
     }
 
+    write_step_telemetry(c, inp.mode, inp.flags, start, opt_tel);
+    SF_OK
+}
+
+pub(crate) fn write_step_telemetry(
+    c: &crate::state::MockCoreState,
+    mode: u32,
+    flags: u32,
+    start: Option<Instant>,
+    opt_tel: *mut SfStepTelemetry,
+) {
     if !opt_tel.is_null() {
         // SAFETY: `opt_tel` is non-null and header was validated in preflight.
         let tel = unsafe { &mut *opt_tel };
         let elapsed_ns = start.map_or(0, |t| t.elapsed().as_nanos() as u64);
-        tel.graphs_replayed = u32::from(inp.mode != SF_STEP_PREFILL);
+        tel.graphs_replayed = u32::from(mode != SF_STEP_PREFILL);
         tel.total_launches = 1;
         tel.kv_pages_used = c.kv_pages_used();
         tel.core_host_ns = elapsed_ns;
         tel.gpu_step_ns = 0;
         tel.phases_written = 0;
-        if (inp.flags & SF_STEP_FLAG_CAPTURE_PHASE) != 0
-            && !tel.phases.is_null()
-            && tel.phases_cap > 0
+        if (flags & SF_STEP_FLAG_CAPTURE_PHASE) != 0 && !tel.phases.is_null() && tel.phases_cap > 0
         {
             const PHASE_NAMES: [&str; 3] = ["mock_embed", "mock_layers", "mock_lm_head"];
             let count = (tel.phases_cap as usize).min(PHASE_NAMES.len());
@@ -493,6 +502,4 @@ pub(crate) unsafe extern "C" fn mock_step(
             tel.phases_written = count as u32;
         }
     }
-
-    SF_OK
 }

@@ -8,8 +8,8 @@
 
 use crate::dist_coordinator::CoordinatorCluster;
 use rk_abi::{
-    AbiError, CoreHandle, CoreMetadata, DrafterHandle, SfDrafterDesc, SfSlotStats, StepInputView,
-    StepOutputView, StepTelemetryView, VisionSpanHandle,
+    AbiError, CoreHandle, CoreMetadata, DrafterHandle, SfDrafterDesc, SfSlotSamplingParamsV1,
+    SfSlotStats, StepInputView, StepOutputView, StepTelemetryView, VisionSpanHandle,
 };
 use rk_kv::KvSlotExecutor;
 
@@ -106,6 +106,30 @@ impl CoreCluster {
             coord.step(&mut self.core, input, vision_span_ids, output, telemetry)
         } else {
             self.core.step(input, output, telemetry)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn step_sampled(
+        &mut self,
+        input: &StepInputView<'_>,
+        slot_sampling: &[SfSlotSamplingParamsV1],
+        vision_span_ids: Option<&[u64]>,
+        output: &mut StepOutputView<'_>,
+        telemetry: Option<&mut StepTelemetryView<'_>>,
+    ) -> Result<(), AbiError> {
+        if let Some(coord) = self.coordinator.as_mut() {
+            coord.step_sampled(
+                &mut self.core,
+                input,
+                slot_sampling,
+                vision_span_ids,
+                output,
+                telemetry,
+            )
+        } else {
+            self.core
+                .step_sampled(input, slot_sampling, output, telemetry)
         }
     }
 

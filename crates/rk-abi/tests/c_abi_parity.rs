@@ -213,6 +213,8 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
         }
         rk_only_structs {
             SfExtensionHeader { struct_size, abi_version },
+            SfSlotSamplingParamsV1 { temperature, top_p, min_p, top_k, seed },
+            SfSamplingStepExtV1 { header, step_sampled },
             SfDraftLoadParams { max_draft_width, flags, drafter_dir },
             SfDrafterDesc { max_draft_width, step1_width, est_draft_us, drafter_flags },
             SfDraftProposeInput {

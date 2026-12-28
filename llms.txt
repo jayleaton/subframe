@@ -14,6 +14,7 @@
 - [docs/agent/verification.md](docs/agent/verification.md): Copy-pasteable verification recipes (`make check`, `subframe check-abi`, `subframe bench` (BetterBench default served speed/comparison runner), `subframe bench-decode`, `subframe kl-eval`, `subframe gate`, `ZERO_ALLOC_SCHEDULER_RECEIPT`, `publish-check --history .`).
 
 ## Drop-In Skills (`skills/`)
+- [skills/subframe-kernel-recipe/SKILL.md](skills/subframe-kernel-recipe/SKILL.md): Build a standalone kernel recipe, choose shell defaults and core responsibilities, and verify quality and served performance.
 - [skills/subframe-new-core/SKILL.md](skills/subframe-new-core/SKILL.md): Scaffold, implement, compile, ABI-validate, and serve a new model core (C, C++, Rust, Zig, or any C11-ABI language).
 - [skills/subframe-verify/SKILL.md](skills/subframe-verify/SKILL.md): Run full ABI, KL, decode-bench, zero-alloc, testkit gate, and privacy verification with receipts.
 - [skills/subframe-primitives/SKILL.md](skills/subframe-primitives/SKILL.md): Adopt strictly opt-in `primitives/{common,cuda,hip,metal}` headers without hot-path overhead or SDK lock-in.

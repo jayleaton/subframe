@@ -16,7 +16,7 @@
 | `apps/web/` | `subframe.sh` Go + Datastar + `templ` web app (`cmd/server`, `internal/{access,api,apiclient,config,server,services,validate}`, `ui/`) |
 | `packages/uikit/` | Shared `templ` components and blueprint design tokens (`theme.css`, `base.css`); never imports `apps/` |
 | `docs/` | Authoritative human guides (`docs/guide/`, including [multi-GPU TP & PP](guide/multi-gpu-tp-pp.md)), agent contracts (`docs/agent/`, including [multi-rank TP & PP](agent/multi-rank-tp-pp.md)), and monorepo architecture notes |
-| `skills/` | Drop-in agent skills (`subframe-new-core`, `subframe-verify`, `subframe-primitives`, `subframe-rust-embed`) |
+| `skills/` | Drop-in agent skills ([`subframe-kernel-recipe`](../skills/subframe-kernel-recipe/SKILL.md), `subframe-new-core`, `subframe-verify`, `subframe-primitives`, `subframe-rust-embed`) |
 
 ## Web App Layering (`apps/web/`)
 

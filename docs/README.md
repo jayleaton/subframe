@@ -12,7 +12,7 @@
 | `templates/` | CI-verified starter templates for `subframe new` (`c`, `cpp`, `rust`, `zig`) |
 | `examples/` | Reference model cores (Zig 0.17 hybrid GQA + Gated DeltaNet core and C11/CUDA hybrid MoE core) |
 | `hardware/` | Hardware-only profiles (`*.toml`; measured `[roofline]` sections populated via `roofline-probe`) |
-| `testkit/` | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (11 gates with planted faults, ABBA, soak, roofline-probe, `publish-check`) |
+| `testkit/` | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (13 gates with planted faults including `image_prefix_cache` and `cold_warm`, BetterBench default speed/comparison runner, OpenCode concurrency, ABBA, soak, roofline-probe, `publish-check`) |
 | `apps/web/` | `subframe.sh` Go + Datastar + `templ` web app (`cmd/server`, `internal/{access,api,apiclient,config,server,services,validate}`, `ui/`) |
 | `packages/uikit/` | Shared `templ` components and blueprint design tokens (`theme.css`, `base.css`); never imports `apps/` |
 | `docs/` | Authoritative human guides (`docs/guide/`, including [multi-GPU TP & PP](guide/multi-gpu-tp-pp.md)), agent contracts (`docs/agent/`, including [multi-rank TP & PP](agent/multi-rank-tp-pp.md)), and monorepo architecture notes |

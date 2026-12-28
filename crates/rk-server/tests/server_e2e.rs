@@ -454,3 +454,129 @@ async fn teacher_force_and_reload_gating() {
     assert_eq!(rel["status"], "reloaded");
     assert_eq!(rel["backend"], "cpu_mock");
 }
+
+#[tokio::test]
+async fn multimodal_image_url_fails_closed_without_breaking_prefix_cache() {
+    let srv = spawn_server(false).await;
+
+    // 1. /v1/models explicitly advertises vision=false for text-only HTTP ingress.
+    let (st, _, models_body) = http_raw(srv.addr, "GET", "/v1/models", None).await;
+    assert_eq!(st, 200);
+    let models: Value = serde_json::from_str(&models_body).unwrap();
+    assert_eq!(models["data"][0]["capabilities"]["vision"], false);
+
+    // 2. Establish a shared KV prefix cache entry with a long coding context.
+    let shared_prefix = "shared repository digest token ".repeat(24);
+    let cold_user = format!("{shared_prefix} turn1");
+    let cold_req = json!({
+        "model": "mock-reference-0.1b",
+        "messages": [
+            {"role": "system", "content": "Concise assistant."},
+            {"role": "user", "content": &cold_user}
+        ],
+        "max_tokens": 8,
+        "temperature": 0.0
+    })
+    .to_string();
+    let (st, _, body) = http_raw(srv.addr, "POST", "/v1/chat/completions", Some(&cold_req)).await;
+    assert_eq!(st, 200, "cold body={body}");
+    let cold_doc: Value = serde_json::from_str(&body).unwrap();
+    let cold_prompt_tokens = cold_doc["usage"]["prompt_tokens"].as_u64().unwrap();
+    let reply1 = cold_doc["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(cold_prompt_tokens > 32);
+
+    // 3. Text-only content array (with cache_control metadata) extending Turn 1 hits the exact same KV prefix cache.
+    let array_warm_req = json!({
+        "model": "mock-reference-0.1b",
+        "messages": [
+            {"role": "system", "content": [{"type": "text", "text": "Concise assistant.", "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": [{"type": "text", "text": &cold_user}]},
+            {"role": "assistant", "content": &reply1},
+            {"role": "user", "content": [{"type": "text", "text": "Follow-up coding check."}]}
+        ],
+        "max_tokens": 8,
+        "temperature": 0.0
+    })
+    .to_string();
+    let (st, _, body) = http_raw(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&array_warm_req),
+    )
+    .await;
+    assert_eq!(st, 200, "array warm body={body}");
+    let warm_before: Value = serde_json::from_str(&body).unwrap();
+    let cached_before = warm_before["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        cached_before > 0,
+        "expected cached_tokens > 0 for text array shared prefix, got {warm_before}"
+    );
+
+    // 4. Interleaved OpenAI image_url request fails closed with HTTP 400.
+    let img_req = json!({
+        "model": "mock-reference-0.1b",
+        "messages": [
+            {"role": "system", "content": "Concise assistant."},
+            {"role": "user", "content": [
+                {"type": "text", "text": &cold_user},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+            ]}
+        ],
+        "max_tokens": 8,
+        "temperature": 0.0
+    })
+    .to_string();
+    let (st, _, err_body) =
+        http_raw(srv.addr, "POST", "/v1/chat/completions", Some(&img_req)).await;
+    assert_eq!(st, 400, "expected 400 for image_url, got {st}: {err_body}");
+    let err_doc: Value = serde_json::from_str(&err_body).unwrap();
+    assert_eq!(err_doc["error"]["type"], "invalid_request_error");
+    assert!(
+        err_doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("image_url")
+    );
+
+    // 5. Subsequent shared-prefix text turn still hits the intact KV prefix cache with zero slot leaks.
+    let post_img_req = json!({
+        "model": "mock-reference-0.1b",
+        "messages": [
+            {"role": "system", "content": "Concise assistant."},
+            {"role": "user", "content": &cold_user},
+            {"role": "assistant", "content": &reply1},
+            {"role": "user", "content": "Post-image follow-up check."}
+        ],
+        "max_tokens": 8,
+        "temperature": 0.0
+    })
+    .to_string();
+    let (st, _, body) = http_raw(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&post_img_req),
+    )
+    .await;
+    assert_eq!(st, 200, "post-image body={body}");
+    let warm_after: Value = serde_json::from_str(&body).unwrap();
+    let cached_after = warm_after["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        cached_after >= cached_before,
+        "expected intact prefix cache after 400 image_url (before={cached_before}, after={cached_after})"
+    );
+
+    let (st, _, load_body) = http_raw(srv.addr, "GET", "/v1/load", None).await;
+    assert_eq!(st, 200);
+    let load: Value = serde_json::from_str(&load_body).unwrap();
+    assert_eq!(load["running"], 0);
+    assert_eq!(load["http_active"]["chat_completions"], 0);
+}

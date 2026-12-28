@@ -18,11 +18,15 @@ subframe check-abi --core ./libmy_core.so --model /path/to/weights --json
 # 2. Merged ISA / device / model / core capability snapshot
 subframe capabilities --core ./libmy_core.so --model /path/to/weights
 
-# 3. In-process decode throughput + host overhead + phase waterfall
+# 3. Default served speed / head-to-head comparison benchmark (BetterBench is the required default; no biased benchmarks)
+subframe bench --url http://127.0.0.1:8080 --model my-core --target candidate --receipt receipts/betterbench.json
+subframe bench --compare base.json cand.json --base-name baseline --cand-name candidate --receipt receipts/compare.json
+
+# 4. In-process decode microbenchmark + host overhead + phase waterfall
 subframe bench-decode --core ./libmy_core.so --model /path/to/weights \
   --batch-size 1 --prompt-tokens 64 --steps 64 --warmup 8 --profile --json
 
-# 4. Fail-closed float64 top-K truncated KL approximation (requires SF_CORE_CAP_LOGITS_TOPK and vocab_size >= 4096)
+# 5. Fail-closed float64 top-K truncated KL approximation (requires SF_CORE_CAP_LOGITS_TOPK and vocab_size >= 4096)
 subframe kl-eval --core ./libmy_core.so --ref-core ./libref_core.so \
   --model /path/to/weights --mode decode16 --tokens 256 --top-k 64 --out kl_decode16.json
 ```
@@ -39,8 +43,16 @@ subframe kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
 # Fast stand-in smoke check
 subframe gate --mock --quick
 
-# Full 11-gate planted-fault selftest (every gate must pass clean AND fail red on its fault)
+# Full 13-gate planted-fault selftest (every gate must pass clean AND fail red on its fault)
 PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
+
+# Concurrent OpenCode real-app workload (Tetris + website) + multimodal image/KV prefix-cache safety
+PYTHONPATH=testkit/src python3 -m recipe_testkit opencode-concurrency \
+  --url http://127.0.0.1:8080 --model my-core --concurrency 2 --tasks tetris,website
+
+# Cold-start vs warm-start benchmark (fresh server boot latency + cold miss vs warm prefix-cache speedup)
+PYTHONPATH=testkit/src python3 -m recipe_testkit cold-warm \
+  --url http://127.0.0.1:8080 --model my-core --receipt receipts/cold-warm.json
 
 # Gate a real running server and write a verified receipt (`--head` is required with `--receipt`; fails closed if 0 gates run or an explicit `--only`/`--quick` gate is skipped)
 subframe gate --url http://127.0.0.1:8080 --model my-core \
@@ -62,6 +74,8 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 | `long_context` | `--long-context <N,...>` | Requires `max_context_tokens >= max(N)` |
 | `kl_eval` | `--kl-cmd "<cmd>"` | Placeholders `{url}`, `{model}`, `{out}`; core needs `SF_CORE_CAP_LOGITS_TOPK` |
 | `mmlu`, `grounded`, `tools` | `--mmlu`, `--grounded`, `--tool-chains` | Built-ins: `testkit:mmlu200`, `testkit:office-grounded`, `testkit:office-tools` (instruction-tuned weights) |
+| `image_prefix_cache` | *(none)* | Verifies multimodal `image_url` prefix reuse/invalidation on vision servers and clean 4xx fail-closed handling without evicting text KV prefix cache on text-only servers |
+| `cold_warm` | *(none)* | Verifies cold request (`cached_tokens == 0`) vs warm shared-prefix speedup (`warm_ttft < cold_ttft`, `cached_tokens > 0`, steady decode tok/s) |
 | `readiness`, `coding_acceptance` | *(none)* | Require instruction-tuned weights (`readiness` also requires `max_context_tokens >= 8192`) |
 
 Minimal Schema 1 `gates/hashes.json` (populate hex digests from `subframe.token_sha` or `subframe.token_sha256` in completion responses; `recipe_testkit` also accepts legacy `recipe_kit.*` keys):

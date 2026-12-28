@@ -10,6 +10,8 @@ Faults (`FAULTS`):
   fabricate         unanswerable grounded questions return invented figures
   tools             tool-call arguments are malformed JSON
   readiness         tool responses leak raw control tokens and prefix cache never hits
+  image_prefix_cache multimodal image_url requests wipe the prefix cache
+  cold_warm         warm follow-up requests miss prefix cache and pay full cold prefill latency
   coding_acceptance omits rk: Prometheus metrics and corrupts needle recall
   kl_eval           GET /mock/kl reports mean_kl/peak_kl above gate thresholds
 
@@ -40,6 +42,8 @@ FAULTS = (
     "fabricate",
     "tools",
     "readiness",
+    "image_prefix_cache",
+    "cold_warm",
     "coding_acceptance",
     "kl_eval",
 )
@@ -86,12 +90,14 @@ class Mock:
         chunk_delay=0.0003,
         tps=None,
         prefill_tps=None,
+        supports_vision: bool = True,
         port=0,
     ):
         if fault not in (None, *FAULTS, *SOAK_FAULTS):
             raise ValueError(f"unknown fault {fault}: choose from {', '.join(FAULTS + SOAK_FAULTS)}")
         self.name, self.fault, self.cache_words, self.context = name, fault, cache_words, context
-        if fault == "readiness":
+        self.supports_vision = supports_vision
+        if fault in ("readiness", "cold_warm"):
             self.cache_words = 0
         self.delay, self.together_s, self.port, self.prefill_tps = delay, together_s, port, prefill_tps
         self.chunk_delay = 4 / tps if tps else chunk_delay
@@ -133,6 +139,11 @@ class Mock:
             return "presence_penalty must be between -2 and 2, or null"
         if words + body.get("max_tokens", 16) > self.context:
             return f"This server's maximum context length is {self.context} tokens"
+        if not self.supports_vision and _has_image_url(body):
+            if self.fault == "image_prefix_cache":
+                with self.lock:
+                    self.kept.clear()
+            return "unsupported content part type `image_url`; only `text` content parts are supported"
         return None
 
     def peek_cached(self, words: tuple) -> int:
@@ -286,6 +297,16 @@ class Mock:
         return None
 
 
+def _has_image_url(body: dict) -> bool:
+    for msg in body.get("messages") or ():
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "image_url":
+                    return True
+    return False
+
+
 def _content_text(content: object) -> str:
     if isinstance(content, list):
         parts = []
@@ -361,7 +382,7 @@ def handler(mock: Mock):
                     },
                 )
             if self.path == "/v1/models":
-                caps = {"thinking_switch": True, "thinking_applicable": True}
+                caps = {"thinking_switch": True, "thinking_applicable": True, "vision": bool(mock.supports_vision)}
                 model = {"id": mock.name, "object": "model", "capabilities": caps}
                 return self.send(200, {"object": "list", "data": [model]})
             if self.path == "/v1/load":
@@ -407,6 +428,9 @@ def handler(mock: Mock):
                     mock.open[path] -= 1
                 return self.send(500, {"error": {"message": "planted error", "type": "server_error"}})
             try:
+                if mock.fault == "image_prefix_cache" and _has_image_url(body):
+                    with mock.lock:
+                        mock.kept.clear()
                 started = time.perf_counter()
                 cached_est = mock.peek_cached(words)
                 uncached = max(1, len(words) - cached_est)

@@ -56,7 +56,7 @@ Every gate in `recipe_testkit` must prove both a green pass on a clean server an
 PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
 ```
 
-To gate your running server (11 gates: `hashes`, `cache_parity`, `long_context`, `nondeterminism`, `canary`, `mmlu`, `grounded`, `tools`, `readiness`, `coding_acceptance`, `kl_eval`):
+To gate your running server (13 gates: `hashes`, `cache_parity`, `long_context`, `nondeterminism`, `canary`, `mmlu`, `grounded`, `tools`, `readiness`, `image_prefix_cache`, `cold_warm`, `coding_acceptance`, `kl_eval`):
 
 ```sh
 subframe gate --url http://127.0.0.1:8080 --model my-core \
@@ -81,7 +81,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 
 - **`--hashes <path>`** is required by both `hashes` and `nondeterminism` (otherwise they report `SKIP: needs --hashes`). `gate` fails closed (exits non-zero) if `0` gates execute or if any gate explicitly requested via `--only` / `--quick` is skipped due to missing inputs.
 - **`--long-context <N,...>`**, **`--mmlu`**, **`--grounded`**, **`--tool-chains`**, and **`--kl-cmd`** unlock `long_context`, `mmlu`, `grounded`, `tools`, and `kl_eval` respectively.
-- **`cache_parity`**, **`hashes`**, **`nondeterminism`**, and **`kl_eval`** work on synthetic or toy cores (`max_context_tokens >= 4096`). **`canary`** works on clean text-emitting mock cores (such as `rk-mock-core`), while random-weight synthetic cores using `MockTokenizer` can emit bytes `128..255` that decode to `U+FFFD` and fail `canary`. **`readiness`** (`max_context_tokens >= 8192`), **`coding_acceptance`**, **`mmlu`**, **`grounded`**, and **`tools`** require real instruction-tuned weights.
+- **`cache_parity`**, **`hashes`**, **`nondeterminism`**, **`image_prefix_cache`**, **`cold_warm`**, and **`kl_eval`** work on synthetic or toy cores (`max_context_tokens >= 4096`; `image_prefix_cache` verifies vision reuse/invalidation on multimodal servers and clean 4xx fail-closed handling with intact text prefix cache on text-only servers). **`canary`** works on clean text-emitting mock cores (such as `rk-mock-core`), while random-weight synthetic cores using `MockTokenizer` can emit bytes `128..255` that decode to `U+FFFD` and fail `canary`. **`readiness`** (`max_context_tokens >= 8192`), **`coding_acceptance`**, **`mmlu`**, **`grounded`**, and **`tools`** require real instruction-tuned weights.
 
 Minimal Schema 1 `gates/hashes.json` (copy 12- or 64-char lowercase hex digests from `subframe.token_sha` / `subframe.token_sha256` in completion responses; `recipe_testkit` also accepts legacy `recipe_kit.*` keys):
 
@@ -105,8 +105,28 @@ Minimal Schema 1 `gates/hashes.json` (copy 12- or 64-char lowercase hex digests 
 }
 ```
 
-## 4. Measured Rooflines, ABBA Benchmarks & Soak Tests
+## 4. Default Benchmarks (BetterBench), OpenCode Concurrency, Cold-Warm, Rooflines & Soak
 
+- **BetterBench (Default Speed & Comparison Benchmark)**: BetterBench is the standard unbiased benchmark for all served speed checks and head-to-head comparisons (`subframe bench` rejects ad-hoc/biased benchmarks unless explicitly approved with `--allow-custom-benchmark`):
+  ```sh
+  # Run BetterBench against a live server and write a verified receipt
+  subframe bench --url http://127.0.0.1:8080 --model my-core --target candidate --receipt receipts/betterbench.json
+
+  # Compare two BetterBench results/receipts or live endpoints head-to-head
+  subframe bench --compare base.json cand.json --base-name baseline --cand-name candidate --receipt receipts/compare.json
+  subframe bench --compare-urls http://127.0.0.1:8080 http://127.0.0.1:8081 --model my-core
+  ```
+- **OpenCode Concurrency + Real App Builds + Image/KV Cache Safety**: Launch parallel `opencode run` sessions building real apps (playable HTML/JS Tetris + responsive multi-section website) concurrently against the live server while verifying tool execution, generated artifacts, zero cross-session contamination, and multimodal `image_url` prefix-cache safety:
+  ```sh
+  PYTHONPATH=testkit/src python3 -m recipe_testkit opencode-concurrency \
+    --url http://127.0.0.1:8080 --model my-core --concurrency 2 --tasks tetris,website
+  ```
+- **Cold-Start vs Warm-Start Benchmark (`cold-warm`)**: Measure fresh-server cold boot readiness latency (with `--server-cmd`), cold first-request TTFT / `cached_tokens == 0`, and warm shared-prefix speedup (`warm_ttft < cold_ttft`), `cached_tokens > 0`, and steady decode tok/s:
+  ```sh
+  PYTHONPATH=testkit/src python3 -m recipe_testkit cold-warm \
+    --server-cmd "subframe serve --port 18091 --core ./libmy_core.so --model /path/to/weights" \
+    --port 18091 --model my-core --receipt receipts/cold-warm.json
+  ```
 - **Roofline Probe**: Shipped `hardware/*.toml` profiles start without `[roofline]` sections (never copy TFLOP/s or GB/s numbers from marketing spec sheets). Measure the actual machine and write a receipt-backed `[roofline]` section into `hardware/<name>.toml`:
   ```sh
   PYTHONPATH=testkit/src python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml

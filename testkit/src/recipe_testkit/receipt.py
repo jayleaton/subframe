@@ -17,6 +17,8 @@ KINDS = {
     "roofline": ("ceilings", "probe"),
     "scorecard": ("target", "quality", "speed"),
     "betterbench": ("target", "summary"),
+    "betterbench-compare": ("base", "candidate", "verdict", "comparison"),
+    "cold-warm": ("target", "verdict", "cold", "warm", "speedup"),
     "coding-acceptance": ("target", "verdict", "gates"),
     "readiness": ("target", "verdict", "checks"),
 }

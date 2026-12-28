@@ -1,4 +1,4 @@
-"""Tests for all 11 verification gates, selftest, readiness, coding-acceptance, and KL eval hook."""
+"""Tests for all 13 verification gates, selftest, readiness, coding-acceptance, and KL eval hook."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from recipe_testkit import cli, coding_acceptance, prefill_utilization_check, re
 from recipe_testkit.gates import hashes, kl_eval, skipped
 
 
-def test_selftest_all_eleven_gates_pass_clean_and_fail_planted():
+def test_selftest_all_thirteen_gates_pass_clean_and_fail_planted():
     args = cli.parser().parse_args(["selftest"])
     clean, planted = cli.selftest(cli.inputs(args, samples=True))
-    assert len(clean) == len(cli.ORDER) == 11
+    assert len(clean) == len(cli.ORDER) == 13
     for res in clean:
         assert not res.skipped, f"{res.gate} was skipped"
         assert res.passed, f"{res.gate} failed clean: {res.line}"
@@ -235,7 +235,7 @@ def test_gate_optional_skips_report_partial_coverage(tmp_path: Path, capsys):
                 "--url",
                 server.url,
                 "--skip",
-                "cache_parity,readiness,coding_acceptance",
+                "cache_parity,readiness,image_prefix_cache,cold_warm,coding_acceptance",
                 "--receipt",
                 str(rec),
                 "--head",

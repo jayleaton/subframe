@@ -70,6 +70,18 @@ fn recipe_testkit_importable(pythonpath: Option<&str>) -> bool {
 }
 
 pub(crate) fn cmd_gate(args: &[String]) -> Result<String, String> {
+    run_testkit_subcommand("gate", help::gate_wrapper_header(), args)
+}
+
+pub(crate) fn cmd_bench(args: &[String]) -> Result<String, String> {
+    run_testkit_subcommand("bench", help::bench_wrapper_header(), args)
+}
+
+fn run_testkit_subcommand(
+    subcommand: &str,
+    help_header: String,
+    args: &[String],
+) -> Result<String, String> {
     let mut testkit_dir: Option<String> = None;
     let mut forward: Vec<String> = Vec::with_capacity(args.len());
 
@@ -87,7 +99,7 @@ pub(crate) fn cmd_gate(args: &[String]) -> Result<String, String> {
     let pythonpath = located.as_deref().map(build_pythonpath);
 
     let mut cmd = Command::new("python3");
-    cmd.arg("-m").arg("recipe_testkit").arg("gate");
+    cmd.arg("-m").arg("recipe_testkit").arg(subcommand);
     cmd.args(&forward);
 
     if let Some(pp) = &pythonpath {
@@ -98,29 +110,27 @@ pub(crate) fn cmd_gate(args: &[String]) -> Result<String, String> {
     if wants_help {
         let output = cmd.output().map_err(|e| {
             format!(
-                "failed to invoke `python3 -m recipe_testkit gate`: {e}\n  \
+                "failed to invoke `python3 -m recipe_testkit {subcommand}`: {e}\n  \
                  fix: ensure Python 3.11+ is on PATH and either install `recipe_testkit` or pass `--testkit-dir <path/to/testkit/src>`"
             )
         })?;
         if output.status.success() {
             let body = String::from_utf8_lossy(&output.stdout);
-            return Ok(format!(
-                "{}\n\n{}",
-                help::gate_wrapper_header(),
-                body.trim_end()
-            ));
+            return Ok(format!("{help_header}\n\n{}", body.trim_end()));
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("No module named") && stderr.contains("recipe_testkit") {
             return Err(missing_testkit_error(testkit_dir.as_deref()));
         }
         let code = output.status.code().unwrap_or(1);
-        return Err(format!("`recipe_testkit gate` exited with status {code}"));
+        return Err(format!(
+            "`recipe_testkit {subcommand}` exited with status {code}"
+        ));
     }
 
     let status = cmd.status().map_err(|e| {
         format!(
-            "failed to invoke `python3 -m recipe_testkit gate`: {e}\n  \
+            "failed to invoke `python3 -m recipe_testkit {subcommand}`: {e}\n  \
              fix: ensure Python 3.11+ is on PATH and either install `recipe_testkit` or pass `--testkit-dir <path/to/testkit/src>`"
         )
     })?;
@@ -132,7 +142,9 @@ pub(crate) fn cmd_gate(args: &[String]) -> Result<String, String> {
             return Err(missing_testkit_error(testkit_dir.as_deref()));
         }
         let code = status.code().unwrap_or(1);
-        Err(format!("`recipe_testkit gate` exited with status {code}"))
+        Err(format!(
+            "`recipe_testkit {subcommand}` exited with status {code}"
+        ))
     }
 }
 
@@ -147,6 +159,18 @@ mod tests {
 
         let out = cmd_gate(&["--mock".to_string(), "--quick".to_string()]);
         assert!(out.is_ok(), "subframe gate --mock --quick failed: {out:?}");
+
+        let bench_ok = cmd_bench(&["--mock".to_string()]);
+        assert!(
+            bench_ok.is_ok(),
+            "subframe bench --mock failed: {bench_ok:?}"
+        );
+
+        let bench_rejected = cmd_bench(&["--benchmark".to_string(), "custom".to_string()]);
+        assert!(
+            bench_rejected.is_err(),
+            "subframe bench should reject unapproved custom benchmark"
+        );
     }
 
     #[test]

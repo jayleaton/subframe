@@ -310,7 +310,8 @@ async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
             "topology": topology_json(&state.config.topology),
             "capabilities": {
                 "thinking_switch": thinking_enabled,
-                "thinking_applicable": thinking_enabled
+                "thinking_applicable": thinking_enabled,
+                "vision": false
             }
         }]
     }))

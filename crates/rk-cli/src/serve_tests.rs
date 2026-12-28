@@ -1,6 +1,7 @@
 use super::*;
-use crate::topology::{build_worker_args, build_worker_args_with_token};
+use crate::topology::{TopologyCliArgs, build_worker_args, build_worker_args_with_token};
 use rk_abi::{SF_COMM_PCIE_P2P, SF_KV_GROUP_UNEVEN_SPLIT, TopologyConfig};
+use rk_tokenizer::ThinkTags;
 use std::net::SocketAddr;
 
 fn s(items: &[&str]) -> Vec<String> {
@@ -371,4 +372,88 @@ fn prefill_chunk_cold_cli_flag_overrides_profile_and_rejects_zero() {
         .expect("args");
     let err = resolve_serve_config(&zero_cli, None, None).unwrap_err();
     assert!(err.contains("--prefill-chunk-cold must be >= 1"), "{err}");
+}
+
+#[test]
+fn parses_reasoning_delimiter_flags_manifest_precedence_and_burst_coalesce_ms() {
+    // 1. CLI --reasoning-open / --reasoning-close preserve exact whitespace and commas.
+    let cli = parse_args(&s(&[
+        "--reasoning-open",
+        " <|channel|>thought,v1\n",
+        "--reasoning-close",
+        "<|end|> ",
+        "--burst-coalesce-ms",
+        "7",
+    ]))
+    .expect("parse reasoning delimiters")
+    .expect("args");
+    let resolved = resolve_serve_config(&cli, None, None).expect("resolve cli");
+    assert_eq!(
+        resolved.think_tags,
+        Some(Some(ThinkTags::new(" <|channel|>thought,v1\n", "<|end|> ")))
+    );
+    assert_eq!(resolved.burst_coalesce_ms, 7);
+
+    // 2. Manifest [serve] reasoning delimiters and burst_coalesce_ms apply when CLI unset.
+    let manifest = Manifest::parse_with_base(
+        r#"
+            [serve]
+            reasoning_open = "<|thought|>"
+            reasoning_close = "<|final|>"
+            burst_coalesce_ms = 2
+            "#,
+        Path::new("."),
+    )
+    .expect("parse manifest");
+    let from_manifest =
+        resolve_serve_config(&ServeArgs::default(), Some(&manifest), None).expect("resolve");
+    assert_eq!(
+        from_manifest.think_tags,
+        Some(Some(ThinkTags::new("<|thought|>", "<|final|>")))
+    );
+    assert_eq!(from_manifest.burst_coalesce_ms, 2);
+
+    // 3. CLI `--think-tags none` explicitly overrides manifest reasoning delimiters.
+    let cli_disable = parse_args(&s(&["--think-tags", "none", "--burst-coalesce-ms", "0"]))
+        .expect("parse disable")
+        .expect("args");
+    let disabled = resolve_serve_config(&cli_disable, Some(&manifest), None).expect("resolve");
+    assert_eq!(disabled.think_tags, Some(None));
+    assert_eq!(disabled.burst_coalesce_ms, 0);
+
+    // 4. CLI `--reasoning-open`/`--reasoning-close` wins over manifest.
+    let overridden = resolve_serve_config(&cli, Some(&manifest), None).expect("resolve");
+    assert_eq!(
+        overridden.think_tags,
+        Some(Some(ThinkTags::new(" <|channel|>thought,v1\n", "<|end|> ")))
+    );
+    assert_eq!(overridden.burst_coalesce_ms, 7);
+
+    // 5. Default burst_coalesce_ms when neither CLI nor manifest sets it.
+    let default_cfg = resolve_serve_config(&ServeArgs::default(), None, None).expect("default");
+    assert_eq!(
+        default_cfg.burst_coalesce_ms,
+        rk_scheduler::DEFAULT_BURST_COALESCE_MS
+    );
+
+    // 6. Validation errors: half-set, empty, and conflict with --think-tags.
+    let err = parse_args(&s(&["--reasoning-open", "<|t|>"])).unwrap_err();
+    assert!(err.contains("both be specified together"), "{err}");
+
+    let err = parse_args(&s(&["--reasoning-close", "<|/t|>"])).unwrap_err();
+    assert!(err.contains("both be specified together"), "{err}");
+
+    let err = parse_args(&s(&["--reasoning-open", "", "--reasoning-close", "</t>"])).unwrap_err();
+    assert!(err.contains("non-empty"), "{err}");
+
+    let err = parse_args(&s(&[
+        "--think-tags",
+        "<think>,</think>",
+        "--reasoning-open",
+        "<|t|>",
+        "--reasoning-close",
+        "<|/t|>",
+    ]))
+    .unwrap_err();
+    assert!(err.contains("cannot combine --think-tags"), "{err}");
 }

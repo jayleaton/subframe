@@ -30,6 +30,7 @@ pub struct ValidatedCoreFeatures {
     pub deterministic: bool,
     pub recurrent_ssm: bool,
     pub recurrent_replay: bool,
+    pub sampled_step: bool,
 }
 
 /// Validate a C ABI descriptor's `(struct_size, abi_version)` header against v1.x rules.
@@ -139,6 +140,7 @@ pub fn validate_core_metadata(
         deterministic: (caps & SF_CORE_CAP_DETERMINISTIC) != 0,
         recurrent_ssm: (model.state_flags & SF_STATE_RECURRENT_SSM) != 0,
         recurrent_replay: (model.state_flags & SF_STATE_RECURRENT_REPLAY) != 0,
+        sampled_step: library.has_sampling_step_ext(),
     })
 }
 
@@ -201,6 +203,11 @@ impl CoreMetadata {
     #[must_use]
     pub const fn supports_logits_topk(&self) -> bool {
         self.features.logits_topk
+    }
+
+    #[must_use]
+    pub const fn supports_sampled_step(&self) -> bool {
+        self.features.sampled_step
     }
 }
 

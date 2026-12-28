@@ -5,8 +5,9 @@ use crate::consts::{SF_ABI_VERSION_MAJOR, SF_OK};
 use crate::error::{AbiError, StatusCode};
 use crate::types::{SfDeviceCaps, SfIsaCaps};
 use crate::vtable::{
-    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SfCoreExportV1Fn,
-    SfCoreQueryExtensionV1Fn, SfCoreVtableV1, SfExtensionHeader,
+    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SF_EXT_SAMPLING_STEP_V1,
+    SfCoreExportV1Fn, SfCoreQueryExtensionV1Fn, SfCoreVtableV1, SfExtensionHeader,
+    SfSamplingStepExtV1, SfSamplingStepFn,
 };
 use core::ffi::{CStr, c_char, c_void};
 use core::mem::size_of;
@@ -20,6 +21,7 @@ pub struct CoreLibrary {
     _dynamic: Option<libloading::Library>,
     vtable: *const SfCoreVtableV1,
     query_extension: Option<SfCoreQueryExtensionV1Fn>,
+    sampling_step_ext: Option<SfSamplingStepFn>,
 }
 
 // SAFETY: `CoreLibrary` only owns the immutable vtable pointer and OS shared-library
@@ -67,10 +69,13 @@ impl CoreLibrary {
                 .map(|sym| *sym)
         };
 
+        let sampling_step_ext = resolve_sampling_step_ext(query_extension)?;
+
         Ok(Arc::new(Self {
             _dynamic: Some(lib),
             vtable: vtable_ptr,
             query_extension,
+            sampling_step_ext,
         }))
     }
 
@@ -96,10 +101,12 @@ impl CoreLibrary {
     ) -> Result<Arc<Self>, AbiError> {
         let ptr = ptr::from_ref(vtable);
         validate_vtable_ptr(ptr)?;
+        let sampling_step_ext = resolve_sampling_step_ext(query_extension)?;
         Ok(Arc::new(Self {
             _dynamic: None,
             vtable: ptr,
             query_extension,
+            sampling_step_ext,
         }))
     }
 
@@ -156,6 +163,18 @@ impl CoreLibrary {
         self.vtable().vision_encode.is_some()
     }
 
+    #[inline]
+    #[must_use]
+    pub fn has_sampling_step_ext(&self) -> bool {
+        self.sampling_step_ext.is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn sampling_step_fn(&self) -> Option<SfSamplingStepFn> {
+        self.sampling_step_ext
+    }
+
     /// Safely retrieve the calling thread's last error via `core_last_error(NULL)`.
     #[must_use]
     pub fn last_thread_error(&self) -> String {
@@ -206,6 +225,35 @@ pub(crate) fn c_error_ptr_to_string(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr) }
         .to_string_lossy()
         .into_owned()
+}
+
+fn resolve_sampling_step_ext(
+    query_extension: Option<SfCoreQueryExtensionV1Fn>,
+) -> Result<Option<SfSamplingStepFn>, AbiError> {
+    let Some(query_fn) = query_extension else {
+        return Ok(None);
+    };
+    let c_id = CString::new(SF_EXT_SAMPLING_STEP_V1).expect("static ext_id has no NUL");
+    // SAFETY: `c_id` is a valid NUL-terminated C string and `query_fn` lives as long as `CoreLibrary`.
+    let ptr = unsafe { query_fn(c_id.as_ptr()) };
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let min_size = size_of::<SfSamplingStepExtV1>();
+    // SAFETY: Extension tables start with `SfExtensionHeader`.
+    let header = unsafe { ptr.cast::<SfExtensionHeader>().read() };
+    validate_descriptor_header(
+        "SfSamplingStepExtV1",
+        header.struct_size,
+        min_size,
+        header.abi_version,
+    )?;
+    // SAFETY: `header.struct_size >= size_of::<SfSamplingStepExtV1>()`.
+    let table = unsafe { &*ptr.cast::<SfSamplingStepExtV1>() };
+    let f = table
+        .step_sampled
+        .ok_or(AbiError::MissingRequiredFn("step_sampled"))?;
+    Ok(Some(f))
 }
 
 fn validate_vtable_ptr(ptr: *const SfCoreVtableV1) -> Result<(), AbiError> {

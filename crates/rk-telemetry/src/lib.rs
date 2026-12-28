@@ -42,6 +42,7 @@ pub struct LoadTracker {
     waiting: AtomicU64,
     chat_completions_active: AtomicU64,
     completions_active: AtomicU64,
+    ingress_preparing: AtomicU64,
 }
 
 impl Default for LoadTracker {
@@ -58,6 +59,7 @@ impl LoadTracker {
             waiting: AtomicU64::new(0),
             chat_completions_active: AtomicU64::new(0),
             completions_active: AtomicU64::new(0),
+            ingress_preparing: AtomicU64::new(0),
         }
     }
 
@@ -91,6 +93,22 @@ impl LoadTracker {
         dec_saturating(&self.completions_active);
     }
 
+    #[inline]
+    pub fn inc_ingress_preparing(&self) {
+        self.ingress_preparing.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn dec_ingress_preparing(&self) {
+        dec_saturating_acq_rel(&self.ingress_preparing);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn ingress_preparing(&self) -> u64 {
+        self.ingress_preparing.load(Ordering::Acquire)
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> LoadSnapshot {
         LoadSnapshot {
@@ -107,6 +125,17 @@ fn dec_saturating(counter: &AtomicU64) {
     let mut cur = counter.load(Ordering::Relaxed);
     while cur > 0 {
         match counter.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+#[inline]
+fn dec_saturating_acq_rel(counter: &AtomicU64) {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => break,
             Err(next) => cur = next,
         }

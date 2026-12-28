@@ -8,6 +8,7 @@ use crate::consts::{
 use crate::error::AbiError;
 use crate::handle::CoreHandle;
 use crate::types::{SfStepInput, SfStepOutput, SfStepTelemetry};
+use crate::vtable::SfSlotSamplingParamsV1;
 use core::mem::size_of;
 use core::ptr;
 use std::rc::Rc;
@@ -15,11 +16,47 @@ use std::rc::Rc;
 const STACK_VISION_SPANS: usize = 64;
 
 impl CoreHandle {
+    /// Returns `true` when the loaded core exposes the `subframe.sampling_step.v1` extension.
+    #[inline]
+    #[must_use]
+    pub fn supports_sampled_step(&self) -> bool {
+        self.inner.library.has_sampling_step_ext()
+    }
+
     /// Execute one batch step from caller-owned slices with zero heap allocations.
     #[inline]
     pub fn step(
         &mut self,
         input: &StepInputView<'_>,
+        output: &mut StepOutputView<'_>,
+        telemetry: Option<&mut StepTelemetryView<'_>>,
+    ) -> Result<(), AbiError> {
+        self.step_dispatch(input, None, output, telemetry)
+    }
+
+    /// Execute one batch step with per-slot stochastic sampling parameters via the opt-in
+    /// `subframe.sampling_step.v1` extension (zero heap allocations).
+    #[inline]
+    pub fn step_sampled(
+        &mut self,
+        input: &StepInputView<'_>,
+        slot_sampling: &[SfSlotSamplingParamsV1],
+        output: &mut StepOutputView<'_>,
+        telemetry: Option<&mut StepTelemetryView<'_>>,
+    ) -> Result<(), AbiError> {
+        if slot_sampling.len() != input.slot_ids.len() {
+            return Err(AbiError::InvalidArgument(
+                "slot_sampling length must equal num_slots",
+            ));
+        }
+        self.step_dispatch(input, Some(slot_sampling), output, telemetry)
+    }
+
+    #[inline]
+    fn step_dispatch(
+        &mut self,
+        input: &StepInputView<'_>,
+        slot_sampling: Option<&[SfSlotSamplingParamsV1]>,
         output: &mut StepOutputView<'_>,
         mut telemetry: Option<&mut StepTelemetryView<'_>>,
     ) -> Result<(), AbiError> {
@@ -215,7 +252,19 @@ impl CoreHandle {
         };
 
         // SAFETY: All pointers come from validated Rust slices kept live across the call.
-        let res = unsafe { self.step_raw(&raw_in, &mut raw_out, has_tel.then_some(&mut raw_tel)) };
+        let res = match slot_sampling {
+            Some(sampling) => unsafe {
+                self.step_sampled_raw(
+                    &raw_in,
+                    sampling.as_ptr(),
+                    &mut raw_out,
+                    has_tel.then_some(&mut raw_tel),
+                )
+            },
+            None => unsafe {
+                self.step_raw(&raw_in, &mut raw_out, has_tel.then_some(&mut raw_tel))
+            },
+        };
         if res.is_ok()
             && let Some(tel_view) = telemetry
         {
@@ -250,6 +299,38 @@ impl CoreHandle {
         let tel_ptr = telemetry.map_or(ptr::null_mut(), ptr::from_mut);
         // SAFETY: Caller upholds raw ABI pointer invariants.
         let status = unsafe { f(self.inner.raw.as_ptr(), input, output, tel_ptr) };
+        self.inner.check(status)
+    }
+
+    /// Direct low-level `step_sampled` dispatch via `subframe.sampling_step.v1`.
+    ///
+    /// # Safety
+    /// All non-null pointers in `input`, `slot_sampling`, `output`, and `telemetry` must point
+    /// to valid memory matching the lengths and capacities advertised in those structs.
+    #[inline]
+    pub unsafe fn step_sampled_raw(
+        &mut self,
+        input: &SfStepInput,
+        slot_sampling: *const SfSlotSamplingParamsV1,
+        output: &mut SfStepOutput,
+        telemetry: Option<&mut SfStepTelemetry>,
+    ) -> Result<(), AbiError> {
+        let f = self
+            .inner
+            .library
+            .sampling_step_fn()
+            .ok_or(AbiError::Unsupported("subframe.sampling_step.v1"))?;
+        let tel_ptr = telemetry.map_or(ptr::null_mut(), ptr::from_mut);
+        // SAFETY: Caller upholds raw ABI pointer invariants.
+        let status = unsafe {
+            f(
+                self.inner.raw.as_ptr(),
+                input,
+                slot_sampling,
+                output,
+                tel_ptr,
+            )
+        };
         self.inner.check(status)
     }
 }

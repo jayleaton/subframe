@@ -18,6 +18,7 @@ pub const HELLO_READ_TIMEOUT: Duration = Duration::from_secs(2);
 pub const FLAG_REQUIRE_ACK: u8 = 1 << 0;
 pub const FLAG_RETURN_OUTPUT: u8 = 1 << 1;
 pub const FLAG_HAS_CONFIDENCES: u8 = 1 << 2;
+pub const FLAG_HAS_SLOT_SAMPLING: u8 = 1 << 3;
 
 // Handshake opcodes
 pub const OP_HELLO: u8 = 0x01;
@@ -101,6 +102,11 @@ pub fn put_u64(buf: &mut Vec<u8>, v: u64) {
 }
 
 #[inline]
+pub fn put_f32(buf: &mut Vec<u8>, v: f32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
 pub fn put_u32_slice(buf: &mut Vec<u8>, slice: &[u32]) {
     for &v in slice {
         buf.extend_from_slice(&v.to_le_bytes());
@@ -179,6 +185,11 @@ impl<'a> Decoder<'a> {
         let arr: [u8; 8] = self.bytes[self.pos..end].try_into().expect("8 bytes");
         self.pos = end;
         Ok(u64::from_le_bytes(arr))
+    }
+
+    #[inline]
+    pub fn read_f32(&mut self) -> io::Result<f32> {
+        Ok(f32::from_bits(self.read_u32()?))
     }
 
     #[inline]

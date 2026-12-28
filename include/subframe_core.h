@@ -437,10 +437,7 @@ typedef struct SfDraftProposeOutput {
     float    *out_confidences;    /* optional [sum(out_widths)] confidence values; may be NULL */
 } SfDraftProposeOutput;
 
-/* ------------------------------------------------------------------------- */
-/* Optional Multimodal / Vision Pre-Encode Hook — EXPERIMENTAL               */
-/* (subject to change before 1.0 freeze; HTTP vision ingress planned in v1.1)*/
-/* ------------------------------------------------------------------------- */
+/* Optional Multimodal / Vision Pre-Encode Hook — EXPERIMENTAL */
 enum SfTensorDtype {
     SF_DTYPE_U8   = 0u,
     SF_DTYPE_FP16 = 1u,
@@ -461,9 +458,7 @@ typedef struct SfVisionInput {
     const void *data;             /* caller-owned pixel/patch bytes */
 } SfVisionInput;
 
-/* ------------------------------------------------------------------------- */
-/* Core Vtable v1 — Single Entrypoint Exported by Every Core Library         */
-/* ------------------------------------------------------------------------- */
+/* Core Vtable v1 — Single Entrypoint Exported by Every Core Library */
 typedef struct SfCoreVtableV1 {
     uint32_t struct_size;
     uint32_t abi_version;         /* must match SF_ABI_VERSION major; minor >= 0 */
@@ -483,10 +478,7 @@ typedef struct SfCoreVtableV1 {
     SfStatus (*slot_reset)(SfCore *core, uint32_t slot_id);
     SfStatus (*slot_clone_cow)(SfCore *core, uint32_t src_slot_id, uint32_t prefix_tokens, uint32_t *out_dst_slot_id);
     SfStatus (*slot_snapshot)(SfCore *core, uint32_t slot_id);
-    /* Batched commit after SF_STEP_VERIFY_REPLAY: accepted_tokens[i] == 0 rolls back
-     * slot_ids[i] to its pre-verify snapshot; > 0 commits accepted_tokens[i] verified
-     * tokens. Preflight-validates all rows (active slots, accepted <= verified count)
-     * before mutating any slot. Consistent before draft_absorb/slot_clone_cow/step. */
+    /* Batched commit post-VERIFY_REPLAY: 0 rolls back, >0 commits; preflight-validated. */
     SfStatus (*slot_commit_batch)(SfCore *core, const uint32_t *slot_ids,
                                   const uint32_t *accepted_tokens, uint32_t num_slots);
     SfStatus (*slot_rollback)(SfCore *core, uint32_t slot_id);
@@ -504,13 +496,7 @@ typedef struct SfCoreVtableV1 {
     SfStatus (*draft_reset_slot)(SfCore *core, SfDrafter *drafter, uint32_t slot_id);
     SfStatus (*draft_clone_slot)(SfCore *core, SfDrafter *drafter,
                                  uint32_t src_slot_id, uint32_t dst_slot_id, uint32_t prefix_tokens);
-    /* Absorb target hidden-state taps into drafter slot ring buffer.
-     * MUST be called both:
-     *   (a) immediately post-PREFILL (before any other slot overwrites shared tap scratch),
-     *       passing accepted_counts[i] == chunk_tokens (the exact row_counts[i] prefilled
-     *       into slot_ids[i]) consistently across core and scheduler, and
-     *   (b) immediately post-slot_commit_batch(), passing the same accepted_counts[0..num_slots]
-     *       committed for each slot_ids[i]. */
+    /* Absorb target hidden-state taps post-PREFILL (chunk_tokens) and post-slot_commit_batch. */
     SfStatus (*draft_absorb)(SfCore *core, SfDrafter *drafter, const uint32_t *slot_ids,
                              const uint32_t *accepted_counts, uint32_t num_slots);
     SfStatus (*draft_propose)(SfCore *core, SfDrafter *drafter,
@@ -525,22 +511,37 @@ typedef struct SfCoreVtableV1 {
 /* Dynamic/static export symbol every core implements */
 const SfCoreVtableV1 *sf_core_export_v1(void);
 
-/* ------------------------------------------------------------------------- */
-/* Optional Named Extension Query (additive v1.x extension tables)           */
-/* ------------------------------------------------------------------------- */
+/* Optional Named Extension Query (additive v1.x extension tables) */
 typedef struct SfExtensionHeader {
     uint32_t struct_size;
     uint32_t abi_version;
 } SfExtensionHeader;
 
-/* Optional export symbol allowing cores to expose named extension tables
- * without altering the SfCoreVtableV1 layout. Unknown ext_id returns NULL. */
+/* Optional export symbol returning static extension tables without altering SfCoreVtableV1. */
 const void *sf_core_query_extension_v1(const char *ext_id);
 
-/* ------------------------------------------------------------------------- */
-/* Compile-Time ABI Layout Assertions (mirrored in crates/rk-abi)            */
-/* ------------------------------------------------------------------------- */
+/* Opt-in v1.x extension for per-slot stochastic sampling inside step() (including USE_MTP). */
+#define SF_EXT_SAMPLING_STEP_V1 "subframe.sampling_step.v1"
+
+typedef struct SfSlotSamplingParamsV1 {
+    float    temperature; /* <= 0.0f selects greedy argmax for this slot */
+    float    top_p;       /* nucleus threshold in (0, 1]; 1.0f disables */
+    float    min_p;       /* relative probability floor in [0, 1); 0.0f disables */
+    uint32_t top_k;       /* 0 means full vocab / core default */
+    uint64_t seed;        /* per-step deterministic PRNG seed */
+} SfSlotSamplingParamsV1;
+
+typedef struct SfSamplingStepExtV1 {
+    SfExtensionHeader header;
+    SfStatus (*step_sampled)(SfCore *core, const SfStepInput *in,
+                             const SfSlotSamplingParamsV1 *slot_sampling,
+                             SfStepOutput *out, SfStepTelemetry *opt_tel);
+} SfSamplingStepExtV1;
+
+/* Compile-Time ABI Layout Assertions (mirrored in crates/rk-abi) */
 SF_STATIC_ASSERT(sizeof(SfExtensionHeader) == 8u, "SfExtensionHeader size");
+SF_STATIC_ASSERT(sizeof(SfSlotSamplingParamsV1) == 24u, "SfSlotSamplingParamsV1 size");
+SF_STATIC_ASSERT(offsetof(SfSlotSamplingParamsV1, seed) == 16u, "SfSlotSamplingParamsV1.seed offset");
 SF_STATIC_ASSERT(sizeof(SfIsaCaps) == 32u, "SfIsaCaps size");
 SF_STATIC_ASSERT(offsetof(SfIsaCaps, feature_flags) == 24u, "SfIsaCaps.feature_flags offset");
 SF_STATIC_ASSERT(sizeof(SfDeviceCaps) == 128u, "SfDeviceCaps size");
@@ -587,6 +588,8 @@ SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, slot_commit_batch) == 104u, "SfCoreVta
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, step) == 144u, "SfCoreVtableV1.step offset");
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, draft_clone_slot) == 176u, "SfCoreVtableV1.draft_clone_slot offset");
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, vision_encode) == 200u, "SfCoreVtableV1.vision_encode offset");
+SF_STATIC_ASSERT(sizeof(SfSamplingStepExtV1) == 16u, "SfSamplingStepExtV1 size");
+SF_STATIC_ASSERT(offsetof(SfSamplingStepExtV1, step_sampled) == 8u, "SfSamplingStepExtV1.step_sampled offset");
 #endif
 
 #ifdef __cplusplus

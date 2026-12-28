@@ -56,7 +56,19 @@ fn measure_allocs<F: FnOnce()>(f: F) -> usize {
 }
 
 fn build_scheduler(enable_speculation: bool, with_drafter: bool) -> Scheduler {
-    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
+    build_scheduler_with_ext(enable_speculation, with_drafter, false)
+}
+
+fn build_scheduler_with_ext(
+    enable_speculation: bool,
+    with_drafter: bool,
+    with_extensions: bool,
+) -> Scheduler {
+    let lib = if with_extensions {
+        rk_mock_core::load_static().expect("static with extensions")
+    } else {
+        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static")
+    };
     let mut core = CoreHandle::create(
         lib,
         &CoreCreateConfig {
@@ -227,7 +239,40 @@ fn steady_state_scheduler_decode_and_verify_loops_allocate_zero_bytes() {
     drop(samp_streams);
     samp_sched.shutdown().expect("shutdown samp");
 
+    // 5. Stochastic native in-model MTP decode (`temperature > 0` with `subframe.sampling_step.v1`, 2 slots x 50 ticks) -> 0 allocs
+    let mut samp_mtp_sched = build_scheduler_with_ext(true, false, true);
+    let samp_mtp_streams: Vec<_> = (0u32..2)
+        .map(|i| {
+            samp_mtp_sched
+                .submit(SubmitRequest::new(
+                    vec![300 + i, 301 + i, 302 + i, 303 + i],
+                    SamplingParams {
+                        max_tokens: 1024,
+                        temperature: 0.7,
+                        top_p: 0.95,
+                        seed: Some(777 + u64::from(i)),
+                        ignore_eos: true,
+                    },
+                ))
+                .expect("submit samp_mtp")
+        })
+        .collect();
+    samp_mtp_sched.tick().expect("samp_mtp warmup 1");
+    samp_mtp_sched.tick().expect("samp_mtp warmup 2");
+
+    let sampled_mtp_allocs = measure_allocs(|| {
+        for _ in 0..50 {
+            samp_mtp_sched.tick().expect("samp_mtp tick");
+        }
+    });
+    assert_eq!(
+        sampled_mtp_allocs, 0,
+        "steady-state stochastic MTP tick() allocated {sampled_mtp_allocs} times"
+    );
+    drop(samp_mtp_streams);
+    samp_mtp_sched.shutdown().expect("shutdown samp_mtp");
+
     eprintln!(
-        "ZERO_ALLOC_SCHEDULER_RECEIPT: plain={plain_allocs} verify_replay={verify_allocs} mtp={mtp_allocs} sampled={sampled_allocs}"
+        "ZERO_ALLOC_SCHEDULER_RECEIPT: plain={plain_allocs} verify_replay={verify_allocs} mtp={mtp_allocs} sampled={sampled_allocs} sampled_mtp={sampled_mtp_allocs}"
     );
 }

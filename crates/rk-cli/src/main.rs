@@ -24,8 +24,7 @@ use std::sync::Arc;
 
 pub(crate) fn load_core_library(spec: &str) -> Result<Arc<CoreLibrary>, String> {
     if spec == "mock" {
-        // SAFETY: `rk_mock_core::vtable()` is our in-tree reference v1 C ABI vtable.
-        unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.map_err(|e| e.to_string())
+        rk_mock_core::load_static().map_err(|e| e.to_string())
     } else {
         // SAFETY: Caller explicitly selected a core shared library path via `--core` or `subframe.toml`.
         unsafe { CoreLibrary::load_dynamic(spec) }.map_err(|e| e.to_string())
@@ -89,6 +88,11 @@ pub(crate) fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
 pub(crate) fn parse_u32(val: &str, flag: &str) -> Result<u32, String> {
     val.parse::<u32>()
         .map_err(|_| format!("invalid u32 `{val}` for {flag}"))
+}
+
+pub(crate) fn parse_u64(val: &str, flag: &str) -> Result<u64, String> {
+    val.parse::<u64>()
+        .map_err(|_| format!("invalid u64 `{val}` for {flag}"))
 }
 
 pub(crate) fn parse_u16(val: &str, flag: &str) -> Result<u16, String> {

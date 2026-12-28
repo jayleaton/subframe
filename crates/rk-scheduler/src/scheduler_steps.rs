@@ -2,13 +2,13 @@
 
 use crate::api::{EngineError, FinishReason, SpecMode, TokenEvent};
 use crate::sampler::sample_from_topk;
+pub(crate) use crate::scheduler::record_step_telemetry_parts;
 use crate::scheduler::{Scheduler, SlotPhase};
 use rk_abi::{
     SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_DETERMINISTIC,
-    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, StepInputView, StepOutputView,
-    StepTelemetryView,
+    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, SfSlotSamplingParamsV1, StepInputView,
+    StepOutputView, StepTelemetryView,
 };
-use rk_telemetry::{MetricsRegistry, PhaseRing};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -42,19 +42,31 @@ impl Scheduler {
                 continue;
             }
 
-            if slot.temperature > 0.0 {
-                self.scratch.decode_sampled_idx.push(idx);
-            } else if self.config.enable_speculation
+            let can_speculate = self.config.enable_speculation
                 && self.config.spec_mode != SpecMode::Off
                 && slot.allow_speculation
-                && remaining > 1
-            {
-                let verify_w = self.spec_limits.verify_max_draft_width;
-                let mtp_w = self.spec_limits.mtp_max_draft_width;
+                && remaining > 1;
+            let verify_w = self.spec_limits.verify_max_draft_width;
+            let mtp_w = self.spec_limits.mtp_max_draft_width;
+            let can_mtp_route = can_speculate
+                && mtp_w > 0
+                && match self.config.spec_mode {
+                    SpecMode::Mtp => true,
+                    SpecMode::Auto => !has_ext_drafter,
+                    SpecMode::Off | SpecMode::Draft => false,
+                };
+
+            if slot.temperature > 0.0 {
+                if can_mtp_route && self.core_supports_sampled_step {
+                    self.scratch.decode_mtp_idx.push(idx);
+                } else {
+                    self.scratch.decode_sampled_idx.push(idx);
+                }
+            } else if can_speculate {
                 match self.config.spec_mode {
                     SpecMode::Off => self.scratch.decode_plain_idx.push(idx),
                     SpecMode::Mtp => {
-                        if mtp_w > 0 && remaining > 1 {
+                        if mtp_w > 0 {
                             self.scratch.decode_mtp_idx.push(idx);
                         } else {
                             self.scratch.decode_plain_idx.push(idx);
@@ -71,11 +83,7 @@ impl Scheduler {
                         if has_ext_drafter && verify_w > 0 {
                             self.scratch.decode_verify_idx.push(idx);
                         } else if !has_ext_drafter && mtp_w > 0 {
-                            if remaining > 1 {
-                                self.scratch.decode_mtp_idx.push(idx);
-                            } else {
-                                self.scratch.decode_plain_idx.push(idx);
-                            }
+                            self.scratch.decode_mtp_idx.push(idx);
                         } else if !has_ext_drafter && self.config.enable_copy_draft && verify_w > 0
                         {
                             self.scratch.decode_verify_idx.push(idx);
@@ -114,6 +122,7 @@ impl Scheduler {
         let n = self.scratch.decode_mtp_idx.len();
         self.scratch.clear_step_inputs();
 
+        let mut any_sampled = false;
         for i in 0..n {
             let idx = self.scratch.decode_mtp_idx[i];
             let slot = self.active[idx].as_ref().expect("active slot");
@@ -121,6 +130,25 @@ impl Scheduler {
             self.scratch.pos_offsets.push(slot.pos);
             self.scratch.row_counts.push(1);
             self.scratch.token_ids.push(slot.anchor_token);
+            any_sampled |= slot.temperature > 0.0;
+        }
+        if any_sampled {
+            for i in 0..n {
+                let idx = self.scratch.decode_mtp_idx[i];
+                let slot = self.active[idx].as_mut().expect("active slot");
+                let params = if slot.temperature > 0.0 {
+                    SfSlotSamplingParamsV1 {
+                        temperature: slot.temperature,
+                        top_p: slot.top_p,
+                        min_p: slot.min_p,
+                        top_k: slot.top_k.unwrap_or(0),
+                        seed: slot.rng.next_u64(),
+                    }
+                } else {
+                    SfSlotSamplingParamsV1::default()
+                };
+                self.scratch.slot_sampling.push(params);
+            }
         }
 
         let flags = SF_STEP_FLAG_DETERMINISTIC
@@ -135,30 +163,38 @@ impl Scheduler {
                 .capture_phase
                 .then_some(self.scratch.phases.as_mut_slice()),
         );
+        let step_in = StepInputView {
+            mode: SF_STEP_DECODE,
+            flags,
+            top_k: 0,
+            slot_ids: &self.scratch.slot_ids,
+            pos_offsets: &self.scratch.pos_offsets,
+            row_counts: &self.scratch.row_counts,
+            token_ids: &self.scratch.token_ids,
+            vision_span_counts: None,
+            vision_spans: None,
+        };
+        let mut step_out = StepOutputView {
+            out_tokens: Some(&mut self.scratch.out_tokens),
+            out_accepted_counts: Some(&mut self.scratch.out_accepted_counts[..n]),
+            out_top_ids: None,
+            out_top_logits: None,
+            out_row_lse: None,
+            out_topk_rows_cap: 0,
+        };
         let t0 = Instant::now();
-        self.cluster.step(
-            &StepInputView {
-                mode: SF_STEP_DECODE,
-                flags,
-                top_k: 0,
-                slot_ids: &self.scratch.slot_ids,
-                pos_offsets: &self.scratch.pos_offsets,
-                row_counts: &self.scratch.row_counts,
-                token_ids: &self.scratch.token_ids,
-                vision_span_counts: None,
-                vision_spans: None,
-            },
-            None,
-            &mut StepOutputView {
-                out_tokens: Some(&mut self.scratch.out_tokens),
-                out_accepted_counts: Some(&mut self.scratch.out_accepted_counts[..n]),
-                out_top_ids: None,
-                out_top_logits: None,
-                out_row_lse: None,
-                out_topk_rows_cap: 0,
-            },
-            Some(&mut tel),
-        )?;
+        if any_sampled {
+            self.cluster.step_sampled(
+                &step_in,
+                &self.scratch.slot_sampling,
+                None,
+                &mut step_out,
+                Some(&mut tel),
+            )?;
+        } else {
+            self.cluster
+                .step(&step_in, None, &mut step_out, Some(&mut tel))?;
+        }
         let caller_ns = t0.elapsed().as_nanos() as u64;
         record_step_telemetry_parts(
             &mut self.phase_ring,
@@ -532,34 +568,5 @@ impl Scheduler {
             m.requests_completed_total.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(crate) fn record_step_telemetry_parts(
-    phase_ring: &mut PhaseRing,
-    metrics: Option<&MetricsRegistry>,
-    capture_phase: bool,
-    mode: u32,
-    num_slots: u32,
-    total_tokens: u32,
-    caller_total_ns: u64,
-    tel: &StepTelemetryView<'_>,
-) {
-    if capture_phase {
-        phase_ring.record_step(mode, num_slots, total_tokens, caller_total_ns, tel);
-    }
-    if let Some(m) = metrics {
-        let host_us = tel.core_host_ns / 1_000;
-        let total_us = caller_total_ns / 1_000;
-        m.record_step(
-            mode,
-            host_us,
-            total_us,
-            u64::from(tel.graphs_replayed),
-            u64::from(tel.total_launches),
-            u64::from(tel.kv_pages_used),
-        );
     }
 }

@@ -19,6 +19,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use rk_scheduler::FinishReason;
+use rk_telemetry::MetricsRegistry;
 use rk_tokenizer::{
     ChatFormatOptions, StreamingDetokenizer, Tokenizer, TokenizerConfig, render_chat_prompt,
     split_think_with_tags_in_think,
@@ -26,6 +27,34 @@ use rk_tokenizer::{
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// RAII guard tracking an HTTP request currently parsing/tokenizing before engine submission.
+struct IngressPreparingGuard {
+    metrics: Option<Arc<MetricsRegistry>>,
+}
+
+impl IngressPreparingGuard {
+    fn enter(metrics: Arc<MetricsRegistry>) -> Self {
+        metrics.load.inc_ingress_preparing();
+        Self {
+            metrics: Some(metrics),
+        }
+    }
+
+    fn finish(mut self) {
+        if let Some(m) = self.metrics.take() {
+            m.load.dec_ingress_preparing();
+        }
+    }
+}
+
+impl Drop for IngressPreparingGuard {
+    fn drop(&mut self) {
+        if let Some(m) = self.metrics.take() {
+            m.load.dec_ingress_preparing();
+        }
+    }
+}
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -75,6 +104,7 @@ pub(crate) async fn completions_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    let ingress_guard = IngressPreparingGuard::enter(Arc::clone(&state.metrics));
     require_json_content_type(&headers)?;
     let req: CompletionRequest = parse_json_body(&body)?;
     let snap = state.snapshot();
@@ -140,20 +170,20 @@ pub(crate) async fn completions_handler(
         eos_token_ids.clone()
     };
     let guard = ActiveCounterGuard::enter(Arc::clone(&state.metrics), false);
-    let stream = state
-        .backend
-        .submit_async(InferenceRequest {
-            prompt_tokens,
-            max_tokens: sampling.max_tokens,
-            temperature: sampling.temperature,
-            top_p: sampling.top_p,
-            min_p: sampling.min_p,
-            top_k: sampling.top_k,
-            seed: sampling.seed,
-            ignore_eos: sampling.ignore_eos,
-            eos_token_ids,
-            expected_generation: Some(snap.generation),
-        })
+    let submit_rx = state.backend.submit_async(InferenceRequest {
+        prompt_tokens,
+        max_tokens: sampling.max_tokens,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        min_p: sampling.min_p,
+        top_k: sampling.top_k,
+        seed: sampling.seed,
+        ignore_eos: sampling.ignore_eos,
+        eos_token_ids,
+        expected_generation: Some(snap.generation),
+    });
+    ingress_guard.finish();
+    let stream = submit_rx
         .await
         .map_err(|_| ApiError::service_unavailable("engine submission cancelled"))?
         .map_err(ApiError::from_backend)?;
@@ -222,6 +252,7 @@ pub(crate) async fn chat_completions_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    let ingress_guard = IngressPreparingGuard::enter(Arc::clone(&state.metrics));
     require_json_content_type(&headers)?;
     let req: ChatCompletionRequest = parse_json_body(&body)?;
     if req.messages.is_empty() {
@@ -286,9 +317,11 @@ pub(crate) async fn chat_completions_handler(
     .map_err(|err| ApiError::bad_request(err.to_string(), Some("chat_template")))?;
     let mut prompt_tokens = tokenizer.encode(&prompt_text);
     maybe_prepend_bos(&mut prompt_tokens, tokenizer.as_ref(), &tokenizer_config);
-    let think_open_in_prompt = think_tags
-        .as_ref()
-        .is_some_and(|t| prompt_text.trim_end().ends_with(&t.open));
+    let think_open_in_prompt = think_tags.as_ref().is_some_and(|t| {
+        let open_trimmed = t.open.trim_end();
+        prompt_text.ends_with(&t.open)
+            || (!open_trimmed.is_empty() && prompt_text.trim_end().ends_with(open_trimmed))
+    });
     let max_ctx = state
         .config
         .scheduler
@@ -309,20 +342,20 @@ pub(crate) async fn chat_completions_handler(
         eos_token_ids.clone()
     };
     let guard = ActiveCounterGuard::enter(Arc::clone(&state.metrics), true);
-    let stream = state
-        .backend
-        .submit_async(InferenceRequest {
-            prompt_tokens,
-            max_tokens: sampling.max_tokens,
-            temperature: sampling.temperature,
-            top_p: sampling.top_p,
-            min_p: sampling.min_p,
-            top_k: sampling.top_k,
-            seed: sampling.seed,
-            ignore_eos: sampling.ignore_eos,
-            eos_token_ids,
-            expected_generation: Some(snap.generation),
-        })
+    let submit_rx = state.backend.submit_async(InferenceRequest {
+        prompt_tokens,
+        max_tokens: sampling.max_tokens,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        min_p: sampling.min_p,
+        top_k: sampling.top_k,
+        seed: sampling.seed,
+        ignore_eos: sampling.ignore_eos,
+        eos_token_ids,
+        expected_generation: Some(snap.generation),
+    });
+    ingress_guard.finish();
+    let stream = submit_rx
         .await
         .map_err(|_| ApiError::service_unavailable("engine submission cancelled"))?
         .map_err(ApiError::from_backend)?;

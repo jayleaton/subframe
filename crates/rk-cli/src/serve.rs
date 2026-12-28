@@ -1,267 +1,29 @@
 //! `subframe serve` subcommand: boot the OpenAI-compatible HTTP/SSE server.
 
+#[path = "serve_config.rs"]
+mod config;
+
+use self::config::*;
 use crate::manifest::Manifest;
 use crate::profile::HardwareProfile;
 use crate::topology::{
-    TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, generate_ephemeral_rendezvous_token,
-    initial_probe_device, resolve_topology, try_parse_topology_flag,
+    WorkerProcessGroup, WorkerSpawnSpec, generate_ephemeral_rendezvous_token, initial_probe_device,
+    resolve_topology,
 };
-use crate::{help, load_core_library, next_arg, parse_u16, parse_u32, parse_usize};
+use crate::{help, load_core_library};
 use rk_abi::{CoreCreateConfig, CoreLaunchConfig, SF_BACKEND_CPU_MOCK, WeightLoadConfig};
 use rk_kv::KvBudget;
 use rk_scheduler::{
-    CoordinatorRendezvous, DEFAULT_RENDEZVOUS_TIMEOUT, DrafterLoadConfig, EngineConfig,
-    SchedulerConfig, SpecMode,
+    CoordinatorRendezvous, DEFAULT_RENDEZVOUS_TIMEOUT, EngineConfig, SchedulerConfig, SpecMode,
 };
 use rk_server::{AppState, InferenceBackend, SchedulerBackend, ServerConfig, serve};
 use rk_telemetry::MetricsRegistry;
 use rk_tokenizer::{
-    MockTokenizer, ThinkTags, Tokenizer, TokenizerConfig, load_from_dir,
-    load_from_path_with_model_dir,
+    MockTokenizer, Tokenizer, TokenizerConfig, load_from_dir, load_from_path_with_model_dir,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-const DEFAULT_HOST: &str = "127.0.0.1";
-const DEFAULT_PORT: u16 = 8080;
-const DEFAULT_MAX_BATCH_SIZE: usize = 16;
-const DEFAULT_MAX_CONTEXT_TOKENS: usize = 49_152;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct ServeArgs {
-    manifest: Option<String>,
-    core: Option<String>,
-    model: Option<String>,
-    tokenizer: Option<String>,
-    think_tags: Option<Option<ThinkTags>>,
-    aux_dir: Option<String>,
-    spill_dir: Option<String>,
-    core_options_json: Option<String>,
-    model_name: Option<String>,
-    profile: Option<String>,
-    drafter: Option<String>,
-    spec_mode: Option<SpecMode>,
-    host: Option<String>,
-    port: Option<u16>,
-    allow_reload: Option<bool>,
-    allow_teacher_force: Option<bool>,
-    reload_allowed_dirs: Vec<String>,
-    max_batch_size: Option<usize>,
-    max_context_tokens: Option<usize>,
-    max_pending_requests: Option<usize>,
-    prefill_chunk_cold: Option<usize>,
-    device: Option<u32>,
-    topology: TopologyCliArgs,
-}
-
-fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
-    let mut cfg = ServeArgs::default();
-    let mut i = 0;
-    while i < args.len() {
-        let f = args[i].as_str();
-        match f {
-            "--manifest" => cfg.manifest = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--core" => cfg.core = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--model" => cfg.model = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--tokenizer" => cfg.tokenizer = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--think-tags" => {
-                cfg.think_tags = Some(parse_think_tags_flag(next_arg(args, &mut i, f)?)?);
-            }
-            "--aux-dir" => cfg.aux_dir = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--spill-dir" => cfg.spill_dir = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--core-options-json" => {
-                cfg.core_options_json = Some(next_arg(args, &mut i, f)?.to_string());
-            }
-            "--model-name" => cfg.model_name = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--profile" => cfg.profile = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--drafter" => cfg.drafter = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--spec-mode" => cfg.spec_mode = Some(SpecMode::parse(next_arg(args, &mut i, f)?)?),
-            "--host" => cfg.host = Some(next_arg(args, &mut i, f)?.to_string()),
-            "--port" => cfg.port = Some(parse_u16(next_arg(args, &mut i, f)?, f)?),
-            "--allow-reload" => cfg.allow_reload = Some(true),
-            "--allow-teacher-force" => cfg.allow_teacher_force = Some(true),
-            "--reload-allowed-dir" => cfg
-                .reload_allowed_dirs
-                .push(next_arg(args, &mut i, f)?.to_string()),
-            "--max-batch-size" => {
-                cfg.max_batch_size = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
-            }
-            "--max-context-tokens" => {
-                cfg.max_context_tokens = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
-            }
-            "--max-pending-requests" => {
-                cfg.max_pending_requests = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
-            }
-            "--prefill-chunk-cold" => {
-                cfg.prefill_chunk_cold = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
-            }
-            "--device" => cfg.device = Some(parse_u32(next_arg(args, &mut i, f)?, f)?),
-            "--help" | "-h" => return Ok(None),
-            other => {
-                if !try_parse_topology_flag(args, &mut i, &mut cfg.topology)? {
-                    return Err(format!(
-                        "unknown `subframe serve` option `{other}`\n  fix: run `subframe serve --help`"
-                    ));
-                }
-            }
-        }
-        i += 1;
-    }
-    Ok(Some(cfg))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedServeConfig {
-    core: String,
-    model: String,
-    tokenizer: Option<String>,
-    think_tags: Option<Option<ThinkTags>>,
-    aux_dir: Option<String>,
-    spill_dir: Option<String>,
-    core_options_json: Option<String>,
-    topology: Option<rk_abi::TopologyConfig>,
-    model_name: Option<String>,
-    host: String,
-    port: u16,
-    device: u32,
-    allow_reload: bool,
-    allow_teacher_force: Option<bool>,
-    reload_allowed_dirs: Vec<PathBuf>,
-    max_batch_size: usize,
-    max_context_tokens: usize,
-    max_pending_requests: Option<usize>,
-    spec_mode: SpecMode,
-    drafter_spec: Option<String>,
-    prefill_chunk_cold: usize,
-    prefill_chunk_mixed: usize,
-}
-
-fn opt_str(cli: &Option<String>, from_manifest: Option<&String>) -> Option<String> {
-    cli.clone().or_else(|| from_manifest.cloned())
-}
-
-fn resolve_serve_config(
-    args: &ServeArgs,
-    manifest: Option<&Manifest>,
-    profile: Option<&HardwareProfile>,
-) -> Result<ResolvedServeConfig, String> {
-    let topology = manifest.and_then(|m| m.topology.clone());
-    if let Some(topo) = &topology {
-        topo.validate().map_err(|e| e.to_string())?;
-    }
-    let max_batch_size = args
-        .max_batch_size
-        .or_else(|| manifest.and_then(|m| m.max_batch_size))
-        .or_else(|| profile.and_then(|p| p.max_batch_size))
-        .unwrap_or(DEFAULT_MAX_BATCH_SIZE);
-    if max_batch_size == 0 {
-        return Err("--max-batch-size must be >= 1".to_string());
-    }
-    let max_context_tokens = args
-        .max_context_tokens
-        .or_else(|| manifest.and_then(|m| m.max_context_tokens))
-        .or_else(|| profile.and_then(|p| p.max_context_tokens))
-        .unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS);
-    if max_context_tokens == 0 {
-        return Err("--max-context-tokens must be >= 1".to_string());
-    }
-    if args.max_pending_requests == Some(0) {
-        return Err("--max-pending-requests must be >= 1".to_string());
-    }
-    if args.prefill_chunk_cold == Some(0) {
-        return Err("--prefill-chunk-cold must be >= 1".to_string());
-    }
-    let spec_mode = args
-        .spec_mode
-        .or_else(|| manifest.and_then(|m| m.spec_mode))
-        .or_else(|| profile.and_then(|p| p.spec_mode))
-        .unwrap_or(SpecMode::Auto);
-    let drafter_raw = opt_str(&args.drafter, manifest.and_then(|m| m.drafter.as_ref()))
-        .or_else(|| profile.and_then(|p| p.drafter.clone()));
-    let drafter_spec = match drafter_raw.as_deref() {
-        None => None,
-        Some(s) if s.trim().is_empty() || s.eq_ignore_ascii_case("none") => None,
-        Some(other) => Some(other.to_string()),
-    };
-    let mut aux_dir = opt_str(&args.aux_dir, manifest.and_then(|m| m.aux_dir.as_ref()));
-    if spec_mode == SpecMode::Mtp && aux_dir.is_none() {
-        aux_dir = drafter_spec
-            .clone()
-            .filter(|s| !s.trim().eq_ignore_ascii_case("mock"));
-    }
-
-    Ok(ResolvedServeConfig {
-        core: opt_str(&args.core, manifest.and_then(|m| m.core_library.as_ref()))
-            .unwrap_or_else(|| "mock".to_string()),
-        model: opt_str(&args.model, manifest.and_then(|m| m.model.as_ref()))
-            .unwrap_or_else(|| "mock/weights".to_string()),
-        tokenizer: opt_str(&args.tokenizer, manifest.and_then(|m| m.tokenizer.as_ref())),
-        think_tags: args.think_tags.clone(),
-        aux_dir,
-        spill_dir: opt_str(&args.spill_dir, manifest.and_then(|m| m.spill_dir.as_ref())),
-        core_options_json: opt_str(
-            &args.core_options_json,
-            manifest.and_then(|m| m.core_options_json.as_ref()),
-        ),
-        topology,
-        model_name: opt_str(
-            &args.model_name,
-            manifest.and_then(|m| m.model_name.as_ref()),
-        ),
-        host: opt_str(&args.host, manifest.and_then(|m| m.host.as_ref()))
-            .unwrap_or_else(|| DEFAULT_HOST.to_string()),
-        port: args
-            .port
-            .or_else(|| manifest.and_then(|m| m.port))
-            .unwrap_or(DEFAULT_PORT),
-        device: args
-            .device
-            .or_else(|| manifest.and_then(|m| m.device))
-            .unwrap_or(0),
-        allow_reload: args
-            .allow_reload
-            .or_else(|| manifest.and_then(|m| m.allow_reload))
-            .unwrap_or(false),
-        allow_teacher_force: args.allow_teacher_force,
-        reload_allowed_dirs: args
-            .reload_allowed_dirs
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .collect(),
-        max_batch_size,
-        max_context_tokens,
-        max_pending_requests: args.max_pending_requests,
-        spec_mode,
-        drafter_spec,
-        prefill_chunk_cold: args
-            .prefill_chunk_cold
-            .or_else(|| profile.map(HardwareProfile::prefill_chunk_cold))
-            .unwrap_or(rk_scheduler::DEFAULT_PREFILL_CHUNK_COLD),
-        prefill_chunk_mixed: profile.map_or(
-            rk_scheduler::DEFAULT_PREFILL_CHUNK_MIXED,
-            HardwareProfile::prefill_chunk_mixed,
-        ),
-    })
-}
-
-fn parse_think_tags_flag(raw: &str) -> Result<Option<ThinkTags>, String> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
-        return Ok(None);
-    }
-    let Some((open, close)) = trimmed.split_once(',') else {
-        return Err(format!(
-            "invalid --think-tags value `{raw}` (expected `<open>,<close>` or `none`)"
-        ));
-    };
-    if open.is_empty() || close.is_empty() {
-        return Err(format!(
-            "invalid --think-tags value `{raw}` (both open and close tags must be non-empty)"
-        ));
-    }
-    Ok(Some(ThinkTags::new(open, close)))
-}
+use std::time::Duration;
 
 #[cfg(unix)]
 fn install_shutdown_signal()
@@ -292,25 +54,6 @@ fn install_shutdown_signal()
 -> Result<impl std::future::Future<Output = ()> + Send + 'static, String> {
     Ok(async {
         let _ = tokio::signal::ctrl_c().await;
-    })
-}
-
-fn build_drafter_config(
-    spec_mode: SpecMode,
-    drafter_spec: Option<&str>,
-) -> Option<DrafterLoadConfig> {
-    if spec_mode == SpecMode::Off || spec_mode == SpecMode::Mtp {
-        return None;
-    }
-    let spec = drafter_spec?;
-    Some(DrafterLoadConfig {
-        drafter_dir: if spec == "mock" {
-            "mock/drafter".to_string()
-        } else {
-            spec.to_string()
-        },
-        max_draft_width: 0,
-        flags: 0,
     })
 }
 
@@ -453,6 +196,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     engine_cfg.enable_speculation = resolved.spec_mode != SpecMode::Off;
     engine_cfg.prefill_chunk_cold = resolved.prefill_chunk_cold;
     engine_cfg.prefill_chunk_mixed = resolved.prefill_chunk_mixed;
+    engine_cfg.burst_coalesce_window = Duration::from_millis(resolved.burst_coalesce_ms);
     engine_cfg.eos_token_ids = tokenizer.eos_token_ids();
 
     let mut worker_group: Option<WorkerProcessGroup> = None;

@@ -7,6 +7,7 @@ use rk_telemetry::TokenHashDigest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, TryRecvError};
+use std::time::Duration;
 
 /// Default prefill chunk size when no decode requests are active (cold prefill).
 pub const DEFAULT_PREFILL_CHUNK_COLD: usize = 8192;
@@ -14,6 +15,8 @@ pub const DEFAULT_PREFILL_CHUNK_COLD: usize = 8192;
 pub const DEFAULT_PREFILL_CHUNK_MIXED: usize = 1536;
 /// Default top-K width requested for deterministic stochastic sampling (`temperature > 0`).
 pub const DEFAULT_SAMPLING_TOP_K: u32 = 64;
+/// Default idle-wakeup burst admission coalesce cap in milliseconds (`0` disables).
+pub const DEFAULT_BURST_COALESCE_MS: u64 = 4;
 /// Maximum aggregate `(rows * top_k)` entries permitted for a single `teacher_force` call.
 pub const MAX_TEACHER_FORCE_ENTRIES: usize = 65_536;
 
@@ -137,6 +140,7 @@ pub struct EngineConfig {
     pub token_channel_capacity: usize,
     pub max_pending_requests: usize,
     pub copy_history_len: usize,
+    pub burst_coalesce_window: Duration,
     pub prefix_cache_override: Option<PrefixCacheConfig>,
 }
 
@@ -160,6 +164,7 @@ impl EngineConfig {
             token_channel_capacity: 1024,
             max_pending_requests,
             copy_history_len: 4096,
+            burst_coalesce_window: Duration::from_millis(DEFAULT_BURST_COALESCE_MS),
             prefix_cache_override: None,
         }
     }

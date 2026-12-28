@@ -14,7 +14,7 @@ pub(crate) use crate::slot::{
 use crate::spec::{CopyIndex, PairState, VerifyLatencyCurve, Vl3Calibrator};
 use rk_abi::{
     AbiError, CoreHandle, CoreMetadata, DrafterHandle, SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
-    SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SfModelDesc,
+    SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SfModelDesc, StepTelemetryView,
 };
 use rk_kv::{PrefixCache, PrefixCacheConfig};
 use rk_telemetry::{MetricsRegistry, PhaseRing};
@@ -47,6 +47,7 @@ pub struct Scheduler {
     pub(crate) next_request_id: u64,
     pub(crate) core_supports_batched_prefill: bool,
     pub(crate) core_supports_logits_topk: bool,
+    pub(crate) core_supports_sampled_step: bool,
     pub(crate) core_supports_vision: bool,
     pub(crate) drafter_emits_confidences: bool,
     pub(crate) drafter_requires_prefill_absorb: bool,
@@ -150,6 +151,7 @@ impl Scheduler {
             next_request_id: 1,
             core_supports_batched_prefill: features.batched_prefill,
             core_supports_logits_topk: features.logits_topk,
+            core_supports_sampled_step: features.sampled_step,
             core_supports_vision: features.vision_encode,
             drafter_emits_confidences,
             drafter_requires_prefill_absorb,
@@ -471,5 +473,34 @@ impl Scheduler {
                 Ordering::Relaxed,
             );
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn record_step_telemetry_parts(
+    phase_ring: &mut PhaseRing,
+    metrics: Option<&MetricsRegistry>,
+    capture_phase: bool,
+    mode: u32,
+    num_slots: u32,
+    total_tokens: u32,
+    caller_total_ns: u64,
+    tel: &StepTelemetryView<'_>,
+) {
+    if capture_phase {
+        phase_ring.record_step(mode, num_slots, total_tokens, caller_total_ns, tel);
+    }
+    if let Some(m) = metrics {
+        let host_us = tel.core_host_ns / 1_000;
+        let total_us = caller_total_ns / 1_000;
+        m.record_step(
+            mode,
+            host_us,
+            total_us,
+            u64::from(tel.graphs_replayed),
+            u64::from(tel.total_launches),
+            u64::from(tel.kv_pages_used),
+        );
     }
 }

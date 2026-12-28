@@ -11,6 +11,7 @@ mod dist_follower_ops;
 mod dist_proto;
 mod dist_rendezvous;
 pub mod engine;
+mod engine_loop;
 mod engine_reload;
 pub mod health;
 pub mod sampler;
@@ -25,10 +26,10 @@ pub mod spec;
 mod verify_budget;
 
 pub use api::{
-    CompletedGeneration, DEFAULT_PREFILL_CHUNK_COLD, DEFAULT_PREFILL_CHUNK_MIXED,
-    DEFAULT_SAMPLING_TOP_K, DrafterLoadConfig, EngineConfig, EngineError, EventNotifier,
-    FinishReason, MAX_TEACHER_FORCE_ENTRIES, ReloadConfig, RequestId, RequestStream,
-    SamplingParams, SchedulerConfig, SpecMode, SubmitRequest, TeacherForceMode,
+    CompletedGeneration, DEFAULT_BURST_COALESCE_MS, DEFAULT_PREFILL_CHUNK_COLD,
+    DEFAULT_PREFILL_CHUNK_MIXED, DEFAULT_SAMPLING_TOP_K, DrafterLoadConfig, EngineConfig,
+    EngineError, EventNotifier, FinishReason, MAX_TEACHER_FORCE_ENTRIES, ReloadConfig, RequestId,
+    RequestStream, SamplingParams, SchedulerConfig, SpecMode, SubmitRequest, TeacherForceMode,
     TeacherForceRequest, TeacherForceResponse, TokenEvent, VisionPayload,
 };
 pub use dist_coordinator::CoordinatorCluster;

@@ -1,19 +1,18 @@
 //! Rank 0 lockstep coordinator: pipelined binary command broadcast, TP-only zero-RTT
 //! error polling, PP terminal-stage output collection, and cluster lifecycle control.
 
-use crate::api::EngineError;
 use crate::dist_proto::{
-    Decoder, FLAG_REQUIRE_ACK, FLAG_RETURN_OUTPUT, OP_ACK, OP_ASYNC_ERROR, OP_RELOAD, OP_SHUTDOWN,
+    Decoder, FLAG_HAS_SLOT_SAMPLING, FLAG_REQUIRE_ACK, FLAG_RETURN_OUTPUT, OP_ACK, OP_ASYNC_ERROR,
     OP_SLOT_ALLOC, OP_SLOT_CLONE_COW, OP_SLOT_COMMIT_BATCH, OP_SLOT_FREE, OP_SLOT_RESET,
     OP_SLOT_RESTORE, OP_SLOT_ROLLBACK, OP_SLOT_SNAPSHOT, OP_SLOT_SPILL, OP_STEP, OP_STEP_OUTPUT,
-    begin_frame, decode_status_payload, finish_frame, poll_unsolicited_frame, put_bytes_u32_len,
-    put_u8, put_u32, put_u32_slice, put_u64_slice, read_frame_into, set_frame_flags, write_frame,
+    begin_frame, decode_status_payload, finish_frame, poll_unsolicited_frame, put_f32, put_u32,
+    put_u32_slice, put_u64, put_u64_slice, read_frame_into, set_frame_flags, write_frame,
 };
 use crate::dist_rendezvous::{DEFAULT_CONTROL_IO_TIMEOUT, FollowerPeer, INITIAL_BUF_CAP};
 use rk_abi::{
     AbiError, CoreHandle, SF_OK, SF_STEP_DECODE, SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_PREFILL,
-    SF_STEP_VERIFY_REPLAY, StatusCode, StepInputView, StepOutputView, StepTelemetryView,
-    TopologyConfig,
+    SF_STEP_VERIFY_REPLAY, SfSlotSamplingParamsV1, StatusCode, StepInputView, StepOutputView,
+    StepTelemetryView, TopologyConfig,
 };
 use std::time::Duration;
 
@@ -327,6 +326,37 @@ impl CoordinatorCluster {
         output: &mut StepOutputView<'_>,
         telemetry: Option<&mut StepTelemetryView<'_>>,
     ) -> Result<(), AbiError> {
+        self.step_inner(core, input, None, vision_span_ids, output, telemetry)
+    }
+
+    pub fn step_sampled(
+        &mut self,
+        core: &mut CoreHandle,
+        input: &StepInputView<'_>,
+        slot_sampling: &[SfSlotSamplingParamsV1],
+        vision_span_ids: Option<&[u64]>,
+        output: &mut StepOutputView<'_>,
+        telemetry: Option<&mut StepTelemetryView<'_>>,
+    ) -> Result<(), AbiError> {
+        self.step_inner(
+            core,
+            input,
+            Some(slot_sampling),
+            vision_span_ids,
+            output,
+            telemetry,
+        )
+    }
+
+    fn step_inner(
+        &mut self,
+        core: &mut CoreHandle,
+        input: &StepInputView<'_>,
+        slot_sampling: Option<&[SfSlotSamplingParamsV1]>,
+        vision_span_ids: Option<&[u64]>,
+        output: &mut StepOutputView<'_>,
+        telemetry: Option<&mut StepTelemetryView<'_>>,
+    ) -> Result<(), AbiError> {
         self.check_healthy()?;
         let out_tokens_cap = output.out_tokens.as_deref().map_or(0, <[u32]>::len) as u32;
         let v_ids = vision_span_ids.unwrap_or(&[]);
@@ -350,15 +380,28 @@ impl CoordinatorCluster {
             put_u32_slice(&mut self.tx_buf, v_counts);
             put_u64_slice(&mut self.tx_buf, v_ids);
         }
+        let sampling_flag = if let Some(sampling) = slot_sampling {
+            for s in sampling {
+                put_f32(&mut self.tx_buf, s.temperature);
+                put_f32(&mut self.tx_buf, s.top_p);
+                put_f32(&mut self.tx_buf, s.min_p);
+                put_u32(&mut self.tx_buf, s.top_k);
+                put_u64(&mut self.tx_buf, s.seed);
+            }
+            FLAG_HAS_SLOT_SAMPLING
+        } else {
+            0
+        };
         finish_frame(&mut self.tx_buf);
 
         // Pipelined dispatch BEFORE local `core.step()` so every rank executes concurrently.
         for i in 0..self.followers.len() {
-            let flags = if Some(i) == self.pp_output_idx {
-                FLAG_RETURN_OUTPUT
-            } else {
-                0
-            };
+            let flags = sampling_flag
+                | if Some(i) == self.pp_output_idx {
+                    FLAG_RETURN_OUTPUT
+                } else {
+                    0
+                };
             set_frame_flags(&mut self.tx_buf, flags);
             if let Err(err) = write_frame(&mut self.followers[i].stream, &self.tx_buf) {
                 let rank = self.followers[i].global_rank;
@@ -368,7 +411,11 @@ impl CoordinatorCluster {
             }
         }
 
-        if let Err(local_err) = core.step(input, output, telemetry) {
+        let local_res = match slot_sampling {
+            Some(sampling) => core.step_sampled(input, sampling, output, telemetry),
+            None => core.step(input, output, telemetry),
+        };
+        if let Err(local_err) = local_res {
             if let Some(pp_idx) = self.pp_output_idx {
                 let _ = read_frame_into(&mut self.followers[pp_idx].stream, &mut self.rx_buf);
             }
@@ -485,48 +532,6 @@ impl CoordinatorCluster {
             return Err(self.poison(msg));
         }
         Ok(())
-    }
-
-    /// Broadcast `Reload` to followers BEFORE Rank 0 drops/reloads its own core so multi-rank
-    /// reload proceeds concurrently without collective deadlock.
-    pub fn broadcast_reload_start(
-        &mut self,
-        model_dir: Option<&str>,
-        core_path: Option<&str>,
-    ) -> Result<(), EngineError> {
-        self.check_healthy()?;
-        begin_frame(&mut self.tx_buf, OP_RELOAD, FLAG_REQUIRE_ACK);
-        match model_dir {
-            Some(dir) => {
-                put_u8(&mut self.tx_buf, 1);
-                put_bytes_u32_len(&mut self.tx_buf, dir.as_bytes());
-            }
-            None => put_u8(&mut self.tx_buf, 0),
-        }
-        match core_path {
-            Some(path) => {
-                put_u8(&mut self.tx_buf, 1);
-                put_bytes_u32_len(&mut self.tx_buf, path.as_bytes());
-            }
-            None => put_u8(&mut self.tx_buf, 0),
-        }
-        finish_frame(&mut self.tx_buf);
-        self.broadcast_tx().map_err(EngineError::from)
-    }
-
-    /// Wait for every follower to acknowledge `Reload` completion.
-    pub fn wait_reload_ready(&mut self) -> Result<(), EngineError> {
-        self.recv_all_acks(None).map_err(EngineError::from)
-    }
-
-    /// Broadcast `Shutdown` cleanly to all followers (best-effort; never panics).
-    pub fn shutdown(&mut self) {
-        begin_frame(&mut self.tx_buf, OP_SHUTDOWN, 0);
-        finish_frame(&mut self.tx_buf);
-        for peer in &mut self.followers {
-            let _ = write_frame(&mut peer.stream, &self.tx_buf);
-        }
-        self.followers.clear();
     }
 }
 

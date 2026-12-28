@@ -20,6 +20,9 @@ pub const SF_CORE_VTABLE_V1_0_MIN_SIZE: u32 = (8 + 26 * size_of::<usize>()) as u
 /// altering the baseline v1.0 `SfCoreVtableV1` layout.
 pub const SF_CORE_QUERY_EXTENSION_V1_SYMBOL: &[u8] = b"sf_core_query_extension_v1\0";
 
+/// Named v1.x extension ID for per-slot stochastic sampling inside `step()` (including `USE_MTP`).
+pub const SF_EXT_SAMPLING_STEP_V1: &str = "subframe.sampling_step.v1";
+
 /// Common leading header shared by every opt-in v1.x extension table returned by
 /// `sf_core_query_extension_v1`.
 #[repr(C)]
@@ -27,6 +30,47 @@ pub const SF_CORE_QUERY_EXTENSION_V1_SYMBOL: &[u8] = b"sf_core_query_extension_v
 pub struct SfExtensionHeader {
     pub struct_size: u32,
     pub abi_version: u32,
+}
+
+/// Per-slot deterministic sampling parameters passed alongside `SfStepInput` via
+/// [`SfSamplingStepExtV1::step_sampled`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SfSlotSamplingParamsV1 {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub top_k: u32,
+    pub seed: u64,
+}
+
+impl Default for SfSlotSamplingParamsV1 {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            top_k: 0,
+            seed: 0,
+        }
+    }
+}
+
+/// Function pointer type of [`SfSamplingStepExtV1::step_sampled`].
+pub type SfSamplingStepFn = unsafe extern "C" fn(
+    *mut SfCore,
+    *const SfStepInput,
+    *const SfSlotSamplingParamsV1,
+    *mut SfStepOutput,
+    *mut SfStepTelemetry,
+) -> SfStatus;
+
+/// Opt-in v1.x extension table queried via `sf_core_query_extension_v1(SF_EXT_SAMPLING_STEP_V1)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SfSamplingStepExtV1 {
+    pub header: SfExtensionHeader,
+    pub step_sampled: Option<SfSamplingStepFn>,
 }
 
 /// Optional C export symbol (`sf_core_query_extension_v1`) allowing v1.x cores to expose
@@ -112,10 +156,12 @@ pub struct SfCoreVtableV1 {
 /// Function pointer type of the required `sf_core_export_v1` C export symbol.
 pub type SfCoreExportV1Fn = unsafe extern "C" fn() -> *const SfCoreVtableV1;
 
-// Compile-time ABI layout assertions mirroring all 44 SF_STATIC_ASSERTs in include/subframe_core.h.
+// Compile-time ABI layout assertions mirroring all SF_STATIC_ASSERTs in include/subframe_core.h.
 const _: () = {
     assert!(SF_CORE_VTABLE_V1_0_MIN_SIZE as usize == size_of::<SfCoreVtableV1>());
     assert!(size_of::<SfExtensionHeader>() == 8);
+    assert!(size_of::<SfSlotSamplingParamsV1>() == 24);
+    assert!(offset_of!(SfSlotSamplingParamsV1, seed) == 16);
     assert!(size_of::<SfIsaCaps>() == 32);
     assert!(offset_of!(SfIsaCaps, feature_flags) == 24);
     assert!(size_of::<SfDeviceCaps>() == 128);
@@ -164,4 +210,6 @@ const _: () = {
     assert!(offset_of!(SfCoreVtableV1, step) == 144);
     assert!(offset_of!(SfCoreVtableV1, draft_clone_slot) == 176);
     assert!(offset_of!(SfCoreVtableV1, vision_encode) == 200);
+    assert!(size_of::<SfSamplingStepExtV1>() == 16);
+    assert!(offset_of!(SfSamplingStepExtV1, step_sampled) == 8);
 };

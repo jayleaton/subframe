@@ -5,6 +5,7 @@ use rk_abi::{
     parse_kv_group_mode,
 };
 use rk_scheduler::SpecMode;
+use rk_tokenizer::ThinkTags;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,9 @@ pub(crate) struct Manifest {
     pub max_batch_size: Option<usize>,
     pub max_context_tokens: Option<usize>,
     pub allow_reload: Option<bool>,
+    pub reasoning_open: Option<String>,
+    pub reasoning_close: Option<String>,
+    pub burst_coalesce_ms: Option<u64>,
 }
 
 impl Manifest {
@@ -242,6 +246,27 @@ impl Manifest {
                     m.max_context_tokens = Some(parse_usize(val, line_no)?);
                 }
                 ("serve", "allow_reload") => m.allow_reload = Some(parse_bool(val, line_no)?),
+                ("serve", "reasoning_open") => {
+                    let s = parse_string(val, line_no)?;
+                    if s.is_empty() {
+                        return Err(format!(
+                            "line {line_no}: [serve].reasoning_open must not be empty"
+                        ));
+                    }
+                    m.reasoning_open = Some(s);
+                }
+                ("serve", "reasoning_close") => {
+                    let s = parse_string(val, line_no)?;
+                    if s.is_empty() {
+                        return Err(format!(
+                            "line {line_no}: [serve].reasoning_close must not be empty"
+                        ));
+                    }
+                    m.reasoning_close = Some(s);
+                }
+                ("serve", "burst_coalesce_ms") => {
+                    m.burst_coalesce_ms = Some(parse_u64(val, line_no)?);
+                }
                 ("", _) => {
                     return Err(format!(
                         "line {line_no}: key `{key}` must appear under a section ([project], [core], [topology], or [serve])"
@@ -254,10 +279,26 @@ impl Manifest {
                 }
             }
         }
+        if m.reasoning_open.is_some() != m.reasoning_close.is_some() {
+            return Err(
+                "[serve].reasoning_open and [serve].reasoning_close must both be set together"
+                    .to_string(),
+            );
+        }
         if let Some(topo) = &m.topology {
             topo.validate().map_err(|e| e.to_string())?;
         }
         Ok(m)
+    }
+
+    /// Configured reasoning channel delimiters when both `reasoning_open` and `reasoning_close`
+    /// are set under `[serve]`.
+    #[must_use]
+    pub(crate) fn reasoning_tags(&self) -> Option<ThinkTags> {
+        match (&self.reasoning_open, &self.reasoning_close) {
+            (Some(open), Some(close)) => Some(ThinkTags::new(open, close)),
+            _ => None,
+        }
     }
 
     /// Build a validated `CoreLaunchConfig` combining CLI overrides with manifest defaults.
@@ -420,6 +461,12 @@ fn parse_u32(val: &str, line_no: usize) -> Result<u32, String> {
         .map_err(|_| format!("line {line_no}: invalid u32 `{val}`"))
 }
 
+fn parse_u64(val: &str, line_no: usize) -> Result<u64, String> {
+    val.replace('_', "")
+        .parse::<u64>()
+        .map_err(|_| format!("line {line_no}: invalid u64 `{val}`"))
+}
+
 fn parse_u16(val: &str, line_no: usize) -> Result<u16, String> {
     val.replace('_', "")
         .parse::<u16>()
@@ -441,160 +488,5 @@ fn parse_bool(val: &str, line_no: usize) -> Result<bool, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_manifest_and_resolves_relative_paths() {
-        let toml = r#"
-            [project]
-            name = "demo-core"
-            language = "zig"
-            backend = "cpu"
-
-            [core]
-            library = "zig-out/lib/libdemo_core.so"
-            model = "mock/weights"
-            model_name = "demo-served"
-            device = 0
-            spec_mode = "off"
-            drafter = "none"
-
-            [serve]
-            host = "127.0.0.1"
-            port = 9091
-            max_batch_size = 8
-            max_context_tokens = 16_384
-            allow_reload = true
-        "#;
-        let m = Manifest::parse_with_base(toml, Path::new("projects/demo")).unwrap();
-        assert_eq!(m.project_name.as_deref(), Some("demo-core"));
-        assert_eq!(m.language.as_deref(), Some("zig"));
-        assert_eq!(
-            m.core_library.as_deref(),
-            Some("projects/demo/zig-out/lib/libdemo_core.so")
-        );
-        assert_eq!(m.model.as_deref(), Some("mock/weights"));
-        assert_eq!(m.model_name.as_deref(), Some("demo-served"));
-        assert_eq!(m.spec_mode, Some(SpecMode::Off));
-        assert_eq!(m.drafter.as_deref(), Some("none"));
-        assert_eq!(m.port, Some(9091));
-        assert_eq!(m.max_batch_size, Some(8));
-        assert_eq!(m.max_context_tokens, Some(16_384));
-        assert_eq!(m.allow_reload, Some(true));
-        assert_eq!(m.build_hint(), "zig build");
-    }
-
-    #[test]
-    fn rejects_malformed_manifest_lines() {
-        let err = Manifest::parse_with_base("[serve]\nport = nope\n", Path::new(".")).unwrap_err();
-        assert!(err.contains("line 2"));
-
-        let err =
-            Manifest::parse_with_base("[unknown]\nfoo = \"bar\"\n", Path::new(".")).unwrap_err();
-        assert!(err.contains("unknown section"));
-
-        let err =
-            Manifest::parse_with_base("[core]\nbogus_key = \"x\"\n", Path::new(".")).unwrap_err();
-        assert!(err.contains("unknown key `bogus_key`"));
-
-        let err =
-            Manifest::parse_with_base("[core]\nlibrary = \"\"\n", Path::new(".")).unwrap_err();
-        assert!(err.contains("[core].library must not be empty"));
-
-        let err =
-            Manifest::parse_with_base("[core]\nmodel = \"  \"\n", Path::new(".")).unwrap_err();
-        assert!(err.contains("[core].model must not be empty"));
-    }
-
-    #[test]
-    fn parses_single_quoted_and_escaped_double_quoted_strings() {
-        let toml = r#"
-            [project]
-            name = 'literal#name' # trailing comment
-            [core]
-            library = "./libdemo.so"
-            model_name = "my \"quoted\" \\ model"
-        "#;
-        let m = Manifest::parse_with_base(toml, Path::new(".")).unwrap();
-        assert_eq!(m.project_name.as_deref(), Some("literal#name"));
-        assert_eq!(m.core_library.as_deref(), Some("./libdemo.so"));
-        assert_eq!(m.model_name.as_deref(), Some("my \"quoted\" \\ model"));
-    }
-
-    #[test]
-    fn parses_and_validates_topology_and_extended_core_fields() {
-        let ok_toml = r#"
-            [core]
-            library = "mock"
-            model = "mock/weights"
-            aux_dir = "aux"
-            spill_dir = "spill"
-            core_options_json = '{"quant":"fp8"}'
-
-            [topology]
-            tp_size = 2
-            pp_size = 1
-            ep_size = 1
-            tp_rank = 0
-            pp_rank = 0
-            ep_rank = 0
-            world_size = 2
-            global_rank = 0
-            comm_transport = "nvlink"
-            kv_group_mode = "even_shard"
-        "#;
-        let m = Manifest::parse_with_base(ok_toml, Path::new("work")).expect("valid topology");
-        assert_eq!(m.aux_dir.as_deref(), Some("work/aux"));
-        assert_eq!(m.spill_dir.as_deref(), Some("work/spill"));
-        assert_eq!(m.core_options_json.as_deref(), Some("{\"quant\":\"fp8\"}"));
-        let topo = m.topology.as_ref().expect("topology");
-        assert_eq!(topo.tp_size, 2);
-        assert_eq!(topo.world_size, 2);
-
-        let bad_toml = r#"
-            [topology]
-            tp_size = 2
-            world_size = 2
-            comm_transport = "none"
-        "#;
-        let err = Manifest::parse_with_base(bad_toml, Path::new(".")).unwrap_err();
-        assert!(err.contains("topology.comm_transport"));
-    }
-
-    #[test]
-    fn resolves_cross_platform_shared_lib_extension_and_tokenizer_field() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("rk_manifest_ext_{}_{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let dylib = dir.join("libdemo.dylib");
-        std::fs::write(&dylib, b"").expect("create dylib");
-
-        let so_path = dir.join("libdemo.so");
-        assert_eq!(
-            resolve_shared_lib_ext(&so_path.display().to_string(), ".dylib"),
-            dylib.display().to_string()
-        );
-        // When target extension is already .so and file is absent, original path is kept.
-        assert_eq!(
-            resolve_shared_lib_ext(&so_path.display().to_string(), ".so"),
-            so_path.display().to_string()
-        );
-
-        let m = Manifest::parse_with_base(
-            "[core]\nlibrary = \"mock\"\ntokenizer = \"tok-dir\"\n",
-            &dir,
-        )
-        .expect("parse tokenizer field");
-        assert_eq!(
-            m.tokenizer.as_deref(),
-            Some(dir.join("tok-dir").display().to_string().as_str())
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "manifest_tests.rs"]
+mod tests;

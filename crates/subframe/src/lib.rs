@@ -30,14 +30,15 @@ pub use rk_weights as weights;
 
 pub use rk_abi::{
     AbiError, CoreCreateConfig, CoreHandle, CoreLaunchConfig, CoreLibrary, CoreMetadata,
-    SF_ABI_VERSION, SF_ABI_VERSION_MAJOR, SF_ABI_VERSION_MINOR, SfCoreQueryExtensionV1Fn,
-    SfCoreVtableV1, SfExtensionHeader, StatusCode, TopologyConfig, ValidatedCoreFeatures,
+    SF_ABI_VERSION, SF_ABI_VERSION_MAJOR, SF_ABI_VERSION_MINOR, SF_EXT_SAMPLING_STEP_V1,
+    SfCoreQueryExtensionV1Fn, SfCoreVtableV1, SfExtensionHeader, SfSamplingStepExtV1,
+    SfSamplingStepFn, SfSlotSamplingParamsV1, StatusCode, TopologyConfig, ValidatedCoreFeatures,
     WeightLoadConfig,
 };
 pub use rk_kv::KvBudget;
 pub use rk_scheduler::{
-    CoordinatorRendezvous, DrafterLoadConfig, EngineConfig, FollowerConfig, SchedulerConfig,
-    SpecMode, run_follower,
+    CoordinatorRendezvous, DEFAULT_BURST_COALESCE_MS, DrafterLoadConfig, EngineConfig,
+    FollowerConfig, SchedulerConfig, SpecMode, run_follower,
 };
 pub use rk_server::{AppState, ENDPOINTS, InferenceBackend, SchedulerBackend, ServerConfig};
 pub use rk_telemetry::MetricsRegistry;

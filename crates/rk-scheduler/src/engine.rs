@@ -5,20 +5,15 @@ use crate::api::{
     TeacherForceRequest, TeacherForceResponse,
 };
 use crate::dist_rendezvous::CoordinatorRendezvous;
-use crate::engine_reload::{
-    build_scheduler, handle_reload, handle_tick_error, init_distributed_scheduler,
-    sync_scheduler_health,
-};
+use crate::engine_loop::engine_thread_main;
 use crate::health::{EngineHealth, EngineHealthTracker};
-use crate::scheduler::Scheduler;
 use rk_abi::{CoreCreateConfig, CoreLibrary, CoreMetadata, SfSlotStats, WeightLoadConfig};
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 pub(crate) enum SubmitReply {
     Sync(SyncSender<Result<RequestStream, EngineError>>),
@@ -36,7 +31,7 @@ impl SubmitReply {
     }
 }
 
-enum EngineCommand {
+pub(crate) enum EngineCommand {
     Submit {
         req: SubmitRequest,
         reply: SubmitReply,
@@ -416,164 +411,4 @@ fn panic_payload_message(payload: &Box<dyn Any + Send>) -> String {
     } else {
         "unknown panic payload".to_string()
     }
-}
-
-fn engine_thread_main(
-    mut state: EngineRuntimeState,
-    rendezvous: Option<CoordinatorRendezvous>,
-    ready_tx: SyncSender<Result<Arc<CoreMetadata>, EngineError>>,
-    cmd_rx: Receiver<EngineCommand>,
-) {
-    let init = match rendezvous {
-        Some(rdv) => init_distributed_scheduler(&state, rdv),
-        None => build_scheduler(&state),
-    };
-
-    let mut scheduler = match init {
-        Ok(mut sched) => {
-            sched.set_health_tracker(Arc::clone(&state.health));
-            let meta = Arc::clone(sched.metadata());
-            if let Ok(mut guard) = state.shared_meta.write() {
-                *guard = Arc::clone(&meta);
-            }
-            state.health.set_ready();
-            let _ = ready_tx.send(Ok(meta));
-            Some(sched)
-        }
-        Err(err) => {
-            state.health.set_dead(err.to_string());
-            let _ = ready_tx.send(Err(err));
-            return;
-        }
-    };
-
-    loop {
-        let has_work = scheduler.as_ref().is_some_and(Scheduler::has_pending_work);
-        let has_runnable = scheduler.as_ref().is_some_and(Scheduler::has_runnable_work);
-        if !has_work {
-            match cmd_rx.recv() {
-                Ok(cmd) => {
-                    if handle_command(&mut scheduler, &mut state, cmd) {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    if let Some(sched) = scheduler.as_mut() {
-                        let _ = sched.shutdown();
-                    }
-                    break;
-                }
-            }
-        } else if !has_runnable {
-            match cmd_rx.recv_timeout(Duration::from_millis(2)) {
-                Ok(cmd) => {
-                    if handle_command(&mut scheduler, &mut state, cmd) {
-                        break;
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(sched) = scheduler.as_mut() {
-                        let _ = sched.shutdown();
-                    }
-                    break;
-                }
-            }
-        }
-
-        // Drain any additionally queued commands before running the next batch step.
-        let mut stopping = false;
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(cmd) => {
-                    if handle_command(&mut scheduler, &mut state, cmd) {
-                        stopping = true;
-                        break;
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if let Some(sched) = scheduler.as_mut() {
-                        let _ = sched.shutdown();
-                    }
-                    stopping = true;
-                    break;
-                }
-            }
-        }
-        if stopping {
-            break;
-        }
-
-        if let Some(sched) = scheduler.as_mut()
-            && sched.has_pending_work()
-        {
-            match sched.tick() {
-                Ok(_) => sync_scheduler_health(sched, &mut state),
-                Err(err) => handle_tick_error(sched, &mut state, &err),
-            }
-        }
-    }
-}
-
-fn unavailable_err(state: &EngineRuntimeState) -> EngineError {
-    EngineError::Unavailable(
-        state
-            .unavailable_reason
-            .clone()
-            .unwrap_or_else(|| "engine core unavailable".to_string()),
-    )
-}
-
-fn handle_command(
-    scheduler: &mut Option<Scheduler>,
-    state: &mut EngineRuntimeState,
-    cmd: EngineCommand,
-) -> bool {
-    match cmd {
-        EngineCommand::Submit { req, reply } => {
-            let res = match scheduler.as_mut() {
-                Some(s) => {
-                    let r = s.submit(req);
-                    sync_scheduler_health(s, state);
-                    r
-                }
-                None => Err(unavailable_err(state)),
-            };
-            reply.send(res);
-        }
-        EngineCommand::TeacherForce { req, reply } => {
-            let res = match scheduler.as_mut() {
-                Some(s) => {
-                    let r = s.teacher_force(req);
-                    sync_scheduler_health(s, state);
-                    r
-                }
-                None => Err(unavailable_err(state)),
-            };
-            let _ = reply.send(res);
-        }
-        EngineCommand::SlotStats { reply } => {
-            let res = match scheduler.as_ref() {
-                Some(s) => {
-                    let r = s.core_slot_stats().map_err(EngineError::from);
-                    sync_scheduler_health(s, state);
-                    r
-                }
-                None => Err(unavailable_err(state)),
-            };
-            let _ = reply.send(res);
-        }
-        EngineCommand::Reload { cfg, reply } => {
-            let _ = reply.send(handle_reload(scheduler, state, cfg));
-        }
-        EngineCommand::Shutdown { reply } => {
-            let res = scheduler
-                .as_mut()
-                .map_or(Ok(()), |s| s.shutdown().map_err(EngineError::from));
-            let _ = reply.send(res);
-            return true;
-        }
-    }
-    false
 }

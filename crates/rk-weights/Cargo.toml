@@ -3,7 +3,7 @@ name = "rk-weights"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-copy mmap safetensors parser, multi-shard weight index, and dtype descriptors for recipe-kit"
+description = "Zero-copy mmap safetensors parser, multi-shard weight index, and dtype descriptors for SubFrame"
 
 [dependencies]
 memmap2 = "0.9"

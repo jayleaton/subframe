@@ -1,5 +1,5 @@
 //! Backend-agnostic C11 ABI bindings (`include/subframe_core.h` v1), dynamic loader,
-//! and zero-allocation safe handles connecting the recipe-kit Rust shell to model cores.
+//! and zero-allocation safe handles connecting the SubFrame Rust shell to model cores.
 
 pub mod config;
 pub mod consts;

@@ -114,7 +114,7 @@ def run_cli(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="rk-scorecard-") as tmp:
         gate_receipt = Path(tmp) / "gate.json"
         head = {
-            "kit": f"recipe-kit-{__version__}",
+            "kit": f"subframe-{__version__}",
             "dev": bool(args.mock),
             "recipe": args.model,
             "target": args.target,

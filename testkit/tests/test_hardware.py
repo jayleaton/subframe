@@ -56,7 +56,7 @@ def _write_measured_roofline_receipt(path: Path, ceilings: dict[str, float], *, 
     from recipe_testkit import receipt
 
     head = {
-        "kit": "recipe-kit-0.1.0",
+        "kit": "subframe-0.1.0",
         "dev": False,
         "recipe": "hardware-profile",
         "machine": {"gpu_sku": "Demo GPU", "gpu_count": 1, "card_topology": "single", "tp": 1, "pp": 1},

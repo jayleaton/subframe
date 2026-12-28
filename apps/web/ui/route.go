@@ -7,8 +7,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
-	"github.com/jayleaton/recipe-kit/apps/web/ui/view"
+	"github.com/jayleaton/subframe/apps/web/internal/apiclient"
+	"github.com/jayleaton/subframe/apps/web/ui/view"
 )
 
 // maxActionBody caps form-encoded UI action request bodies at 64 KiB.

@@ -6,10 +6,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
-	"github.com/jayleaton/recipe-kit/apps/web/ui/static"
-	"github.com/jayleaton/recipe-kit/apps/web/ui/view"
+	"github.com/jayleaton/subframe/apps/web/internal/apiclient"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/ui/static"
+	"github.com/jayleaton/subframe/apps/web/ui/view"
 )
 
 func (app *UI) home(writer http.ResponseWriter, request *http.Request, _ apiclient.Caller) {

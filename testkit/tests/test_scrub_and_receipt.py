@@ -11,7 +11,7 @@ from recipe_testkit import cli, receipt, scrub
 
 def _valid_head() -> dict:
     return {
-        "kit": "recipe-kit-0.1.0",
+        "kit": "subframe-0.1.0",
         "dev": True,
         "recipe": "demo-model",
         "machine": {"gpu_sku": "mock-gpu", "gpu_count": 1, "card_topology": "mock", "tp": 1, "pp": 1},

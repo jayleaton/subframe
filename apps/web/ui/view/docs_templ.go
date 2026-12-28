@@ -9,8 +9,8 @@ import "github.com/a-h/templ"
 import templruntime "github.com/a-h/templ/runtime"
 
 import (
-	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
-	"github.com/jayleaton/recipe-kit/packages/uikit"
+	"github.com/jayleaton/subframe/apps/web/internal/apiclient"
+	"github.com/jayleaton/subframe/packages/uikit"
 )
 
 // DocsPage renders one documentation page with sidebar navigation, prose, and right-hand TOC.

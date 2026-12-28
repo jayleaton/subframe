@@ -31,7 +31,7 @@ def test_gate_mock_writes_verified_receipt(tmp_path: Path):
     out = tmp_path / "gate.json"
     head = json.dumps(
         {
-            "kit": "recipe-kit-0.1.0",
+            "kit": "subframe-0.1.0",
             "dev": True,
             "recipe": "mock-model",
             "target": "default",
@@ -223,7 +223,7 @@ def test_prefill_utilization_mtp_summary_recognizes_in_model_mtp_counters():
 
 def _sample_gate_head() -> dict:
     return {
-        "kit": "recipe-kit-0.1.0",
+        "kit": "subframe-0.1.0",
         "dev": True,
         "recipe": "mock-model",
         "target": "default",

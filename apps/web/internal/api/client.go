@@ -3,7 +3,7 @@ package api
 import (
 	"context"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
+	"github.com/jayleaton/subframe/apps/web/internal/apiclient"
 )
 
 // Client implements apiclient.Client in-process by calling each api.Endpoint directly.

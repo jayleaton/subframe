@@ -9,10 +9,10 @@ import (
 	"github.com/a-h/templ"
 	"github.com/starfederation/datastar-go/datastar"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
-	"github.com/jayleaton/recipe-kit/apps/web/ui/routes"
-	"github.com/jayleaton/recipe-kit/apps/web/ui/static"
+	"github.com/jayleaton/subframe/apps/web/internal/apiclient"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/ui/routes"
+	"github.com/jayleaton/subframe/apps/web/ui/static"
 )
 
 // UI serves HTML pages and Datastar SSE actions over apiclient.Client.

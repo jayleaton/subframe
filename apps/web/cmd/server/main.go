@@ -12,12 +12,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/access"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/api"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/server"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/services"
-	"github.com/jayleaton/recipe-kit/apps/web/ui"
+	"github.com/jayleaton/subframe/apps/web/internal/access"
+	"github.com/jayleaton/subframe/apps/web/internal/api"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/internal/server"
+	"github.com/jayleaton/subframe/apps/web/internal/services"
+	"github.com/jayleaton/subframe/apps/web/ui"
 )
 
 const (

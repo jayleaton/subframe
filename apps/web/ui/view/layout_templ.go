@@ -9,10 +9,10 @@ import "github.com/a-h/templ"
 import templruntime "github.com/a-h/templ/runtime"
 
 import (
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
-	"github.com/jayleaton/recipe-kit/apps/web/ui/routes"
-	"github.com/jayleaton/recipe-kit/apps/web/ui/static"
-	"github.com/jayleaton/recipe-kit/packages/uikit"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/ui/routes"
+	"github.com/jayleaton/subframe/apps/web/ui/static"
+	"github.com/jayleaton/subframe/packages/uikit"
 )
 
 const defaultSearchPrompt = `Try "kl-eval", "slot_commit_batch" or an error message.`

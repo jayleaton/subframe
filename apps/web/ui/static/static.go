@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/jayleaton/recipe-kit/apps/web/ui/routes"
-	"github.com/jayleaton/recipe-kit/packages/uikit"
+	"github.com/jayleaton/subframe/apps/web/ui/routes"
+	"github.com/jayleaton/subframe/packages/uikit"
 )
 
 const (

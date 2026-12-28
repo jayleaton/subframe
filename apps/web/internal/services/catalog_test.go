@@ -5,14 +5,14 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/services"
+	"github.com/jayleaton/subframe/apps/web/internal/services"
 )
 
 func TestCatalogServiceLanding(test *testing.T) {
 	test.Parallel()
 	service := services.NewCatalogService(services.CatalogOptions{
 		AppName:     "SubFrame",
-		RepoURL:     "https://github.com/jayleaton/recipe-kit",
+		RepoURL:     "https://github.com/jayleaton/subframe",
 		RepoPrivate: true,
 	})
 

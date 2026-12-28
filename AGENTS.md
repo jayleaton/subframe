@@ -1,6 +1,6 @@
-# Working on SubFrame (`recipe-kit`)
+# Working on SubFrame
 
-SubFrame ([subframe.sh](https://subframe.sh), hosted in `recipe-kit`) is an inference engine framework pairing a zero-overhead C11 Model Core ABI (`include/subframe_core.h`) with a Rust HTTP/SSE serving shell (`crates/`), a unified CLI (`subframe`), strictly opt-in kernel primitives (`primitives/`), CI-verified starter templates (`templates/`), and an engine-agnostic verification harness (`testkit/`).
+SubFrame ([subframe.sh](https://subframe.sh), hosted in `subframe`) is an inference engine framework pairing a zero-overhead C11 Model Core ABI (`include/subframe_core.h`) with a Rust HTTP/SSE serving shell (`crates/`), a unified CLI (`subframe`), strictly opt-in kernel primitives (`primitives/`), CI-verified starter templates (`templates/`), and an engine-agnostic verification harness (`testkit/`).
 
 Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](llms.txt) for the full map of agent contracts and skills.
 

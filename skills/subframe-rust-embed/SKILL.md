@@ -13,7 +13,7 @@ Source of truth: [`crates/subframe/src/lib.rs`](../../crates/subframe/src/lib.rs
 
 ```toml
 [dependencies]
-# In-workspace path (for external/out-of-tree crates, point to "<path-to-recipe-kit>/crates/subframe")
+# In-workspace path (for external/out-of-tree crates, point to "<path-to-subframe>/crates/subframe")
 subframe = { path = "crates/subframe" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal"] }
 

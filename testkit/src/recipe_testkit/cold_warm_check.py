@@ -395,7 +395,7 @@ def run_cli(args) -> int:
             json.loads(args.head)
             if args.head
             else {
-                "kit": f"recipe-kit-{__version__}",
+                "kit": f"subframe-{__version__}",
                 "dev": bool(args.mock),
                 "recipe": args.model,
                 "machine": {

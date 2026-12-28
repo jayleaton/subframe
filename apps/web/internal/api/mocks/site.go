@@ -13,7 +13,7 @@ import (
 	context "context"
 	reflect "reflect"
 
-	services "github.com/jayleaton/recipe-kit/apps/web/internal/services"
+	services "github.com/jayleaton/subframe/apps/web/internal/services"
 	gomock "go.uber.org/mock/gomock"
 )
 

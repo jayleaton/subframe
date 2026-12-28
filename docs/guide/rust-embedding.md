@@ -8,7 +8,7 @@ Add `subframe` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-subframe = { path = "crates/subframe" } # or "/path/to/recipe-kit/crates/subframe" out-of-tree
+subframe = { path = "crates/subframe" } # or "/path/to/subframe/crates/subframe" out-of-tree
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal"] }
 
 # Optional: add rk-mock-core for quick smoke tests using rk_mock_core::vtable()

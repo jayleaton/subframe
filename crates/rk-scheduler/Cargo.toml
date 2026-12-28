@@ -3,7 +3,7 @@ name = "rk-scheduler"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Continuous batch scheduler, speculative decoding controller, and deterministic sampler for recipe-kit"
+description = "Continuous batch scheduler, speculative decoding controller, and deterministic sampler for SubFrame"
 
 [dependencies]
 rk-abi = { path = "../rk-abi" }

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jayleaton/recipe-kit/deploy/platform"
+	"github.com/jayleaton/subframe/deploy/platform"
 )
 
 const (

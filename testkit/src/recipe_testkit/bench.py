@@ -472,7 +472,7 @@ def run_abba_cli(args) -> int:
     print(table(body["verdict"]))
     if args.receipt:
         head = {
-            "kit": f"recipe-kit-{__version__}",
+            "kit": f"subframe-{__version__}",
             "dev": bool(args.mock),
             "recipe": args.model,
             "machine": {

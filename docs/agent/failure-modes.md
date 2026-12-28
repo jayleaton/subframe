@@ -42,7 +42,7 @@ Lookup table of real errors produced by `subframe`, `rk-abi`, `rk-server`, `rk-s
 | Gate | Error Pattern | Exact Fix |
 | --- | --- | --- |
 | `abi-check` / `primitives-check` | `-Wpadded` or `-Wpedantic` error | Add explicit `uint32_t _pad0;` fields so structs have zero implicit compiler padding; compile with `-std=c11 -Wall -Wextra -Werror -Wpedantic -Wpadded` |
-| `names` | `real-names: shared recipe-kit code must stay model-, engine-, and machine-agnostic` | Replace matched model/recipe/machine name with generic placeholders (`my-core`, `org/example-model`, `mock`) |
+| `names` | `real-names: shared SubFrame code must stay model-, engine-, and machine-agnostic` | Replace matched model/recipe/machine name with generic placeholders (`my-core`, `org/example-model`, `mock`) |
 | `lines` | `<file>: <N> lines (limit 600)` | Split the file into cohesive modules each `<= 600` lines and re-run `python3 scripts/max_lines.py 600` |
 | `scrub` / `publish-check` | `publish-check: FAIL` (private IP, `/home/<user>/`, `~/...`, non-public email, AI trailer, secret) | Remove the private identifier (use `127.0.0.1`, `/home/user/` or relative paths, `noreply@github.com` / `*@example.com`, zero AI trailers) and re-run `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .` |
 | `whitespace` | Trailing spaces or conflict markers in `git diff --check` | Strip trailing whitespace and re-run `make whitespace` |

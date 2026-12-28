@@ -521,8 +521,8 @@ mod tests {
     #[test]
     fn byte_tokenizer_round_trips_utf8() {
         let tok = ByteTokenizer;
-        let ids = tok.encode("recipe-kit");
-        assert_eq!(tok.decode(&ids), "recipe-kit");
+        let ids = tok.encode("subframe");
+        assert_eq!(tok.decode(&ids), "subframe");
         assert_eq!(tok.eos_token_id(), 256);
     }
 

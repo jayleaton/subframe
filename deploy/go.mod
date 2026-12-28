@@ -1,4 +1,4 @@
-module github.com/jayleaton/recipe-kit/deploy
+module github.com/jayleaton/subframe/deploy
 
 go 1.26.11
 

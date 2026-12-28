@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jayleaton/recipe-kit/deploy/platform"
+	"github.com/jayleaton/subframe/deploy/platform"
 )
 
 func TestHealthRejectsNonSuccessEvenWhenHealthzReturnsOK(test *testing.T) {

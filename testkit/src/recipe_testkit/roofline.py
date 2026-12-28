@@ -355,7 +355,7 @@ def run_cli(args: argparse.Namespace) -> int:
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     head = {
-        "kit": f"recipe-kit-{__version__}",
+        "kit": f"subframe-{__version__}",
         "dev": bool(args.mock),
         "recipe": hw_name,
         "hardware": hw_name,

@@ -3,7 +3,7 @@ name = "rk-abi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Backend-agnostic C11 ABI bindings, dynamic loader, and safe handles for recipe-kit model cores"
+description = "Backend-agnostic C11 ABI bindings, dynamic loader, and safe handles for SubFrame model cores"
 
 [dependencies]
 libloading = "0.8"

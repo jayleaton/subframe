@@ -67,10 +67,11 @@ def parse_prefix_cache_metrics(metrics_text: str) -> dict[str, float]:
 
 
 def _build_filler(nonce: str, approx_tokens: int, tag: str) -> str:
-    vocab = ("harbor", "basin", "lumen", "orbit", "grove", "pine", "quay", "ridge", "amber", "flint")
+    vocab = ("oak", "bay", "elm", "sun", "dew", "fog", "map", "key", "ore", "ash", "arc", "jet")
     target_words = max(24, int(approx_tokens * 0.75))
-    chunks = [f"{tag}_{nonce}_{i % 97} {vocab[i % len(vocab)]}" for i in range(max(1, target_words // 2))]
-    return " ".join(chunks)
+    words = [f"{tag}_{nonce}"]
+    words.extend(vocab[i % len(vocab)] for i in range(target_words - 1))
+    return " ".join(words)
 
 
 def _metric_deltas(before: dict[str, float], after: dict[str, float]) -> dict[str, float]:
@@ -282,8 +283,9 @@ def run_multimodal_prefix_cache_check(url: str, model: str, cfg: PrefixCacheConf
     failures: list[str] = []
     warnings: list[str] = []
 
-    prefix_tokens = min(cfg.prefix_tokens, 128) if cfg.mock else cfg.prefix_tokens
+    prefix_tokens = min(cfg.prefix_tokens, 256) if cfg.mock else cfg.prefix_tokens
     ext_tokens = min(cfg.extension_tokens, 24) if cfg.mock else cfg.extension_tokens
+    post_img_tokens = 32 if cfg.mock else 192
     nonce = secrets.token_hex(8)
     img_a = _make_solid_png_data_url((220, 30, 30), width=56, height=56)
     img_b = _make_solid_png_data_url((30, 80, 220), width=56, height=56)
@@ -335,11 +337,16 @@ def run_multimodal_prefix_cache_check(url: str, model: str, cfg: PrefixCacheConf
     if not turn2_text.get("ok"):
         failures.append(f"turn2 warm text baseline failed: {turn2_text.get('error')}")
 
+    pre_img_text = f"Attached image ({nonce}): inspect the image carefully."
+    post_img_suffix = _build_filler(nonce, post_img_tokens, "postim")
+    post_img_text = f"Post-image rubric ({nonce}):\n{post_img_suffix}\nState the dominant color."
+    post_img_words = len(post_img_text.split())
     mm_user_a = {
         "role": "user",
         "content": [
-            {"type": "text", "text": f"Attached image ({nonce}): what dominant color is shown?"},
+            {"type": "text", "text": pre_img_text},
             {"type": "image_url", "image_url": {"url": img_a}},
+            {"type": "text", "text": post_img_text},
         ],
     }
     turn3_msgs = [*base_messages, asst1, mm_user_a]
@@ -393,8 +400,9 @@ def run_multimodal_prefix_cache_check(url: str, model: str, cfg: PrefixCacheConf
         mm_user_b = {
             "role": "user",
             "content": [
-                {"type": "text", "text": f"Attached image ({nonce}): what dominant color is shown?"},
+                {"type": "text", "text": pre_img_text},
                 {"type": "image_url", "image_url": {"url": img_b}},
+                {"type": "text", "text": post_img_text},
             ],
         }
         turn5 = chat_request(
@@ -428,6 +436,16 @@ def run_multimodal_prefix_cache_check(url: str, model: str, cfg: PrefixCacheConf
             )
         t3_pt = int(turn3_img.get("prompt_tokens") or 0)
         t3_cached, t4_cached = turn3_img.get("cached_tokens"), turn4.get("cached_tokens")
+        if t1_ttft < cfg.min_cold_ttft_for_ratio_s:
+            if t3_cached is None:
+                failures.append(
+                    "cold turn1 TTFT below ratio floor and turn3 cached_tokens missing: image prefix reuse unverified"
+                )
+            if turn4.get("ok") and t4_cached is None:
+                failures.append(
+                    "cold turn1 TTFT below ratio floor and turn4 cached_tokens missing: "
+                    "post-image cache retention unverified"
+                )
         if t3_cached is not None and t1_pt > 0 and t3_cached < max(1, int(t1_pt * cfg.min_cached_ratio)):
             failures.append(f"turn3 image cached_tokens={t3_cached} < expected prefix reuse")
         if (
@@ -437,13 +455,16 @@ def run_multimodal_prefix_cache_check(url: str, model: str, cfg: PrefixCacheConf
             and t4_cached < max(1, int(t3_pt * cfg.min_retention_ratio))
         ):
             failures.append(f"turn4 post-image cached_tokens={t4_cached} < expected retention")
-        if (
-            turn5.get("ok")
-            and turn5.get("cached_tokens") is not None
-            and t3_pt > 0
-            and int(turn5["cached_tokens"]) >= t3_pt
-        ):
-            failures.append("turn5 different-image reused stale image KV across distinct images")
+        t5_pt = int(turn5.get("prompt_tokens") or t3_pt)
+        t5_cached = turn5.get("cached_tokens")
+        min_post_img_uncached = max(12, post_img_words // 2)
+        if turn5.get("ok") and t5_cached is not None and t5_pt > 0:
+            t5_uncached = t5_pt - int(t5_cached)
+            if t5_uncached < min_post_img_uncached:
+                failures.append(
+                    "turn5 different-image reused stale image KV across distinct images "
+                    f"(cached={t5_cached}/{t5_pt}, uncached={t5_uncached} < {min_post_img_uncached})"
+                )
     elif turn3_img.get("status") in VISION_REFUSAL_STATUSES:
         mode = "text_only_fail_closed"
         vision_supported = False
@@ -487,7 +508,12 @@ def run_multimodal_prefix_cache_check(url: str, model: str, cfg: PrefixCacheConf
                 "image request broke text prefix cache"
             )
         t6_cached = turn6_text.get("cached_tokens")
-        if t6_cached is not None and t2_cached is not None and t2_cached > 0:
+        if t6_cached is None and t1_ttft < cfg.min_cold_ttft_for_ratio_s:
+            failures.append(
+                "cold turn1 TTFT below ratio floor and turn6 cached_tokens missing: "
+                "post-image text prefix preservation unverified"
+            )
+        elif t6_cached is not None and t2_cached is not None and t2_cached > 0:
             min_kept = max(1, int(t2_cached * cfg.min_retention_ratio))
             if t6_cached < min_kept:
                 failures.append(

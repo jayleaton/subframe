@@ -159,6 +159,86 @@ def test_image_prefix_cache_vision_and_text_only_and_faults():
         assert not evicted["passed"]
         assert any("broke text prefix cache" in f for f in evicted["failures"])
 
+    # 5. Vision server that ignores image content and reuses KV across distinct images -> Turn 5 must FAIL!
+    with Mock(
+        name="vlm-bad-hash",
+        delay=0.002,
+        chunk_delay=0.0002,
+        cache_words=4000,
+        prefill_tps=4000.0,
+        supports_vision=True,
+        ignore_image_content=True,
+    ) as ignore_m:
+        stale = prefix_cache_check.run_multimodal_prefix_cache_check(
+            ignore_m.url, "vlm-bad-hash", prefix_cache_check.PrefixCacheConfig(mock=True)
+        )
+        assert not stale["passed"]
+        assert any("turn5 different-image reused stale image KV" in f for f in stale["failures"])
+
+
+def test_multimodal_prefix_cache_fails_closed_without_cache_evidence(monkeypatch):
+    def fake_vision_no_cached(_url, _model, _payload, _timeout, stream=True):
+        return {
+            "ok": True,
+            "status": 200,
+            "content": "ok",
+            "prompt_tokens": 200,
+            "cached_tokens": None,
+            "ttft_s": 0.001,
+            "wall_s": 0.002,
+        }
+
+    monkeypatch.setattr(prefix_cache_check, "_probe_vision_capability", lambda _url: True)
+    monkeypatch.setattr(prefix_cache_check, "chat_request", fake_vision_no_cached)
+    doc = prefix_cache_check.run_multimodal_prefix_cache_check(
+        "http://127.0.0.1:9", "vlm", prefix_cache_check.PrefixCacheConfig(mock=True)
+    )
+    assert not doc["passed"]
+    assert any("cached_tokens missing" in f for f in doc["failures"])
+
+    calls = {"n": 0}
+
+    def fake_text_only_no_cached(_url, _model, payload, _timeout, stream=True):
+        calls["n"] += 1
+        has_img = any(
+            isinstance(m.get("content"), list)
+            and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+            for m in payload.get("messages", ())
+        )
+        if has_img:
+            return {"ok": False, "status": 400, "error": "image_url unsupported"}
+        return {
+            "ok": True,
+            "status": 200,
+            "content": "ok",
+            "prompt_tokens": 200,
+            "cached_tokens": None,
+            "ttft_s": 0.001,
+            "wall_s": 0.002,
+        }
+
+    monkeypatch.setattr(prefix_cache_check, "_probe_vision_capability", lambda _url: False)
+    monkeypatch.setattr(prefix_cache_check, "chat_request", fake_text_only_no_cached)
+    txt_doc = prefix_cache_check.run_multimodal_prefix_cache_check(
+        "http://127.0.0.1:9", "txt", prefix_cache_check.PrefixCacheConfig(mock=True)
+    )
+    assert not txt_doc["passed"]
+    assert txt_doc["mode"] == "text_only_fail_closed"
+    assert any("turn6 cached_tokens missing" in f for f in txt_doc["failures"])
+
+
+def test_filler_sizing_emits_nonce_once_without_token_inflation():
+    nonce = "deadbeefcafebabe"
+    filler = prefix_cache_check._build_filler(nonce, 6144, "mmctx")
+    assert filler.count(nonce) == 1
+    assert len(filler.split()) == int(6144 * 0.75)
+    # Byte length stays well below typical 49152 byte-tokenizer context ceilings.
+    assert len(filler.encode("utf-8")) < 22_000
+
+
+def test_full_gate_mock_suite_passes_all_13_gates():
+    assert cli.main(["gate", "--mock"]) == 0
+
 
 def test_opencode_concurrency_mock_tetris_website_and_contamination_detection(tmp_path: Path, monkeypatch):
     out_json = tmp_path / "opencode-conc.json"
@@ -183,8 +263,31 @@ def test_opencode_concurrency_mock_tetris_website_and_contamination_detection(tm
     assert len(doc["sessions"]) == 2
     assert all(s["passed"] and s["tool_events"] >= 1 for s in doc["sessions"])
     assert doc["image_prefix_cache"]["passed"] is True
-    assert (keep_dir / "tetris_1" / "index.html").is_file()
-    assert (keep_dir / "website_2" / "index.html").is_file()
+    run1_dir = Path(doc["workspaces_dir"])
+    assert run1_dir.parent == keep_dir
+    assert (run1_dir / "tetris_1" / "index.html").is_file()
+    assert (run1_dir / "website_2" / "index.html").is_file()
+
+    # Repeated --keep-workspaces run must use a fresh subdir and never mix stale sibling artifacts.
+    out_json2 = tmp_path / "opencode-conc-2.json"
+    code2 = cli.main(
+        [
+            "opencode-concurrency",
+            "--mock",
+            "--concurrency",
+            "2",
+            "--tasks",
+            "tetris,website",
+            "--keep-workspaces",
+            str(keep_dir),
+            "--out",
+            str(out_json2),
+        ]
+    )
+    assert code2 == 0
+    doc2 = json.loads(out_json2.read_text())
+    assert doc2["workspaces_dir"] != doc["workspaces_dir"]
+    assert (Path(doc2["workspaces_dir"]) / "tetris_1" / "index.html").is_file()
 
     # Cross-session contamination must be caught and failed.
     ws = tmp_path / "contaminated"

@@ -91,12 +91,13 @@ class Mock:
         tps=None,
         prefill_tps=None,
         supports_vision: bool = True,
+        ignore_image_content: bool = False,
         port=0,
     ):
         if fault not in (None, *FAULTS, *SOAK_FAULTS):
             raise ValueError(f"unknown fault {fault}: choose from {', '.join(FAULTS + SOAK_FAULTS)}")
         self.name, self.fault, self.cache_words, self.context = name, fault, cache_words, context
-        self.supports_vision = supports_vision
+        self.supports_vision, self.ignore_image_content = supports_vision, ignore_image_content
         if fault in ("readiness", "cold_warm"):
             self.cache_words = 0
         self.delay, self.together_s, self.port, self.prefill_tps = delay, together_s, port, prefill_tps
@@ -307,7 +308,7 @@ def _has_image_url(body: dict) -> bool:
     return False
 
 
-def _content_text(content: object) -> str:
+def _content_text(content: object, ignore_image: bool = False) -> str:
     if isinstance(content, list):
         parts = []
         for item in content:
@@ -317,14 +318,17 @@ def _content_text(content: object) -> str:
                 parts.append(str(item.get("text", "")))
             elif item.get("type") == "image_url":
                 url = (item.get("image_url") or {}).get("url", "")
-                parts.append(f"[image:{hashlib.sha256(url.encode()).hexdigest()[:12]}]")
+                tag = "ignored" if ignore_image else hashlib.sha256(url.encode()).hexdigest()[:12]
+                parts.append(f"[image:{tag}]")
         return " ".join(p for p in parts if p)
     return str(content or "")
 
 
-def prompt_of(body: dict) -> str:
+def prompt_of(body: dict, ignore_image: bool = False) -> str:
     if "messages" in body:
-        return "\n".join(f"{m.get('role')}: {_content_text(m.get('content'))}" for m in body["messages"])
+        return "\n".join(
+            f"{m.get('role')}: {_content_text(m.get('content'), ignore_image=ignore_image)}" for m in body["messages"]
+        )
     prompt = body.get("prompt", "")
     return " ".join(map(str, prompt)) if isinstance(prompt, list) else str(prompt)
 
@@ -411,7 +415,7 @@ def handler(mock: Mock):
             if self.path not in ("/v1/chat/completions", "/v1/completions"):
                 return self.send(404, {"error": {"message": "not found"}})
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-            prompt = prompt_of(body)
+            prompt = prompt_of(body, ignore_image=mock.ignore_image_content)
             words = tuple(prompt.split())
             refused = mock.refusal(body, len(words))
             if refused:

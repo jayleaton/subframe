@@ -3,13 +3,14 @@
 use std::process::Command;
 
 #[test]
-fn all_nine_subcommands_help_flags_exit_zero_to_stdout() {
+fn all_subcommands_help_flags_exit_zero_to_stdout() {
     let bin = env!("CARGO_BIN_EXE_subframe");
     let subcommands = [
         "new",
         "check-abi",
         "serve",
         "worker",
+        "bench",
         "bench-decode",
         "kl-eval",
         "capabilities",

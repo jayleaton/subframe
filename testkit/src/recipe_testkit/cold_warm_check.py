@@ -117,8 +117,21 @@ def run_cold_warm_check(
         }
 
     cold_cached = cold.get("cached_tokens")
-    if cold_cached is not None and int(cold_cached) > 0:
-        failures.append(f"cold request was not cold: cached_tokens={cold_cached} (expected 0)")
+    cold_cached_i = int(cold_cached) if cold_cached is not None else None
+    cold_pt = int(cold.get("prompt_tokens") or 0)
+    if cold_cached_i is not None and cold_cached_i > 0:
+        if boot_s is not None:
+            failures.append(f"cold request was not cold: cached_tokens={cold_cached_i} (expected 0 on fresh server)")
+        else:
+            max_header_overlap = max(32, int(cold_pt * 0.15)) if cold_pt > 0 else 32
+            if cold_cached_i > max_header_overlap:
+                failures.append(
+                    f"cold request had unexpected prefix hit: cached_tokens={cold_cached_i} > {max_header_overlap}"
+                )
+            else:
+                warnings.append(
+                    f"cold request had {cold_cached_i} cached template-header token(s) on already-running server"
+                )
 
     asst_reply = {"role": "assistant", "content": cold.get("content") or "Acknowledged."}
     warm_runs: list[dict] = []
@@ -178,6 +191,10 @@ def run_cold_warm_check(
             min_expected = max(1, int(cold_pt * cfg.min_cached_ratio)) if cold_pt > 0 else 1
             if warm_cached_med <= 0:
                 failures.append(f"warm request had cached_tokens={warm_cached_med} (expected > 0 cache hit)")
+            elif cold_cached_i is not None and warm_cached_med <= cold_cached_i:
+                failures.append(
+                    f"warm cached_tokens={warm_cached_med} did not exceed cold cached_tokens={cold_cached_i}"
+                )
             elif warm_cached_med < min_expected:
                 failures.append(
                     f"warm cached_tokens={warm_cached_med} < {min_expected} "

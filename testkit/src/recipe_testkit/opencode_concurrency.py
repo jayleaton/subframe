@@ -296,8 +296,13 @@ def run_opencode_concurrency(url: str, model: str, cfg: OpenCodeConcurrencyConfi
         name, prompt, verifier = _task_spec(kind, idx + 1, marker)
         specs.append((name, kind, marker, prompt, verifier))
 
+    workspaces_dir: str | None = None
     with tempfile.TemporaryDirectory(prefix="rk-opencode-conc-") as tmp:
-        root = cfg.keep_workspaces or Path(tmp)
+        if cfg.keep_workspaces is not None:
+            root = cfg.keep_workspaces / f"run-{nonce}"
+            workspaces_dir = str(root)
+        else:
+            root = Path(tmp)
         root.mkdir(parents=True, exist_ok=True)
         with ThreadPoolExecutor(max_workers=cfg.concurrency) as pool:
             futs = [
@@ -330,6 +335,7 @@ def run_opencode_concurrency(url: str, model: str, cfg: OpenCodeConcurrencyConfi
         "status": "passed" if not failures else "failed",
         "ran_opencode": True,
         "concurrency": cfg.concurrency,
+        "workspaces_dir": workspaces_dir,
         "sessions": sessions,
         "image_prefix_cache": image_cache_doc,
         "duration_s": round(time.perf_counter() - t0, 3),

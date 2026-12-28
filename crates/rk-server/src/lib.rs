@@ -9,6 +9,7 @@ mod sse_emit;
 mod stop;
 mod stream;
 pub mod tools;
+mod tools_scan;
 mod tools_stream;
 mod tools_xml;
 pub mod types;

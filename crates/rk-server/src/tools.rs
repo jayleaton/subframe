@@ -1,7 +1,10 @@
 //! OpenAI tool-call extractor/sanitizer and re-exported `rk-telemetry` SHA-256 helpers.
 
 pub use crate::tools_stream::{StreamToolDelta, StreamingToolParser};
-use crate::tools_xml::parse_xml_function_calls_strict;
+use crate::tools_xml::{
+    match_function_calls_open, parse_namespaced_xml_function_calls_strict,
+    parse_xml_function_calls_strict,
+};
 pub use rk_telemetry::{Sha256, TokenHashDigest, TokenHasher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,6 +33,7 @@ pub struct ToolCallOutput {
 
 /// Extract validated tool calls from `<tool_call>{...}</tool_call>`,
 /// `<tool_call><function=...>...</function></tool_call>`, bare `<function=...>...</function>`,
+/// namespaced or unprefixed `<[ns:]function_calls><[ns:]invoke ...>...</[ns:]invoke></[ns:]function_calls>`,
 /// or `[TOOL_CALLS][...]` markup.
 ///
 /// Malformed JSON, missing/non-object arguments, and unclosed blocks are preserved verbatim
@@ -63,6 +67,9 @@ pub(crate) fn parse_tool_payload_strict(
     }
     if trimmed.starts_with("<function=") {
         return parse_xml_function_calls_strict(trimmed, next_idx, out);
+    }
+    if match_function_calls_open(trimmed).is_some() {
+        return parse_namespaced_xml_function_calls_strict(trimmed, next_idx, out);
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
         return false;

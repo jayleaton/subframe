@@ -99,6 +99,61 @@ def test_betterbench_compare_files_receipts_and_mock_verdicts(tmp_path: Path):
     assert json.loads(flat_out.read_text())["verdict"] == "no difference"
 
 
+def test_betterbench_compare_verdict_with_concurrency_prefill_and_ttft_gains():
+    base = {
+        "single_stream": {"decode_tps": 84.55, "ttft_p50_ms": 199.6, "ok": 160, "total": 160},
+        "concurrency": [
+            {"level": 2, "requests": 48, "ok": 48, "aggregate_tps": 123.5},
+            {"level": 8, "requests": 48, "ok": 48, "aggregate_tps": 360.6},
+        ],
+        "prefill": [
+            {"target_depth": 2000, "pp_tps_med": 2834.8},
+            {"target_depth": 32000, "pp_tps_med": 2996.6},
+        ],
+    }
+    # 1. Flat single-stream decode (+0.8%) with concurrency/prefill >= bar, TTFT -50.6%, 0 regressions -> better.
+    cand_better = {
+        "single_stream": {"decode_tps": 85.25, "ttft_p50_ms": 98.6, "ok": 160, "total": 160},
+        "concurrency": [
+            {"level": 2, "requests": 48, "ok": 48, "aggregate_tps": 127.6},
+            {"level": 8, "requests": 48, "ok": 48, "aggregate_tps": 371.5},
+        ],
+        "prefill": [
+            {"target_depth": 2000, "pp_tps_med": 3342.5},
+            {"target_depth": 32000, "pp_tps_med": 3151.8},
+        ],
+    }
+    rep = betterbench.compare(base, cand_better, bar=0.03)
+    assert rep["verdict"] == "better"
+    assert rep["regressions"] == []
+    assert "concurrency.c2.aggregate_tps" in rep["gains"]
+    assert "prefill.2000.pp_tps" in rep["gains"]
+    assert "single_stream.ttft_p50_ms" in rep["gains"]
+
+    # 2. Single-stream-only with flat decode (+0.5%) and large TTFT improvement (-40%) -> better.
+    ss_base = {"single_stream": {"decode_tps": 100.0, "ttft_p50_ms": 200.0, "ok": 10, "total": 10}}
+    ss_ttft_win = {"single_stream": {"decode_tps": 100.5, "ttft_p50_ms": 120.0, "ok": 10, "total": 10}}
+    rep_ttft = betterbench.compare(ss_base, ss_ttft_win, bar=0.03)
+    assert rep_ttft["verdict"] == "better"
+    assert rep_ttft["gains"] == ["single_stream.ttft_p50_ms"]
+
+    # 3. Flat throughput and small TTFT jitter (-4%, below large-TTFT bar) -> no difference.
+    ss_noise = {"single_stream": {"decode_tps": 100.5, "ttft_p50_ms": 192.0, "ok": 10, "total": 10}}
+    rep_noise = betterbench.compare(ss_base, ss_noise, bar=0.03)
+    assert rep_noise["verdict"] == "no difference"
+    assert rep_noise["gains"] == []
+
+    # 4. Any regression <= -bar still returns worse even when other metrics gain.
+    cand_reg = {
+        "single_stream": {"decode_tps": 80.0, "ttft_p50_ms": 98.6, "ok": 160, "total": 160},
+        "concurrency": cand_better["concurrency"],
+        "prefill": cand_better["prefill"],
+    }
+    rep_worse = betterbench.compare(base, cand_reg, bar=0.03)
+    assert rep_worse["verdict"] == "worse"
+    assert "single_stream.decode_tps" in rep_worse["regressions"]
+
+
 def test_image_prefix_cache_vision_and_text_only_and_faults():
     # 1. Vision-capable server: image turn reuses text prefix, post-image retains cache, diff image invalidates.
     with Mock(

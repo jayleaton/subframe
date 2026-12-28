@@ -280,17 +280,27 @@ def _mtp_summary(before: dict[str, float], after: dict[str, float], resp_acc: in
         for k, v in deltas.items()
         if any(w in k.lower() for w in ("drafted", "draft_token", "proposed")) and "accept" not in k.lower()
     )
-    if accepted <= 0 and resp_draft > 0:
+    emitted_keys = [k for k in deltas if "speculative_mtp_bonus_emitted" in k.lower()]
+    delivered_keys = [k for k in deltas if "speculative_mtp_bonus_delivered" in k.lower()]
+    mtp_bonus = sum(max(0.0, deltas[k]) for k in (emitted_keys or delivered_keys))
+    mtp_capacity = sum(max(0.0, v) for k, v in deltas.items() if "speculative_mtp_capacity_tokens" in k.lower())
+    mtp_steps = sum(max(0.0, v) for k, v in deltas.items() if "speculative_mtp_steps" in k.lower())
+    if drafted <= 0 and mtp_capacity > 0:
+        accepted, drafted = mtp_bonus, mtp_capacity
+    if accepted <= 0 and drafted <= 0 and resp_draft > 0:
         accepted, drafted = float(resp_acc), float(resp_draft)
     rate = round(accepted / drafted, 4) if drafted > 0 else None
     if rate is None:
         direct = next((v for k, v in after.items() if "accept" in k.lower() and "rate" in k.lower()), None)
         if direct is not None:
             rate = round(direct, 4)
+    bonus_per_step = round(mtp_bonus / mtp_steps, 4) if mtp_steps > 0 else None
     return {
         "acceptance_rate": rate,
         "accepted": round(accepted, 2) if accepted else 0.0,
         "drafted": round(drafted, 2) if drafted else 0.0,
+        "bonus_per_step": bonus_per_step,
+        "mtp_steps": round(mtp_steps, 2) if mtp_steps > 0 else 0.0,
         "metrics_delta": deltas,
     }
 

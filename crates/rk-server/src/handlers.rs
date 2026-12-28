@@ -107,6 +107,7 @@ pub(crate) async fn completions_handler(
         req.logit_bias.as_ref(),
         None,
         None,
+        false,
         None,
     )?;
     let stop_sequences = parse_stop_sequences(req.stop.as_ref())?;
@@ -250,11 +251,13 @@ pub(crate) async fn chat_completions_handler(
         req.seed,
         req.ignore_eos,
     )?;
+    let tools = req.tools.filter(|t| !t.is_empty());
     validate_unsupported_params(
         req.repetition_penalty.as_ref(),
         req.logit_bias.as_ref(),
         req.response_format.as_ref(),
         req.tool_choice.as_ref(),
+        tools.is_some(),
         req.parallel_tool_calls,
     )?;
     let stop_sequences = parse_stop_sequences(req.stop.as_ref())?;
@@ -264,7 +267,6 @@ pub(crate) async fn chat_completions_handler(
         .as_ref()
         .and_then(|m| m.get("enable_thinking"))
         .and_then(Value::as_bool);
-    let tools = req.tools.filter(|t| !t.is_empty());
     let tool_choice_str = req.tool_choice.as_ref().and_then(Value::as_str);
     let allow_tools = tools.is_some() && tool_choice_str != Some("none");
     let prompt_tools = allow_tools.then_some(tools).flatten();

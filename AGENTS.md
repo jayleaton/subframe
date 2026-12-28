@@ -46,6 +46,6 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
   `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .`
 - Verify any new or modified model core against the compiled `subframe` binary:
   `subframe check-abi`, `subframe bench` (BetterBench default served speed/comparison), `subframe bench-decode --steps 64 --profile --json`, `subframe kl-eval` (when `SF_CORE_CAP_LOGITS_TOPK` is supported), `subframe gate` (including `image_prefix_cache` and `cold_warm`), and `recipe_testkit opencode-concurrency` / `cold-warm`.
-- One job per pull request into `main` from a topic branch. Never push directly to `main`.
+- One job per pull request; normal feature, bugfix, and docs PRs target `dev` from a topic branch cut from `dev`. Only release promotions target `main` from `dev`, and `main` requires `@jayleaton` code-owner approval (`.github/CODEOWNERS`). Never push directly to `main` or `dev`. Use the issue and PR templates under `.github/`; report security issues privately per `SECURITY.md`.
 - Author commits strictly as `Jay Leaton <58495321+jayleaton@users.noreply.github.com>` with zero AI attribution trailers.
 - Never present an estimate as a measurement; measured roofline ceilings come only from `roofline-probe` receipts.

@@ -1,0 +1,29 @@
+name: Feature Request
+description: Propose a new feature or improvement for SubFrame.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security issue?** Do not open a public issue. Follow [SECURITY.md](https://github.com/jayleaton/subframe/blob/main/SECURITY.md) and report privately through GitHub Security Advisories.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What problem are you trying to solve? Who is affected?
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-solution
+    attributes:
+      label: Proposed solution
+      description: Describe the change you want, including any impact on `subframe::ports::*` or the C11 ABI (`include/subframe_core.h`).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches, workarounds, or trade-offs you considered.
+    validations:
+      required: true

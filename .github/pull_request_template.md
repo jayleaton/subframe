@@ -1,12 +1,28 @@
 > **Rules.** Before merge, run what this change needs on its exact head (the full suite is `make check`), then push and run `make ci-local RAN="<what you ran>"` to post `local-ci` and fill "Local verification" with that statement and the head SHA. Never edit that section by hand. The `Local verification` check refuses the PR while it is missing, names another head, or differs from what `local-ci` attested. A new push or rebase needs a new attestation. A reported failure (`FAILED=`) is final for that head: fix it in a new commit.
 
-## Problem
+## Summary
 
-<!-- One or two sentences. -->
+<!-- One or two sentences describing what changed and why. -->
 
-## Fix
+## Target branch
 
-<!-- How you fixed it. UI changes: before/after images. -->
+- [ ] Normal feature, bugfix, or docs PR targets `dev` (topic branch cut from `dev`)
+- [ ] Release promotion targets `main` from `dev` only (requires `@jayleaton` approval via `.github/CODEOWNERS`)
+
+## Type of change
+
+- [ ] Bug fix
+- [ ] Feature / enhancement
+- [ ] Documentation / web
+- [ ] Refactor / chore
+- [ ] Release promotion (`dev` -> `main`)
+
+## Verification
+
+- [ ] Ran `make check` (or the relevant subset) on the exact pushed head
+- [ ] Ran `make ci-local RAN="<what you ran>"` after the final push or rebase
+- [ ] Added or updated tests for behavior changes (if applicable)
+- [ ] Checked public-identifier hygiene (`publish-check`) (if applicable)
 
 ## Local verification
 

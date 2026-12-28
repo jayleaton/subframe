@@ -2,6 +2,32 @@
 
 SubFrame is a standalone Rust inference shell, engine-agnostic verification harness, and strictly opt-in kernel primitives library for local AI recipes.
 
+## Branching strategy
+
+SubFrame uses a two-branch model:
+
+| Branch | Role | How changes land |
+| --- | --- | --- |
+| `main` | Release / build branch. Every commit is release-ready. | Release promotions from `dev` only, via PR approved by `@jayleaton`. Protected: no direct pushes or unapproved merges. |
+| `dev` | Integration / working branch. | Feature, bugfix, and docs PRs from topic branches cut from `dev`. |
+| `<type>/<topic>` | Short-lived topic branches (for example `feat/...`, `fix/...`, `docs/...`, `chore/...`). | Open a PR into `dev`; delete after merge. |
+
+Workflow defaults:
+
+1. Cut a topic branch from `dev` and keep one logical change per PR.
+2. Fill in [.github/pull_request_template.md](.github/pull_request_template.md): summary, target branch, type of change, verification checklist, and the `Local verification` section (filled by `make ci-local`, never by hand).
+3. Open the PR against `dev`. Report bugs and propose features or model cores with the issue forms in [.github/ISSUE_TEMPLATE/](.github/ISSUE_TEMPLATE/); blank issues are disabled. Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+4. Run `make check` on the change, push, then attest the exact head with `make ci-local RAN="make check"` (see below). A new push or rebase needs a new attestation.
+5. `.github/CODEOWNERS` assigns `* @jayleaton`, so `main` requires `@jayleaton`'s code-owner approval before merge. Never merge your own PR into `main`; maintainers promote releases by opening a `dev` -> `main` PR with the same checks and attestation.
+6. Never push directly to `main` or `dev`; both receive changes through pull requests.
+
+## Review expectations
+
+- Normal PRs target `dev` and need a passing `local-ci` attestation, a clean `Secret scan`, and maintainer review before merge.
+- Release promotions target `main` and require `@jayleaton` approval through `.github/CODEOWNERS` and branch protection.
+- Address review feedback in new commits, then re-run the needed checks and `make ci-local RAN="<what you ran>"` for the new head.
+- Keep discussion focused on the change; report security issues privately per [SECURITY.md](SECURITY.md), never in public issues or PRs.
+
 ## Repository layout
 
 | Path | Role |
@@ -67,4 +93,6 @@ It runs no checks itself; it posts the `local-ci` commit status on the pushed SH
 
 ## Public identity and privacy
 
-Commit using `Jay Leaton <58495321+jayleaton@users.noreply.github.com>` with no AI co-author or generation trailers. Never commit private IP addresses, hostnames, local user paths, private emails, keys, or secrets. Test fixtures that exercise the scrubber must construct private-looking strings at run time so `make scrub` passes with zero exclusions.
+- Keep commits small and focused on one logical change, with concise imperative messages (for example `fix: ...` or `docs: ...`).
+- Commit using `Jay Leaton <58495321+jayleaton@users.noreply.github.com>` with no AI co-author or generation trailers.
+- Never commit private IP addresses, hostnames, local user paths, private emails, keys, or secrets. Test fixtures that exercise the scrubber must construct private-looking strings at run time so `make scrub` passes with zero exclusions.

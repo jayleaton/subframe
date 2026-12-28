@@ -1,0 +1,9 @@
+// Package verify holds the rules of local verification: the agent runs what
+// its change needs, then `make ci-local RAN="<what you ran>"` attests it on
+// the exact pushed head. This package renders the PR body section that
+// attestation fills and decides, for the Local verification job in ci.yml,
+// whether a head is attested. It also holds the secret scan's tree and
+// workflow policy and the attestation rules. It is pure: git, gh and HTTP run
+// in scripts/cilocal, which passes their results in. Its tests are a test
+// boundary (AGENTS.md "Test boundaries").
+package verify

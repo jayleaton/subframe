@@ -7,6 +7,7 @@ boundaries=(
   apps/web/internal/services
   apps/web/internal/api
   deploy/cmd/railway-setup
+  scripts/cilocal/verify
 )
 
 offenders=()

@@ -45,6 +45,18 @@ make check
 
 Requirements: Rust (`rustc` / `cargo`), C/C++ compiler (`cc` / `c++`), `zig`, `go`, Python 3.11+, `uv` (`uvx`), `pytest`, `shellcheck`, and `git`. Runtime code inside `testkit/src/recipe_testkit` uses only the Python standard library. See [docs/agent/verification.md](docs/agent/verification.md) for tier breakdowns and verification recipes.
 
+## Local CI and PR attestation
+
+The full suite runs locally, not on GitHub Actions. Pushes and PRs trigger only two lightweight checks on trusted base code (`pull_request_target`, runner selected by the `CI_RUNNER` repository variable): `Secret scan` on the changed files and `Local verification` of the pushed head's attestation.
+
+After running the checks the change needs (the full suite is `make check`) and pushing the branch, attest that exact head:
+
+```sh
+make ci-local RAN="make check"
+```
+
+It runs no checks itself; it posts the `local-ci` commit status on the pushed SHA and fills the PR body's "Local verification" section (use [.github/pull_request_template.md](.github/pull_request_template.md) when opening the PR). A new push or rebase needs a new attestation. To report a failed head, run `make ci-local FAILED="<what failed>"` and fix it in a new commit rather than re-attesting. `make secret-scan` runs the pinned gitleaks scan on changed files (`ARGS=--all` scans every tracked file). `scripts/ci-local.sh` remains the hook-compatible entry point for `make check`.
+
 ## Code standards
 
 - Keep each module focused on one job and at or below 600 lines.

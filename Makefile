@@ -19,6 +19,13 @@ TESTKIT_PYTHONPATH := testkit/src
 SUBFRAME_BIN := ./target/debug/subframe
 SUBFRAME_ABS := $(CURDIR)/target/debug/subframe
 EXAMPLE_DIRS := $(sort $(patsubst %/Makefile,%,$(wildcard examples/*/Makefile)))
+# make ci-local's statements reach it unexpanded and as single arguments:
+# taken raw ($(value)), exported, and quoted by the shell, so a $, a quote
+# or a newline in RAN stays what you typed.
+override RAN := $(value RAN)
+override FAILED := $(value FAILED)
+override COMMIT := $(value COMMIT)
+export RAN FAILED COMMIT
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
 LIB_EXT := dylib
@@ -26,9 +33,15 @@ else
 LIB_EXT := so
 endif
 
-.PHONY: check rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check examples-check web-generate web-build web-test web-lint web-dev web-check deploy-check railway-doctor railway-plan railway-apply railway-setup railway-up railway-verify py-lint py-test selftest scrub shell names lines whitespace
+.PHONY: check ci-local secret-scan rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check examples-check web-generate web-build web-test web-lint web-dev web-check deploy-check railway-doctor railway-plan railway-apply railway-setup railway-up railway-verify py-lint py-test selftest scrub shell names lines whitespace
 
 check: rust-check abi-check primitives-check templates-check examples-check web-check py-lint py-test selftest scrub shell names lines whitespace
+
+ci-local:
+	$(GO) run ./scripts/cilocal run $${RAN:+--ran "$$RAN"} $${FAILED:+--failed "$$FAILED"} $${COMMIT:+--commit "$$COMMIT"}
+
+secret-scan:
+	$(GO) run ./scripts/cilocal secret-scan $(if $(ARGS),$(ARGS),--base $$(git merge-base HEAD origin/main))
 
 rust-check: rust-fmt rust-clippy rust-test
 
@@ -123,7 +136,7 @@ web-test:
 	$(GO) test -race ./...
 
 web-lint:
-	@test -z "$$(gofmt -l apps packages scripts/namelint)" || (gofmt -l apps packages scripts/namelint && echo 'gofmt: run gofmt -w apps packages scripts/namelint' && exit 1)
+	@test -z "$$(gofmt -l apps packages scripts)" || (gofmt -l apps packages scripts && echo 'gofmt: run gofmt -w apps packages scripts' && exit 1)
 	$(GOLANGCI_LINT) run ./...
 	$(GO) run ./scripts/namelint ./...
 	./scripts/check-test-boundaries.sh

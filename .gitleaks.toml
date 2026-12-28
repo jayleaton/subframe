@@ -1,0 +1,6 @@
+# gitleaks configuration for the secret scan (scripts/cilocal secret-scan):
+# gitleaks' own rules. A new deliberate fixture gets its own obviously fake
+# value and an exact entry here; a real secret is removed and rotated, because
+# history keeps it.
+[extend]
+useDefault = true

@@ -89,7 +89,7 @@ const FullCheck = "make check"
 
 // RanFullCheck is whether a statement names FullCheck: a command (parts
 // joined with `;` or `&&`) that runs make with the check target, directly or
-// through a wrapper (`davit box run -- make check`).
+// through a wrapper (`env CI=1 make check`).
 func RanFullCheck(ran string) bool {
 	for _, part := range strings.FieldsFunc(strings.ReplaceAll(ran, "&&", ";"), func(char rune) bool { return char == ';' }) {
 		fields := strings.Fields(part)

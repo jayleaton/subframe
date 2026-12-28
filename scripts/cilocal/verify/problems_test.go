@@ -116,8 +116,8 @@ func TestLocalVerificationProblems(test *testing.T) {
 		}), "local-ci failed on aaaaaaaaaaaa at earlier"},
 		{"other head", edit(func(verification *verify.Verification) { verification.Head = otherSHA }), "not the PR head bbbbbbbbbbbb"},
 		{"no section", edit(func(verification *verify.Verification) { verification.Body = "## Problem" }), "has no Local verification section"},
-		// Randy's review of #134: a fork's author controls its body, so a
-		// section and status copied from an attested head must not pass.
+		// A fork's author controls its body, so a section and status copied
+		// from an attested head must not pass.
 		{"fork", edit(func(verification *verify.Verification) { verification.Fork = "someone/subframe" }), "the head is in someone/subframe, not this repository"},
 		{"deleted fork", edit(func(verification *verify.Verification) { verification.Fork = verify.ForkGone }), "the head is in a deleted fork"},
 	} {

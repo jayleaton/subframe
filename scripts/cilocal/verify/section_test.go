@@ -45,7 +45,7 @@ func TestRenderSection(test *testing.T) {
 		"> Filled by `make ci-local`, 2026-10-31T10:00:00Z. Never edit this section by hand.",
 		"",
 		"Head `" + headSHA + "` · tree `dddddddddddd` · passed",
-		"Attested by `JJ Eaton` on `laptop`",
+		"Attested by `Alex Example` on `laptop`",
 		"",
 		"**Ran:** make lint test TEST_PKGS=./scripts/cilocal/verify",
 	}, "\n")
@@ -122,7 +122,7 @@ func TestStatusDescription(test *testing.T) {
 	test.Parallel()
 	report := passingReport()
 	section := verify.RenderSection(report)
-	want := "passed · body " + verify.SectionDigest(section) + " · by JJ Eaton on laptop"
+	want := "passed · body " + verify.SectionDigest(section) + " · by Alex Example on laptop"
 	if got := verify.StatusDescription(report, section); got != want {
 		test.Fatalf("StatusDescription = %q, want %q", got, want)
 	}

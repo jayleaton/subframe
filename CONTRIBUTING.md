@@ -47,7 +47,7 @@ Requirements: Rust (`rustc` / `cargo`), C/C++ compiler (`cc` / `c++`), `zig`, `g
 
 ## Local CI and PR attestation
 
-The full suite runs locally, not on GitHub Actions. Pushes and PRs trigger only two lightweight checks on trusted base code (`pull_request_target`, runner selected by the `CI_RUNNER` repository variable): `Secret scan` on the changed files and `Local verification` of the pushed head's attestation.
+The full suite runs locally, not on GitHub Actions. `.github/workflows/ci.yml` runs only on `pull_request_target` (`types: [edited]`, triggered when `make ci-local` attests a PR) and runs nothing on pushes to `main`. It runs two lightweight checks on trusted base code (runner selected by the `CI_RUNNER` repository variable): `Secret scan` on the changed files and `Local verification` of the pushed head's attestation.
 
 After running the checks the change needs (the full suite is `make check`) and pushing the branch, attest that exact head:
 

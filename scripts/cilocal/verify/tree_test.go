@@ -69,14 +69,13 @@ func TestScanTargets(test *testing.T) {
 	}
 }
 
-// Randy's re-review of #134 (2f1cca7): with the base's .gitleaks.toml, a
-// synthetic credential failed the scan, and a child commit adding only
-// .gitleaksignore with that finding's fingerprint passed it, because
-// gitleaks loads .gitleaksignore from the root of the directory it scans.
-// Both heads must fail: the first on the finding, the second on the finding
-// (its .gitleaksignore is copied in as content, never as policy, and the
-// trusted ignore file sits outside the scanned directory) and on the policy
-// change it makes.
+// With the base's .gitleaks.toml, a synthetic credential fails the scan, and
+// a child commit adding only .gitleaksignore with that finding's fingerprint
+// must still fail: gitleaks loads .gitleaksignore from the root of the
+// directory it scans. The trusted ignore file sits outside the scanned
+// directory and the head's copy is written as content, never as policy, so
+// both heads fail: the first on the finding, the second on the finding and
+// on the policy change it makes.
 func TestHeadPolicyIsNeverScannerPolicy(test *testing.T) {
 	test.Parallel()
 	base := []verify.TreeEntry{{Mode: "100644", Blob: "cfg", Path: ".gitleaks.toml"}, {Mode: "100644", Blob: "go", Path: "main.go"}}

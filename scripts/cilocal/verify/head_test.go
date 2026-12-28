@@ -173,7 +173,7 @@ func TestRanFullCheck(test *testing.T) {
 		{"make check", true},
 		{"make test; make check", true},
 		{"cargo test --workspace && make check", true},
-		{"davit box run -- make check", true},
+		{"env CI=1 make check", true},
 		{"make -j4 check", true},
 		{"make check-fast", false},
 		{"make test", false},

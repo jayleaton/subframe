@@ -11,8 +11,8 @@ import (
 
 // A path in an allowlist may only narrow a value exception: exemption by
 // path alone would let any credential in a test, testdata, an example env
-// file or the bench script pass the scan. Randy's re-review of #134: the same
-// synthetic token passed in all five of those locations.
+// file or a bench script pass the scan, even when the same synthetic token
+// appears in all of those locations.
 func TestAllowlistProblem(test *testing.T) {
 	test.Parallel()
 	cases := map[string]struct {

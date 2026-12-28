@@ -23,7 +23,7 @@ func passingReport() verify.Report {
 	return verify.Report{
 		Head:       headSHA,
 		Tree:       strings.Repeat("d", 40),
-		Author:     "JJ Eaton",
+		Author:     "Alex Example",
 		Hostname:   "laptop",
 		FinishedAt: "2026-10-31T10:00:00Z",
 		Result:     verify.Passed,

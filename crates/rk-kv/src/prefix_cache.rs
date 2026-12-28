@@ -5,36 +5,59 @@ use crate::executor::KvSlotExecutor;
 pub use crate::prefix_key::{
     CachedPrefixInfo, PrefixCacheConfig, PrefixKey, PrefixMatch, common_prefix_len_with_vision,
 };
+use crate::spill_store::{CoreKvSpillStore, KvSpillRecord, KvSpillStore};
 use crate::{KvBlockId, KvTier, TierUsage, VisionHashSpan};
 use rk_abi::{
     AbiError, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
     StatusCode,
 };
 use rk_telemetry::MetricsRegistry;
+use std::sync::Arc;
 
-struct CachedPrefixEntry {
-    key: PrefixKey,
-    cache_slot: u32,
-    first_greedy_token: u32,
-    tier: KvTier,
-    estimated_bytes: u64,
-    hit_count: u64,
-    last_used_tick: u64,
+pub(crate) struct CachedPrefixEntry {
+    pub(crate) key: PrefixKey,
+    pub(crate) cache_slot: u32,
+    pub(crate) first_greedy_token: u32,
+    pub(crate) tier: KvTier,
+    pub(crate) estimated_bytes: u64,
+    pub(crate) hit_count: u64,
+    pub(crate) last_used_tick: u64,
+}
+
+impl CachedPrefixEntry {
+    pub(crate) fn spill_record(&self) -> KvSpillRecord<'_> {
+        KvSpillRecord {
+            slot_id: self.cache_slot,
+            content_id: self.key.content_id,
+            seq_len: self.key.tokens.len(),
+            estimated_bytes: self.estimated_bytes,
+            tier: self.tier,
+            page_blocks: &self.key.page_blocks,
+        }
+    }
 }
 
 /// Content-addressed logical prefix cache managing core CoW/hybrid-SSM slots and LRU eviction.
 pub struct PrefixCache {
-    config: PrefixCacheConfig,
-    entries: Vec<CachedPrefixEntry>,
-    tick: u64,
-    usage: TierUsage,
+    pub(crate) config: PrefixCacheConfig,
+    pub(crate) spill_store: Arc<dyn KvSpillStore>,
+    pub(crate) entries: Vec<CachedPrefixEntry>,
+    pub(crate) tick: u64,
+    pub(crate) usage: TierUsage,
 }
 
 impl PrefixCache {
     #[must_use]
     pub fn new(config: PrefixCacheConfig) -> Self {
+        Self::with_spill_store(config, Arc::new(CoreKvSpillStore))
+    }
+
+    /// Construct a prefix cache backed by a custom [`KvSpillStore`] adapter.
+    #[must_use]
+    pub fn with_spill_store(config: PrefixCacheConfig, spill_store: Arc<dyn KvSpillStore>) -> Self {
         Self {
             config,
+            spill_store,
             entries: Vec::new(),
             tick: 0,
             usage: TierUsage::default(),
@@ -204,7 +227,11 @@ impl PrefixCache {
 
         let src_slot = self.entries[entry_idx].cache_slot;
         if self.entries[entry_idx].tier != KvTier::Device {
-            if let Err(err) = exec.slot_restore(src_slot) {
+            let restore_res = {
+                let record = self.entries[entry_idx].spill_record();
+                self.spill_store.restore(&record, exec)
+            };
+            if let Err(err) = restore_res {
                 return self.quarantine_on_recoverable_err(exec, entry_idx, err, metrics);
             }
             self.move_entry_tier(entry_idx, KvTier::Device);
@@ -411,176 +438,5 @@ impl PrefixCache {
         self.usage.cached_tokens += seq_len;
         self.usage.cached_blocks += blocks;
         Ok(Some(content_id))
-    }
-
-    /// Generic executor form of [`Self::evict_lru`] (supports multi-rank lockstep).
-    pub fn evict_lru_exec<E: KvSlotExecutor>(
-        &mut self,
-        exec: &mut E,
-        exclude_slot: Option<u32>,
-        metrics: Option<&MetricsRegistry>,
-    ) -> Result<bool, AbiError> {
-        let Some((victim_idx, _)) = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| Some(e.cache_slot) != exclude_slot)
-            .min_by_key(|(_, e)| e.last_used_tick)
-        else {
-            return Ok(false);
-        };
-
-        self.evict_entry_exec(exec, victim_idx, metrics)?;
-        Ok(true)
-    }
-
-    fn evict_entry_exec<E: KvSlotExecutor>(
-        &mut self,
-        exec: &mut E,
-        victim_idx: usize,
-        metrics: Option<&MetricsRegistry>,
-    ) -> Result<(), AbiError> {
-        let victim_slot = self.entries[victim_idx].cache_slot;
-        exec.slot_free(victim_slot)?;
-        let victim = self.entries.remove(victim_idx);
-        let _ = exec.draft_reset_slot(victim.cache_slot);
-        self.remove_entry_accounting(&victim, metrics);
-        Ok(())
-    }
-
-    fn quarantine_on_recoverable_err<E: KvSlotExecutor>(
-        &mut self,
-        exec: &mut E,
-        entry_idx: usize,
-        err: AbiError,
-        metrics: Option<&MetricsRegistry>,
-    ) -> Result<Option<PrefixMatch>, AbiError> {
-        if matches!(
-            err.status_code(),
-            Some(StatusCode::Backend | StatusCode::Internal)
-        ) {
-            return Err(err);
-        }
-        let victim = self.entries.remove(entry_idx);
-        self.remove_entry_accounting(&victim, metrics);
-        if let Err(free_err) = exec.slot_free(victim.cache_slot)
-            && matches!(
-                free_err.status_code(),
-                Some(StatusCode::Backend | StatusCode::Internal)
-            )
-        {
-            return Err(free_err);
-        }
-        let _ = exec.draft_reset_slot(victim.cache_slot);
-        if let Some(m) = metrics {
-            m.record_prefix_miss();
-        }
-        Ok(None)
-    }
-
-    fn remove_entry_accounting(
-        &mut self,
-        victim: &CachedPrefixEntry,
-        metrics: Option<&MetricsRegistry>,
-    ) {
-        self.adjust_tier_bytes(victim.tier, victim.estimated_bytes, false);
-        if victim.tier != KvTier::Device {
-            self.usage.spilled_entries = self.usage.spilled_entries.saturating_sub(1);
-        }
-        self.usage.cached_entries = self.usage.cached_entries.saturating_sub(1);
-        self.usage.cached_tokens = self
-            .usage
-            .cached_tokens
-            .saturating_sub(victim.key.tokens.len());
-        self.usage.cached_blocks = self
-            .usage
-            .cached_blocks
-            .saturating_sub(victim.key.page_blocks.len());
-        if let Some(m) = metrics {
-            m.record_prefix_eviction();
-        }
-    }
-
-    /// Generic executor form of [`Self::spill_lru`] (supports multi-rank lockstep).
-    pub fn spill_lru_exec<E: KvSlotExecutor>(
-        &mut self,
-        exec: &mut E,
-        exclude_slot: Option<u32>,
-        metrics: Option<&MetricsRegistry>,
-    ) -> Result<bool, AbiError> {
-        if !self.config.supports_slot_spill {
-            return Ok(false);
-        }
-        let Some((victim_idx, _)) = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.tier == KvTier::Device && Some(e.cache_slot) != exclude_slot)
-            .min_by_key(|(_, e)| e.last_used_tick)
-        else {
-            return Ok(false);
-        };
-
-        let victim_bytes = self.entries[victim_idx].estimated_bytes;
-        let target_tier = if self.config.budget.nvme_bytes > 0
-            && self.usage.nvme_bytes_used.saturating_add(victim_bytes)
-                <= self.config.budget.nvme_bytes
-        {
-            KvTier::Nvme
-        } else if self.config.budget.host_ram_bytes > 0
-            && self.usage.host_ram_bytes_used.saturating_add(victim_bytes)
-                <= self.config.budget.host_ram_bytes
-        {
-            KvTier::HostRam
-        } else {
-            return Ok(false);
-        };
-
-        let slot = self.entries[victim_idx].cache_slot;
-        exec.slot_spill(slot)?;
-        self.move_entry_tier(victim_idx, target_tier);
-        if let Some(m) = metrics {
-            m.record_prefix_spill();
-        }
-        Ok(true)
-    }
-
-    /// Generic executor form of [`Self::clear`] (supports multi-rank lockstep).
-    pub fn clear_exec<E: KvSlotExecutor>(&mut self, exec: &mut E) -> Result<(), AbiError> {
-        while let Some(entry) = self.entries.pop() {
-            exec.slot_free(entry.cache_slot)?;
-            let _ = exec.draft_reset_slot(entry.cache_slot);
-        }
-        self.usage = TierUsage::default();
-        Ok(())
-    }
-
-    fn move_entry_tier(&mut self, idx: usize, new_tier: KvTier) {
-        let old_tier = self.entries[idx].tier;
-        if old_tier == new_tier {
-            return;
-        }
-        let bytes = self.entries[idx].estimated_bytes;
-        self.adjust_tier_bytes(old_tier, bytes, false);
-        self.adjust_tier_bytes(new_tier, bytes, true);
-        if old_tier == KvTier::Device && new_tier != KvTier::Device {
-            self.usage.spilled_entries += 1;
-        } else if old_tier != KvTier::Device && new_tier == KvTier::Device {
-            self.usage.spilled_entries = self.usage.spilled_entries.saturating_sub(1);
-        }
-        self.entries[idx].tier = new_tier;
-    }
-
-    fn adjust_tier_bytes(&mut self, tier: KvTier, bytes: u64, add: bool) {
-        let target = match tier {
-            KvTier::Device => &mut self.usage.device_bytes_used,
-            KvTier::HostRam => &mut self.usage.host_ram_bytes_used,
-            KvTier::Nvme => &mut self.usage.nvme_bytes_used,
-        };
-        *target = if add {
-            target.saturating_add(bytes)
-        } else {
-            target.saturating_sub(bytes)
-        };
     }
 }

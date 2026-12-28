@@ -5,7 +5,7 @@ use crate::backend::ReloadRequest;
 use crate::routes::AppState;
 use crate::types::ApiError;
 use rk_abi::CoreMetadata;
-use rk_tokenizer::{Tokenizer, TokenizerConfig, load_from_dir};
+use rk_tokenizer::{PromptFormatter, Tokenizer, TokenizerConfig, load_from_dir};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -166,6 +166,7 @@ type LoadedTokenizer = (Arc<dyn Tokenizer>, TokenizerConfig);
 
 fn preload_tokenizer_if_present(
     model_dir: Option<&str>,
+    prompt_formatter: &dyn PromptFormatter,
 ) -> Result<Option<LoadedTokenizer>, ApiError> {
     let Some(dir) = model_dir else {
         return Ok(None);
@@ -182,11 +183,9 @@ fn preload_tokenizer_if_present(
     let (tok, cfg) = load_from_dir(dir_path).map_err(|e| {
         ApiError::bad_request(format!("failed to load tokenizer: {e}"), Some("model_dir"))
     })?;
-    if cfg.has_chat_template() {
-        cfg.validate_chat_template().map_err(|e| {
-            ApiError::bad_request(format!("invalid chat template: {e}"), Some("model_dir"))
-        })?;
-    }
+    prompt_formatter.validate(&cfg).map_err(|e| {
+        ApiError::bad_request(format!("invalid chat template: {e}"), Some("model_dir"))
+    })?;
     Ok(Some((Arc::from(tok) as Arc<dyn Tokenizer>, cfg)))
 }
 
@@ -217,7 +216,9 @@ async fn run_locked_reload(
 ) -> Result<ReloadOutcome, ApiError> {
     let loaded_cores = state.loaded_core_paths();
     let next_core_canonical = validate_reload_request(&state.config, &loaded_cores, &req)?;
-    let pending_tokenizer = preload_tokenizer_if_present(req.model_dir.as_deref())?;
+    let prompt_formatter = state.prompt_formatter();
+    let pending_tokenizer =
+        preload_tokenizer_if_present(req.model_dir.as_deref(), prompt_formatter.as_ref())?;
 
     let metadata = state
         .backend

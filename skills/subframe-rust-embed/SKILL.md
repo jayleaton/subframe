@@ -7,7 +7,7 @@ description: "Embed SubFrame's OpenAI-compatible HTTP/SSE serving shell in a Rus
 
 Use this skill when embedding SubFrame directly in a Rust binary (library mode) instead of running the standalone `subframe serve` CLI.
 
-Source of truth: [`crates/subframe/src/lib.rs`](../../crates/subframe/src/lib.rs), [`crates/subframe/src/server.rs`](../../crates/subframe/src/server.rs), and [`crates/subframe/tests/library_mode.rs`](../../crates/subframe/tests/library_mode.rs).
+Source of truth: [`crates/subframe/src/lib.rs`](../../crates/subframe/src/lib.rs), [`crates/subframe/src/ports.rs`](../../crates/subframe/src/ports.rs), [`crates/subframe/src/builder.rs`](../../crates/subframe/src/builder.rs), [`crates/subframe/examples/custom_adapters.rs`](../../crates/subframe/examples/custom_adapters.rs), and [`crates/subframe/tests/ports_and_adapters.rs`](../../crates/subframe/tests/ports_and_adapters.rs).
 
 ## 1. Add Dependencies
 
@@ -75,11 +75,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### Optional Builder Methods
+### Optional Builder Methods & Swappable Ports (`subframe::ports::*`)
+
+Every shell subsystem has a trait **Port** and a shipped zero-config **Default Adapter** re-exported under `subframe::ports::*`:
+
+- **Model Core & KV Port**: `CoreSource` / `SfCoreVtableV1` (`include/subframe_core.h`) + `InferenceBackend` (`Server::builder(core)` / `Server::from_state(...)`) — per-slot KV/SSM/hybrid layouts stay 100% opaque behind `slot_id`.
+- **KV Spill / Prefix Store Port**: `.kv_spill_store(Arc<dyn KvSpillStore>)` (default: `CoreKvSpillStore`).
+- **Tokenizer & Prompt Formatter Port**: `.tokenizer(Arc<dyn Tokenizer>, TokenizerConfig)` (default: `HfTokenizer` / `MockTokenizer`) and `.prompt_formatter(Arc<dyn PromptFormatter>)` (default: `JinjaPromptFormatter`).
+- **Output / Tool & Reasoning Codec Port**: `.output_codec(Arc<dyn OutputCodec>)` (default: `DefaultOutputCodec`).
+- **Scheduler / Speculation Policy Port**: `.scheduler_policy(Arc<dyn SchedulerPolicy>)` (default: `DefaultSchedulerPolicy`; keep callbacks allocation-free to preserve zero-alloc `Scheduler::tick()`).
+
+Other builder options:
 - `.aux_dir(dir)` / `.spill_dir(dir)`: forwarded to `SfWeightLoadParams`.
 - `.drafter(DrafterLoadConfig { drafter_dir, max_draft_width, flags })`: ignored when `SpecMode::Off` or `SpecMode::Mtp`.
 - `.core_options_json(json)`: forwarded to `SfCoreCreateParams.core_options_json`.
-- `.tokenizer(Arc<dyn Tokenizer>, TokenizerConfig)`: supply a custom tokenizer instead of auto-loading `tokenizer.json`.
 - `.metrics(Arc<MetricsRegistry>)`: share an existing Prometheus metrics registry.
 - `.bind_addr("127.0.0.1:8080")`: used by `server.serve(shutdown_future).await`.
 
@@ -96,6 +105,7 @@ This mounts all 10 canonical endpoints (`/health`, `/metrics`, `/v1/load`, `/v1/
 
 ## 4. Verification Checklist
 
-- [ ] Run `cargo test -p subframe` (exercises `library_mode_server_serves_health_models_and_chat_completions`).
+- [ ] Run `cargo test -p subframe` (exercises `library_mode` and `ports_and_adapters`).
+- [ ] Run `cargo run -p subframe --example custom_adapters` when swapping custom adapters.
 - [ ] Verify `GET /health`, `GET /v1/models`, `GET /v1/capabilities`, and `POST /v1/chat/completions` (both `stream: false` and `stream: true` ending in `data: [DONE]`).
 - [ ] Verify graceful shutdown via `RunningServer::shutdown().await` (or `shutdown` future in `serve`/`serve_on`).

@@ -161,11 +161,14 @@ impl Scheduler {
             s.as_ref()
                 .is_some_and(|a| a.phase == SlotPhase::Decode && !a.sender.is_backpressured())
         });
-        let chunk_budget = if has_active_decode {
-            self.config.prefill_chunk_mixed.max(1)
-        } else {
-            self.config.prefill_chunk_cold.max(1)
-        };
+        let chunk_budget = self
+            .policy
+            .prefill_chunk_budget(
+                has_active_decode,
+                self.config.prefill_chunk_cold,
+                self.config.prefill_chunk_mixed,
+            )
+            .max(1);
 
         self.scratch.clear_prefill_buckets();
         for (idx, slot_opt) in self.active.iter().enumerate() {

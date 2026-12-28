@@ -46,3 +46,32 @@ Once serving on `http://127.0.0.1:8080`:
 subframe gate --url http://127.0.0.1:8080 --model qwen35b-cuda --only cache_parity,canary,grounded
 subframe kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8080 --mode decode --tokens 32
 ```
+
+## Ports & Adapters (Opaque Hybrid MoE/GDN/PLE State + Custom Shell Adapters)
+
+SubFrame separates model-owned state from shell-owned serving subsystems through five explicit **Ports & Adapters**:
+
+- **Zero shell edits for exotic hybrid state (Model Core & KV Port)**: All 40 layers of Qwen3.5-35B-A3B state — 30 Gated DeltaNet recurrent + `conv1d` slots, 10 QSA-indexed GQA KV pools, 4-stream hyper-connection buffers, 256-expert MoE scratch, and layer-2 PLE n-gram tables — stay 100% private behind the opaque `slot_id` C11 vtable (`include/subframe_core.h`). Adding a novel KV, MLA, or recurrent layout changes only the Model Core, never the Rust shell.
+- **Swap any shell port on `Server::builder(core)`**: Embed `./libqwen35b_cuda.so` directly in a Rust service and swap custom adapters for host/NVMe/network KV spill stores (`.kv_spill_store(...)`), tokenizers & prompt formatters (`.tokenizer(...)`, `.prompt_formatter(...)`), reasoning/tool output codecs (`.output_codec(...)`), or zero-allocation batching/speculation policies (`.scheduler_policy(...)`) while keeping the CUDA core untouched:
+
+```rust
+use std::sync::Arc;
+use subframe::ports::{
+    CoreKvSpillStore, CoreSource, DefaultOutputCodec, DefaultSchedulerPolicy, JinjaPromptFormatter,
+};
+use subframe::{Server, SpecMode};
+
+let core = unsafe { CoreSource::dynamic("./libqwen35b_cuda.so") }?;
+let server = Server::builder(core)
+    .model_dir("/path/to/Qwen35B-A3B-FP8")
+    .model_name("qwen35b-cuda")
+    .spec_mode(SpecMode::Auto)
+    // Swap any default adapter below for your own trait implementation:
+    .kv_spill_store(Arc::new(CoreKvSpillStore))
+    .prompt_formatter(Arc::new(JinjaPromptFormatter))
+    .output_codec(Arc::new(DefaultOutputCodec))
+    .scheduler_policy(Arc::new(DefaultSchedulerPolicy))
+    .build()?;
+```
+
+See [`docs/guide/rust-embedding.md`](../../docs/guide/rust-embedding.md) and [`crates/subframe/examples/custom_adapters.rs`](../../crates/subframe/examples/custom_adapters.rs) for runnable custom adapters.

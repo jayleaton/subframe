@@ -276,3 +276,101 @@ fn steady_state_scheduler_decode_and_verify_loops_allocate_zero_bytes() {
         "ZERO_ALLOC_SCHEDULER_RECEIPT: plain={plain_allocs} verify_replay={verify_allocs} mtp={mtp_allocs} sampled={sampled_allocs} sampled_mtp={sampled_mtp_allocs}"
     );
 }
+
+#[test]
+fn custom_scheduler_policy_allocates_zero_bytes_in_steady_state() {
+    use rk_scheduler::{DecodeRoute, DecodeRouteContext, DraftWidthContext, SchedulerPolicy};
+
+    struct FixedCapPolicy {
+        cap: u32,
+        observations: AtomicUsize,
+    }
+
+    impl SchedulerPolicy for FixedCapPolicy {
+        fn select_decode_route(&self, ctx: &DecodeRouteContext) -> DecodeRoute {
+            if ctx.temperature > 0.0 {
+                DecodeRoute::Sampled
+            } else if ctx.has_ext_drafter && ctx.verify_max_draft_width > 0 {
+                DecodeRoute::VerifyReplay
+            } else {
+                DecodeRoute::Plain
+            }
+        }
+
+        fn select_draft_width(&self, ctx: &DraftWidthContext) -> u32 {
+            ctx.default_width.min(self.cap)
+        }
+
+        fn on_verify_observation(&self, _drafted: u32, _accepted: u32, _verify_batch_size: usize) {
+            self.observations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let policy = Arc::new(FixedCapPolicy {
+        cap: 3,
+        observations: AtomicUsize::new(0),
+    });
+    // SAFETY: `rk_mock_core::vtable()` conforms to `include/subframe_core.h` v1.
+    let lib = unsafe { CoreLibrary::from_static(rk_mock_core::vtable()) }.expect("static");
+    let mut core = CoreHandle::create(
+        lib,
+        &CoreCreateConfig {
+            device_index: 0,
+            max_batch_slots: 16,
+            max_seq_len: 2048,
+            ..Default::default()
+        },
+    )
+    .expect("core");
+    core.load_weights(&WeightLoadConfig {
+        model_dir: "mock/weights".to_string(),
+        ..Default::default()
+    })
+    .expect("load_weights");
+    let drafter = Some(core.load_drafter("mock/drafter", 14, 0).expect("drafter"));
+    let mut cfg = EngineConfig::from_scheduler(SchedulerConfig {
+        max_batch_size: 4,
+        max_context_tokens: 4096,
+        kv_budget: KvBudget {
+            device_bytes: 16 << 20,
+            host_ram_bytes: 0,
+            nvme_bytes: 0,
+        },
+    });
+    cfg.enable_speculation = true;
+    cfg.token_channel_capacity = 2048;
+    cfg.scheduler_policy = Some(Arc::clone(&policy) as Arc<dyn SchedulerPolicy>);
+    let mut sched = Scheduler::new(core, drafter, cfg, None).expect("scheduler");
+
+    let streams: Vec<_> = (0u32..2)
+        .map(|i| {
+            sched
+                .submit(SubmitRequest::new(
+                    vec![10 + i, 20 + i, 30 + i, 40 + i],
+                    SamplingParams {
+                        max_tokens: 512,
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        seed: None,
+                        ignore_eos: true,
+                    },
+                ))
+                .expect("submit")
+        })
+        .collect();
+    sched.tick().expect("warmup 1");
+    sched.tick().expect("warmup 2");
+
+    let allocs = measure_allocs(|| {
+        for _ in 0..40 {
+            sched.tick().expect("policy tick");
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "custom SchedulerPolicy allocated {allocs} times in steady-state tick()"
+    );
+    assert!(policy.observations.load(Ordering::Relaxed) >= 40);
+    drop(streams);
+    sched.shutdown().expect("shutdown");
+}

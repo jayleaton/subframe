@@ -129,4 +129,48 @@ let app = subframe::axum::Router::new()
 
 Unlike `RunningServer::shutdown().await` (returned by `server.spawn_on(listener)`), `Server` itself does not expose a `.shutdown()` method: when mounting `server.router()`, both `Server` and any cloned `Router` hold an `Arc` to the scheduler backend, and the dedicated engine thread shuts down cleanly on drop once both `Server` and the mounted router are dropped.
 
-See the full runnable integration test in [`crates/subframe/tests/library_mode.rs`](../../crates/subframe/tests/library_mode.rs) (`cargo test -p subframe`).
+## 5. Ports & Adapters (Swapping Any Shell Subsystem)
+
+Every major serving subsystem in SubFrame is modeled as a **Port** (an explicit C11 ABI boundary or Rust trait) paired with a zero-config shipped **Default Adapter**. Existing `Server::builder(core)` callers inherit every default adapter automatically, and you can replace any single port (or all five) without modifying the shell or your model core.
+
+Import all port traits and default adapters from `subframe::ports::*`:
+
+| Port | Trait / ABI Boundary | Shipped Default Adapter | Builder Hook |
+| --- | --- | --- | --- |
+| **Model Core & KV** | C11 `SfCoreVtableV1` (`include/subframe_core.h`) + `sf_core_query_extension_v1` + `CoreSource` / `InferenceBackend` | Any C/C++/Rust/Zig core (`rk-mock-core` for tests) | `Server::builder(core)` / `Server::from_state(...)` |
+| **KV Spill / Prefix Store** | `KvSpillStore` (`rk-kv`) | `CoreKvSpillStore` (delegates to core `slot_spill`/`slot_restore`) | `.kv_spill_store(Arc<dyn KvSpillStore>)` |
+| **Tokenizer & Prompt Formatter** | `Tokenizer` + `PromptFormatter` (`rk-tokenizer`) | `HfTokenizer` / `MockTokenizer` + `JinjaPromptFormatter` | `.tokenizer(...)`, `.prompt_formatter(Arc<dyn PromptFormatter>)` |
+| **Output / Tool & Reasoning Codec** | `OutputCodec` + `OutputCodecStream` (`rk-server`) | `DefaultOutputCodec` (think-tag & tool-call parser) | `.output_codec(Arc<dyn OutputCodec>)` |
+| **Scheduler / Speculation Policy** | `SchedulerPolicy` (`rk-scheduler`) | `DefaultSchedulerPolicy` (FIFO + adaptive draft width) | `.scheduler_policy(Arc<dyn SchedulerPolicy>)` |
+
+### Why exotic KV layouts need zero shell edits
+
+The **Model Core & KV Port** treats per-request state strictly as an opaque `slot_id` (`u32`). Whether your model uses standard paged GQA KV, compressed latent KV, sliding-window caches, recurrent state-space matrices, `conv1d` rings, or hybrid combinations, the entire layout stays private inside the Model Core behind `slot_alloc` / `slot_free` / `slot_clone_cow` / `slot_snapshot` / `slot_rollback` / `step()`.
+
+### Zero-allocation hot path for `SchedulerPolicy`
+
+`SchedulerPolicy` callbacks (`select_next_admission`, `prefill_chunk_budget`, `select_decode_route`, `select_draft_width`, `on_verify_observation`) execute on the dedicated engine thread using caller-owned scratch slices and value types (`Copy` contexts, `&[WaitingCandidate]`). Keep custom `SchedulerPolicy` implementations allocation-free so steady-state `Scheduler::tick()` stays at **0 heap allocations** (verified by `cargo test -p rk-scheduler --test zero_alloc_scheduler`).
+
+### Swapping custom adapters on `Server::builder(core)`
+
+```rust
+use std::sync::Arc;
+use subframe::ports::{
+    CoreSource, KvSpillStore, OutputCodec, PromptFormatter, SchedulerPolicy, Tokenizer,
+    TokenizerConfig,
+};
+use subframe::{Server, SpecMode};
+
+let core = unsafe { CoreSource::dynamic("./libmy_core.so") }?;
+let server = Server::builder(core)
+    .model_name("my-custom-engine")
+    .spec_mode(SpecMode::Auto)
+    .tokenizer(my_tokenizer as Arc<dyn Tokenizer>, TokenizerConfig::without_template())
+    .prompt_formatter(my_formatter as Arc<dyn PromptFormatter>)
+    .output_codec(my_codec as Arc<dyn OutputCodec>)
+    .kv_spill_store(my_spill_store as Arc<dyn KvSpillStore>)
+    .scheduler_policy(my_policy as Arc<dyn SchedulerPolicy>)
+    .build()?;
+```
+
+See the full runnable example in [`crates/subframe/examples/custom_adapters.rs`](../../crates/subframe/examples/custom_adapters.rs) (`cargo run -p subframe --example custom_adapters`) and the end-to-end HTTP/SSE integration tests in [`crates/subframe/tests/library_mode.rs`](../../crates/subframe/tests/library_mode.rs) and [`crates/subframe/tests/ports_and_adapters.rs`](../../crates/subframe/tests/ports_and_adapters.rs) (`cargo test -p subframe`).

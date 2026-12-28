@@ -7,6 +7,7 @@ use crate::api::{
 use crate::core_cluster::CoreCluster;
 use crate::dist_coordinator::CoordinatorCluster;
 use crate::health::EngineHealthTracker;
+use crate::policy::{DefaultSchedulerPolicy, SchedulerPolicy};
 use crate::scratch::{SamplingPolicy, SpeculationLimits, StepScratchBuffers};
 pub(crate) use crate::slot::{
     ActiveSlot, DrainingStream, FlushState, NotifyingSender, SlotPhase, WaitingRequest,
@@ -29,6 +30,7 @@ pub struct Scheduler {
     pub(crate) model_desc: SfModelDesc,
     pub(crate) metadata: Arc<CoreMetadata>,
     pub(crate) config: EngineConfig,
+    pub(crate) policy: Arc<dyn SchedulerPolicy>,
     pub(crate) prefix_cache: PrefixCache,
     pub(crate) metrics: Option<Arc<MetricsRegistry>>,
     pub(crate) phase_ring: PhaseRing,
@@ -119,6 +121,14 @@ impl Scheduler {
         }
 
         let phase_ring = PhaseRing::with_capacity(config.phase_ring_capacity);
+        let policy = config
+            .scheduler_policy
+            .clone()
+            .unwrap_or_else(|| Arc::new(DefaultSchedulerPolicy));
+        let prefix_cache = match config.kv_spill_store.clone() {
+            Some(store) => PrefixCache::with_spill_store(kv_cfg, store),
+            None => PrefixCache::new(kv_cfg),
+        };
 
         Ok(Self {
             cluster,
@@ -128,7 +138,8 @@ impl Scheduler {
                 sampling_top_k: top_k,
                 ..config
             },
-            prefix_cache: PrefixCache::new(kv_cfg),
+            policy,
+            prefix_cache,
             metrics,
             phase_ring,
             scratch: StepScratchBuffers::new(

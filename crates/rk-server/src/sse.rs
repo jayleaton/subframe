@@ -3,16 +3,17 @@
 pub(crate) use crate::sse_emit::{ActiveCounterGuard, SseContext, finish_reason_str};
 
 use crate::backend::{CoalescedEvent, InferenceStream};
+use crate::codec::{DefaultOutputCodec, OutputCodec, OutputCodecStream, OutputParseConfig};
 use crate::sse_emit::{
     CancellableSseStream, STREAM_OPEN, SseEmitter, TerminalStats, drain_after_disconnect,
     drain_after_stop,
 };
 use crate::stop::StopStringMatcher;
-use crate::tools::{StreamToolDelta, StreamingToolParser, TokenHasher, ToolCallOutput};
+use crate::tools::{TokenHasher, ToolCallOutput};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use rk_scheduler::FinishReason;
-use rk_tokenizer::{StreamingDetokenizer, ThinkSplitter, Tokenizer};
+use rk_tokenizer::{StreamingDetokenizer, Tokenizer};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
@@ -40,27 +41,17 @@ fn tool_calls_delta_json(calls: &[(usize, ToolCallOutput)]) -> Value {
 fn process_chat_piece(
     piece: &str,
     flush: bool,
-    think: &mut ThinkSplitter,
-    tool_parser: &mut StreamingToolParser,
+    codec_stream: &mut dyn OutputCodecStream,
     sent_role: &mut bool,
 ) -> Option<serde_json::Map<String, Value>> {
-    let mut d = think.push(piece);
+    let mut delta = codec_stream.push(piece);
     if flush {
-        let d2 = think.finish();
-        d.reasoning.push_str(&d2.reasoning);
-        d.content.push_str(&d2.content);
+        let tail = codec_stream.finish();
+        delta.reasoning.push_str(&tail.reasoning);
+        delta.content.push_str(&tail.content);
+        delta.tool_calls.extend(tail.tool_calls);
     }
-    let mut td = if !d.content.is_empty() {
-        tool_parser.push(&d.content)
-    } else {
-        StreamToolDelta::default()
-    };
-    if flush {
-        let td2 = tool_parser.finish();
-        td.content.push_str(&td2.content);
-        td.tool_calls.extend(td2.tool_calls);
-    }
-    if d.reasoning.is_empty() && td.is_empty() {
+    if delta.is_empty() {
         return None;
     }
     let mut delta_obj = serde_json::Map::new();
@@ -68,16 +59,16 @@ fn process_chat_piece(
         delta_obj.insert("role".to_string(), json!("assistant"));
         *sent_role = true;
     }
-    if !d.reasoning.is_empty() {
-        delta_obj.insert("reasoning_content".to_string(), json!(d.reasoning));
+    if !delta.reasoning.is_empty() {
+        delta_obj.insert("reasoning_content".to_string(), json!(delta.reasoning));
     }
-    if !td.content.is_empty() {
-        delta_obj.insert("content".to_string(), json!(td.content));
+    if !delta.content.is_empty() {
+        delta_obj.insert("content".to_string(), json!(delta.content));
     }
-    if !td.tool_calls.is_empty() {
+    if !delta.tool_calls.is_empty() {
         delta_obj.insert(
             "tool_calls".to_string(),
-            tool_calls_delta_json(&td.tool_calls),
+            tool_calls_delta_json(&delta.tool_calls),
         );
     }
     Some(delta_obj)
@@ -235,11 +226,9 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
     let handoff = Arc::new(AtomicU8::new(STREAM_OPEN));
     let emitter = SseEmitter::from_ctx(tx, Arc::clone(&handoff), Arc::clone(&ctx.metrics), &ctx);
     let SseContext {
-        allow_tools,
         stop_token_ids,
         stop_sequences,
-        think_tags,
-        think_open_in_prompt,
+        output_codec_stream,
         tokenizer,
         metrics,
         guard,
@@ -248,8 +237,13 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
 
     tokio::spawn(async move {
         let mut dec = CoalescedDecoder::new(tokenizer, stop_token_ids, stop_sequences);
-        let mut think = ThinkSplitter::from_option_in_think(think_tags, think_open_in_prompt);
-        let mut tool_parser = StreamingToolParser::new(allow_tools);
+        let mut codec_stream = output_codec_stream.unwrap_or_else(|| {
+            DefaultOutputCodec.new_stream(&OutputParseConfig {
+                allow_tools: false,
+                think_tags: None,
+                prompt_text: "",
+            })
+        });
         let mut sent_role = false;
         let mut token_batch = Vec::with_capacity(16);
         let mut chunk_text = String::new();
@@ -258,13 +252,9 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
             match ev {
                 CoalescedEvent::Tokens => {
                     let hit = dec.decode_batch(&token_batch, &mut chunk_text);
-                    if let Some(delta_obj) = process_chat_piece(
-                        &chunk_text,
-                        hit,
-                        &mut think,
-                        &mut tool_parser,
-                        &mut sent_role,
-                    ) && !emitter.send_chat_delta(delta_obj).await
+                    if let Some(delta_obj) =
+                        process_chat_piece(&chunk_text, hit, codec_stream.as_mut(), &mut sent_role)
+                        && !emitter.send_chat_delta(delta_obj).await
                     {
                         drain_after_disconnect(stream, &emitter.metrics).await;
                         return;
@@ -272,7 +262,7 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                     if hit {
                         let cached_tokens = drain_after_stop(stream).await;
                         let digest = dec.hasher.digest();
-                        let effective_finish = if tool_parser.has_tool_calls() {
+                        let effective_finish = if codec_stream.has_tool_calls() {
                             FinishReason::ToolCalls
                         } else {
                             FinishReason::Stop
@@ -300,20 +290,16 @@ pub(crate) fn chat_sse_response(mut stream: InferenceStream, ctx: SseContext) ->
                     cached_tokens,
                 } => {
                     let safe = dec.finish_tail();
-                    if let Some(delta_obj) = process_chat_piece(
-                        &safe,
-                        true,
-                        &mut think,
-                        &mut tool_parser,
-                        &mut sent_role,
-                    ) && !emitter.send_chat_delta(delta_obj).await
+                    if let Some(delta_obj) =
+                        process_chat_piece(&safe, true, codec_stream.as_mut(), &mut sent_role)
+                        && !emitter.send_chat_delta(delta_obj).await
                     {
                         if finish_reason != FinishReason::Cancelled {
                             emitter.metrics.record_disconnect();
                         }
                         return;
                     }
-                    let effective_finish = if tool_parser.has_tool_calls() {
+                    let effective_finish = if codec_stream.has_tool_calls() {
                         FinishReason::ToolCalls
                     } else if dec.stop_matcher.is_matched() {
                         FinishReason::Stop

@@ -1,6 +1,7 @@
 //! Waiting-queue admission and cooperative cancellation helpers for `Scheduler`.
 
 use crate::api::{EngineError, FinishReason, TokenEvent};
+use crate::policy::{AdmissionContext, WaitingCandidate};
 use crate::sampler::DEFAULT_SAMPLING_SEED;
 use crate::scheduler::{NotifyingSender, Scheduler, SlotPhase, WaitingRequest};
 use crate::scheduler_prefill::encode_vision_spans;
@@ -8,6 +9,7 @@ use rk_abi::{AbiError, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, StatusCode};
 use rk_kv::VisionHashSpan;
 use rk_telemetry::TokenHasher;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 impl Scheduler {
     fn send_empty_finish(sender: &NotifyingSender, reason: FinishReason, prompt_tokens: u32) {
@@ -77,11 +79,36 @@ impl Scheduler {
         let max_batch = self.active.len();
         let max_ctx = self.config.scheduler.max_context_tokens;
 
-        while self.active_count < max_batch {
-            let Some(front) = self.waiting.front() else {
+        while self.active_count < max_batch && !self.waiting.is_empty() {
+            let now = Instant::now();
+            self.scratch.admission_candidates.clear();
+            for (index, w) in self.waiting.iter().enumerate() {
+                self.scratch.admission_candidates.push(WaitingCandidate {
+                    index,
+                    request_id: w.request_id,
+                    prompt_tokens: w.req.prompt_tokens.len(),
+                    max_tokens: w.req.sampling.max_tokens,
+                    temperature: w.req.sampling.temperature,
+                    has_vision: !w.req.vision_inputs.is_empty(),
+                    wait_ms: now.saturating_duration_since(w.submitted_at).as_millis() as u64,
+                });
+            }
+            let ctx = AdmissionContext {
+                active_count: self.active_count,
+                max_batch_size: max_batch,
+                active_context_tokens: self.active_context_tokens,
+                max_context_tokens: max_ctx,
+            };
+            let Some(chosen_idx) = self
+                .policy
+                .select_next_admission(&ctx, &self.scratch.admission_candidates)
+            else {
                 break;
             };
-            let prompt_len = front.req.prompt_tokens.len();
+            if chosen_idx >= self.waiting.len() {
+                break;
+            }
+            let prompt_len = self.waiting[chosen_idx].req.prompt_tokens.len();
             if self.active_count > 0 && self.active_context_tokens + prompt_len > max_ctx {
                 break;
             }
@@ -89,7 +116,7 @@ impl Scheduler {
             let Some(free_idx) = self.active.iter().position(Option::is_none) else {
                 break;
             };
-            let waiting = self.waiting.pop_front().expect("checked front");
+            let waiting = self.waiting.remove(chosen_idx).expect("checked chosen_idx");
             let stopped = waiting.stop_flag.load(Ordering::Acquire);
             let cancelled = !stopped && waiting.cancel_flag.load(Ordering::Acquire);
             if stopped || cancelled {

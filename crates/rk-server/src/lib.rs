@@ -1,6 +1,7 @@
 //! OpenAI-compatible HTTP/SSE server shell (`tokio` + `axum`) and inference backend seam.
 
 pub mod backend;
+pub mod codec;
 mod handlers;
 mod reload;
 pub mod routes;
@@ -20,10 +21,14 @@ pub use backend::{
     MockCoreBackend, ReloadRequest, SchedulerBackend, TeacherForceRequest, TeacherForceResponse,
     TeacherForceRow, TokenEvent,
 };
+pub use codec::{
+    DefaultOutputCodec, OutputCodec, OutputCodecStream, OutputParseConfig, OutputStreamDelta,
+    ParsedOutput,
+};
 pub use routes::{AppState, build_router, serve};
 pub use tools::{
-    Sha256, StreamToolDelta, StreamingToolParser, TokenHashDigest, TokenHasher, extract_tool_calls,
-    sha256_bytes,
+    Sha256, StreamToolDelta, StreamingToolParser, TokenHashDigest, TokenHasher, ToolCallFunction,
+    ToolCallOutput, extract_tool_calls, sha256_bytes,
 };
 pub use types::ApiError;
 

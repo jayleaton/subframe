@@ -72,3 +72,32 @@ subframe gate --url http://127.0.0.1:8080 --model qwen35-2b-zig --only cache_par
 ```
 
 > **Note:** This example executes on CPU in pure Zig to demonstrate a clean, dependency-free hybrid Qwen3.5-2B Model Core over the SubFrame C11 ABI. For production latency on full 2B checkpoints, pair the same ABI and hybrid slot-state architecture with GPU kernels (CUDA, HIP, or Metal).
+
+## Ports & Adapters (Opaque Hybrid KV + Custom Shell Adapters)
+
+SubFrame's serving shell follows a **Ports & Adapters** architecture so custom memory layouts and serving policies never require forking the shell:
+
+- **Zero shell edits for hybrid KV/SSM layouts (Model Core & KV Port)**: Qwen3.5-2B's mixed per-slot state — BF16 GQA KV tensors (`[num_full_layers][num_kv_heads][max_seq_len][head_dim]`) plus FP32 Gated DeltaNet recurrent matrices (`[num_linear_layers][num_v_heads][dk * dv]`) and `conv1d` buffers — lives 100% inside [`src/kv.zig`](src/kv.zig) behind the opaque C11 `slot_id` boundary (`include/subframe_core.h`). The Rust shell never inspects or assumes a uniform paged-KV tensor shape.
+- **Swap any shell port without touching the Zig core**: When embedding `./libqwen35_2b_zig.so` from Rust, load it via `CoreSource::dynamic(...)` and plug custom adapters onto `subframe::Server::builder(core)` for KV spill storage (`.kv_spill_store(...)`), tokenization & chat prompt framing (`.tokenizer(...)`, `.prompt_formatter(...)`), reasoning/tool-call wire codecs (`.output_codec(...)`), or zero-allocation scheduling policies (`.scheduler_policy(...)`):
+
+```rust
+use std::sync::Arc;
+use subframe::ports::{
+    CoreKvSpillStore, CoreSource, DefaultOutputCodec, DefaultSchedulerPolicy, JinjaPromptFormatter,
+};
+use subframe::{Server, SpecMode};
+
+let core = unsafe { CoreSource::dynamic("./libqwen35_2b_zig.so") }?;
+let server = Server::builder(core)
+    .model_dir("/path/to/Qwen3.5-2B-MLX-4bit")
+    .model_name("qwen35-2b-zig")
+    .spec_mode(SpecMode::Auto)
+    // Replace any shipped default adapter below with your own trait implementation:
+    .kv_spill_store(Arc::new(CoreKvSpillStore))
+    .prompt_formatter(Arc::new(JinjaPromptFormatter))
+    .output_codec(Arc::new(DefaultOutputCodec))
+    .scheduler_policy(Arc::new(DefaultSchedulerPolicy))
+    .build()?;
+```
+
+See [`docs/guide/rust-embedding.md`](../../docs/guide/rust-embedding.md) and [`crates/subframe/examples/custom_adapters.rs`](../../crates/subframe/examples/custom_adapters.rs) for full custom adapter examples.

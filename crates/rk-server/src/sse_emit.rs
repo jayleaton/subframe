@@ -1,12 +1,13 @@
 //! SSE frame emitter, active-request counter guard, and disconnect/stop drain helpers.
 
 use crate::backend::{InferenceStream, TokenEvent};
+use crate::codec::OutputCodecStream;
 use crate::types::{PromptTokensDetails, UsageInfo};
 use axum::response::sse::Event;
 use futures_core::Stream;
 use rk_scheduler::FinishReason;
 use rk_telemetry::MetricsRegistry;
-use rk_tokenizer::{ThinkTags, Tokenizer};
+use rk_tokenizer::Tokenizer;
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -111,11 +112,9 @@ pub(crate) struct SseContext {
     pub(crate) model_name: String,
     pub(crate) prompt_len: usize,
     pub(crate) include_usage: bool,
-    pub(crate) allow_tools: bool,
     pub(crate) stop_token_ids: Vec<u32>,
     pub(crate) stop_sequences: Vec<String>,
-    pub(crate) think_tags: Option<ThinkTags>,
-    pub(crate) think_open_in_prompt: bool,
+    pub(crate) output_codec_stream: Option<Box<dyn OutputCodecStream>>,
     pub(crate) tokenizer: Arc<dyn Tokenizer>,
     pub(crate) metrics: Arc<MetricsRegistry>,
     pub(crate) guard: ActiveCounterGuard,

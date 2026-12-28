@@ -26,6 +26,7 @@
 }
 .wordmark {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 11px;
   font-size: 1.625rem;
@@ -41,6 +42,9 @@
   gap: 34px;
   font-size: 0.9375rem;
 }
+.controls a {
+  white-space: nowrap;
+}
 .site-header nav i {
   margin-right: 8px;
   color: var(--server);
@@ -50,6 +54,7 @@
 }
 .dial {
   display: grid;
+  flex: none;
   place-items: center;
   width: 42px;
   height: 42px;
@@ -70,6 +75,7 @@
 }
 .search-open {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 10px;
   height: 42px;
@@ -223,5 +229,19 @@ mark {
   }
   .site-footer .wordmark {
     font-size: 1.125rem;
+  }
+}
+@media (max-width: 420px) {
+  .controls,
+  .is-docs .controls {
+    gap: 12px;
+  }
+  .wordmark {
+    gap: 6px;
+    font-size: 1.25rem;
+  }
+  .mark {
+    width: 22px;
+    height: 22px;
   }
 }

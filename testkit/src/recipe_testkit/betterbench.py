@@ -227,11 +227,14 @@ def compare(
 
     regressions = [name for name, d in throughput_deltas if d <= -bar]
     gains = [name for name, d in throughput_deltas if d >= bar]
+    ttft_gain_bar = max(bar, 0.10)
+    if ss_ttft_delta is not None and ss_ttft_delta <= -ttft_gain_bar:
+        gains.append("single_stream.ttft_p50_ms")
     if problems or not throughput_deltas:
         verdict = "incomplete"
     elif regressions:
         verdict = "worse"
-    elif (ss_decode_delta is not None and ss_decode_delta >= bar) or (ss_decode_delta is None and gains):
+    elif gains:
         verdict = "better"
     else:
         verdict = "no difference"

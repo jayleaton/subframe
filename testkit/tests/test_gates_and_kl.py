@@ -150,6 +150,77 @@ def test_cold_prompt_busts_prefix_cache_without_hex_token_inflation():
     assert len(p1) < depth * 8  # ~5-6 chars/word; old hex-prefixed bloat was >100 KB at 8192.
 
 
+def test_prefill_utilization_mtp_summary_recognizes_in_model_mtp_counters():
+    before_prom = "\n".join(
+        [
+            "rk:speculative_draft_accepted_total 0",
+            "rk:speculative_draft_tokens_total 0",
+            "rk:speculative_mtp_capacity_tokens_total 100",
+            "rk:speculative_mtp_bonus_emitted_total 10",
+            "rk:speculative_mtp_bonus_delivered_total 10",
+            "rk:speculative_mtp_steps_total 10",
+        ]
+    )
+    after_prom = "\n".join(
+        [
+            "rk:speculative_draft_accepted_total 0",
+            "rk:speculative_draft_tokens_total 0",
+            "rk:speculative_mtp_capacity_tokens_total 460",
+            "rk:speculative_mtp_bonus_emitted_total 46",
+            "rk:speculative_mtp_bonus_delivered_total 44",
+            "rk:speculative_mtp_steps_total 34",
+        ]
+    )
+    before = prefill_utilization_check.parse_mtp_metrics(before_prom)
+    after = prefill_utilization_check.parse_mtp_metrics(after_prom)
+    summary = prefill_utilization_check._mtp_summary(before, after, resp_acc=0, resp_draft=0)
+    assert summary["acceptance_rate"] == 0.1
+    assert summary["accepted"] == 36.0
+    assert summary["drafted"] == 360.0
+    assert summary["mtp_steps"] == 24.0
+    assert summary["bonus_per_step"] == 1.5
+
+    # Zero accepted bonus tokens with non-zero MTP capacity reports 0.0 (not None).
+    zero_after = prefill_utilization_check.parse_mtp_metrics(
+        "rk:speculative_mtp_capacity_tokens_total 460\n"
+        "rk:speculative_mtp_bonus_emitted_total 10\n"
+        "rk:speculative_mtp_steps_total 34\n"
+    )
+    zero_summary = prefill_utilization_check._mtp_summary(before, zero_after, resp_acc=0, resp_draft=0)
+    assert zero_summary["acceptance_rate"] == 0.0
+    assert zero_summary["bonus_per_step"] == 0.0
+
+    # Delivered counter fallback works when bonus_emitted is absent.
+    deliv_summary = prefill_utilization_check._mtp_summary(
+        {
+            "rk:speculative_mtp_capacity_tokens_total": 0.0,
+            "rk:speculative_mtp_bonus_delivered_total": 0.0,
+            "rk:speculative_mtp_steps_total": 0.0,
+        },
+        {
+            "rk:speculative_mtp_capacity_tokens_total": 200.0,
+            "rk:speculative_mtp_bonus_delivered_total": 50.0,
+            "rk:speculative_mtp_steps_total": 25.0,
+        },
+        resp_acc=0,
+        resp_draft=0,
+    )
+    assert deliv_summary["acceptance_rate"] == 0.25
+    assert deliv_summary["bonus_per_step"] == 2.0
+
+    # External drafter counters continue to take precedence when active.
+    ext = prefill_utilization_check._mtp_summary(
+        {"rk:speculative_draft_accepted_total": 5.0, "rk:speculative_draft_tokens_total": 10.0},
+        {"rk:speculative_draft_accepted_total": 15.0, "rk:speculative_draft_tokens_total": 30.0},
+        resp_acc=0,
+        resp_draft=0,
+    )
+    assert ext["acceptance_rate"] == 0.5
+    assert ext["accepted"] == 10.0
+    assert ext["drafted"] == 20.0
+    assert ext["bonus_per_step"] is None
+
+
 def _sample_gate_head() -> dict:
     return {
         "kit": "recipe-kit-0.1.0",

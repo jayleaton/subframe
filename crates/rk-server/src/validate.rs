@@ -170,6 +170,7 @@ pub fn validate_unsupported_params(
     logit_bias: Option<&Value>,
     response_format: Option<&Value>,
     tool_choice: Option<&Value>,
+    has_tools: bool,
     parallel_tool_calls: Option<bool>,
 ) -> Result<(), ApiError> {
     if repetition_penalty.is_some_and(|v| !v.is_null()) {
@@ -203,9 +204,17 @@ pub fn validate_unsupported_params(
     {
         match tc.as_str() {
             Some("auto" | "none") => {}
+            Some("required") => {
+                if !has_tools {
+                    return Err(ApiError::bad_request(
+                        "tool_choice=\"required\" requires a non-empty `tools` list",
+                        Some("tool_choice"),
+                    ));
+                }
+            }
             _ => {
                 return Err(ApiError::bad_request(
-                    "named or unsupported tool_choice is not supported; only \"auto\" and \"none\" are supported",
+                    "named or unsupported tool_choice is not supported; only \"auto\", \"none\", and \"required\" are supported",
                     Some("tool_choice"),
                 ));
             }

@@ -3,7 +3,7 @@ name = "rk-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tokio + Axum OpenAI-compatible HTTP/SSE serving shell for recipe-kit"
+description = "Tokio + Axum OpenAI-compatible HTTP/SSE serving shell for SubFrame"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

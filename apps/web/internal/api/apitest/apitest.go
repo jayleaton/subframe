@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/access"
+	"github.com/jayleaton/subframe/apps/web/internal/access"
 )
 
 // AnonymousGate returns a Gate whose resolver yields the zero Caller.

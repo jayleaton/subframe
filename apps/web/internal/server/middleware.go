@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/api"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/internal/api"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
 )
 
 const apiPrefix = "/api/"

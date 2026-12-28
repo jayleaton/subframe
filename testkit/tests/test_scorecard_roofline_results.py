@@ -45,7 +45,7 @@ def test_roofline_probe_mock_rejects_write_and_evaluate_bench(tmp_path: Path, mo
         measured_rec,
         "roofline",
         {
-            "kit": "recipe-kit-0.1.0",
+            "kit": "subframe-0.1.0",
             "dev": False,
             "recipe": "hardware-profile",
             "machine": {"gpu_sku": "Demo GPU", "gpu_count": 1, "card_topology": "single", "tp": 1, "pp": 1},
@@ -88,7 +88,7 @@ def test_scorecard_and_results_write_check_and_roofline_column(tmp_path: Path):
     receipts_dir = tmp_path / "receipts"
     receipts_dir.mkdir()
     head = {
-        "kit": "recipe-kit-0.1.0",
+        "kit": "subframe-0.1.0",
         "dev": True,
         "recipe": "demo",
         "machine": {

@@ -401,7 +401,7 @@ def _default_head(model: str, mock: bool, head_json: str | None) -> dict:
     if head_json:
         return json.loads(head_json)
     return {
-        "kit": f"recipe-kit-{__version__}",
+        "kit": f"subframe-{__version__}",
         "dev": bool(mock),
         "recipe": model,
         "machine": {

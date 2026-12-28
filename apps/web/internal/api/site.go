@@ -6,11 +6,11 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/access"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/services"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/validate"
+	"github.com/jayleaton/subframe/apps/web/internal/access"
+	"github.com/jayleaton/subframe/apps/web/internal/apiclient"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/internal/services"
+	"github.com/jayleaton/subframe/apps/web/internal/validate"
 )
 
 // CatalogService is the consumer-defined port for landing page and scaffold operations.

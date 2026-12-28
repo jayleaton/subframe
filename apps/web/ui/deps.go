@@ -4,8 +4,8 @@ import (
 	"log/slog"
 	"net/url"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/internal/apiclient"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
 )
 
 // Deps holds everything the UI needs from cmd/server.

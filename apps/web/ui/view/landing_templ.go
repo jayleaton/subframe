@@ -9,10 +9,10 @@ import "github.com/a-h/templ"
 import templruntime "github.com/a-h/templ/runtime"
 
 import (
-	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
-	"github.com/jayleaton/recipe-kit/apps/web/ui/static"
-	"github.com/jayleaton/recipe-kit/packages/uikit"
+	"github.com/jayleaton/subframe/apps/web/internal/apiclient"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/ui/static"
+	"github.com/jayleaton/subframe/packages/uikit"
 )
 
 // LandingPage renders the SubFrame blueprint landing page.

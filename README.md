@@ -6,7 +6,7 @@
   </picture>
 </div>
 
-# SubFrame (`recipe-kit`)
+# SubFrame
 
 <div align="center">
   <a href="https://subframe.sh"><img src="https://img.shields.io/badge/Website-subframe.sh-174e99" alt="Website: subframe.sh"></a>

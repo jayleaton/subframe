@@ -4,7 +4,7 @@ SubFrame ships an end-to-end verification and measurement stack spanning the C11
 
 ## 1. Local CI (`make check`)
 
-Before committing any change to `recipe-kit`, run:
+Before committing any change to `subframe`, run:
 
 ```sh
 make check

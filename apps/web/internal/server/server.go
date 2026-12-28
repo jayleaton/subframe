@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/api"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/internal/api"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
 )
 
 // Deps holds the wired server components.

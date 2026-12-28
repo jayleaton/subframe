@@ -13,13 +13,13 @@ import (
 
 	"go.uber.org/mock/gomock"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/api"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/api/apitest"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/api/mocks"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/services"
-	"github.com/jayleaton/recipe-kit/apps/web/ui"
-	"github.com/jayleaton/recipe-kit/apps/web/ui/routes"
+	"github.com/jayleaton/subframe/apps/web/internal/api"
+	"github.com/jayleaton/subframe/apps/web/internal/api/apitest"
+	"github.com/jayleaton/subframe/apps/web/internal/api/mocks"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/internal/services"
+	"github.com/jayleaton/subframe/apps/web/ui"
+	"github.com/jayleaton/subframe/apps/web/ui/routes"
 )
 
 const (
@@ -54,7 +54,7 @@ func newTestUIHandler(test *testing.T) (http.Handler, *mocks.MockCatalogService,
 		Features:  config.Features{RepoPrivate: true},
 		AppName:   config.DefaultAppName,
 		PublicURL: publicURL,
-		RepoURL:   "https://github.com/jayleaton/recipe-kit",
+		RepoURL:   "https://github.com/jayleaton/subframe",
 	})
 	return webUI.Handler(), catalogMock, docsMock
 }

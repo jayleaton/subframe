@@ -5,9 +5,9 @@ package apiclient
 import (
 	"context"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/access"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/services"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/validate"
+	"github.com/jayleaton/subframe/apps/web/internal/access"
+	"github.com/jayleaton/subframe/apps/web/internal/services"
+	"github.com/jayleaton/subframe/apps/web/internal/validate"
 )
 
 // Client is the site and documentation API consumed by apps/web/ui.

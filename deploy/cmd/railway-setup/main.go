@@ -22,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jayleaton/recipe-kit/deploy/platform"
+	"github.com/jayleaton/subframe/deploy/platform"
 )
 
 var commands = []string{"doctor", "plan", "apply", "up", "verify"}

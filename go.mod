@@ -1,4 +1,4 @@
-module github.com/jayleaton/recipe-kit
+module github.com/jayleaton/subframe
 
 go 1.26.11
 

@@ -11,8 +11,8 @@ import (
 
 	"go.uber.org/mock/gomock"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/services"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/services/mocks"
+	"github.com/jayleaton/subframe/apps/web/internal/services"
+	"github.com/jayleaton/subframe/apps/web/internal/services/mocks"
 )
 
 func setupFixtureStore(test *testing.T, files map[string]string, dirs map[string][]string) *mocks.MockContentStore {
@@ -60,7 +60,7 @@ func TestDocsServiceLoadAndNavigation(test *testing.T) {
 	store := setupFixtureStore(test, files, dirs)
 
 	service, err := services.NewDocsService(store, services.DocsOptions{
-		RepoURL:     "https://github.com/jayleaton/recipe-kit",
+		RepoURL:     "https://github.com/jayleaton/subframe",
 		RepoPrivate: true,
 		VerifyLinks: true,
 	})
@@ -142,7 +142,7 @@ func TestDocsServiceSearch(test *testing.T) {
 	store := setupFixtureStore(test, files, dirs)
 
 	service, err := services.NewDocsService(store, services.DocsOptions{
-		RepoURL:     "https://github.com/jayleaton/recipe-kit",
+		RepoURL:     "https://github.com/jayleaton/subframe",
 		RepoPrivate: true,
 		VerifyLinks: true,
 	})
@@ -208,7 +208,7 @@ func TestDocsServiceTrimsMultibyteMetaDescriptionSafely(test *testing.T) {
 	store := setupFixtureStore(test, files, dirs)
 
 	service, err := services.NewDocsService(store, services.DocsOptions{
-		RepoURL:     "https://github.com/jayleaton/recipe-kit",
+		RepoURL:     "https://github.com/jayleaton/subframe",
 		RepoPrivate: true,
 		VerifyLinks: true,
 	})
@@ -257,7 +257,7 @@ func TestDocsServicePreservesCodeFencesAndInlineCode(test *testing.T) {
 	store := setupFixtureStore(test, files, dirs)
 
 	service, err := services.NewDocsService(store, services.DocsOptions{
-		RepoURL:     "https://github.com/jayleaton/recipe-kit",
+		RepoURL:     "https://github.com/jayleaton/subframe",
 		RepoPrivate: true,
 		VerifyLinks: true,
 	})
@@ -273,7 +273,7 @@ func TestDocsServicePreservesCodeFencesAndInlineCode(test *testing.T) {
 		`href="/docs/agent/abi-contract/"`,
 		`<code>slot_commit_batch</code>`,
 		`title="ABI Header"`,
-		`https://github.com/jayleaton/recipe-kit/blob/main/include/subframe_core.h`,
+		`https://github.com/jayleaton/subframe/blob/main/include/subframe_core.h`,
 	} {
 		if !strings.Contains(overview.HTML, want) {
 			test.Fatalf("expected %q in rendered HTML: %s", want, overview.HTML)
@@ -293,8 +293,8 @@ func TestDocsServicePreservesCodeFencesAndInlineCode(test *testing.T) {
 		}
 	}
 	for _, forbidden := range []string{
-		"github.com/jayleaton/recipe-kit/tree/main/ctx",
-		"github.com/jayleaton/recipe-kit/blob/main/docs/nope.md",
+		"github.com/jayleaton/subframe/tree/main/ctx",
+		"github.com/jayleaton/subframe/blob/main/docs/nope.md",
 	} {
 		if strings.Contains(overview.Markdown, forbidden) || strings.Contains(overview.HTML, forbidden) {
 			test.Fatalf("code snippet was erroneously rewritten to %q", forbidden)
@@ -345,7 +345,7 @@ func TestDocsServiceLoadsRepositoryDocs(test *testing.T) {
 		test.Fatalf("resolve repo root: %v", err)
 	}
 	service, err := services.NewDocsService(testDirStore{root: repoRoot}, services.DocsOptions{
-		RepoURL:     "https://github.com/jayleaton/recipe-kit",
+		RepoURL:     "https://github.com/jayleaton/subframe",
 		RepoPrivate: true,
 		VerifyLinks: true,
 	})

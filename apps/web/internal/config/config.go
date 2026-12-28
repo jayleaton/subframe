@@ -26,7 +26,7 @@ const (
 	// DefaultPublicURL is the canonical public origin when PUBLIC_URL is unset.
 	DefaultPublicURL = "https://subframe.sh"
 	// DefaultRepoURL is the repository URL linked from documentation pages.
-	DefaultRepoURL = "https://github.com/jayleaton/recipe-kit"
+	DefaultRepoURL = "https://github.com/jayleaton/subframe"
 	// DefaultDocsRoot is the root directory containing README.md, llms.txt, docs/, and skills/.
 	DefaultDocsRoot = "."
 )

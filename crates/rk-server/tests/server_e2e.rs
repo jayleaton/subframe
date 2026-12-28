@@ -217,7 +217,7 @@ async fn control_endpoints_and_tokenize_work() {
 #[tokio::test]
 async fn completions_chat_sse_prefix_cache_and_seeded_parity() {
     let srv = spawn_server(false).await;
-    let prompt = "The quick brown fox jumps over the lazy dog repeatedly to test prefix caching in recipe-kit.";
+    let prompt = "The quick brown fox jumps over the lazy dog repeatedly to test prefix caching in subframe.";
 
     let req_body = json!({
         "model": "mock-reference-0.1b",

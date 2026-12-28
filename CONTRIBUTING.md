@@ -1,6 +1,6 @@
-# Contributing to recipe-kit
+# Contributing to SubFrame
 
-`recipe-kit` is a standalone Rust inference shell, engine-agnostic verification harness, and strictly opt-in kernel primitives library for local AI recipes.
+SubFrame is a standalone Rust inference shell, engine-agnostic verification harness, and strictly opt-in kernel primitives library for local AI recipes.
 
 ## Repository layout
 

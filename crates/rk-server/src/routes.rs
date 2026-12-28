@@ -339,7 +339,7 @@ async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
             "id": state.config.model_name,
             "object": "model",
             "created": 0,
-            "owned_by": "recipe-kit",
+            "owned_by": "subframe",
             "topology": topology_json(&state.config.topology),
             "capabilities": {
                 "thinking_switch": thinking_enabled,

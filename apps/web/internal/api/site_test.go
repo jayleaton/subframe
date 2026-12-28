@@ -10,13 +10,13 @@ import (
 
 	"go.uber.org/mock/gomock"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/access"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/api"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/api/apitest"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/api/mocks"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/apiclient"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/config"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/services"
+	"github.com/jayleaton/subframe/apps/web/internal/access"
+	"github.com/jayleaton/subframe/apps/web/internal/api"
+	"github.com/jayleaton/subframe/apps/web/internal/api/apitest"
+	"github.com/jayleaton/subframe/apps/web/internal/api/mocks"
+	"github.com/jayleaton/subframe/apps/web/internal/apiclient"
+	"github.com/jayleaton/subframe/apps/web/internal/config"
+	"github.com/jayleaton/subframe/apps/web/internal/services"
 )
 
 func TestSiteHTTPRoutes(test *testing.T) {

@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/access"
-	"github.com/jayleaton/recipe-kit/apps/web/internal/validate"
+	"github.com/jayleaton/subframe/apps/web/internal/access"
+	"github.com/jayleaton/subframe/apps/web/internal/validate"
 )
 
 // maxBody caps JSON request bodies at 1 MiB.

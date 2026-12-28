@@ -1,4 +1,4 @@
-# SubFrame (`recipe-kit`, https://subframe.sh)
+# SubFrame (https://subframe.sh)
 
 > Zero-overhead inference engine framework (`0.x` preview): write a custom model core behind a single `v1.0-candidate` (pre-freeze) C11 ABI (`include/subframe_core.h`) — with CI-verified starter templates in C, C++, Rust, and Zig — and pair it with a Rust HTTP/SSE serving shell (`subframe` CLI or embedded `subframe::Server::builder(core)` with first-class Ports & Adapters in `subframe::ports::*`), opt-in kernel primitives, and an engine-agnostic verification harness.
 

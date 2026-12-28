@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/jayleaton/recipe-kit/apps/web/internal/services"
+	"github.com/jayleaton/subframe/apps/web/internal/services"
 )
 
 // DirStore adapts a repository root directory to services.ContentStore.

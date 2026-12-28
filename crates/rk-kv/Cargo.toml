@@ -3,7 +3,7 @@ name = "rk-kv"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tiered KV block and content-addressed prefix cache metadata for recipe-kit"
+description = "Tiered KV block and content-addressed prefix cache metadata for SubFrame"
 
 [dependencies]
 rk-abi = { path = "../rk-abi" }

@@ -39,7 +39,7 @@ use rk_tokenizer::ThinkTags;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-/// Canonical HTTP endpoints exposed by every `recipe-kit` server.
+/// Canonical HTTP endpoints exposed by every `subframe` server.
 pub const ENDPOINTS: &[&str] = &[
     "/health",
     "/metrics",

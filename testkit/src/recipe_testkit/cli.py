@@ -16,6 +16,9 @@ from . import (
     bench,
     betterbench,
     coding_acceptance,
+    cold_warm_check,
+    opencode_concurrency,
+    prefix_cache_check,
     readiness,
     receipt,
     results,
@@ -40,6 +43,8 @@ ORDER = (
     "grounded",
     "tools",
     "readiness",
+    "image_prefix_cache",
+    "cold_warm",
     "coding_acceptance",
     "kl_eval",
 )
@@ -181,6 +186,8 @@ def parser() -> argparse.ArgumentParser:
     roofline.add_parser(commands)
     seesa.add_parser(commands)
     betterbench.add_parser(commands)
+    cold_warm_check.add_parser(commands)
+    opencode_concurrency.add_parser(commands)
     coding_acceptance.add_parser(commands)
     readiness.add_parser(commands)
     scrub.add_parser(commands)
@@ -283,6 +290,10 @@ def _gate(name: str, given: Inputs, client: Client) -> GateResult:
         return timed(quality.tools, client, given.chains) if given.chains else skipped(name, "needs --tool-chains")
     if name == "readiness":
         return timed(readiness.gate, client.url, given.model, given.mock)
+    if name == "image_prefix_cache":
+        return timed(prefix_cache_check.image_prefix_cache_gate, client.url, given.model, given.mock)
+    if name == "cold_warm":
+        return timed(cold_warm_check.gate, client.url, given.model, given.mock)
     if name == "coding_acceptance":
         return timed(coding_acceptance.gate, client.url, given.model, given.mock)
     if name == "kl_eval":
@@ -340,7 +351,7 @@ def recorded(table: dict | None, profile: str | None, tp: int = 1, pp: int = 1) 
 
 @contextlib.contextmanager
 def stand_in(given: Inputs, fault=None, replies=None):
-    """Launch a stand-in Mock server configured for all 11 gates."""
+    """Launch a stand-in Mock server configured for all 13 gates."""
     replies = recorded(given.table, given.profile, given.tp, given.pp) if replies is None else replies
     with Mock(
         name=given.model or "mock",

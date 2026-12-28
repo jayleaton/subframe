@@ -1,4 +1,4 @@
-//! `subframe` CLI entrypoint: `new`, `check-abi`, `serve`, `bench-decode`, `kl-eval`,
+//! `subframe` CLI entrypoint: `new`, `check-abi`, `serve`, `bench`, `bench-decode`, `kl-eval`,
 //! `capabilities`, `inspect`, `gate`, and `info`.
 
 mod bench;
@@ -134,6 +134,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Some("check-abi") => check_abi::cmd_check_abi(&args[1..]),
         Some("serve") => serve::cmd_serve(&args[1..]),
         Some("worker") => worker::cmd_worker(&args[1..]),
+        Some("bench") => gate::cmd_bench(&args[1..]),
         Some("bench-decode") => bench::cmd_bench_decode(&args[1..]),
         Some("kl-eval") => kl_eval::cmd_kl_eval(&args[1..]),
         Some("capabilities") => inspect::cmd_capabilities(&args[1..]),
@@ -286,12 +287,13 @@ mod tests {
     }
 
     #[test]
-    fn all_nine_subcommands_accept_help_with_ok_and_usage() {
+    fn all_subcommands_accept_help_with_ok_and_usage() {
         let subcommands = [
             "new",
             "check-abi",
             "serve",
             "worker",
+            "bench",
             "bench-decode",
             "kl-eval",
             "capabilities",

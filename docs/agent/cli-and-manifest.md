@@ -4,7 +4,7 @@ Source of truth: [`crates/rk-cli/src/`](../../crates/rk-cli/src/main.rs) and [`c
 
 ## 1. CLI Subcommands (`subframe`)
 
-Exit code is `0` on success (including `-h` / `--help` on `subframe` and all 10 subcommands), `2` on usage/runtime error. Run `subframe --version` (`-V`) or `subframe <subcommand> --help` (`-h`).
+Exit code is `0` on success (including `-h` / `--help` on `subframe` and all 11 subcommands), `2` on usage/runtime error. Run `subframe --version` (`-V`) or `subframe <subcommand> --help` (`-h`).
 
 ### `subframe new` — Scaffold a starter core + `subframe.toml` + `include/subframe_core.h`
 ```sh
@@ -52,6 +52,15 @@ subframe worker --tp <n> [--pp <n>] [--ep <n>] --rank <r> --rendezvous <host:por
 ```
 - Requires `world_size > 1`, `1 <= --rank < world_size`, and a non-zero `--rendezvous <host:port>`. `--comm-transport` defaults to `pcie_p2p`.
 - Drives its local core in lockstep with coordinator rank 0 over the control-plane rendezvous link and exits cleanly on coordinator shutdown.
+
+### `subframe bench` — Default served speed & comparison benchmark (BetterBench)
+```sh
+subframe bench [--testkit-dir <path/to/testkit/src>] [--url <http://host:port>] [--model <name>] \
+          [--compare <base.json> <cand.json> | --compare-urls <url_a> <url_b>] \
+          [--target <name>] [--receipt <path>] [--out <path>] [--mock | --compare-mock]
+```
+- Thin wrapper around `python3 -m recipe_testkit bench` (auto-discovers `testkit/src`).
+- Enforces **BetterBench as the default unbiased benchmark** for all speed checks and head-to-head comparisons; rejects non-BetterBench `--benchmark` values unless `--allow-custom-benchmark` is explicitly approved.
 
 ### `subframe bench-decode` — In-process decode microbenchmark directly over `CoreHandle`
 ```sh
@@ -167,7 +176,7 @@ Exposed identically by `subframe serve` and Rust `subframe::Server`:
 | `GET /health` | Readiness JSON (`status`, `ready`, `model`, `backend`, `topology`); returns HTTP `200` (`ready: true`) when serving and HTTP `503` (`ready: false`) when the engine is unavailable/poisoned or a distributed rank is lost |
 | `GET /metrics` | Prometheus text exposition (`0.0.4`, `rk:` prefix; verified draft counters `rk:speculative_draft_{tokens,accepted,delivered}_total` kept separate from native MTP counters `rk:speculative_mtp_{capacity_tokens,bonus_emitted,bonus_delivered,steps}_total`) |
 | `GET /v1/load` | Active running/waiting scheduler & HTTP counts |
-| `GET /v1/models` | OpenAI model list (includes `topology` and `capabilities` on each entry) |
+| `GET /v1/models` | OpenAI model list (includes `topology` and `capabilities`: `thinking_switch`, `thinking_applicable`, `vision: false`) |
 | `GET /v1/capabilities` | Merged ISA, device, model, `topology`, and core capabilities JSON |
 | `POST /tokenize` | Tokenize `prompt`, `text`, or `messages` (Hugging Face `tokenizers` + `minijinja` Jinja chat template) |
 | `POST /v1/completions` | OpenAI text completions (JSON + SSE streaming, emitting token hashes under `"subframe"`) |

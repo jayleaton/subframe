@@ -1,4 +1,4 @@
-//! Help text for `subframe` and all 10 subcommands.
+//! Help text for `subframe` and all 11 subcommands.
 
 pub(crate) fn usage() -> String {
     [
@@ -11,6 +11,7 @@ pub(crate) fn usage() -> String {
         "  check-abi      Validate a model core against include/subframe_core.h v1",
         "  serve          Boot OpenAI-compatible HTTP/SSE server (reads ./subframe.toml if present)",
         "  worker         Run headless multi-rank follower (ranks 1..world_size-1) for TP/PP/EP",
+        "  bench          Run default served speed/comparison benchmark via BetterBench (`recipe_testkit bench`)",
         "  bench-decode   Run in-process decode microbenchmark directly over CoreHandle",
         "  kl-eval        Run Top-and-KLD teacher-forced KL evaluation",
         "  capabilities   Print merged ISA, device, model, and core capabilities JSON",
@@ -253,6 +254,18 @@ pub(crate) fn gate_wrapper_header() -> String {
         "Usage: subframe gate [--testkit-dir <path/to/testkit/src>] [recipe_testkit gate options...]",
         "",
         "SubFrame wrapper around `python3 -m recipe_testkit gate` (auto-discovers testkit/src).",
+        "Wrapper options:",
+        "  --testkit-dir <path>     Explicit path to testkit/src containing recipe_testkit",
+    ]
+    .join("\n")
+}
+
+pub(crate) fn bench_wrapper_header() -> String {
+    [
+        "Usage: subframe bench [--testkit-dir <path/to/testkit/src>] [recipe_testkit bench options...]",
+        "",
+        "SubFrame default served speed and head-to-head comparison wrapper around `python3 -m recipe_testkit bench`.",
+        "BetterBench is the required default unbiased benchmark (custom/ad-hoc benchmarks are rejected unless explicitly approved).",
         "Wrapper options:",
         "  --testkit-dir <path>     Explicit path to testkit/src containing recipe_testkit",
     ]

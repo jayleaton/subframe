@@ -11,7 +11,13 @@ from . import receipt
 
 START = "<!-- recipe:results:start -->"
 END = "<!-- recipe:results:end -->"
-NON_ROOFLINE_HEADINGS = {"### betterbench", "### gates and soak", "### measured hardware ceilings"}
+NON_ROOFLINE_HEADINGS = {
+    "### betterbench",
+    "### betterbench comparisons",
+    "### cold-start vs warm-start",
+    "### gates and soak",
+    "### measured hardware ceilings",
+}
 
 
 def discover(paths: list[Path]) -> list[Path]:
@@ -47,6 +53,8 @@ def render(receipts: list[tuple[str, dict]]) -> str:
         return "_No verified receipts yet._\n"
     benches = [(label, doc) for label, doc in receipts if doc["kind"] == "bench"]
     betterbenches = [(label, doc) for label, doc in receipts if doc["kind"] == "betterbench"]
+    bb_compares = [(label, doc) for label, doc in receipts if doc["kind"] == "betterbench-compare"]
+    cold_warms = [(label, doc) for label, doc in receipts if doc["kind"] == "cold-warm"]
     checks = [(label, doc) for label, doc in receipts if doc["kind"] in ("gate", "soak")]
     probes = [(label, doc) for label, doc in receipts if doc["kind"] == "roofline"]
     cards = [(label, doc) for label, doc in receipts if doc["kind"] == "scorecard"]
@@ -57,6 +65,10 @@ def render(receipts: list[tuple[str, dict]]) -> str:
             sections.append(fam_table)
     if betterbenches:
         sections.append(_betterbench_table(betterbenches))
+    if bb_compares:
+        sections.append(_betterbench_compare_table(bb_compares))
+    if cold_warms:
+        sections.append(_cold_warm_table(cold_warms))
     if cards:
         sections.append(_scorecard_table(cards))
     if checks:
@@ -241,6 +253,54 @@ def _betterbench_table(rows: list[tuple[str, dict]]) -> str:
         pref = _prefill_fmt(summary.get("prefill") or [])
         target = f"`{doc.get('target', '-')}`" + (" (dev)" if doc.get("dev") else "")
         row = [_machine_label(doc["machine"]), target, dec, ttft, conc, pref, f"[{Path(label).name}]({label})"]
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def _betterbench_compare_table(rows: list[tuple[str, dict]]) -> str:
+    head = ["Machine / SKU", "Baseline", "Candidate", "Decode delta", "Verdict", "Receipt"]
+    align = ["---", "---", "---", "---:", "---", "---"]
+    lines = ["### BetterBench comparisons", "", "| " + " | ".join(head) + " |", "| " + " | ".join(align) + " |"]
+    for label, doc in rows:
+        comp = doc.get("comparison") or {}
+        ss = comp.get("single_stream") or {}
+        delta = f"{ss['decode_delta'] * 100:+.1f}%" if isinstance(ss.get("decode_delta"), (int, float)) else "-"
+        verdict = str(doc.get("verdict") or "-") + (" (dev)" if doc.get("dev") else "")
+        row = [
+            _machine_label(doc["machine"]),
+            f"`{doc.get('base', '-')}`",
+            f"`{doc.get('candidate', '-')}`",
+            delta,
+            verdict,
+            f"[{Path(label).name}]({label})",
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def _cold_warm_table(rows: list[tuple[str, dict]]) -> str:
+    head = ["Machine / SKU", "Target", "Boot (s)", "Cold TTFT (s)", "Warm TTFT (s)", "Speedup", "Verdict", "Receipt"]
+    align = ["---", "---", "---:", "---:", "---:", "---:", "---", "---"]
+    lines = ["### Cold-start vs warm-start", "", "| " + " | ".join(head) + " |", "| " + " | ".join(align) + " |"]
+    for label, doc in rows:
+        cold = doc.get("cold") or {}
+        warm = doc.get("warm") or {}
+        sp = doc.get("speedup") or {}
+        boot = f"{doc['boot_s']:.2f}" if isinstance(doc.get("boot_s"), (int, float)) else "-"
+        c_ttft = f"{cold['ttft_s']:.4f}" if isinstance(cold.get("ttft_s"), (int, float)) else "-"
+        w_ttft = f"{warm['ttft_s']:.4f}" if isinstance(warm.get("ttft_s"), (int, float)) else "-"
+        speedup = f"{sp['ttft_speedup_x']:.2f}x" if isinstance(sp.get("ttft_speedup_x"), (int, float)) else "-"
+        verdict = str(doc.get("verdict") or "-") + (" (dev)" if doc.get("dev") else "")
+        row = [
+            _machine_label(doc["machine"]),
+            f"`{doc.get('target', '-')}`",
+            boot,
+            c_ttft,
+            w_ttft,
+            speedup,
+            verdict,
+            f"[{Path(label).name}]({label})",
+        ]
         lines.append("| " + " | ".join(row) + " |")
     return "\n".join(lines)
 

@@ -20,7 +20,7 @@ make check
 | **Web / Docs** | `web-check` | `gofmt`, `golangci-lint` (`depguard`/`forbidigo`/`mnd`), `namelint`, test-boundary & UI API-path checks, `go test -race ./...`, and static `CGO_ENABLED=0` `bin/server` build |
 | **Static / Lint / Parity** | `py-lint` | `uvx ruff@0.17.6 check` and `format --check` on `testkit` and `scripts` |
 | **Synthetic Selftest** | `py-test` | `PYTHONPATH=testkit/src pytest -q testkit/tests` |
-| **Synthetic Selftest** | `selftest` | `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest` (all 11 gates green clean, red on planted fault) |
+| **Synthetic Selftest** | `selftest` | `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest` (all 13 gates green clean, red on planted fault) |
 | **Static / Lint / Parity** | `scrub` | `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check .` |
 | **Static / Lint / Parity** | `shell` | `shellcheck scripts/*.sh` |
 | **Static / Lint / Parity** | `names` | `python3 scripts/real_names.py --selftest` and repo scan (no real model/recipe/machine names in shared code) |
@@ -99,7 +99,7 @@ ZERO_ALLOC_SCHEDULER_RECEIPT: plain=0 verify_replay=0 mtp=0 sampled=0
 # Quick smoke gate on stand-in mock server via subframe wrapper
 subframe gate --mock --quick
 
-# Full 11-gate selftest (clean PASS + planted-fault FAIL for every gate)
+# Full 13-gate selftest (clean PASS + planted-fault FAIL for every gate)
 PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
 
 # Gate a running OpenAI-compatible server and emit a verified receipt
@@ -131,6 +131,8 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 | `grounded` | `--grounded <path\|testkit:office-grounded>` | Real instruction-tuned weights |
 | `tools` | `--tool-chains <path\|testkit:office-tools>` | Real instruction-tuned weights |
 | `readiness` | *(none)* | `max_context_tokens >= 8192` + real instruction-tuned weights (tool calls, prefix cache, cold prefill) |
+| `image_prefix_cache` | *(none)* | Sends OpenAI `image_url` PNG turns alongside shared-prefix text turns; verifies vision reuse/invalidation on multimodal servers and fail-closed 4xx without prefix-cache eviction on text-only servers |
+| `cold_warm` | *(none)* | Verifies cold request (`cached_tokens == 0`) vs warm shared-prefix speedup (`warm_ttft < cold_ttft`, `cached_tokens > 0`, steady decode tok/s) |
 | `coding_acceptance` | *(none)* | Real instruction-tuned weights |
 | `kl_eval` | `--kl-cmd "<cmd>"` | Core advertising `SF_CORE_CAP_LOGITS_TOPK` (`{url}`, `{model}`, `{out}` placeholders) |
 
@@ -160,11 +162,32 @@ Record `subframe.token_sha` (12 lowercase hex) or `subframe.token_sha256` (64 lo
 
 `prompts.<name>.kind` is `"completion"`, `"chat"`, or `"image"` (with `"image"` path/data URL). `expected` layers `"*"`, `--profile <name>`, topology tag (`tpN`, `ppN`, `tpN-ppM`), and `<profile>@<tag>`. `sampled` hashes must match `len(seeds)` (or omit `sampled` for greedy-only `--quick`).
 
-## 8. Roofline & ABBA Benchmarking (`recipe_testkit`)
+## 8. Default Benchmarks (BetterBench), OpenCode Concurrency, Cold-Warm, Roofline & Soak (`subframe bench` / `recipe_testkit`)
 
+- **BetterBench-first policy (default speed & head-to-head comparison benchmark)**: BetterBench is the standard unbiased benchmark for all served speed checks and comparisons. `subframe bench` (wrapping `recipe_testkit bench`) runs BetterBench by default and rejects non-BetterBench/ad-hoc benchmarks unless explicitly approved (`--allow-custom-benchmark`):
+  ```sh
+  # Single served speed run + verified receipt (or --mock for offline smoke)
+  subframe bench --url http://127.0.0.1:8080 --model my-core --target candidate --receipt receipts/betterbench.json
+
+  # Head-to-head comparison of two BetterBench results/receipts or live URLs
+  subframe bench --compare base.json cand.json --base-name baseline --cand-name candidate --receipt receipts/compare.json
+  subframe bench --compare-urls http://127.0.0.1:8080 http://127.0.0.1:8081 --model my-core
+  ```
+- **OpenCode concurrency + real-app builds + image/KV cache verification**: launches parallel `opencode run` sessions building playable apps (HTML/JS Tetris + multi-section responsive website) in isolated workspaces, verifying tool execution, generated artifacts, zero cross-session contamination, and multimodal `image_url` prefix-cache safety:
+  ```sh
+  PYTHONPATH=testkit/src python3 -m recipe_testkit opencode-concurrency \
+    --url http://127.0.0.1:8080 --model my-core --concurrency 2 --tasks tetris,website
+  ```
+- **Cold-start vs warm-start benchmark & gate**: measures fresh-server cold boot readiness latency (when `--server-cmd` is provided) plus cold first-request TTFT / `cached_tokens == 0` vs warm shared-prefix TTFT speedup, `cached_tokens > 0`, and steady decode tok/s:
+  ```sh
+  PYTHONPATH=testkit/src python3 -m recipe_testkit cold-warm \
+    --server-cmd "subframe serve --port 18091 --core ./libmy_core.so --model /path/to/weights" \
+    --port 18091 --model my-core --receipt receipts/cold-warm.json
+  # Or against an already-running server via `subframe gate --url ... --only cold_warm`
+  ```
 - **Measured roofline ceiling** (shipped `hardware/*.toml` profiles start without `[roofline]` sections; measure on your target host and never substitute vendor specs — `--mock --write` is rejected and `hardware.load()` verifies that `[roofline]` references an existing non-mock receipt whose ceilings match):
   `PYTHONPATH=testkit/src python3 -m recipe_testkit roofline-probe --write hardware/<name>.toml`
-- **Same-host ABBA comparison**:
+- **Same-host ABBA comparison** (when explicitly needed alongside BetterBench for micro-controlled A/B verification):
   `PYTHONPATH=testkit/src python3 -m recipe_testkit abba --help` (and `decide` for recorded cell directories).
 - **Soak test**:
   `PYTHONPATH=testkit/src python3 -m recipe_testkit soak --url http://127.0.0.1:8080 --model my-core --minutes 30`

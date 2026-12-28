@@ -124,6 +124,16 @@ linters:
           deny:
             - pkg: github.com/jayleaton/subframe/apps/web/internal/services/mocks
               desc: handler tests mock the service port, never the store underneath it
+        # Local verification's rules stay pure: git, gh and HTTP run in
+        # scripts/cilocal, which passes their results in.
+        cilocal-verify:
+          files:
+            - "**/scripts/cilocal/verify/**"
+          deny:
+            - pkg: os/exec
+              desc: scripts/cilocal/verify is pure; run commands in scripts/cilocal and pass the results in
+            - pkg: net/http
+              desc: scripts/cilocal/verify is pure; call GitHub in scripts/cilocal and pass the results in
         no-test-helpers:
           files:
             - $all

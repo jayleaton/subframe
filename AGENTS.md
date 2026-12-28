@@ -41,6 +41,7 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 
 - Run `make check` before every commit (`scripts/ci-local.sh` invokes it in pre-commit). All 14 gates must be green:
   `rust-check`, `abi-check`, `primitives-check`, `templates-check`, `examples-check`, `web-check`, `py-lint`, `py-test`, `selftest`, `scrub`, `shell`, `names`, `lines`, `whitespace`.
+- After pushing a PR branch, attest the exact pushed head with `make ci-local RAN="<what you ran>"` (typically `RAN="make check"`). It runs nothing: it posts the `local-ci` commit status on that SHA and fills the PR body's "Local verification" section (open the PR from [.github/pull_request_template.md](.github/pull_request_template.md)). A new push or rebase needs a new attestation; report a failed head with `FAILED="<what failed>"` and fix it in a new commit. PR CI runs only two lightweight jobs, `Secret scan` and `Local verification`, on trusted base code (`pull_request_target`), and `CI_RUNNER` selects the runner.
 - Before opening or updating a PR, also verify full git history hygiene:
   `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .`
 - Verify any new or modified model core against the compiled `subframe` binary:

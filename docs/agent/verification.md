@@ -10,6 +10,8 @@ Run before every commit (`scripts/ci-local.sh` invokes this in pre-commit). Prer
 make check
 ```
 
+After pushing a PR branch, run `make ci-local RAN="make check"` to attest that exact head (`local-ci` status plus the PR body's "Local verification" section). PR CI runs only the `Secret scan` and `Local verification` jobs; see [CONTRIBUTING.md](../../CONTRIBUTING.md#local-ci-and-pr-attestation).
+
 | Tier | Target | What It Proves |
 | --- | --- | --- |
 | **Static / Lint / Parity** | `rust-check` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including automated C11-vs-Rust ABI parity `c_abi_parity` against `include/subframe_core.h` and `templates/rust/src/abi.rs`) |

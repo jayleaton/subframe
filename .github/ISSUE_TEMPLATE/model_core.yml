@@ -1,0 +1,55 @@
+name: Model Core or Hardware Profile
+description: Propose or share a model core implementation or hardware profile.
+title: "[Model Core]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to propose or share a custom model core or a `hardware/*.toml` profile. For security issues, follow [SECURITY.md](https://github.com/jayleaton/subframe/blob/main/SECURITY.md) instead.
+  - type: dropdown
+    id: language
+    attributes:
+      label: Target language
+      description: Language used for the model core implementation.
+      options:
+        - C
+        - C++
+        - Rust
+        - Zig
+        - Other C11 FFI language
+    validations:
+      required: true
+  - type: input
+    id: architecture
+    attributes:
+      label: Architecture class
+      description: Model architecture family or profile target.
+      placeholder: e.g. dense transformer, sparse MoE, hybrid recurrent/attention, hardware profile
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware
+      description: Target hardware, GPU backend, and memory requirements.
+      placeholder: e.g. CPU only, NVIDIA CUDA, AMD HIP, Apple Metal
+    validations:
+      required: true
+  - type: dropdown
+    id: check-abi
+    attributes:
+      label: "`subframe check-abi` status"
+      description: Does the core pass `subframe check-abi`?
+      options:
+        - Passing (`subframe check-abi` exits 0)
+        - Failing (see output below)
+        - Not yet run (proposal only)
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details and links
+      description: Describe the core or profile, include a repository or PR link, and paste `subframe check-abi` output if available.
+    validations:
+      required: true

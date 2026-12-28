@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: SubFrame Documentation
+    url: https://subframe.sh
+    about: Guides, ABI reference, CLI docs, and verification workflows.
+  - name: Security Policy
+    url: https://github.com/jayleaton/subframe/blob/main/SECURITY.md
+    about: Read the responsible disclosure policy before reporting a vulnerability.
+  - name: Report a Security Vulnerability
+    url: https://github.com/jayleaton/subframe/security/advisories/new
+    about: Privately report a vulnerability through GitHub Security Advisories. Never open a public issue.

@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a reproducible bug in SubFrame.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Security issue?** Do not open a public issue. Follow [SECURITY.md](https://github.com/jayleaton/subframe/blob/main/SECURITY.md) and report privately through GitHub Security Advisories.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of SubFrame is affected?
+      options:
+        - Rust Shell / CLI
+        - C11 ABI / Templates
+        - Opt-in Primitives
+        - Verification Harness
+        - Docs / Web
+    validations:
+      required: true
+  - type: input
+    id: os-gpu
+    attributes:
+      label: OS & GPU
+      description: Operating system, architecture, and GPU or CPU-only setup.
+      placeholder: e.g. Linux x86_64, NVIDIA RTX 4090 / CUDA 12.8, or CPU only
+    validations:
+      required: true
+  - type: textarea
+    id: info-output
+    attributes:
+      label: "`subframe info` output"
+      description: Paste the full output of `subframe info`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands or code that trigger the bug.
+      placeholder: |
+        1. Run ...
+        2. ...
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead? Include exact error messages or logs.
+      render: text
+    validations:
+      required: true

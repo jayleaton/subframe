@@ -98,7 +98,7 @@ See each example's `README.md`, `Makefile`, and `subframe.toml` for checkpoint l
 
 ## Using an AI Coding Agent?
 
-Point your agent at [`llms.txt`](llms.txt) for the full repository map, [`AGENTS.md`](AGENTS.md) for project rules and verification, [`docs/agent/`](docs/agent/abi-contract.md) for the exact ABI, CLI, and lifecycle contracts, and [`skills/`](skills/subframe-new-core/SKILL.md) for drop-in workflows.
+Point your agent at [`llms.txt`](llms.txt) for the full repository map, [`AGENTS.md`](AGENTS.md) for project rules and verification, [`docs/agent/`](docs/agent/abi-contract.md) for the exact ABI, CLI, and lifecycle contracts, and [`skills/`](skills/subframe-kernel-recipe/SKILL.md) for drop-in workflows.
 
 ## Documentation
 
@@ -106,7 +106,7 @@ Point your agent at [`llms.txt`](llms.txt) for the full repository map, [`AGENTS
 | --- | --- |
 | **Guides** | [Getting Started](docs/guide/getting-started.md) · [Writing a Core](docs/guide/writing-a-core.md) · [Rust Embedding](docs/guide/rust-embedding.md) · [Opt-In Primitives](docs/guide/primitives.md) · [Multi-GPU TP/PP](docs/guide/multi-gpu-tp-pp.md) · [Verification & Benchmarking](docs/guide/verification-and-benchmarking.md) |
 | **Agent Reference** | [llms.txt](llms.txt) · [ABI Contract](docs/agent/abi-contract.md) · [Any-Language ABI](docs/agent/any-language-abi.md) · [CLI & Manifest](docs/agent/cli-and-manifest.md) · [Request Lifecycle](docs/agent/request-lifecycle.md) · [Extensibility Recipes](docs/agent/extensibility-recipes.md) · [Failure Modes](docs/agent/failure-modes.md) · [Verification](docs/agent/verification.md) |
-| **Agent Skills** | [subframe-new-core](skills/subframe-new-core/SKILL.md) · [subframe-verify](skills/subframe-verify/SKILL.md) · [subframe-primitives](skills/subframe-primitives/SKILL.md) · [subframe-rust-embed](skills/subframe-rust-embed/SKILL.md) |
+| **Agent Skills** | [subframe-kernel-recipe](skills/subframe-kernel-recipe/SKILL.md) · [subframe-new-core](skills/subframe-new-core/SKILL.md) · [subframe-verify](skills/subframe-verify/SKILL.md) · [subframe-primitives](skills/subframe-primitives/SKILL.md) · [subframe-rust-embed](skills/subframe-rust-embed/SKILL.md) |
 | **Subsystems** | [docs/README.md](docs/README.md) · [primitives/README.md](primitives/README.md) · [hardware/README.md](hardware/README.md) |
 
 ## Contributing & Local Development
@@ -133,4 +133,4 @@ make web-dev
 | [`testkit/`](testkit/) | Stdlib-only Python 3.11+ verification harness and BetterBench runner |
 | [`apps/web/`](apps/web/) · [`packages/uikit/`](packages/uikit/) | `subframe.sh` Go + Datastar + `templ` web app and shared UI components |
 | [`docs/`](docs/README.md) | Human guides (`docs/guide/`), agent contracts (`docs/agent/`), and architecture notes |
-| [`skills/`](skills/subframe-new-core/SKILL.md) | Drop-in agent skills for core scaffolding, verification, primitives, and Rust embedding |
+| [`skills/`](skills/subframe-kernel-recipe/SKILL.md) | Drop-in agent skills for kernel recipes, core scaffolding, verification, primitives, and Rust embedding |

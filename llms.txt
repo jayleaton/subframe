@@ -1,6 +1,6 @@
 # SubFrame (`recipe-kit`, https://subframe.sh)
 
-> Zero-overhead inference engine framework (`0.x` preview): write a custom model core behind a single `v1.0-candidate` (pre-freeze) C11 ABI (`include/subframe_core.h`) — with CI-verified starter templates in C, C++, Rust, and Zig — and pair it with a Rust HTTP/SSE serving shell (`subframe` CLI or embedded `subframe::Server::builder(core)`), opt-in kernel primitives, and an engine-agnostic verification harness.
+> Zero-overhead inference engine framework (`0.x` preview): write a custom model core behind a single `v1.0-candidate` (pre-freeze) C11 ABI (`include/subframe_core.h`) — with CI-verified starter templates in C, C++, Rust, and Zig — and pair it with a Rust HTTP/SSE serving shell (`subframe` CLI or embedded `subframe::Server::builder(core)` with first-class Ports & Adapters in `subframe::ports::*`), opt-in kernel primitives, and an engine-agnostic verification harness.
 
 ## Start Here (Agents)
 - [AGENTS.md](AGENTS.md): Repository rules, layout, invariants, and required verification commands.
@@ -11,7 +11,7 @@
 - [docs/agent/request-lifecycle.md](docs/agent/request-lifecycle.md): End-to-end request lifecycle, ownership boundaries, exact prefix-hit rules, and precisely scoped zero-allocation claims.
 - [docs/agent/extensibility-recipes.md](docs/agent/extensibility-recipes.md): Concrete recipes for adding a new hardware backend, adding a new `testkit` gate with planted fault, or querying optional v1.x ABI extensions.
 - [docs/agent/failure-modes.md](docs/agent/failure-modes.md): Real failure modes, exact error strings, root causes, and exact fix commands.
-- [docs/agent/verification.md](docs/agent/verification.md): Copy-pasteable verification recipes (`make check`, `subframe check-abi`, `subframe bench-decode`, `subframe kl-eval`, `subframe gate`, `ZERO_ALLOC_SCHEDULER_RECEIPT`, `publish-check --history .`).
+- [docs/agent/verification.md](docs/agent/verification.md): Copy-pasteable verification recipes (`make check`, `subframe check-abi`, `subframe bench` (BetterBench default served speed/comparison runner), `subframe bench-decode`, `subframe kl-eval`, `subframe gate`, `ZERO_ALLOC_SCHEDULER_RECEIPT`, `publish-check --history .`).
 
 ## Drop-In Skills (`skills/`)
 - [skills/subframe-new-core/SKILL.md](skills/subframe-new-core/SKILL.md): Scaffold, implement, compile, ABI-validate, and serve a new model core (C, C++, Rust, Zig, or any C11-ABI language).
@@ -23,7 +23,9 @@
 - [include/subframe_core.h](include/subframe_core.h): Canonical C11/C++17 `v1.0-candidate` (`0.x` pre-freeze) ABI header (`sf_core_export_v1`, `SfCoreVtableV1`, `SfExtensionHeader`, `sf_core_query_extension_v1`).
 - [crates/subframe/src/lib.rs](crates/subframe/src/lib.rs): Rust umbrella crate re-exports.
 - [crates/subframe/src/server.rs](crates/subframe/src/server.rs): `Server::builder`, `CoreSource`, `Server`, `RunningServer`.
-- [crates/rk-cli/src/main.rs](crates/rk-cli/src/main.rs): `subframe` CLI dispatch and subcommands.
+- [crates/subframe/src/ports.rs](crates/subframe/src/ports.rs): First-class Ports & Adapters (`subframe::ports::*`: Model Core & KV, KV spill/prefix store, tokenizer & prompt formatter, output/tool/reasoning codec, scheduler/speculation policy) with shipped default adapters.
+- [crates/subframe/examples/custom_adapters.rs](crates/subframe/examples/custom_adapters.rs): Runnable example swapping every shell port on `Server::builder(core)` (`cargo run -p subframe --example custom_adapters`).
+- [crates/rk-cli/src/main.rs](crates/rk-cli/src/main.rs): `subframe` CLI dispatch and subcommands (including `subframe bench`).
 - [crates/rk-cli/src/manifest.rs](crates/rk-cli/src/manifest.rs): `subframe.toml` parser and path resolution.
 - [primitives/README.md](primitives/README.md): Inventory of strictly opt-in common/CUDA/HIP/Metal primitives.
 - [hardware/README.md](hardware/README.md): Hardware-only profile schema (`hardware/*.toml`).
@@ -35,7 +37,7 @@
 ## Hand-Coder Guides (`docs/guide/`)
 - [docs/guide/getting-started.md](docs/guide/getting-started.md): 5-minute walkthrough from `subframe new` to live OpenAI-compatible SSE streaming.
 - [docs/guide/writing-a-core.md](docs/guide/writing-a-core.md): Implementing a custom model core in C, C++, Rust, or Zig.
-- [docs/guide/rust-embedding.md](docs/guide/rust-embedding.md): Library-mode Rust serving with `subframe::Server::builder(core)`.
+- [docs/guide/rust-embedding.md](docs/guide/rust-embedding.md): Library-mode Rust serving with `subframe::Server::builder(core)` and swapping shell subsystems via `subframe::ports::*` (runnable example: `crates/subframe/examples/custom_adapters.rs`).
 - [docs/guide/primitives.md](docs/guide/primitives.md): Using opt-in `primitives/` headers on CPU, CUDA, HIP, and Metal.
 - [docs/guide/multi-gpu-tp-pp.md](docs/guide/multi-gpu-tp-pp.md): Running and building multi-GPU TP2..TP8, PP2..PP8, and hybrid TP×PP cores (single-node PCIe P2P and multi-node RoCE).
-- [docs/guide/verification-and-benchmarking.md](docs/guide/verification-and-benchmarking.md): Gates, KL eval, decode profiling, ABBA benchmarking, soak tests, and roofline receipts.
+- [docs/guide/verification-and-benchmarking.md](docs/guide/verification-and-benchmarking.md): Gates, KL eval, decode profiling, BetterBench served speed/comparison benchmarks (`subframe bench`), OpenCode concurrency, cold/warm, soak tests, and roofline receipts.

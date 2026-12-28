@@ -1,4 +1,18 @@
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/subframe-mark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/subframe-mark-light.svg">
+    <img src="docs/assets/subframe-mark-light.svg" alt="SubFrame logo" width="96" height="96">
+  </picture>
+</div>
+
 # SubFrame (`recipe-kit`)
+
+<div align="center">
+  <a href="https://subframe.sh"><img src="https://img.shields.io/badge/Website-subframe.sh-174e99" alt="Website: subframe.sh"></a>
+  <a href="https://x.com/jayleaton"><img src="https://img.shields.io/badge/Follow-%40jayleaton-000000?logo=x&amp;logoColor=white" alt="Follow @jayleaton on X"></a>
+  <a href="https://buymeacoffee.com/jayleaton"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-Support-FFDD00?logo=buymeacoffee&amp;logoColor=black" alt="Buy Me a Coffee"></a>
+</div>
 
 [**SubFrame**](https://subframe.sh) is an inference engine framework (`0.x` preview) for building custom model cores in **any language with C11 FFI** behind a zero-overhead `v1.0-candidate` (pre-freeze) C11 ABI ([`include/subframe_core.h`](include/subframe_core.h)), paired with a Rust HTTP/SSE serving shell, continuous-batching scheduler, strictly opt-in kernel primitives, and an engine-agnostic verification harness (`recipe_testkit`).
 
@@ -24,6 +38,7 @@ Most serving stacks force custom kernels through Python wrappers, dynamic op reg
 - **SubFrame owns the outer shell**: OpenAI-compatible text HTTP/SSE serving (`axum`), continuous batching & speculative decode orchestration (`Auto`/`Off`/`Mtp`/`Draft` + CopyIndex), Hugging Face `tokenizers` + `minijinja` Jinja chat templates (failing closed with HTTP `400` on unsupported multimodal/schema inputs), Rust safetensors header/index inspection (`rk-weights` / `subframe inspect`), KV prefix cache metadata & core spill hooks, Prometheus metrics, and verification gates.
 - **Zero steady-state engine-thread heap allocations**: verified by counting-allocator tests (`ZERO_ALLOC_SCHEDULER_RECEIPT`) across steady-state plain decode, speculative `VERIFY_REPLAY`, native MTP, and seeded stochastic sampling ticks (HTTP parsing, tokenization, and request admission allocate normally; see [Request Lifecycle](docs/agent/request-lifecycle.md)).
 - **Strictly opt-in primitives**: headers under [`primitives/`](primitives/README.md) (`common`, `cuda`, `hip`, `metal`) compile cleanly on CPU-only hosts with zero GPU SDK lock-in. Adopt any subset — or none at all.
+- **Ports & Adapters (zero shell forks)**: every major shell subsystem is an explicit port under [`subframe::ports::*`](crates/subframe/src/ports.rs) — Model Core & KV (`SfCoreVtableV1` + opaque `slot_id`), KV spill/prefix store, tokenizer & prompt formatter, output/tool/reasoning codec, and scheduler/speculation policy — each with a zero-config shipped default adapter that can be swapped on `Server::builder(core)` without touching the shell or model core. Run the full example in [`crates/subframe/examples/custom_adapters.rs`](crates/subframe/examples/custom_adapters.rs) (`cargo run -p subframe --example custom_adapters`).
 
 ## 60-Second Quickstart
 
@@ -86,7 +101,7 @@ let running = Server::builder(core)
 running.shutdown().await?;
 ```
 
-See [docs/guide/rust-embedding.md](docs/guide/rust-embedding.md) and [crates/subframe/tests/library_mode.rs](crates/subframe/tests/library_mode.rs) for a complete runnable example.
+See [docs/guide/rust-embedding.md](docs/guide/rust-embedding.md), [crates/subframe/examples/custom_adapters.rs](crates/subframe/examples/custom_adapters.rs) (Ports & Adapters), and [crates/subframe/tests/library_mode.rs](crates/subframe/tests/library_mode.rs) for complete runnable examples.
 
 ## Reference Example Cores
 
@@ -121,7 +136,7 @@ Any language with C11 FFI can implement the same ABI; [Any-Language C11 ABI Spec
 
 ## `subframe` CLI & HTTP Surface
 
-- **CLI subcommands**: `new`, `check-abi`, `serve`, `worker`, `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`.
+- **CLI subcommands**: `new`, `check-abi`, `serve`, `worker`, `bench` (BetterBench default served speed & comparison runner), `bench-decode`, `kl-eval`, `capabilities`, `inspect`, `gate`, `info`.
 - **Canonical HTTP/SSE endpoints**: `GET /health`, `GET /metrics`, `GET /v1/load`, `GET /v1/models`, `GET /v1/capabilities`, `POST /tokenize`, `POST /v1/completions`, `POST /v1/chat/completions`, `POST /v1/internal/teacher_force`, `POST /v1/internal/reload` (requires `--allow-reload`).
 
 ## Monorepo Layout
@@ -134,7 +149,7 @@ Any language with C11 FFI can implement the same ABI; [Any-Language C11 ABI Spec
 | [`templates/`](templates/) | CI-verified starter cores scaffolded by `subframe new` (`c`, `cpp`, `rust`, `zig`) |
 | [`examples/`](examples/) | Reference model cores (Zig 0.17 hybrid GQA + Gated DeltaNet core and C11/CUDA hybrid MoE core) |
 | [`hardware/`](hardware/README.md) | Hardware-only profiles (`*.toml`; capture measured `[roofline]` receipts via `roofline-probe`) |
-| [`testkit/`](testkit/) | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (11 gates with planted faults, ABBA, soak, roofline-probe, `publish-check`) |
+| [`testkit/`](testkit/) | Stdlib-only Python 3.11+ `recipe_testkit` verification harness (13 gates with planted faults including `image_prefix_cache` and `cold_warm`, BetterBench default speed/comparison runner, OpenCode concurrency, ABBA, soak, roofline-probe, `publish-check`) |
 | [`apps/web/`](apps/web/) | `subframe.sh` Go + Datastar + `templ` web application serving live docs and CLI scaffolding |
 | [`packages/uikit/`](packages/uikit/) | Shared `templ` UI components and blueprint design tokens (`theme.css`, `base.css`) |
 | [`docs/`](docs/README.md) | Authoritative human guides (`docs/guide/`), agent contracts (`docs/agent/`), and monorepo architecture notes |
@@ -164,7 +179,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
 
 | Track | Files |
 | --- | --- |
-| **Hand-Coder Guides** | [Getting Started](docs/guide/getting-started.md) · [Writing a Core](docs/guide/writing-a-core.md) · [Rust Embedding](docs/guide/rust-embedding.md) · [Opt-In Primitives](docs/guide/primitives.md) · [Verification & Benchmarking](docs/guide/verification-and-benchmarking.md) |
+| **Hand-Coder Guides** | [Getting Started](docs/guide/getting-started.md) · [Writing a Core](docs/guide/writing-a-core.md) · [Rust Embedding](docs/guide/rust-embedding.md) · [Opt-In Primitives](docs/guide/primitives.md) · [Multi-GPU TP/PP](docs/guide/multi-gpu-tp-pp.md) · [Verification & Benchmarking](docs/guide/verification-and-benchmarking.md) |
 | **Agent-First Reference** | [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [ABI Contract](docs/agent/abi-contract.md) · [Any-Language ABI](docs/agent/any-language-abi.md) · [CLI & Manifest](docs/agent/cli-and-manifest.md) · [Request Lifecycle](docs/agent/request-lifecycle.md) · [Extensibility Recipes](docs/agent/extensibility-recipes.md) · [Failure Modes](docs/agent/failure-modes.md) · [Verification](docs/agent/verification.md) |
 | **Drop-In Agent Skills** | [subframe-new-core](skills/subframe-new-core/SKILL.md) · [subframe-verify](skills/subframe-verify/SKILL.md) · [subframe-primitives](skills/subframe-primitives/SKILL.md) · [subframe-rust-embed](skills/subframe-rust-embed/SKILL.md) |
 | **Monorepo & Subsystems** | [docs/README.md](docs/README.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [primitives/README.md](primitives/README.md) · [hardware/README.md](hardware/README.md) |

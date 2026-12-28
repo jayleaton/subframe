@@ -213,6 +213,7 @@ impl PrefixCache {
             }
         }
 
+        let mut adopted_entry: Option<CachedPrefixEntry> = None;
         let dst_slot_id = loop {
             match exec.slot_clone_cow(src_slot, matched_tokens as u32) {
                 Ok(dst) => break dst,
@@ -220,17 +221,25 @@ impl PrefixCache {
                     code: StatusCode::NoFreeSlots,
                     ..
                 }) => {
-                    if !self.evict_lru_exec(exec, Some(src_slot), metrics)? {
-                        return Err(AbiError::Status {
-                            code: StatusCode::NoFreeSlots,
-                            message: "no free slots to clone matched prefix".to_string(),
-                        });
+                    if self.evict_lru_exec(exec, Some(src_slot), metrics)? {
+                        entry_idx = self
+                            .entries
+                            .iter()
+                            .position(|e| e.cache_slot == src_slot)
+                            .expect("excluded source slot must remain cached");
+                        continue;
                     }
-                    entry_idx = self
-                        .entries
-                        .iter()
-                        .position(|e| e.cache_slot == src_slot)
-                        .expect("excluded source slot must remain cached");
+                    if self.entries[entry_idx].key.tokens.len() == matched_tokens {
+                        let adopted = self.entries.remove(entry_idx);
+                        self.remove_entry_accounting(&adopted, metrics);
+                        adopted_entry = Some(adopted);
+                        break src_slot;
+                    }
+                    self.evict_entry_exec(exec, entry_idx, metrics)?;
+                    if let Some(m) = metrics {
+                        m.record_prefix_miss();
+                    }
+                    return Ok(None);
                 }
                 Err(AbiError::Status {
                     code: StatusCode::StateNotReplayable,
@@ -246,6 +255,30 @@ impl PrefixCache {
                 }
             }
         };
+
+        if let Some(adopted) = adopted_entry {
+            if let Some(desc) = exec.drafter_desc()
+                && (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) == 0
+            {
+                let _ = exec.draft_reset_slot(dst_slot_id);
+            }
+            let first_greedy_token = if exact_prompt_match {
+                Some(adopted.first_greedy_token)
+            } else {
+                None
+            };
+            let cache_block_id = adopted.key.content_id;
+            if let Some(m) = metrics {
+                m.record_prefix_hit(matched_tokens as u64);
+            }
+            return Ok(Some(PrefixMatch {
+                dst_slot_id,
+                matched_tokens,
+                exact_prompt_match,
+                first_greedy_token,
+                cache_block_id,
+            }));
+        }
 
         if let Some(desc) = exec.drafter_desc() {
             if (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0 {
@@ -397,12 +430,22 @@ impl PrefixCache {
             return Ok(false);
         };
 
+        self.evict_entry_exec(exec, victim_idx, metrics)?;
+        Ok(true)
+    }
+
+    fn evict_entry_exec<E: KvSlotExecutor>(
+        &mut self,
+        exec: &mut E,
+        victim_idx: usize,
+        metrics: Option<&MetricsRegistry>,
+    ) -> Result<(), AbiError> {
         let victim_slot = self.entries[victim_idx].cache_slot;
         exec.slot_free(victim_slot)?;
         let victim = self.entries.remove(victim_idx);
         let _ = exec.draft_reset_slot(victim.cache_slot);
         self.remove_entry_accounting(&victim, metrics);
-        Ok(true)
+        Ok(())
     }
 
     fn quarantine_on_recoverable_err<E: KvSlotExecutor>(

@@ -23,7 +23,7 @@ Before editing, read [CONTRIBUTING.md](CONTRIBUTING.md) and consult [llms.txt](l
 | `apps/web/` | `subframe.sh` Go + Datastar + `templ` web app (`cmd/server`, layered `internal/`, `ui/`) |
 | `packages/uikit/` | Shared `templ` components and blueprint design tokens (`theme.css`, `base.css`) |
 | `docs/agent/` | Agent-first specs: [ABI contract](docs/agent/abi-contract.md), [any-language ABI](docs/agent/any-language-abi.md), [CLI & manifest](docs/agent/cli-and-manifest.md), [multi-rank TP/PP](docs/agent/multi-rank-tp-pp.md), [request lifecycle](docs/agent/request-lifecycle.md), [extensibility recipes](docs/agent/extensibility-recipes.md), [failure modes](docs/agent/failure-modes.md), [verification](docs/agent/verification.md) |
-| `skills/*/SKILL.md` | Drop-in agent skills (`subframe-new-core`, `subframe-verify`, `subframe-primitives`, `subframe-rust-embed`) |
+| `skills/*/SKILL.md` | Drop-in agent skills ([`subframe-kernel-recipe`](skills/subframe-kernel-recipe/SKILL.md), `subframe-new-core`, `subframe-verify`, `subframe-primitives`, `subframe-rust-embed`) |
 | `docs/guide/` | Human walkthroughs for building cores, embedding in Rust, adopting primitives, [multi-GPU TP/PP](docs/guide/multi-gpu-tp-pp.md), and running gates/benchmarks |
 
 ## Core Engineering Rules

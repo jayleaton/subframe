@@ -13,13 +13,13 @@ templ SiteHeader(props HeaderProps) {
 				<a href={ templ.SafeURL(props.ReceiptsHref) }><i>02</i>Receipts</a>
 			</nav>
 			<div class="controls">
+				<a href={ templ.SafeURL(props.RepoURL) }>
+					GitHub
+					if props.RepoPrivate {
+						@LockIcon()
+					}
+				</a>
 				if props.IsDocs {
-					<a class="wide" href={ templ.SafeURL(props.RepoURL) }>
-						GitHub
-						if props.RepoPrivate {
-							@LockIcon()
-						}
-					</a>
 					<button class="search-open" type="button" data-search-open aria-label="Search the docs">
 						<svg viewBox="0 0 16 16" aria-hidden="true">
 							<circle cx="7" cy="7" r="4.5"></circle>

@@ -215,8 +215,7 @@ mark {
   .search-open {
     padding-inline: 9px;
   }
-  .search-open :is(span, kbd),
-  .site-header .wide {
+  .search-open :is(span, kbd) {
     display: none;
   }
   .site-footer {

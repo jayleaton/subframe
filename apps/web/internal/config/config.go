@@ -78,7 +78,7 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, err)
 	}
 
-	repoPrivate := !strings.EqualFold(get("REPO_PRIVATE", "true"), "false")
+	repoPrivate := !strings.EqualFold(get("REPO_PRIVATE", "false"), "false")
 	cfg.Features = FeaturesFor(cfg.Env, repoPrivate)
 
 	if len(errs) > 0 {

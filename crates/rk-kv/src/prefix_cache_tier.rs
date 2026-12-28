@@ -128,6 +128,9 @@ impl PrefixCache {
         else {
             return Ok(false);
         };
+        if target_tier == KvTier::Device {
+            return Ok(false);
+        }
 
         let record = self.entries[victim_idx].spill_record();
         self.spill_store.spill(&record, target_tier, exec)?;

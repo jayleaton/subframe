@@ -200,7 +200,8 @@ pub struct DefaultSchedulerPolicy;
 
 impl SchedulerPolicy for DefaultSchedulerPolicy {}
 
-/// Enforce core capability and sampling invariants on any policy-returned [`DecodeRoute`].
+/// Enforce core capability, slot speculation eligibility, and sampling invariants on any
+/// policy-returned [`DecodeRoute`].
 #[inline]
 pub(crate) fn sanitize_decode_route(
     requested: DecodeRoute,
@@ -209,7 +210,8 @@ pub(crate) fn sanitize_decode_route(
     if ctx.temperature > 0.0 {
         return match requested {
             DecodeRoute::NativeMtp
-                if ctx.mtp_max_draft_width > 0
+                if ctx.allow_speculation
+                    && ctx.mtp_max_draft_width > 0
                     && ctx.core_supports_sampled_step
                     && ctx.remaining_tokens > 1 =>
             {
@@ -220,16 +222,82 @@ pub(crate) fn sanitize_decode_route(
     }
 
     match requested {
-        DecodeRoute::NativeMtp if ctx.mtp_max_draft_width > 0 && ctx.remaining_tokens > 1 => {
+        DecodeRoute::NativeMtp
+            if ctx.allow_speculation && ctx.mtp_max_draft_width > 0 && ctx.remaining_tokens > 1 =>
+        {
             DecodeRoute::NativeMtp
         }
         DecodeRoute::VerifyReplay
-            if ctx.verify_max_draft_width > 0
+            if ctx.allow_speculation
+                && ctx.verify_max_draft_width > 0
                 && ctx.remaining_tokens > 1
                 && (ctx.has_ext_drafter || ctx.enable_copy_draft) =>
         {
             DecodeRoute::VerifyReplay
         }
         _ => DecodeRoute::Plain,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_cap_ctx(temperature: f32, allow_speculation: bool) -> DecodeRouteContext {
+        DecodeRouteContext {
+            request_id: RequestId(1),
+            active_batch_size: 1,
+            remaining_tokens: 16,
+            generated_tokens: 1,
+            temperature,
+            allow_speculation,
+            enable_speculation: true,
+            spec_mode: SpecMode::Auto,
+            has_ext_drafter: true,
+            enable_copy_draft: true,
+            verify_max_draft_width: 8,
+            mtp_max_draft_width: 4,
+            core_supports_sampled_step: true,
+            spec_accept_ema: 0.8,
+        }
+    }
+
+    #[test]
+    fn sanitize_decode_route_blocks_speculation_when_slot_disallows_it() {
+        let greedy_disallowed = full_cap_ctx(0.0, false);
+        assert_eq!(
+            sanitize_decode_route(DecodeRoute::NativeMtp, &greedy_disallowed),
+            DecodeRoute::Plain
+        );
+        assert_eq!(
+            sanitize_decode_route(DecodeRoute::VerifyReplay, &greedy_disallowed),
+            DecodeRoute::Plain
+        );
+
+        let sampled_disallowed = full_cap_ctx(0.8, false);
+        assert_eq!(
+            sanitize_decode_route(DecodeRoute::NativeMtp, &sampled_disallowed),
+            DecodeRoute::Sampled
+        );
+        assert_eq!(
+            sanitize_decode_route(DecodeRoute::VerifyReplay, &sampled_disallowed),
+            DecodeRoute::Sampled
+        );
+
+        let greedy_allowed = full_cap_ctx(0.0, true);
+        assert_eq!(
+            sanitize_decode_route(DecodeRoute::NativeMtp, &greedy_allowed),
+            DecodeRoute::NativeMtp
+        );
+        assert_eq!(
+            sanitize_decode_route(DecodeRoute::VerifyReplay, &greedy_allowed),
+            DecodeRoute::VerifyReplay
+        );
+
+        let sampled_allowed = full_cap_ctx(0.8, true);
+        assert_eq!(
+            sanitize_decode_route(DecodeRoute::NativeMtp, &sampled_allowed),
+            DecodeRoute::NativeMtp
+        );
     }
 }

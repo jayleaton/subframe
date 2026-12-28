@@ -249,3 +249,78 @@ fn custom_policy_can_force_plain_and_scheduler_clamps_stochastic_routes_safely()
     assert_eq!(policy.verify_observations.load(Ordering::Relaxed), 0);
     sched.shutdown().expect("shutdown");
 }
+
+struct AlwaysSpeculatePolicy {
+    route: DecodeRoute,
+    verify_observations: AtomicUsize,
+}
+
+impl SchedulerPolicy for AlwaysSpeculatePolicy {
+    fn select_decode_route(&self, _ctx: &DecodeRouteContext) -> DecodeRoute {
+        self.route
+    }
+
+    fn on_verify_observation(&self, _drafted: u32, _accepted: u32, _verify_batch_size: usize) {
+        self.verify_observations.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn custom_policy_cannot_force_speculation_when_slot_disallows_it() {
+    for route in [DecodeRoute::VerifyReplay, DecodeRoute::NativeMtp] {
+        let policy = Arc::new(AlwaysSpeculatePolicy {
+            route,
+            verify_observations: AtomicUsize::new(0),
+        });
+        let mut sched = build_scheduler(
+            2,
+            true,
+            SpecMode::Auto,
+            Arc::clone(&policy) as Arc<dyn SchedulerPolicy>,
+        );
+
+        let mut greedy_req = SubmitRequest::new(
+            vec![11, 12, 13, 14],
+            SamplingParams {
+                max_tokens: 8,
+                temperature: 0.0,
+                ignore_eos: true,
+                ..Default::default()
+            },
+        );
+        greedy_req.allow_speculation = false;
+
+        let mut sampled_req = SubmitRequest::new(
+            vec![11, 12, 13, 14],
+            SamplingParams {
+                max_tokens: 8,
+                temperature: 0.7,
+                top_p: 0.95,
+                seed: Some(7),
+                ignore_eos: true,
+            },
+        );
+        sampled_req.allow_speculation = false;
+
+        let g_stream = sched.submit(greedy_req).expect("submit greedy");
+        let s_stream = sched.submit(sampled_req).expect("submit sampled");
+        while sched.has_pending_work() {
+            sched.tick().expect("tick");
+        }
+
+        let g_done = g_stream.collect().expect("greedy collect");
+        let s_done = s_stream.collect().expect("sampled collect");
+        assert_eq!(g_done.generated_tokens, 8);
+        assert_eq!(
+            g_done.spec_drafted, 0,
+            "route {route:?} must not speculate on greedy slot with allow_speculation=false"
+        );
+        assert_eq!(s_done.generated_tokens, 8);
+        assert_eq!(
+            s_done.spec_drafted, 0,
+            "route {route:?} must not speculate on sampled slot with allow_speculation=false"
+        );
+        assert_eq!(policy.verify_observations.load(Ordering::Relaxed), 0);
+        sched.shutdown().expect("shutdown");
+    }
+}

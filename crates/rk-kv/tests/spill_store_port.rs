@@ -264,3 +264,103 @@ fn out_of_core_kv_spill_store_works_without_core_slot_spill_capability() {
     core.slot_free(hit.dst_slot_id).expect("free clone");
     cache.clear(&mut core, None).expect("clear");
 }
+
+#[derive(Default)]
+struct BogusDeviceTierSpillStore {
+    spill_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl KvSpillStore for BogusDeviceTierSpillStore {
+    fn can_spill(&self, _config: &PrefixCacheConfig) -> bool {
+        true
+    }
+
+    fn select_spill_tier(
+        &self,
+        _config: &PrefixCacheConfig,
+        _usage: TierUsage,
+        _estimated_bytes: u64,
+    ) -> Option<KvTier> {
+        // Invalid spill target: returning Device must never cause a spill call or infinite loop.
+        Some(KvTier::Device)
+    }
+
+    fn spill(
+        &self,
+        _record: &KvSpillRecord<'_>,
+        _target_tier: KvTier,
+        _core_ops: &mut dyn KvSlotSpillOps,
+    ) -> Result<(), AbiError> {
+        self.spill_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn restore(
+        &self,
+        _record: &KvSpillRecord<'_>,
+        _core_ops: &mut dyn KvSlotSpillOps,
+    ) -> Result<(), AbiError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn spill_store_returning_device_tier_is_rejected_and_falls_back_to_eviction() {
+    let mut core = mock_core(8);
+    let store = Arc::new(BogusDeviceTierSpillStore::default());
+    let cfg = PrefixCacheConfig {
+        budget: KvBudget {
+            device_bytes: 12 * 64,
+            host_ram_bytes: 64 * 64,
+            nvme_bytes: 0,
+        },
+        kv_page_tokens: 4,
+        max_cached_slots: 4,
+        bytes_per_token: 64,
+        hybrid_ssm: false,
+        supports_slot_cow: true,
+        supports_slot_spill: true,
+        min_prefix_tokens: 2,
+    };
+    let mut cache = PrefixCache::with_spill_store(cfg, Arc::clone(&store) as Arc<dyn KvSpillStore>);
+
+    let s1 = core.slot_alloc().expect("s1");
+    let p1 = vec![10, 11, 12, 13, 14, 15, 16, 17]; // 8 * 64 = 512 bytes
+    let g1 = prefill_tokens(&mut core, s1, &p1);
+    assert!(
+        cache
+            .cache_post_prefill(&mut core, None, s1, &p1, &[], g1, None)
+            .expect("cache p1")
+            .is_some()
+    );
+    core.slot_free(s1).expect("free s1");
+
+    // Direct spill_lru must reject KvTier::Device and not call spill_store.spill().
+    assert!(!cache.spill_lru(&mut core, None, None).expect("spill lru"));
+    assert_eq!(
+        store.spill_calls.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    // Caching a second prompt over device_bytes must evict p1 instead of spinning forever.
+    let s2 = core.slot_alloc().expect("s2");
+    let p2 = vec![20, 21, 22, 23, 24, 25, 26, 27]; // 8 * 64 = 512 bytes (512 + 512 > 768)
+    let g2 = prefill_tokens(&mut core, s2, &p2);
+    assert!(
+        cache
+            .cache_post_prefill(&mut core, None, s2, &p2, &[], g2, None)
+            .expect("cache p2")
+            .is_some()
+    );
+    core.slot_free(s2).expect("free s2");
+
+    assert_eq!(
+        store.spill_calls.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(cache.usage().spilled_entries, 0);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.usage().device_bytes_used, 512);
+    cache.clear(&mut core, None).expect("clear");
+}

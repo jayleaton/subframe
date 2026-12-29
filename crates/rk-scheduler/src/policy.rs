@@ -137,9 +137,19 @@ pub trait SchedulerPolicy: Send + Sync {
                 SpecMode::Off | SpecMode::Draft => false,
             };
 
+        let can_verify_route = can_speculate
+            && ctx.verify_max_draft_width > 0
+            && match ctx.spec_mode {
+                SpecMode::Draft => ctx.has_ext_drafter || ctx.enable_copy_draft,
+                SpecMode::Auto => ctx.has_ext_drafter || (!can_mtp_route && ctx.enable_copy_draft),
+                SpecMode::Off | SpecMode::Mtp => false,
+            };
+
         if ctx.temperature > 0.0 {
             if can_mtp_route && ctx.core_supports_sampled_step {
                 DecodeRoute::NativeMtp
+            } else if can_verify_route {
+                DecodeRoute::VerifyReplay
             } else {
                 DecodeRoute::Sampled
             }
@@ -216,6 +226,14 @@ pub(crate) fn sanitize_decode_route(
                     && ctx.remaining_tokens > 1 =>
             {
                 DecodeRoute::NativeMtp
+            }
+            DecodeRoute::VerifyReplay
+                if ctx.allow_speculation
+                    && ctx.verify_max_draft_width > 0
+                    && ctx.remaining_tokens > 1
+                    && (ctx.has_ext_drafter || ctx.enable_copy_draft) =>
+            {
+                DecodeRoute::VerifyReplay
             }
             _ => DecodeRoute::Sampled,
         };
@@ -298,6 +316,10 @@ mod tests {
         assert_eq!(
             sanitize_decode_route(DecodeRoute::NativeMtp, &sampled_allowed),
             DecodeRoute::NativeMtp
+        );
+        assert_eq!(
+            sanitize_decode_route(DecodeRoute::VerifyReplay, &sampled_allowed),
+            DecodeRoute::VerifyReplay
         );
     }
 }

@@ -59,8 +59,14 @@ impl Scheduler {
                 core_supports_sampled_step: self.core_supports_sampled_step,
                 spec_accept_ema: slot.spec_accept_ema,
             };
-            let route =
+            let mut route =
                 sanitize_decode_route(self.policy.select_decode_route(&route_ctx), &route_ctx);
+            if slot.temperature > 0.0
+                && route == DecodeRoute::VerifyReplay
+                && !self.core_supports_logits_topk
+            {
+                route = DecodeRoute::Sampled;
+            }
             match route {
                 DecodeRoute::Plain => self.scratch.decode_plain_idx.push(idx),
                 DecodeRoute::Sampled => self.scratch.decode_sampled_idx.push(idx),

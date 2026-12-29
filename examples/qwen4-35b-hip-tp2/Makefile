@@ -5,7 +5,7 @@ HIP_ARCH ?= gfx1201
 
 CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fPIC
 TP2_DEFS := -DQ4_ENABLE_TP2=1
-INCLUDES := -I../../include -I../../primitives/common -I../../primitives/hip -I../qwen4-35b-hip/src -Isrc
+INCLUDES := -I../../include -I../../primitives/common -I../../primitives/hip -Isrc -I../qwen4-35b-hip/src
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
@@ -26,7 +26,22 @@ COMMON_OBJS := \
 
 ifeq ($(BACKEND),hip)
 BACKEND_DEFS := -DQ4_BACKEND_HIP=1 $(TP2_DEFS)
-BACKEND_OBJ := build/q4_hip_backend_tp2.o build/q4_w10_hc.o build/q4_w10_moe.o build/q4_w10_w4a8.o build/q4_w10_ptw1.o build/q4_w10_head2b.o build/q4_w10_qsa.o build/q4_w10_dense.o build/q4_w10_gdn_wy.o
+BACKEND_OBJ := \
+	build/q4_hip_backend_tp2.o \
+	build/q4_tp2_w10_hc.o \
+	build/q4_tp2_w10_hc_m16.o \
+	build/q4_tp2_w10_hc_m64.o \
+	build/q4_tp2_w10_hc_sp.o \
+	build/q4_tp2_w10_moe.o \
+	build/q4_tp2_w10_w4a8.o \
+	build/q4_tp2_w10_w4a8_sk.o \
+	build/q4_w10_ptw1.o \
+	build/q4_tp2_w10_head2b.o \
+	build/q4_tp2_w10_df_head2b.o \
+	build/q4_tp2_w10_topk.o \
+	build/q4_tp2_w10_qsa.o \
+	build/q4_tp2_w10_dense.o \
+	build/q4_tp2_w10_gdn_wy.o
 HIPFLAGS := -std=c++17 -O3 --offload-arch=$(HIP_ARCH) -fPIC -Wall -Wextra $(INCLUDES) -I../qwen4-35b-hip/src/w10 $(BACKEND_DEFS)
 LDFLAGS := -lamdhip64 -lstdc++ -ldl -lm -lpthread
 else ifeq ($(BACKEND),cpu)
@@ -53,13 +68,16 @@ build/q4_config.o: ../qwen4-35b-hip/src/q4_config.c ../qwen4-35b-hip/src/q4_type
 build/q4_safetensors.o: ../qwen4-35b-hip/src/q4_safetensors.c ../qwen4-35b-hip/src/q4_safetensors.h ../qwen4-35b-hip/src/q4_types.h | build
 	$(CC) $(CFLAGS) $(BACKEND_DEFS) $(INCLUDES) -c $< -o $@
 
-build/q4_ple_io.o: ../qwen4-35b-hip/src/q4_ple_io.c ../qwen4-35b-hip/src/q4_safetensors.h ../qwen4-35b-hip/src/q4_types.h | build
+build/q4_ple_io.o: src/q4_tp2_ple_io.c ../qwen4-35b-hip/src/q4_safetensors.h ../qwen4-35b-hip/src/q4_types.h | build
 	$(CC) $(CFLAGS) $(BACKEND_DEFS) $(INCLUDES) -c $< -o $@
 
 build/q4_cpu_smoke.o: ../qwen4-35b-hip/src/q4_cpu_smoke.c ../qwen4-35b-hip/src/q4_types.h | build
 	$(CC) $(CFLAGS) $(BACKEND_DEFS) $(INCLUDES) -c $< -o $@
 
-build/q4_hip_backend_tp2.o: ../qwen4-35b-hip/src/q4_hip_backend.hip src/q4_tp2_comm.hpp src/q4_tp2_shard.hpp ../../primitives/common/sf_comm_topo.h ../../primitives/hip/sf_hip_comm.h ../qwen4-35b-hip/src/q4_slot_meta.h ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_w10_setup.hpp ../qwen4-35b-hip/src/q4_hip_common.hpp ../qwen4-35b-hip/src/q4_hip_math.hpp ../qwen4-35b-hip/src/q4_hip_dense.hpp ../qwen4-35b-hip/src/q4_hip_exl3.hpp ../qwen4-35b-hip/src/q4_hip_tiled_i8.hpp ../qwen4-35b-hip/src/q4_hip_attn.hpp ../qwen4-35b-hip/src/q4_hip_qsa_idx.hpp ../qwen4-35b-hip/src/q4_hip_moe_router.hpp ../qwen4-35b-hip/src/q4_hip_moe_prefill.hpp ../qwen4-35b-hip/src/q4_hip_moe.hpp ../qwen4-35b-hip/src/q4_hip_dflash.hpp ../qwen4-35b-hip/src/q4_hip_forward.hpp ../qwen4-35b-hip/src/q4_hip_loader.hpp ../qwen4-35b-hip/src/q4_hip_fused_hc.hpp ../qwen4-35b-hip/src/q4_hip_hc_wmma.hpp ../qwen4-35b-hip/src/q4_hip_batch_attn.hpp ../qwen4-35b-hip/src/q4_hip_fused_exl3.hpp ../qwen4-35b-hip/src/q4_hip_dflash_run.hpp | build
+build/q4_hip_backend_tp2.o: src/q4_tp2_backend.hip src/q4_tp2_forward.hpp src/q4_tp2_dflash_run.hpp src/q4_tp2_sp.hpp src/q4_tp2_comm.hpp src/q4_tp2_shard.hpp ../../primitives/common/sf_comm_topo.h ../../primitives/hip/sf_hip_comm.h ../qwen4-35b-hip/src/q4_hip_backend.hip ../qwen4-35b-hip/src/q4_slot_meta.h ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_w10_setup.hpp ../qwen4-35b-hip/src/q4_hip_common.hpp ../qwen4-35b-hip/src/q4_hip_math.hpp ../qwen4-35b-hip/src/q4_hip_dense.hpp ../qwen4-35b-hip/src/q4_hip_exl3.hpp ../qwen4-35b-hip/src/q4_hip_tiled_i8.hpp ../qwen4-35b-hip/src/q4_hip_attn.hpp ../qwen4-35b-hip/src/q4_hip_qsa_idx.hpp ../qwen4-35b-hip/src/q4_hip_moe_router.hpp ../qwen4-35b-hip/src/q4_hip_moe_prefill.hpp ../qwen4-35b-hip/src/q4_hip_moe.hpp ../qwen4-35b-hip/src/q4_hip_dflash.hpp ../qwen4-35b-hip/src/q4_hip_loader.hpp ../qwen4-35b-hip/src/q4_hip_fused_hc.hpp ../qwen4-35b-hip/src/q4_hip_hc_wmma.hpp ../qwen4-35b-hip/src/q4_hip_batch_attn.hpp ../qwen4-35b-hip/src/q4_hip_fused_exl3.hpp ../qwen4-35b-hip/src/q4_hip_dflash_run.hpp | build
+	$(HIPCC) $(HIPFLAGS) -c $< -o $@
+
+build/q4_tp2_w10_%.o: src/q4_tp2_w10_%.hip ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_slot_meta.h | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
 build/q4_w10_%.o: ../qwen4-35b-hip/src/w10/q4_w10_%.hip ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_slot_meta.h | build

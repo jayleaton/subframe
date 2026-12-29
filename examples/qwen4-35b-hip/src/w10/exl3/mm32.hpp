@@ -279,7 +279,6 @@ __device__ __forceinline__ void mm_pr_body(const Exl3MmArgs& a, int gnb) {
                 const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8*>(xh_s + mr[t] * 128);
                 acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc[t]);
             }
-            __builtin_amdgcn_sched_barrier(0);
         }
     }
 

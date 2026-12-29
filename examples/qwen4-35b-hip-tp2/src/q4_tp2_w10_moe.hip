@@ -1,7 +1,7 @@
 /*
- * q4_tp2_w10_moe.hip — TP=2 Wave 10 EXL3 MoE Decode (M=1, 2 launches) & Verify (M=2..64, 3 launches).
- * Extends 3-launch verify path to M=17..64 (c=4/8 speculative verify!) via NWORDS=9/18 router grouping,
- * eliminating the 16-launch BM=64 W4A8 prefill cliff at c=4 (M=32) and c=8 (M=64).
+ * q4_tp2_w10_moe.hip — TP=2 Wave 10 EXL3 MoE Decode (M=1, 2 launches) & Chunked Verify (M=2..64, 3 launches).
+ * Splits heavy experts (especially shared expert with 32/64 rows at c=4/c=8) into 8-row xitems chunks
+ * across gridDim.y using the fast 256T m4 kernel so all 64 CUs stay busy without stranding 1 WG.
  */
 #define TF_WAVE 32
 #define TF_MATRIX 1
@@ -10,19 +10,18 @@
 #include "q4_w10_api.hpp"
 #include "exl3/experts_m1.hpp"
 #include "exl3/experts_fused_m5.hpp"
-#include "exl3/experts_verify.hpp"
-#include "exl3/router_select.hpp"
+#include "q4_tp2_moe_verify.hpp"
 
 template <int NWORDS>
 __global__ void __launch_bounds__(512)
-q4_w10_moe_select_group_k(
+q4_tp2_moe_select_group_k(
     const float *__restrict__ logits, int *__restrict__ pick, float *__restrict__ wts,
     int *__restrict__ uids, int *__restrict__ ucount, int *__restrict__ members,
-    int M, int E, int top_k, int include_shared, int maxm
+    int M, int E, int top_k, int include_shared, int maxm, int *__restrict__ xitems, int chunk
 ) {
-    __shared__ tf_exl3::RouterSelectSm<NWORDS> sm;
-    tf_exl3::router_select_group_fast<512, NWORDS>(
-        sm, logits, pick, wts, uids, ucount, members, M, E, top_k, include_shared, maxm);
+    __shared__ q4_tp2_moe::RouterChunkSm<NWORDS> sm;
+    q4_tp2_moe::router_select_group_chunked<512, NWORDS>(
+        sm, logits, pick, wts, uids, ucount, members, M, E, top_k, include_shared, maxm, xitems, chunk);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -42,23 +41,23 @@ q4_w10_moe_down_sk2_combine_m1_k(tf_exl3::Exl3DownSk2CombineM1Args a) {
 #endif
 
 extern "C" __global__ void Q4_W10_MOE_V_LB(256)
-q4_w10_moe_gateup_fused_m4_k(tf_exl3::Exl3FusedGateUpVerifyArgs a) {
-    tf_exl3::moe_gateup_fused_m4_body(a);
+q4_tp2_moe_gateup_fused_m4_k(q4_tp2_moe::GateUpVerifyArgs a) {
+    q4_tp2_moe::gateup_verify_body<2, 8, 4>(a);
 }
 
 extern "C" __global__ void Q4_W10_MOE_V_LB(256)
-q4_w10_moe_down_fused_m4_k(tf_exl3::Exl3FusedDownVerifyArgs a) {
-    tf_exl3::moe_down_fused_m4_body(a);
+q4_tp2_moe_down_fused_m4_k(q4_tp2_moe::DownVerifyArgs a) {
+    q4_tp2_moe::down_verify_body<2, 8, 4>(a);
 }
 
 extern "C" __global__ void Q4_W10_MOE_V_LB(512)
-q4_w10_moe_gateup_fused_m16_k(tf_exl3::Exl3FusedGateUpVerifyArgs a) {
-    tf_exl3::moe_gateup_fused_m16_body(a);
+q4_tp2_moe_gateup_fused_m16_k(q4_tp2_moe::GateUpVerifyArgs a) {
+    q4_tp2_moe::gateup_verify_body<4, 16, 8>(a);
 }
 
 extern "C" __global__ void Q4_W10_MOE_V_LB(512)
-q4_w10_moe_down_fused_m16_k(tf_exl3::Exl3FusedDownVerifyArgs a) {
-    tf_exl3::moe_down_fused_m16_body(a);
+q4_tp2_moe_down_fused_m16_k(q4_tp2_moe::DownVerifyArgs a) {
+    q4_tp2_moe::down_verify_body<4, 16, 8>(a);
 }
 #undef Q4_W10_MOE_V_LB
 
@@ -156,8 +155,12 @@ void q4_w10_moe_decode_verify(
     const uint32_t pairs = rows * slots;
     const uint32_t e_tot = experts + 1u;
     const uint32_t max_u = (e_tot < pairs) ? e_tot : pairs;
+    const uint32_t chunk = (rows > 8u) ? 8u : 0u;
+    const uint32_t xcap = (chunk != 0u) ? (pairs / chunk + 1u) : 0u;
+    const uint32_t grid_y = max_u + xcap;
+    const uint32_t eff_rows = (chunk != 0u && chunk < rows) ? chunk : rows;
     const uint32_t sk_gu = (rows >= 32u && (d % 256u) == 0u && (d / 2u) <= 1024u)
-        ? 2u : q4_w10_pick_sk(d, (rows <= 8u) ? 2048u : 1024u);
+        ? 2u : q4_w10_pick_sk(d, (eff_rows <= 8u) ? 2048u : 1024u);
 
     size_t off = 0u;
     int *pick = (int *)(sc->arena + off); off += q4_w10_align256(pairs * sizeof(int));
@@ -165,29 +168,34 @@ void q4_w10_moe_decode_verify(
     int *uids = (int *)(sc->arena + off); off += q4_w10_align256(e_tot * sizeof(int));
     int *ucount = (int *)(sc->arena + off); off += q4_w10_align256(sizeof(int));
     int *members = (int *)(sc->arena + off); off += q4_w10_align256((size_t)e_tot * rows * sizeof(int));
+    int *xitems = nullptr;
+    if (xcap != 0u) {
+        xitems = (int *)(sc->arena + off);
+        off += q4_w10_align256((size_t)(xcap + 1u) * sizeof(int));
+    }
     float *z_gu = (float *)(sc->arena + off); off += q4_w10_align256((size_t)2u * sk_gu * pairs * inter * sizeof(float));
     __half *xd = (__half *)(sc->arena + off); off += q4_w10_align256((size_t)pairs * inter * sizeof(__half));
     float *y_out = (float *)(sc->arena + off);
 
     if (pairs <= 64u) {
-        q4_w10_moe_select_group_k<2><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+        q4_tp2_moe_select_group_k<2><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
             logits257, pick, wts, uids, ucount, members,
-            (int)rows, (int)experts, (int)top_k, 1, (int)rows);
+            (int)rows, (int)experts, (int)top_k, 1, (int)rows, xitems, (int)chunk);
     } else if (pairs <= 160u) {
-        q4_w10_moe_select_group_k<5><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+        q4_tp2_moe_select_group_k<5><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
             logits257, pick, wts, uids, ucount, members,
-            (int)rows, (int)experts, (int)top_k, 1, (int)rows);
-    } else if (pairs <= 288u) {
-        q4_w10_moe_select_group_k<9><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+            (int)rows, (int)experts, (int)top_k, 1, (int)rows, xitems, (int)chunk);
+    } else if (pairs <= 320u) {
+        q4_tp2_moe_select_group_k<10><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
             logits257, pick, wts, uids, ucount, members,
-            (int)rows, (int)experts, (int)top_k, 1, (int)rows);
+            (int)rows, (int)experts, (int)top_k, 1, (int)rows, xitems, (int)chunk);
     } else {
-        q4_w10_moe_select_group_k<18><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+        q4_tp2_moe_select_group_k<18><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
             logits257, pick, wts, uids, ucount, members,
-            (int)rows, (int)experts, (int)top_k, 1, (int)rows);
+            (int)rows, (int)experts, (int)top_k, 1, (int)rows, xitems, (int)chunk);
     }
 
-    tf_exl3::Exl3FusedGateUpVerifyArgs ga{};
+    q4_tp2_moe::GateUpVerifyArgs ga{};
     ga.x = x_bf16;
     ga.suh_g = (const __half *)tbl->suh_g;
     ga.suh_u = (const __half *)tbl->suh_u;
@@ -213,8 +221,11 @@ void q4_w10_moe_decode_verify(
     ga.xd = xd;
     ga.flags = sc->exl3_flags;
     ga.limit = 0.0f;
+    ga.xitems = xitems;
+    ga.xcap = (int)xcap;
+    ga.chunk = (int)chunk;
 
-    tf_exl3::Exl3FusedDownVerifyArgs da{};
+    q4_tp2_moe::DownVerifyArgs da{};
     da.z_gu = z_gu;
     da.svh_g = (const __half *)tbl->svh_g;
     da.svh_u = (const __half *)tbl->svh_u;
@@ -240,16 +251,19 @@ void q4_w10_moe_decode_verify(
     da.comb_wts = wts;
     da.out_kind = out_is_f32 ? 0 : 2;
     da.slots = (int)slots;
+    da.xitems = xitems;
+    da.xcap = (int)xcap;
+    da.chunk = (int)chunk;
 
-    if (rows <= 8u) {
-        const uint32_t lds_gu = q4_w10_verify_lds(d / sk_gu, rows, 8u, 4u);
-        const uint32_t lds_dn = q4_w10_verify_lds(inter, rows, 8u, 4u);
-        q4_w10_moe_gateup_fused_m4_k<<<dim3(inter / 128u, max_u, sk_gu * 2u), 256u, lds_gu, stream>>>(ga);
-        q4_w10_moe_down_fused_m4_k<<<dim3(d / 128u, max_u, 1u), 256u, lds_dn, stream>>>(da);
+    if (eff_rows <= 8u) {
+        const uint32_t lds_gu = q4_w10_verify_lds(d / sk_gu, eff_rows, 8u, 4u);
+        const uint32_t lds_dn = q4_w10_verify_lds(inter, eff_rows, 8u, 4u);
+        q4_tp2_moe_gateup_fused_m4_k<<<dim3(inter / 128u, grid_y, sk_gu * 2u), 256u, lds_gu, stream>>>(ga);
+        q4_tp2_moe_down_fused_m4_k<<<dim3(d / 128u, grid_y, 1u), 256u, lds_dn, stream>>>(da);
     } else {
         const uint32_t lds_gu = q4_w10_verify_lds(d / sk_gu, rows, 16u, 8u);
         const uint32_t lds_dn = q4_w10_verify_lds(inter, rows, 16u, 8u);
-        q4_w10_moe_gateup_fused_m16_k<<<dim3(inter / 128u, max_u, sk_gu * 2u), 512u, lds_gu, stream>>>(ga);
-        q4_w10_moe_down_fused_m16_k<<<dim3(d / 128u, max_u, 1u), 512u, lds_dn, stream>>>(da);
+        q4_tp2_moe_gateup_fused_m16_k<<<dim3(inter / 128u, grid_y, sk_gu * 2u), 512u, lds_gu, stream>>>(ga);
+        q4_tp2_moe_down_fused_m16_k<<<dim3(d / 128u, grid_y, 1u), 512u, lds_dn, stream>>>(da);
     }
 }

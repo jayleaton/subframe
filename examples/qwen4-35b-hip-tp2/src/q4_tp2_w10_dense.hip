@@ -1,7 +1,8 @@
 /*
- * q4_tp2_w10_dense.hip — TP=2 tuned Wave 10 GFX12 small-M native EXL3 WMMA dense projections.
- * Raises split-K on sharded K=2048 projections (out_proj/o_proj tot_nb=16, GDN/QSA QKV tot_nb<=48)
- * so all 64 CUs on gfx1201 stay saturated instead of running 50% idle.
+ * q4_tp2_w10_dense.hip — TP=2 tuned Wave 10 GFX12 small/mid-M (M=1..64) native EXL3 WMMA dense projections.
+ *   - M <= 16 & narrow (tot_nb <= 128): fused-rot mm16_body (1 launch) with TP=2 split-K (sk=8/4).
+ *   - M = 17..64 OR wide (tot_nb > 128, e.g. lm_head): pre-rotated FP16 mm_pr_body<K2, MT=1/2/4>
+ *     (1x FWHT128 into L2-resident xh, 4 KiB LDS, ZERO K-loop barriers, 1x weight read across all rows).
  */
 #define TF_WAVE 32
 #define TF_MATRIX 1
@@ -10,15 +11,201 @@
 #include "q4_w10_api.hpp"
 #include "exl3/mm16.hpp"
 
-extern "C" __global__ void __launch_bounds__(256)
-tf_exl3_mm16_rot_k12_w4(const tf_exl3::Exl3MmArgs a) {
-    tf_exl3::mm16_body<12, true, 4>(a, (int)blockIdx.x);
+namespace q4_tp2_exl3 {
+
+using namespace tf_exl3;
+
+struct Exl3PrRotArgs {
+    const void *x;
+    const __half *suh[4];
+    __half *xh[4];
+    int count, x_kind, M, K;
+};
+
+__device__ __forceinline__ void mm_rot_f16_group_body(const Exl3PrRotArgs &a) {
+#if TF_DEVICE_WMMA_GFX12
+    const int kb = static_cast<int>(blockIdx.x);
+    const int wave = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int r = static_cast<int>(blockIdx.y) * 8 + wave;
+    const int mi = static_cast<int>(blockIdx.z);
+    if (r >= a.M || mi >= a.count) return;
+    const int kbase = kb * 128;
+    float vx[4], vs[4], v[4], out[4];
+    load4_x(a.x, a.x_kind, static_cast<long long>(r) * a.K + kbase + 4 * lane, vx);
+    load4_h(a.suh[mi], kbase + 4 * lane, vs);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = vx[j] * vs[j];
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[j] = v[j] * kHadScale;
+    store4_h(a.xh[mi], (static_cast<long long>(kb) * a.M + r) * 128 + 4 * lane, out);
+#else
+    (void)a; __builtin_trap();
+#endif
 }
 
-extern "C" __global__ void __launch_bounds__(256)
-tf_exl3_mm16_rot_k16_w4(const tf_exl3::Exl3MmArgs a) {
-    tf_exl3::mm16_body<16, true, 4>(a, (int)blockIdx.x);
+template <int K2, int MT>
+__device__ __forceinline__ void mm_pr_body(const Exl3MmArgs &a, int gnb) {
+#if TF_DEVICE_WMMA_GFX12
+    constexpr int W = 4 * K2;
+    static_assert(W <= 64 && W % 4 == 0, "mm_pr tiles a wave");
+    const int split = static_cast<int>(blockIdx.y), M = a.M;
+    if (M <= 0 || M > MT * 16) return;
+    int mat = 0;
+#pragma unroll
+    for (int i = 1; i < 4; ++i) { if (i < a.count && gnb >= a.nb_prefix[i]) mat = i; }
+    const int nb = gnb - a.nb_prefix[mat], N = a.N[mat];
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, wn = wave, m = lane & 15, h = lane >> 4;
+    const int kslice = a.K / a.SK, k0 = split * kslice;
+    const int kb_start = k0 >> 7, n_kb = kslice >> 7, total_steps = n_kb * 8;
+
+    __shared__ union {
+        __attribute__((aligned(16))) uint32_t ws[kMmWaves][64];
+        __attribute__((aligned(16))) float red[8][128];
+    } sm;
+
+    const tf::exl3::CompactWin<K2> win(lane);
+    const long long sk_ = a.stride_k[mat];
+    const uint32_t *strip = a.T[mat] + (long long)nb * a.stride_nb[mat]
+                          + (long long)(k0 >> 4) * sk_ + (long long)wn * W;
+    const _Float16 *xh_base = static_cast<const _Float16 *>(a.x[mat]);
+    const bool do_fetch = (4 * lane < W);
+
+    int mr[MT];
+    tf::exl3::f32x8 acc[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const int r = t * 16 + m;
+        mr[t] = (r < M) ? r : 0;
+        acc[t] = tf::exl3::f32x8{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    }
+
+    auto fetch = [&](int jj) -> u32x4 {
+        if (!do_fetch || jj >= total_steps) return u32x4{ 0u, 0u, 0u, 0u };
+        return __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4 *>(strip + (long long)jj * sk_ + 4 * lane)));
+    };
+    u32x4 pf0 = fetch(0), pf1 = fetch(1);
+    for (int kb = 0; kb < n_kb; ++kb) {
+        const _Float16 *xh_kb = xh_base + (long long)(kb_start + kb) * M * 128 + 8 * h;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int jj = (kb << 3) + s;
+            const u32x4 cur = (s & 1) ? pf1 : pf0;
+            if (s & 1) pf1 = fetch(jj + 2);
+            else       pf0 = fetch(jj + 2);
+            __builtin_amdgcn_wave_barrier();
+            if (do_fetch) *reinterpret_cast<u32x4 *>(&sm.ws[wave][4 * lane]) = cur;
+            __builtin_amdgcn_wave_barrier();
+            const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(&sm.ws[wave][0], win);
+            const _Float16 *xh_s = xh_kb + (s << 4);
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8 *>(xh_s + mr[t] * 128);
+                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc[t]);
+            }
+        }
+    }
+
+    const int col = nb * 128 + 4 * lane;
+    const long long zs = (long long)a.nb_prefix[a.count] * 128;
+    const int zc = gnb * 128 + 4 * lane, n_hp = (M + 7) >> 3;
+
+    if (a.SK == 1) {
+        float sv[4]; load4_h(a.svh[mat], col, sv);
+#pragma unroll
+        for (int hp = 0; hp < MT * 2; ++hp) {
+            if (hp < n_hp) {
+                const int ti = hp >> 1, hh = hp & 1;
+                lds_barrier();
+                if (h == hh) {
+                    const int c = wn * 16 + m;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) sm.red[i][c] = acc[ti][i];
+                }
+                lds_barrier();
+                const int r = hp * 8 + wave;
+                if (r < M) {
+                    const float4 u0 = *reinterpret_cast<const float4 *>(&sm.red[wave][4 * lane]);
+                    float v[4] = { u0.x, u0.y, u0.z, u0.w }, o[4];
+                    fwht128(v, lane);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) o[j] = v[j] * kHadScale * sv[j];
+                    store4_y(a.y[mat], a.y_kind, (long long)r * N + col, o);
+                }
+            }
+        }
+        return;
+    }
+
+#pragma unroll
+    for (int hp = 0; hp < MT * 2; ++hp) {
+        if (hp < n_hp) {
+            const int ti = hp >> 1, hh = hp & 1;
+            lds_barrier();
+            if (h == hh) {
+                const int c = wn * 16 + m;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sm.red[i][c] = acc[ti][i];
+            }
+            lds_barrier();
+            const int r = hp * 8 + wave;
+            if (r < M) {
+                const float4 u0 = *reinterpret_cast<const float4 *>(&sm.red[wave][4 * lane]);
+                *reinterpret_cast<float4 *>(a.z + ((long long)split * M + r) * zs + zc) = u0;
+            }
+        }
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    __syncthreads();
+    __shared__ int is_last;
+    if (threadIdx.x == 0) {
+        const unsigned int prev = __scoped_atomic_fetch_add(&a.flags[gnb], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        is_last = (static_cast<int>(prev) == a.SK - 1) ? 1 : 0;
+        if (is_last) __scoped_atomic_store_n(&a.flags[gnb], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    }
+    __syncthreads();
+    if (!is_last) return;
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+
+    float sv[4]; load4_h(a.svh[mat], col, sv);
+    for (int r = wave; r < M; r += kMmWaves) {
+        float v[4] = { 0.f, 0.f, 0.f, 0.f }, o[4];
+        for (int s = 0; s < a.SK; ++s) {
+            const float4 q = *reinterpret_cast<const float4 *>(a.z + ((long long)s * M + r) * zs + zc);
+            v[0] += q.x; v[1] += q.y; v[2] += q.z; v[3] += q.w;
+        }
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[j] = v[j] * kHadScale * sv[j];
+        store4_y(a.y[mat], a.y_kind, (long long)r * N + col, o);
+    }
+#else
+    (void)a; (void)gnb; __builtin_trap();
+#endif
 }
+
+} /* namespace q4_tp2_exl3 */
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm16_rot_k12_w4(const tf_exl3::Exl3MmArgs a) { tf_exl3::mm16_body<12, true, 4>(a, (int)blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm16_rot_k16_w4(const tf_exl3::Exl3MmArgs a) { tf_exl3::mm16_body<16, true, 4>(a, (int)blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_rot_f16_group(const q4_tp2_exl3::Exl3PrRotArgs a) { q4_tp2_exl3::mm_rot_f16_group_body(a); }
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k12_mt1(const tf_exl3::Exl3MmArgs a) { q4_tp2_exl3::mm_pr_body<12, 1>(a, (int)blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k16_mt1(const tf_exl3::Exl3MmArgs a) { q4_tp2_exl3::mm_pr_body<16, 1>(a, (int)blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k12_mt2(const tf_exl3::Exl3MmArgs a) { q4_tp2_exl3::mm_pr_body<12, 2>(a, (int)blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k16_mt2(const tf_exl3::Exl3MmArgs a) { q4_tp2_exl3::mm_pr_body<16, 2>(a, (int)blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k12_mt4(const tf_exl3::Exl3MmArgs a) { q4_tp2_exl3::mm_pr_body<12, 4>(a, (int)blockIdx.x); }
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k16_mt4(const tf_exl3::Exl3MmArgs a) { q4_tp2_exl3::mm_pr_body<16, 4>(a, (int)blockIdx.x); }
 
 int q4_w10_mm16_dense(
     const void *x_bf16, int count,
@@ -27,7 +214,7 @@ int q4_w10_mm16_dense(
     uint32_t halves, uint32_t M, uint32_t K,
     Q4W10Scratch *sc, hipStream_t stream
 ) {
-    if (M == 0u || M > 16u || count < 1 || count > 4 || (K & 127u) != 0u) return 0;
+    if (M == 0u || M > 64u || count < 1 || count > 4 || (K & 127u) != 0u) return 0;
     if (halves != 12u && halves != 16u) return 0;
     if (sc == nullptr || sc->arena == nullptr || sc->exl3_flags == nullptr) return 0;
 
@@ -48,13 +235,14 @@ int q4_w10_mm16_dense(
     const uint32_t tot_nb = (uint32_t)a.nb_prefix[count];
     if (tot_nb == 0u || tot_nb > 16384u) return 0;
 
-    /*
-     * TP=2 sharded K=2048 projections:
-     *   - out_proj / o_proj (tot_nb=16): sk=8 (K/sk=256, 128 WGs = 2 WGs/CU)
-     *   - in_qkv+in_z (tot_nb=48) / qsa qkv+idx (tot_nb=41): sk=4 (164-192 WGs, K/sk=512)
-     */
+    const bool use_pr = (M >= 17u) || (tot_nb > 128u);
+    const size_t xh_one = ((size_t)M * K * sizeof(uint16_t) + 255u) & ~size_t(255u);
+    const size_t rot_bytes = use_pr ? (xh_one * (size_t)count) : 0u;
+    if (rot_bytes > sc->arena_bytes) return 0;
+    const size_t z_avail = sc->arena_bytes - rot_bytes;
+
     uint32_t sk = 1u;
-    if (tot_nb <= 24u && K >= 2048u && (K % 1024u) == 0u) {
+    if (tot_nb <= 32u && K >= 2048u && (K % 1024u) == 0u) {
         sk = 8u;
     } else if (tot_nb <= 64u && K >= 2048u && (K % 512u) == 0u) {
         sk = 4u;
@@ -62,9 +250,10 @@ int q4_w10_mm16_dense(
         if (K >= 4096u && (K % 512u) == 0u) sk = 4u;
         else if (K >= 2048u && (K % 256u) == 0u) sk = 2u;
     }
+    const uint32_t kslice_mask = use_pr ? 127u : 63u;
     while (sk > 1u) {
         const size_t z_bytes = (size_t)sk * M * tot_nb * 128u * sizeof(float);
-        if (z_bytes <= sc->arena_bytes && ((K / sk) & 127u) == 0u && (K / sk) >= 128u) break;
+        if (z_bytes <= z_avail && ((K / sk) & kslice_mask) == 0u && (K / sk) >= 128u) break;
         sk >>= 1u;
     }
 
@@ -78,10 +267,31 @@ int q4_w10_mm16_dense(
     a.count = count;
 
     dim3 grid(tot_nb, sk, 1u);
-    if (halves == 12u) {
-        tf_exl3_mm16_rot_k12_w4<<<grid, 256u, 0, stream>>>(a);
+    if (!use_pr) {
+        if (halves == 12u) tf_exl3_mm16_rot_k12_w4<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm16_rot_k16_w4<<<grid, 256u, 0, stream>>>(a);
+        return 1;
+    }
+
+    uint8_t *xh_base = (uint8_t *)sc->arena + z_avail;
+    q4_tp2_exl3::Exl3PrRotArgs ra{};
+    ra.x = x_bf16; ra.count = count; ra.x_kind = 2; ra.M = (int)M; ra.K = (int)K;
+    for (int i = 0; i < count; ++i) {
+        ra.suh[i] = (const __half *)suh_ptrs[i];
+        ra.xh[i] = (__half *)(xh_base + (size_t)i * xh_one);
+        a.x[i] = ra.xh[i];
+    }
+    tf_exl3_mm_rot_f16_group<<<dim3(K >> 7u, (M + 7u) >> 3u, (uint32_t)count), 256u, 0, stream>>>(ra);
+
+    if (M <= 16u) {
+        if (halves == 12u) tf_exl3_mm_pr_k12_mt1<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm_pr_k16_mt1<<<grid, 256u, 0, stream>>>(a);
+    } else if (M <= 32u) {
+        if (halves == 12u) tf_exl3_mm_pr_k12_mt2<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm_pr_k16_mt2<<<grid, 256u, 0, stream>>>(a);
     } else {
-        tf_exl3_mm16_rot_k16_w4<<<grid, 256u, 0, stream>>>(a);
+        if (halves == 12u) tf_exl3_mm_pr_k12_mt4<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm_pr_k16_mt4<<<grid, 256u, 0, stream>>>(a);
     }
     return 1;
 }

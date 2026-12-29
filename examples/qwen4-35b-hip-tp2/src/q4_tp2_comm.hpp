@@ -43,6 +43,14 @@ struct Q4Tp2Comm {
     uint32_t          *peer_flag;       /* peer's uncached arrival flags written by this rank */
     uint32_t          *dev_epoch;       /* device-side per-channel epoch counters (4 KiB) */
     uint32_t          *dev_block_done;  /* multi-block barrier counters (64 B = 16 u32) */
+    int8_t            *hc_x_q;          /* 1-launch iu8 HC quantized x [64, 8192] */
+    float             *hc_x_sc;         /* 1-launch iu8 HC per-128 scales [64, 64] */
+    uint32_t          *gdn_qk_flags;    /* fused GDN QK/gnorm barrier flags [512] */
+    float             *gdn_part_ss;     /* fused GDN partial sum-of-squares [8, 32, 8, 4] */
+    hipStream_t        aux_stream;      /* 2-stream overlapped GDN WY prefill stream */
+    hipEvent_t         wy_ready[2];     /* GDN WY conv+prep -> rec handoff events */
+    hipEvent_t         wy_free[2];      /* GDN WY rec -> conv+prep reuse events */
+    void              *step_host_8k;    /* pinned Q4Tp2StepHostBuf sized for 8192-row prefill */
     Q4W10Head2b        target_head2b;   /* 2-bit screen for target greedy lm_head + exact EXL3 rescore */
 };
 
@@ -98,11 +106,11 @@ static SfStatus q4_tp2_comm_init(
     comm->rank = topo->tp_rank;
     comm->world_size = 2u;
     size_t aligned = (max_payload_bytes + 4095u) & ~(size_t)4095u;
-    if (aligned < (16u * 1024u * 1024u)) aligned = 16u * 1024u * 1024u;
+    if (aligned < (36u * 1024u * 1024u)) aligned = 36u * 1024u * 1024u;
     comm->slot_bytes = aligned;
 
     /* Coherent finegrained buffers give ~28 GB/s/dir PCIe Gen5 + L2-cacheable local reads. */
-    comm->mixed_slot_u16 = (size_t)2048u * 2048u;
+    comm->mixed_slot_u16 = (size_t)8192u * 2048u;
     Q4_HIP_CK(hipExtMallocWithFlags(&comm->local_recv, 2u * comm->slot_bytes,
                                     hipDeviceMallocFinegrained), err, err_cap);
     Q4_HIP_CK(hipExtMallocWithFlags((void **)&comm->local_mixed, 2u * comm->mixed_slot_u16 * sizeof(uint16_t),
@@ -114,6 +122,16 @@ static SfStatus q4_tp2_comm_init(
     Q4_HIP_CK(hipMemset(comm->dev_epoch, 0, 4096u), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&comm->dev_block_done, 64u), err, err_cap);
     Q4_HIP_CK(hipMemset(comm->dev_block_done, 0, 64u), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->hc_x_q, 64u * 8192u), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->hc_x_sc, 64u * 64u * sizeof(float)), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_qk_flags, 512u * sizeof(uint32_t)), err, err_cap);
+    Q4_HIP_CK(hipMemset(comm->gdn_qk_flags, 0, 512u * sizeof(uint32_t)), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_part_ss, 8u * 32u * 8u * 4u * sizeof(float)), err, err_cap);
+    Q4_HIP_CK(hipStreamCreateWithFlags(&comm->aux_stream, hipStreamNonBlocking), err, err_cap);
+    for (int i = 0; i < 2; ++i) {
+        Q4_HIP_CK(hipEventCreateWithFlags(&comm->wy_ready[i], hipEventDisableTiming), err, err_cap);
+        Q4_HIP_CK(hipEventCreateWithFlags(&comm->wy_free[i], hipEventDisableTiming), err, err_cap);
+    }
     Q4_HIP_CK(hipDeviceSynchronize(), err, err_cap);
 
     Q4Tp2IpcMsg my_msg{}, peer_msg{};
@@ -214,6 +232,16 @@ static void q4_tp2_comm_destroy(Q4Tp2Comm *comm) {
     if (comm->local_flag != nullptr) (void)hipFree(comm->local_flag);
     if (comm->dev_epoch != nullptr) (void)hipFree(comm->dev_epoch);
     if (comm->dev_block_done != nullptr) (void)hipFree(comm->dev_block_done);
+    if (comm->hc_x_q != nullptr) (void)hipFree(comm->hc_x_q);
+    if (comm->hc_x_sc != nullptr) (void)hipFree(comm->hc_x_sc);
+    if (comm->gdn_qk_flags != nullptr) (void)hipFree(comm->gdn_qk_flags);
+    if (comm->gdn_part_ss != nullptr) (void)hipFree(comm->gdn_part_ss);
+    for (int i = 0; i < 2; ++i) {
+        if (comm->wy_ready[i] != nullptr) (void)hipEventDestroy(comm->wy_ready[i]);
+        if (comm->wy_free[i] != nullptr) (void)hipEventDestroy(comm->wy_free[i]);
+    }
+    if (comm->aux_stream != nullptr) (void)hipStreamDestroy(comm->aux_stream);
+    if (comm->step_host_8k != nullptr) (void)hipHostFree(comm->step_host_8k);
     memset(comm, 0, sizeof(*comm));
 }
 
@@ -489,45 +517,27 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
     }
 }
 
-/*
- * One-way fire-and-forget P2P broadcast of BF16 activations from Rank 0 -> Rank 1
- * (DFlash2 lm_head): Rank 0 pushes & signals without waiting for a Rank-1 ACK because
- * the immediately following `q4_tp2_merge_logits` synchronizes both ranks on epoch `ep+1`.
- */
+/* One-way fire-and-forget P2P broadcast of BF16 activations (from src_rank to peer). */
 __global__ void __launch_bounds__(256) q4_tp2_bcast_bf16_kernel(
-    const uint16_t *__restrict__ src_bf16,
-    uint16_t       *__restrict__ dst_bf16,
-    uint16_t       *__restrict__ peer_recv_base,
-    const uint16_t *__restrict__ local_recv_base,
-    uint32_t       *__restrict__ peer_flag,
-    uint32_t       *__restrict__ local_flag,
-    uint32_t       *__restrict__ dev_epoch,
-    uint32_t        rank,
-    size_t          slot_u16,
-    size_t          n_u16
+    const uint16_t *__restrict__ src_bf16, uint16_t *__restrict__ dst_bf16,
+    uint16_t *__restrict__ peer_recv_base, const uint16_t *__restrict__ local_recv_base,
+    uint32_t *__restrict__ peer_flag, uint32_t *__restrict__ local_flag,
+    uint32_t *__restrict__ dev_epoch, uint32_t rank, uint32_t src_rank, size_t slot_u16, size_t n_u16
 ) {
     __shared__ uint32_t s_ep;
-    if (threadIdx.x == 0) {
-        s_ep = (*dev_epoch) + 1u;
-        *dev_epoch = s_ep;
-    }
+    if (threadIdx.x == 0) { s_ep = (*dev_epoch) + 1u; *dev_epoch = s_ep; }
     __syncthreads();
     const uint32_t ep = s_ep;
-    const size_t off = (size_t)(ep & 1u) * slot_u16;
-    const size_t n8 = n_u16 >> 3u;
-    if (rank == 0u) {
+    const size_t off = (size_t)(ep & 1u) * slot_u16, n8 = n_u16 >> 3u;
+    if (rank == src_rank) {
         uint4 *__restrict__ p_dst = reinterpret_cast<uint4 *>(peer_recv_base + off);
         const uint4 *__restrict__ l_src = reinterpret_cast<const uint4 *>(src_bf16);
         for (size_t i = threadIdx.x; i < n8; i += blockDim.x) p_dst[i] = l_src[i];
         __threadfence_system();
         __syncthreads();
-        if (threadIdx.x == 0) {
-            __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
-        }
+        if (threadIdx.x == 0) __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
     } else {
-        if (threadIdx.x == 0) {
-            while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {}
-        }
+        if (threadIdx.x == 0) { while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {} }
         __syncthreads();
         const uint4 *__restrict__ l_rcv = reinterpret_cast<const uint4 *>(local_recv_base + off);
         uint4 *__restrict__ l_dst = reinterpret_cast<uint4 *>(dst_bf16);
@@ -544,27 +554,25 @@ static inline void q4_tp2_merge_logits(
         out_tok, local_max, out_lse, out_ids, out_vals,
         (uint32_t *)comm->peer_recv, (const uint32_t *)comm->local_recv,
         comm->peer_flag, comm->local_flag, comm->dev_epoch,
-        comm->slot_bytes / sizeof(uint32_t), rows, top_k
-    );
+        comm->slot_bytes / sizeof(uint32_t), rows, top_k);
 }
 
 static inline void q4_tp2_bcast_bf16(
     const Q4Tp2Comm *comm, const uint16_t *src_bf16, uint16_t *dst_bf16,
-    size_t n_u16, hipStream_t stream
+    size_t n_u16, hipStream_t stream, uint32_t src_rank = 0u
 ) {
     if (comm == nullptr || !comm->enabled) return;
     q4_tp2_bcast_bf16_kernel<<<1, 256, 0, stream>>>(
         src_bf16, dst_bf16, (uint16_t *)comm->peer_recv, (const uint16_t *)comm->local_recv,
         comm->peer_flag, comm->local_flag, comm->dev_epoch,
-        comm->rank, comm->slot_bytes / sizeof(uint16_t), n_u16
-    );
+        comm->rank, src_rank, comm->slot_bytes / sizeof(uint16_t), n_u16);
 }
 
 #else
 
-struct Q4Tp2Comm { uint32_t enabled; };
+struct Q4Tp2Comm { uint32_t enabled; uint32_t *gdn_qk_flags; float *gdn_part_ss; };
 static inline SfStatus q4_tp2_comm_init(Q4Tp2Comm *c, uint32_t dev, const Q4Topo *t, size_t b, char *e, size_t ec) {
-    (void)dev; (void)t; (void)b; (void)e; (void)ec; c->enabled = 0u; return SF_OK;
+    (void)dev; (void)t; (void)b; (void)e; (void)ec; memset(c, 0, sizeof(*c)); return SF_OK;
 }
 static inline void q4_tp2_comm_destroy(Q4Tp2Comm *c) { (void)c; }
 static inline void q4_tp2_allreduce_f32_to_bf16(
@@ -575,8 +583,8 @@ static inline void q4_tp2_merge_logits(
     uint32_t *i, float *v, uint32_t r, uint32_t k, hipStream_t s
 ) { (void)c; (void)t; (void)m; (void)l; (void)i; (void)v; (void)r; (void)k; (void)s; }
 static inline void q4_tp2_bcast_bf16(
-    const Q4Tp2Comm *c, const uint16_t *src, uint16_t *dst, size_t n, hipStream_t s
-) { (void)c; (void)src; (void)dst; (void)n; (void)s; }
+    const Q4Tp2Comm *c, const uint16_t *src, uint16_t *dst, size_t n, hipStream_t s, uint32_t sr = 0u
+) { (void)c; (void)src; (void)dst; (void)n; (void)s; (void)sr; }
 
 #endif /* Q4_ENABLE_TP2 */
 

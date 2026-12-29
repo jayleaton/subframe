@@ -5,8 +5,9 @@
 #ifndef Q4_TP2_DFLASH_RUN_HPP
 #define Q4_TP2_DFLASH_RUN_HPP
 #define Q4_HIP_DFLASH_RUN_HPP
+#define Q4_HIP_DFLASH_ABSORB_HPP
 
-#include "q4_hip_dflash_absorb.hpp"
+#include "q4_tp2_affine4.hpp"
 #include "q4_tp2_sp.hpp"
 
 static void q4_launch_forward_chunk(
@@ -51,8 +52,8 @@ extern "C" SfStatus q4_backend_draft_load(
     out_desc->max_draft_width = max_w;
     out_desc->step1_width = max_w;
     out_desc->est_draft_us = 700u;
-    out_desc->drafter_flags = SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
-                            | SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT;
+    out_desc->drafter_flags = SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
+                            | SF_DRAFTER_FLAG_EMITS_CONFIDENCES;
 
     /* Reuse target_head2b on TP=2 EXL3 to avoid duplicating 63.5 MiB VRAM + load build time. */
     if (be->has_real_weights && be->has_lm_head) {
@@ -89,7 +90,7 @@ extern "C" SfStatus q4_backend_draft_load(
         goto fail;
     }
 
-    if ((s = q4_df_upload_int8(st, "fc.weight", &dr->fc, vb, err, err_cap)) != SF_OK) goto fail;
+    if ((s = q4_tp2_df_upload_affine4(st, "fc.weight", &dr->fc, vb, err, err_cap)) != SF_OK) goto fail;
     if ((s = q4_df_upload_norm(st, "hidden_norm.weight", dr->cfg.hidden_size, &dr->hidden_norm, vb, err, err_cap)) != SF_OK) goto fail;
     if ((s = q4_df_upload_norm(st, "norm.weight", dr->cfg.hidden_size, &dr->final_norm, vb, err, err_cap)) != SF_OK) goto fail;
     if ((s = q4_df_upload_int8(st, "candidate_selector.hidden_projection.weight", &dr->sel_proj, vb, err, err_cap)) != SF_OK) goto fail;
@@ -112,6 +113,10 @@ extern "C" SfStatus q4_backend_draft_load(
         auto up_i8 = [&](const char *suf, Q4DevProj *p) -> SfStatus {
             snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
             return q4_df_upload_int8(st, key, p, vb, err, err_cap);
+        };
+        auto up_a4 = [&](const char *suf, Q4DevProj *p) -> SfStatus {
+            snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
+            return q4_tp2_df_upload_affine4(st, key, p, vb, err, err_cap);
         };
         auto up_n = [&](const char *suf, uint32_t n, float **p) -> SfStatus {
             snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
@@ -136,19 +141,20 @@ extern "C" SfStatus q4_backend_draft_load(
 
         if ((s = up_i8("attention_conv.kernel_projection.weight", &L->attn_kp)) != SF_OK) goto fail;
         if ((s = up_i8("mlp_conv.kernel_projection.weight", &L->mlp_kp)) != SF_OK) goto fail;
-        if ((s = up_i8("self_attn.q_proj.weight", &L->q_proj)) != SF_OK) goto fail;
-        if ((s = up_i8("self_attn.k_proj.weight", &L->k_proj)) != SF_OK) goto fail;
-        if ((s = up_i8("self_attn.v_proj.weight", &L->v_proj)) != SF_OK) goto fail;
-        if ((s = up_i8("self_attn.o_proj.weight", &L->o_proj)) != SF_OK) goto fail;
-        if ((s = up_i8("mlp.gate_proj.weight", &L->gate_proj)) != SF_OK) goto fail;
-        if ((s = up_i8("mlp.up_proj.weight", &L->up_proj)) != SF_OK) goto fail;
-        if ((s = up_i8("mlp.down_proj.weight", &L->down_proj)) != SF_OK) goto fail;
+        if ((s = up_a4("self_attn.q_proj.weight", &L->q_proj)) != SF_OK) goto fail;
+        if ((s = up_a4("self_attn.k_proj.weight", &L->k_proj)) != SF_OK) goto fail;
+        if ((s = up_a4("self_attn.v_proj.weight", &L->v_proj)) != SF_OK) goto fail;
+        if ((s = up_a4("self_attn.o_proj.weight", &L->o_proj)) != SF_OK) goto fail;
+        if ((s = up_a4("mlp.gate_proj.weight", &L->gate_proj)) != SF_OK) goto fail;
+        if ((s = up_a4("mlp.up_proj.weight", &L->up_proj)) != SF_OK) goto fail;
+        if ((s = up_a4("mlp.down_proj.weight", &L->down_proj)) != SF_OK) goto fail;
     }
     q4_st_close(st);
     st = nullptr;
 
     {
         auto cvt8 = [&](Q4DevProj *p) -> SfStatus {
+            if (p->kind == Q4_TP2_PROJ_AFFINE4) return SF_OK;
             return q4_convert_proj_to_tiled_i8(p, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap);
         };
         if ((s = cvt8(&dr->fc)) != SF_OK || (s = cvt8(&dr->sel_proj)) != SF_OK) goto fail;
@@ -283,9 +289,11 @@ static void q4_df_launch_propose_body(
     }
 
     const uint32_t elem_blks = (total_rows * (D >> 3u) + 255u) / 256u;
+    const float neg_log2_theta = -log2f(dr->cfg.rope_theta);
+    q4_df_rmsnorm_kernel<<<total_rows, 256, 0, stream>>>(
+        dr->d_h, dr->layers[0].in_norm, dr->d_xn, total_rows, D, dr->cfg.rms_norm_eps);
     for (uint32_t l = 0u; l < dr->cfg.num_layers; ++l) {
         const Q4DfDevLayer &L = dr->layers[l];
-        q4_df_rmsnorm_kernel<<<total_rows, 256, 0, stream>>>(dr->d_h, L.in_norm, dr->d_xn, total_rows, D, dr->cfg.rms_norm_eps);
         q4_project<0>(dr->d_xn, L.attn_kp, dr->d_dyn, nullptr, total_rows, stream);
         q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
             dr->d_xn, dr->d_dyn, L.attn_base_k, nullptr, dr->d_conv_out,
@@ -293,26 +301,24 @@ static void q4_df_launch_propose_body(
         );
         const Q4DevProj *qkvp[3] = { &L.q_proj, &L.k_proj, &L.v_proj };
         void *qkvo[3] = { dr->d_q, dr->d_k, dr->d_v };
-        q4_project_exl3_multi<0>(dr->d_conv_out, qkvp, qkvo, 3u, nullptr, total_rows, stream);
+        q4_tp2_df_project_multi<0>(dr->d_conv_out, qkvp, qkvo, 3u, total_rows, stream);
 
-        q4_df_qk_rope_kernel<<<(total_rows * 16u + 7u) / 8u, 256, 0, stream>>>(
-            dr->d_q, L.q_norm, dr->d_prop_args->pos, dr->d_qf, nullptr, total_rows, 16u, win, dr->cfg.rope_theta, dr->cfg.rms_norm_eps
-        );
-        q4_df_qk_rope_kernel<<<(total_rows * 2u + 7u) / 8u, 256, 0, stream>>>(
-            dr->d_k, L.k_norm, dr->d_prop_args->pos, dr->d_kf, nullptr, total_rows, 2u, win, dr->cfg.rope_theta, dr->cfg.rms_norm_eps
+        q4_tp2_df_qk_rope_joint_k<<<(total_rows * 18u + 7u) / 8u, 256, 0, stream>>>(
+            dr->d_q, dr->d_k, L.q_norm, L.k_norm, dr->d_prop_args->pos,
+            dr->d_qf, dr->d_kf, total_rows, neg_log2_theta, dr->cfg.rms_norm_eps
         );
         dim3 agrid(16u, block_rows, num_slots);
         q4_df_attn_kernel<<<agrid, 256, 0, stream>>>(
             dr->d_qf, dr->d_kf, dr->d_v, dr->d_prop_args,
             (size_t)l * layer_kv_elems, dr->d_attn, block_rows, win
         );
-        q4_project<0>(dr->d_attn, L.o_proj, dr->d_conv_out, nullptr, total_rows, stream);
-        q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
-            dr->d_conv_out, dr->d_dyn, L.attn_base_k, dr->d_h, dr->d_h,
-            total_rows, D, dr->cfg.conv_group_size, block_rows, 1u
+        const Q4DevProj *op = &L.o_proj; void *oo = dr->d_conv_out;
+        q4_tp2_df_project_multi<0>(dr->d_attn, &op, &oo, 1u, total_rows, stream);
+        q4_tp2_df_dyn_conv_rms_k<<<total_rows, 256, 0, stream>>>(
+            dr->d_conv_out, dr->d_dyn, L.attn_base_k, dr->d_h, L.post_norm, dr->d_xn,
+            D, dr->cfg.conv_group_size, block_rows, dr->cfg.rms_norm_eps, 0u
         );
 
-        q4_df_rmsnorm_kernel<<<total_rows, 256, 0, stream>>>(dr->d_h, L.post_norm, dr->d_xn, total_rows, D, dr->cfg.rms_norm_eps);
         q4_project<0>(dr->d_xn, L.mlp_kp, dr->d_dyn, nullptr, total_rows, stream);
         q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
             dr->d_xn, dr->d_dyn, L.mlp_base_k, nullptr, dr->d_conv_out,
@@ -320,8 +326,13 @@ static void q4_df_launch_propose_body(
         );
         const Q4DevProj *gup[2] = { &L.gate_proj, &L.up_proj };
         void *guo[2] = { dr->d_g, dr->d_u };
-        q4_project_exl3_multi<0>(dr->d_conv_out, gup, guo, 2u, nullptr, total_rows, stream);
-        if (total_rows <= 64u && (L.down_proj.kind == Q4_PROJ_INT8_W32_TILED || L.down_proj.kind == Q4_PROJ_INT4_W32_TILED)) {
+        q4_tp2_df_project_multi<0>(dr->d_conv_out, gup, guo, 2u, total_rows, stream);
+        if (total_rows <= 64u && L.down_proj.kind == Q4_TP2_PROJ_AFFINE4) {
+            dim3 dg(L.down_proj.N >> 4u, (total_rows + 15u) >> 4u);
+            q4_tp2_a4_swiglu_down_m16_k<<<dg, 256, 0, stream>>>(
+                dr->d_g, dr->d_u, static_cast<const uint32_t *>(L.down_proj.w),
+                static_cast<const uint32_t *>(L.down_proj.suh), dr->d_conv_out, total_rows, I, D);
+        } else if (total_rows <= 64u && (L.down_proj.kind == Q4_PROJ_INT8_W32_TILED || L.down_proj.kind == Q4_PROJ_INT4_W32_TILED)) {
             dim3 dg(L.down_proj.N >> 4u, (total_rows + 15u) >> 4u);
             if (L.down_proj.kind == Q4_PROJ_INT4_W32_TILED)
                 q4_tiled_i8_swiglu_down_m16_kernel<0, 4, 0, 8><<<dg, 256, 0, stream>>>(
@@ -334,18 +345,19 @@ static void q4_df_launch_propose_body(
         } else {
             size_t sn = (size_t)total_rows * I;
             q4_swiglu_bf16_kernel<<<(uint32_t)((sn + 255u) / 256u), 256, 0, stream>>>(dr->d_g, dr->d_u, dr->d_g, sn);
-            q4_project<0>(dr->d_g, L.down_proj, dr->d_conv_out, nullptr, total_rows, stream);
+            const Q4DevProj *dp = &L.down_proj; void *do_ = dr->d_conv_out;
+            q4_tp2_df_project_multi<0>(dr->d_g, &dp, &do_, 1u, total_rows, stream);
         }
-        q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
-            dr->d_conv_out, dr->d_dyn, L.mlp_base_k, dr->d_h, dr->d_h,
-            total_rows, D, dr->cfg.conv_group_size, block_rows, 1u
+        const uint32_t is_last_l = (l + 1u == dr->cfg.num_layers) ? 1u : 0u;
+        q4_tp2_df_dyn_conv_rms_k<<<total_rows, 256, 0, stream>>>(
+            dr->d_conv_out, dr->d_dyn, L.mlp_base_k, dr->d_h,
+            is_last_l ? dr->final_norm : dr->layers[l + 1u].in_norm,
+            dr->d_xn,
+            D, dr->cfg.conv_group_size, block_rows, dr->cfg.rms_norm_eps, is_last_l
         );
     }
 
-    q4_df_final_rmsnorm_gather_kernel<<<draft_rows, 256, 0, stream>>>(
-        dr->d_h, dr->final_norm, dr->d_conv_out, batch_w, D, dr->cfg.rms_norm_eps
-    );
-    const uint16_t *df_out = dr->d_conv_out;
+    const uint16_t *df_out = dr->d_xn;
     if (be->comm.enabled) {
         q4_tp2_bcast_bf16(&be->comm, df_out, nullptr, (size_t)draft_rows * D, stream);
     }

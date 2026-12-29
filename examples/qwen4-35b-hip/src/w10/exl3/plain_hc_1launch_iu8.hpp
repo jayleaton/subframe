@@ -129,6 +129,37 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
             __scoped_atomic_fetch_add(flags + 16, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         }
     }
+    // Pre-issue all 4 dn_q + inj HBM loads BEFORE spinning on Phase 0 barrier (all 16 waves overlap!).
+    const int nt = wg & 15;
+    const int ks = wg >> 4;
+    const int col0 = nt * 16;
+    const int kb_g = ks * NW + wave;
+    const int k_wave = kb_g * 128;
+    const bool do_inj = (a.n_down > LOW) && (nt < STREAMS);
+    const int wm_m = lane & 15;
+    const int wm_c = lane & 15;
+    const int wm_h = lane >> 4;
+
+    const u32x4* dn_wave = reinterpret_cast<const u32x4*>(
+        a.dn_q + ((long long)nt * K * 16) + (long long)kb_g * 2048);
+    const u32x4 w0 = __builtin_nontemporal_load(gl(dn_wave + 0 * 32 + lane));
+    const u32x4 w1 = __builtin_nontemporal_load(gl(dn_wave + 1 * 32 + lane));
+    const u32x4 w2 = __builtin_nontemporal_load(gl(dn_wave + 2 * 32 + lane));
+    const u32x4 w3 = __builtin_nontemporal_load(gl(dn_wave + 3 * 32 + lane));
+    const float wsc = a.dn_sc[(long long)(col0 + wm_c) * N_KB + kb_g];
+    const float isc = (do_inj && wm_c == 0) ? a.dn_sc[(long long)(LOW + nt) * N_KB + kb_g] : 0.f;
+    hc_iu8_i32x2 bi_all[8];
+    if (do_inj && wm_c == 0) {
+        const int8_t* ip = a.dn_q + (long long)(LOW + nt) * K + k_wave + 8 * wm_h;
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const uint2 ib = *gl(reinterpret_cast<const uint2*>(ip + kk * 16));
+            bi_all[kk] = {(int)ib.x, (int)ib.y};
+        }
+    } else {
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) bi_all[kk] = hc_iu8_i32x2{0, 0};
+    }
     if (tid == 0) {
         while (__scoped_atomic_load_n(flags + 16, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < (unsigned int)n_norm_wgs) {
             __builtin_amdgcn_s_sleep(1);
@@ -138,42 +169,11 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
     __syncthreads();
 
     // ===== Phase 1: 1 kb/wave zero-dequant iu8 WMMA W_down + gates (16 nt x 4 ks x 16 waves) =====
+    u32x4 uw[4];
     {
-        const int nt = wg & 15;
-        const int ks = wg >> 4;
-        const int col0 = nt * 16;
-        const int kb_g = ks * NW + wave;
-        const int k_wave = kb_g * 128;
-        const bool do_inj = (a.n_down > LOW) && (nt < STREAMS);
         const int x_r0 = lane >> 2;
         const int x_u4 = lane & 3;
-        const int wm_m = lane & 15;
-        const int wm_c = lane & 15;
-        const int wm_h = lane >> 4;
-
-        const u32x4* dn_wave = reinterpret_cast<const u32x4*>(
-            a.dn_q + ((long long)nt * K * 16) + (long long)kb_g * 2048);
-        const u32x4 w0 = __builtin_nontemporal_load(gl(dn_wave + 0 * 32 + lane));
-        const u32x4 w1 = __builtin_nontemporal_load(gl(dn_wave + 1 * 32 + lane));
-        const u32x4 w2 = __builtin_nontemporal_load(gl(dn_wave + 2 * 32 + lane));
-        const u32x4 w3 = __builtin_nontemporal_load(gl(dn_wave + 3 * 32 + lane));
-
-        const float wsc = a.dn_sc[(long long)(col0 + wm_c) * N_KB + kb_g];
-        const float isc = (do_inj && wm_c == 0) ? a.dn_sc[(long long)(LOW + nt) * N_KB + kb_g] : 0.f;
         const float xs_lane = (lane < R) ? a.x_sc[(long long)lane * N_KB + kb_g] : 0.0f;
-
-        hc_iu8_i32x2 bi_all[8];
-        if (do_inj && wm_c == 0) {
-            const int8_t* ip = a.dn_q + (long long)(LOW + nt) * K + k_wave + 8 * wm_h;
-#pragma unroll
-            for (int kk = 0; kk < 8; ++kk) {
-                const uint2 ib = *gl(reinterpret_cast<const uint2*>(ip + kk * 16));
-                bi_all[kk] = {(int)ib.x, (int)ib.y};
-            }
-        } else {
-#pragma unroll
-            for (int kk = 0; kk < 8; ++kk) bi_all[kk] = hc_iu8_i32x2{0, 0};
-        }
 
         hc_iu8_i32x8 d_blk[MT], d_inj[MT];
 #pragma unroll
@@ -283,6 +283,19 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                 __scoped_atomic_fetch_add(flags + 17, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             }
         }
+        // Pre-issue all 4 Phase-2 up_q HBM loads BEFORE waiting on Phase 1 device barrier!
+        {
+            const int q_p = wg >> 5;
+            const int dp_p = wg & 31;
+            const int s_p = wave >> 2;
+            const int sub_p = wave & 3;
+            const long long up_off_p = ((long long)s_p * 32 + dp_p) * 512;
+            const int bp_p = q_p * 16 + sub_p * 4;
+            uw[0] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(a.up_q + (long long)(bp_p + 0) * 65536 + up_off_p) + lane));
+            uw[1] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(a.up_q + (long long)(bp_p + 1) * 65536 + up_off_p) + lane));
+            uw[2] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(a.up_q + (long long)(bp_p + 2) * 65536 + up_off_p) + lane));
+            uw[3] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(a.up_q + (long long)(bp_p + 3) * 65536 + up_off_p) + lane));
+        }
         if (tid == 0) {
             while (__scoped_atomic_load_n(flags + 17, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < 16u) {
                 __builtin_amdgcn_s_sleep(1);
@@ -299,8 +312,6 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
 
     // ===== Phase 2: 4-pp/wave zero-dequant iu8 WMMA W_up + sigmoid mix (64 WGs x 16 waves) =====
     {
-        const int q = wg >> 5;
-        const int d_pair = wg & 31;
         const int d0 = wg * 32;
         const int kb_q = lane >> 4;
         const int u16 = lane & 15;
@@ -333,15 +344,6 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
         const int wm_m = lane & 15;
         const int wm_c = lane & 15;
         const int wm_h = lane >> 4;
-
-        const long long up_s_off = ((long long)s * 32 + d_pair) * 512;
-        const int base_p = q * 16 + sub * 4;
-        const u32x4 uw[4] = {
-            __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(a.up_q + (long long)(base_p + 0) * 65536 + up_s_off) + lane)),
-            __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(a.up_q + (long long)(base_p + 1) * 65536 + up_s_off) + lane)),
-            __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(a.up_q + (long long)(base_p + 2) * 65536 + up_s_off) + lane)),
-            __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(a.up_q + (long long)(base_p + 3) * 65536 + up_s_off) + lane)),
-        };
 
         hc_iu8_i32x8 da[MT], db[MT];
 #pragma unroll

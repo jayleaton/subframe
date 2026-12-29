@@ -20,9 +20,11 @@
 ## Verification
 
 - [ ] Ran `make check` (or the relevant subset) on the exact pushed head
-- [ ] Ran `make ci-local RAN="<what you ran>"` after the final push or rebase
+- [ ] Ran `make ci-local RAN="<what you ran>"` after the final push or rebase (maintainer, after importing fork commits onto a branch of this repository)
 - [ ] Added or updated tests for behavior changes (if applicable)
 - [ ] Checked public-identifier hygiene (`publish-check`) (if applicable)
+
+External / fork PRs: run `make check` locally and paste your command and result summary here. Leave the `Local verification` section below untouched; a maintainer imports your commits onto a branch of this repository and fills it with `make ci-local`.
 
 ## Local verification
 

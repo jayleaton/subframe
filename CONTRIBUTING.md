@@ -17,7 +17,7 @@ Workflow defaults:
 1. Cut a topic branch from `dev` and keep one logical change per PR.
 2. Fill in [.github/pull_request_template.md](.github/pull_request_template.md): summary, target branch, type of change, verification checklist, and the `Local verification` section (filled by `make ci-local`, never by hand).
 3. Open the PR against `dev`. Report bugs and propose features or model cores with the issue forms in [.github/ISSUE_TEMPLATE/](.github/ISSUE_TEMPLATE/); blank issues are disabled. Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
-4. Run `make check` on the change, push, then attest the exact head with `make ci-local RAN="make check"` (see below). A new push or rebase needs a new attestation.
+4. Run `make check` on the change, push, then attest the exact head with `make ci-local RAN="make check"` (see below). External contributors working from a fork follow [External / fork PRs](#external--fork-prs) instead. A new push or rebase needs a new attestation.
 5. `.github/CODEOWNERS` assigns `* @jayleaton`, so `main` requires `@jayleaton`'s code-owner approval before merge. Never merge your own PR into `main`; maintainers promote releases by opening a `dev` -> `main` PR with the same checks and attestation.
 6. Never push directly to `main` or `dev`; both receive changes through pull requests.
 
@@ -82,6 +82,18 @@ make ci-local RAN="make check"
 ```
 
 It runs no checks itself; it posts the `local-ci` commit status on the pushed SHA and fills the PR body's "Local verification" section (use [.github/pull_request_template.md](.github/pull_request_template.md) when opening the PR). A new push or rebase needs a new attestation. To report a failed head, run `make ci-local FAILED="<what failed>"` and fix it in a new commit rather than re-attesting. `make secret-scan` runs the pinned gitleaks scan on changed files (`ARGS=--all` scans every tracked file). `scripts/ci-local.sh` remains the hook-compatible entry point for `make check`.
+
+## External / fork PRs
+
+Contributions from forks targeting `dev` are welcome. `make ci-local` attests only a branch pushed to `jayleaton/subframe`; it refuses fork heads by design because it writes the `local-ci` status and the PR body on this repository, and the required checks always run trusted base code on the head as data.
+
+If you are contributing from a fork:
+
+1. Cut your topic branch from `dev`, make your change, and open the PR against `dev` from your fork.
+2. Run `make check` on your exact head (or the relevant subset) and paste the command and result summary in the PR description. Leave the `Local verification` section untouched: it is filled only by `make ci-local`.
+3. A maintainer imports your commits onto a branch of `jayleaton/subframe` preserving your authorship, attests that head with `make ci-local RAN="<what you ran>"`, and opens or continues the merge PR from that branch (linking back to your fork PR). The `Secret scan` and `Local verification` checks then run on the trusted base, and the normal review rules apply.
+
+Do not open fork PRs against `main`; release promotions come from `dev` via a maintainer PR.
 
 ## Code standards
 

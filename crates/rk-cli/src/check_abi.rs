@@ -9,8 +9,9 @@ use crate::manifest::Manifest;
 use crate::{help, load_core_library, next_arg, parse_u32};
 use rk_abi::{
     CoreHandle, CoreLaunchConfig, CoreLibrary, SF_ABI_VERSION_MAJOR, SF_ABI_VERSION_MINOR,
-    SF_STEP_DECODE, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY,
-    SfDeviceCaps, SfIsaCaps, SfModelDesc, StepInputView, StepOutputView, StepTelemetryView,
+    SF_CORE_CREATE_FLAG_DETERMINISTIC, SF_STEP_DECODE, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_PREFILL,
+    SF_STEP_VERIFY_REPLAY, SfDeviceCaps, SfIsaCaps, SfModelDesc, StepInputView, StepOutputView,
+    StepTelemetryView,
 };
 use serde_json::{Value, json};
 use std::mem::size_of;
@@ -21,6 +22,7 @@ struct CheckAbiArgs {
     core: Option<String>,
     model: Option<String>,
     device: Option<u32>,
+    deterministic: Option<bool>,
     manifest: Option<String>,
     json_out: bool,
 }
@@ -30,6 +32,7 @@ fn parse_args(args: &[String]) -> Result<Option<CheckAbiArgs>, String> {
         core: None,
         model: None,
         device: None,
+        deterministic: None,
         manifest: None,
         json_out: false,
     };
@@ -41,6 +44,7 @@ fn parse_args(args: &[String]) -> Result<Option<CheckAbiArgs>, String> {
             "--device" => {
                 cfg.device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
             }
+            "--deterministic" => cfg.deterministic = Some(true),
             "--manifest" => {
                 cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string());
             }
@@ -169,6 +173,11 @@ pub(crate) fn verify_core_library_with_launch(
         ));
     }
 
+    let det_flag = if meta.supports_deterministic() {
+        SF_STEP_FLAG_DETERMINISTIC
+    } else {
+        0
+    };
     let prompt = [1u32, 2, 3, 4];
     let mut prefill_out = [0u32; 1];
     let mut tel = StepTelemetryView::default();
@@ -176,7 +185,7 @@ pub(crate) fn verify_core_library_with_launch(
         .step(
             &StepInputView {
                 mode: SF_STEP_PREFILL,
-                flags: SF_STEP_FLAG_DETERMINISTIC,
+                flags: det_flag,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[0],
@@ -211,7 +220,7 @@ pub(crate) fn verify_core_library_with_launch(
         .step(
             &StepInputView {
                 mode: SF_STEP_DECODE,
-                flags: SF_STEP_FLAG_DETERMINISTIC,
+                flags: det_flag,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[prompt.len() as u32],
@@ -265,7 +274,7 @@ pub(crate) fn verify_core_library_with_launch(
         .step(
             &StepInputView {
                 mode: SF_STEP_VERIFY_REPLAY,
-                flags: SF_STEP_FLAG_DETERMINISTIC,
+                flags: det_flag,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[(prompt.len() + 1) as u32],
@@ -319,7 +328,7 @@ pub(crate) fn verify_core_library_with_launch(
         .step(
             &StepInputView {
                 mode: SF_STEP_PREFILL,
-                flags: SF_STEP_FLAG_DETERMINISTIC,
+                flags: det_flag,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[0],
@@ -359,7 +368,7 @@ pub(crate) fn verify_core_library_with_launch(
         .map_err(|e| format!("slot_reset after batch_commit_preflight_atomicity failed: {e}"))?;
 
     if meta.supports_logits_topk() {
-        probes::check_positive_logits_topk(&mut handle, slot_id, &prompt, meta.model.vocab_size)?;
+        probes::check_positive_logits_topk(&mut handle, &meta, slot_id, &prompt)?;
         checks.push("logits_topk");
         handle
             .slot_reset(slot_id)
@@ -449,10 +458,17 @@ pub(crate) fn cmd_check_abi(args: &[String]) -> Result<String, String> {
         )
     })?;
 
-    let launch = Manifest::resolve_launch_config(manifest, model_dir, device, 4, 256)?;
+    let mut launch = Manifest::resolve_launch_config(manifest, model_dir, device, 4, 256)?;
+    if cfg.deterministic == Some(true) {
+        launch.create.flags |= SF_CORE_CREATE_FLAG_DETERMINISTIC;
+    }
     verify_core_library_with_launch(lib, &core_spec, &launch, cfg.json_out)
 }
 
 #[cfg(test)]
 #[path = "check_abi_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "check_abi_issue50_tests.rs"]
+mod issue50_tests;

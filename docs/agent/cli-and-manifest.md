@@ -18,7 +18,7 @@ subframe new <name> [--lang <rust|c|cpp|zig>] [--backend <cpu|cuda|hip|metal>] [
 
 ### `subframe check-abi` — Validate core against `include/subframe_core.h` (`v1.0-candidate`, `0.x` pre-freeze)
 ```sh
-subframe check-abi [--core <path|mock>] [--model <dir>] [--device <idx>] [--manifest <subframe.toml>] [--json]
+subframe check-abi [--core <path|mock>] [--model <dir>] [--device <idx>] [--deterministic] [--manifest <subframe.toml>] [--json]
 ```
 - Runs: dynamic/static load -> `probe_caps` struct-size check -> `core_create` -> `core_load_weights` -> `core_describe` & `core_capabilities_json` (must be JSON object) -> `slot_alloc` -> `slot_stats` -> `PREFILL` -> positive `slot_clone_cow` check (when `SF_CORE_CAP_SLOT_COW` is advertised; reported as `"slot_cow"` in `--json` `"checks"`) -> `DECODE` -> positive `USE_MTP` check (`1 <= out_accepted_counts[0] <= max_draft_width + 1`, token bounds, and deterministic plain-decode parity when `SF_CORE_CAP_IN_MODEL_MTP` is advertised; reported as `"in_model_mtp"`) -> `slot_snapshot` -> `slot_rollback` -> `VERIFY_REPLAY` -> `slot_commit_batch` -> buffer-capacity, `PREFILL_NO_LOGITS`, and bad-geometry preflight probes (short-by-one `PREFILL`/`DECODE`/`VERIFY_REPLAY` must return `SF_ERR_BUFFER_TOO_SMALL` without advancing slot state, and invalid `row_counts` must fail; reported as `"step_buffer_and_geometry"`) -> negative checks (`SF_ERR_UNSUPPORTED` on unadvertised `RETURN_TOPK` / `USE_MTP`) -> positive `RETURN_TOPK` + `ALL_ROW_LOGITS` check (`top_ids[0] == argmax`, descending `top_logits`, finite `row_lse`, when `SF_CORE_CAP_LOGITS_TOPK` is advertised; reported as `"logits_topk"`) -> `slot_reset` -> `slot_free` -> zero-leak `slot_stats`.
 - Creates a 4-slot probe instance (`max_batch_slots = 4`, `max_seq_len = 256`) regardless of `[serve].max_batch_size` in `subframe.toml`.
@@ -31,7 +31,7 @@ subframe serve [--manifest <subframe.toml>] [--core <path|mock>] [--model <dir>]
           [--model-name <name>] [--profile <hardware.toml>] \
           [--drafter <path|mock|none>] [--spec-mode <auto|off|mtp|draft>] \
           [--host <addr>] [--port <port>] [--allow-reload] \
-          [--max-batch-size <n>] [--max-context-tokens <n>] [--device <idx>] \
+          [--max-batch-size <n>] [--max-context-tokens <n>] [--device <idx>] [--deterministic] \
           [--tp <n>] [--pp <n>] [--ep <n>] [--rank <r>] [--devices <d0,d1,...>] \
           [--comm-transport <kind>] [--rendezvous <host:port>] [--external-workers]
 ```
@@ -48,7 +48,7 @@ subframe worker --tp <n> [--pp <n>] [--ep <n>] --rank <r> --rendezvous <host:por
           [--aux-dir <dir>] [--spill-dir <dir>] [--core-options-json <json>] \
           [--profile <hardware.toml>] [--drafter <path|mock|none>] [--spec-mode <auto|off|mtp|draft>] \
           [--max-batch-size <n>] [--max-context-tokens <n>] \
-          [--device <idx>] [--devices <d0,d1,...>] [--comm-transport <kind>]
+          [--device <idx>] [--deterministic] [--devices <d0,d1,...>] [--comm-transport <kind>]
 ```
 - Requires `world_size > 1`, `1 <= --rank < world_size`, and a non-zero `--rendezvous <host:port>`. `--comm-transport` defaults to `pcie_p2p`.
 - Drives its local core in lockstep with coordinator rank 0 over the control-plane rendezvous link and exits cleanly on coordinator shutdown.
@@ -66,7 +66,7 @@ subframe bench [--testkit-dir <path/to/testkit/src>] [--url <http://host:port>] 
 ```sh
 subframe bench-decode [--manifest <subframe.toml>] [--core <path|mock>] [--model <dir>] \
                  [--batch-size <n>] [--prompt-tokens <n>] [--steps <n>] \
-                 [--warmup <n>] [--profile] [--device <idx>] \
+                 [--warmup <n>] [--profile] [--device <idx>] [--deterministic] \
                  [--tp <n>] [--pp <n>] [--ep <n>] [--devices <d0,d1,...>] \
                  [--comm-transport <kind>] [--rendezvous <host:port>] [--external-workers] [--json]
 ```
@@ -79,7 +79,7 @@ subframe bench-decode [--manifest <subframe.toml>] [--core <path|mock>] [--model
 subframe kl-eval [--manifest <subframe.toml>] [--core <path|mock>] [--ref-core <path|mock>] \
             [--url <http://host:port>] [--ref-url <http://host:port>] \
             [--mode <decode|decode16|prefill>] [--tokens <n>] [--top-k <k>] \
-            [--device <idx>] [--model <dir>] [--ref-model <dir>] [--out <path>]
+            [--device <idx>] [--deterministic] [--model <dir>] [--ref-model <dir>] [--out <path>]
 ```
 - Defaults: `--ref-core mock`, `--mode decode16`, `--tokens 256`, `--top-k 64`.
 - Requires `SF_CORE_CAP_LOGITS_TOPK` (`SF_STEP_FLAG_RETURN_TOPK` + `out_row_lse`) and `vocab_size >= 4096` for the built-in deterministic probe sequence. Rejects empty rows, mismatched widths, duplicate/out-of-range IDs, non-finite/overflowing logits, and negative/non-finite KL.
@@ -132,6 +132,7 @@ core_options_json = ""            # optional core-specific JSON string passed to
 model_name = "my-served-model"    # optional served /v1/models ID override
 profile = "hardware/rtx6000.toml" # optional hardware profile path
 device = 0                        # u32 device index
+deterministic = false             # bool: sets SF_CORE_CREATE_FLAG_DETERMINISTIC at core_create
 drafter = "none"                  # optional drafter dir, "mock", "none", or ""
 spec_mode = "auto"                # "auto" | "off" | "mtp" | "draft"
 

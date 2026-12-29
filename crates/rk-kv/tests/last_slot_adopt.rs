@@ -380,6 +380,14 @@ impl KvSlotExecutor for SpySlotExecutor {
         self.draft_resets.push(slot_id);
         Ok(())
     }
+
+    fn draft_spill_slot(&mut self, _slot_id: u32) -> Result<(), AbiError> {
+        Ok(())
+    }
+
+    fn draft_restore_slot(&mut self, _slot_id: u32) -> Result<(), AbiError> {
+        Ok(())
+    }
 }
 
 fn test_cache_cfg(hybrid_ssm: bool, max_cached: usize) -> PrefixCacheConfig {

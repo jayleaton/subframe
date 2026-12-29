@@ -87,6 +87,8 @@ mod tests {
             draft_clone_slot: None,
             draft_absorb: None,
             draft_propose: None,
+            draft_spill: None,
+            draft_restore: None,
             vision_encode: None,
             vision_span_free: None,
         };
@@ -120,5 +122,27 @@ mod tests {
         write_fixed_c_str(&mut buf, "abcdefghijkl");
         assert_eq!(fixed_c_str(&buf), "abcdefg");
         assert_eq!(buf[7], 0);
+    }
+
+    #[test]
+    fn core_create_deterministic_flag_validation_and_partial_drafter_rejection() {
+        let valid_det = CoreCreateConfig {
+            flags: SF_CORE_CREATE_FLAG_DETERMINISTIC,
+            ..Default::default()
+        };
+        valid_det
+            .validate()
+            .expect("SF_CORE_CREATE_FLAG_DETERMINISTIC must pass validation");
+        let bad_det = CoreCreateConfig {
+            flags: 1u32 << 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_det.validate(),
+            Err(AbiError::InvalidConfig {
+                field: "create.flags",
+                ..
+            })
+        ));
     }
 }

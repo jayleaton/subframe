@@ -354,6 +354,7 @@ pub(crate) struct WorkerSpawnSpec<'a> {
     pub(crate) aux_dir: Option<&'a str>,
     pub(crate) spill_dir: Option<&'a str>,
     pub(crate) core_options_json: Option<&'a str>,
+    pub(crate) deterministic: bool,
     pub(crate) drafter: Option<&'a str>,
     pub(crate) spec_mode: SpecMode,
     pub(crate) max_batch_size: usize,
@@ -434,6 +435,9 @@ pub(crate) fn build_worker_args_with_token(
     if let Some(opts) = spec.core_options_json {
         args.push("--core-options-json".to_string());
         args.push(opts.to_string());
+    }
+    if spec.deterministic {
+        args.push("--deterministic".to_string());
     }
     args
 }

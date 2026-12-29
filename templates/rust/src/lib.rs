@@ -584,6 +584,8 @@ static CORE_VTABLE_V1: SfCoreVtableV1 = SfCoreVtableV1 {
     draft_clone_slot: None,
     draft_absorb: None,
     draft_propose: None,
+    draft_spill: None,
+    draft_restore: None,
     vision_encode: None,
     vision_span_free: None,
 };

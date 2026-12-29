@@ -15,10 +15,10 @@ use crate::state::{
 use core::mem::size_of;
 use rk_abi::{
     SF_ABI_VERSION, SF_DRAFTER_FLAG_EMITS_CONFIDENCES, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
-    SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SF_DTYPE_FP32, SF_ERR_BUFFER_TOO_SMALL,
-    SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_ERR_STATE_NOT_REPLAYABLE, SF_OK, SfCore,
-    SfCoreVtableV1, SfDraftLoadParams, SfDraftProposeInput, SfDraftProposeOutput, SfDrafter,
-    SfDrafterDesc, SfStatus, SfVisionInput, SfVisionSpan,
+    SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SF_DRAFTER_FLAG_SUPPORTS_SPILL, SF_DTYPE_FP32,
+    SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_ERR_STATE_NOT_REPLAYABLE,
+    SF_OK, SfCore, SfCoreVtableV1, SfDraftLoadParams, SfDraftProposeInput, SfDraftProposeOutput,
+    SfDrafter, SfDrafterDesc, SfStatus, SfVisionInput, SfVisionSpan,
 };
 
 unsafe extern "C" fn mock_draft_load(
@@ -66,7 +66,8 @@ unsafe extern "C" fn mock_draft_load(
         est_draft_us: 25,
         drafter_flags: SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
             | SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
-            | SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+            | SF_DRAFTER_FLAG_EMITS_CONFIDENCES
+            | SF_DRAFTER_FLAG_SUPPORTS_SPILL,
     };
     // SAFETY: `out_drafter` is non-null.
     unsafe {
@@ -124,6 +125,9 @@ unsafe extern "C" fn mock_draft_clone_slot(
     if src_i >= d.slots.len() || dst_i >= d.slots.len() {
         return fail_core(c, SF_ERR_INVALID_SLOT, "drafter clone slot_id out of range");
     }
+    if d.slots[src_i].spilled {
+        return fail_core(c, SF_ERR_INVALID_SLOT, "drafter src_slot_id is spilled");
+    }
     let Some(core_src) = c.slots.get(src_i) else {
         return fail_core(c, SF_ERR_INVALID_SLOT, "core src_slot_id out of range");
     };
@@ -136,6 +140,7 @@ unsafe extern "C" fn mock_draft_clone_slot(
         );
     }
     d.slots[dst_i] = DrafterSlot {
+        spilled: false,
         absorbed_state: core_src.state_history[prefix],
         absorbed_len: prefix,
         last_absorbed_count: prefix_tokens,
@@ -173,7 +178,11 @@ unsafe extern "C" fn mock_draft_absorb(
         if !c_slot.active || c_slot.spilled {
             return fail_core(c, SF_ERR_INVALID_SLOT, "draft_absorb slot inactive");
         }
+        if d.slots[idx].spilled {
+            return fail_core(c, SF_ERR_INVALID_SLOT, "draft_absorb slot is spilled");
+        }
         d.slots[idx] = DrafterSlot {
+            spilled: false,
             absorbed_state: c_slot.current_state(),
             absorbed_len: c_slot.seq_len,
             last_absorbed_count: counts[i],
@@ -240,6 +249,9 @@ unsafe extern "C" fn mock_draft_propose(
         let Some(d_slot) = d.slots.get(idx) else {
             return fail_core(c, SF_ERR_INVALID_SLOT, "draft_propose slot_id out of range");
         };
+        if d_slot.spilled {
+            return fail_core(c, SF_ERR_INVALID_SLOT, "draft_propose slot is spilled");
+        }
         let k = widths[i].min(d.max_draft_width) as usize;
         if cursor + k > cap {
             return fail_core(c, SF_ERR_BUFFER_TOO_SMALL, "out_draft_tokens cap too small");
@@ -280,6 +292,48 @@ unsafe extern "C" fn mock_draft_propose(
         }
         cursor += k;
     }
+    SF_OK
+}
+
+unsafe extern "C" fn mock_draft_spill(
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
+    slot_id: u32,
+) -> SfStatus {
+    let Some(c) = (unsafe { core_mut(core) }) else {
+        return SF_ERR_INVALID_ARG;
+    };
+    c.last_err.clear();
+    if drafter.is_null() {
+        return fail_core(c, SF_ERR_INVALID_ARG, "drafter is NULL");
+    }
+    // SAFETY: Non-null `drafter` created by `mock_draft_load`.
+    let d = unsafe { &mut *drafter.cast::<MockDrafterState>() };
+    let Some(slot) = d.slots.get_mut(slot_id as usize) else {
+        return fail_core(c, SF_ERR_INVALID_SLOT, "draft_spill slot_id out of range");
+    };
+    slot.spilled = true;
+    SF_OK
+}
+
+unsafe extern "C" fn mock_draft_restore(
+    core: *mut SfCore,
+    drafter: *mut SfDrafter,
+    slot_id: u32,
+) -> SfStatus {
+    let Some(c) = (unsafe { core_mut(core) }) else {
+        return SF_ERR_INVALID_ARG;
+    };
+    c.last_err.clear();
+    if drafter.is_null() {
+        return fail_core(c, SF_ERR_INVALID_ARG, "drafter is NULL");
+    }
+    // SAFETY: Non-null `drafter` created by `mock_draft_load`.
+    let d = unsafe { &mut *drafter.cast::<MockDrafterState>() };
+    let Some(slot) = d.slots.get_mut(slot_id as usize) else {
+        return fail_core(c, SF_ERR_INVALID_SLOT, "draft_restore slot_id out of range");
+    };
+    slot.spilled = false;
     SF_OK
 }
 
@@ -372,6 +426,8 @@ pub static MOCK_VTABLE_V1: SfCoreVtableV1 = SfCoreVtableV1 {
     draft_clone_slot: Some(mock_draft_clone_slot),
     draft_absorb: Some(mock_draft_absorb),
     draft_propose: Some(mock_draft_propose),
+    draft_spill: Some(mock_draft_spill),
+    draft_restore: Some(mock_draft_restore),
     vision_encode: Some(mock_vision_encode),
     vision_span_free: Some(mock_vision_span_free),
 };

@@ -3,7 +3,7 @@
 use crate::executor::KvSlotExecutor;
 use crate::prefix_cache::{CachedPrefixEntry, PrefixCache};
 use crate::{KvTier, PrefixMatch};
-use rk_abi::{AbiError, StatusCode};
+use rk_abi::{AbiError, SF_DRAFTER_FLAG_SUPPORTS_SPILL, StatusCode};
 use rk_telemetry::MetricsRegistry;
 
 impl PrefixCache {
@@ -132,8 +132,22 @@ impl PrefixCache {
             return Ok(false);
         }
 
+        let victim_slot = self.entries[victim_idx].cache_slot;
+        let drafter_synced = self.entries[victim_idx].drafter_synced;
         let record = self.entries[victim_idx].spill_record();
         self.spill_store.spill(&record, target_tier, exec)?;
+        if let Some(desc) = exec.drafter_desc() {
+            if drafter_synced && (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_SPILL) != 0 {
+                if let Err(err) = exec.draft_spill_slot(victim_slot) {
+                    let rollback_record = self.entries[victim_idx].spill_record();
+                    let _ = self.spill_store.restore(&rollback_record, exec);
+                    return Err(err);
+                }
+            } else {
+                let _ = exec.draft_reset_slot(victim_slot);
+                self.entries[victim_idx].drafter_synced = false;
+            }
+        }
         self.move_entry_tier(victim_idx, target_tier);
         if let Some(m) = metrics {
             m.record_prefix_spill();

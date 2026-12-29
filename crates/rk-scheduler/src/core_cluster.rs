@@ -332,6 +332,30 @@ impl KvSlotExecutor for CoreCluster {
     fn draft_reset_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
         CoreCluster::draft_reset_slot(self, slot_id)
     }
+
+    #[inline]
+    fn draft_spill_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let Some(drafter) = self.drafter.as_mut() else {
+            return Ok(());
+        };
+        if let Some(coord) = self.coordinator.as_mut() {
+            coord.draft_spill_slot(drafter, slot_id)
+        } else {
+            drafter.spill_slot(slot_id)
+        }
+    }
+
+    #[inline]
+    fn draft_restore_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let Some(drafter) = self.drafter.as_mut() else {
+            return Ok(());
+        };
+        if let Some(coord) = self.coordinator.as_mut() {
+            coord.draft_restore_slot(drafter, slot_id)
+        } else {
+            drafter.restore_slot(slot_id)
+        }
+    }
 }
 
 #[cfg(test)]

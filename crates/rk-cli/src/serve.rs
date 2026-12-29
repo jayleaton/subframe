@@ -11,7 +11,10 @@ use crate::topology::{
     resolve_topology,
 };
 use crate::{help, load_core_library};
-use rk_abi::{CoreCreateConfig, CoreLaunchConfig, SF_BACKEND_CPU_MOCK, WeightLoadConfig};
+use rk_abi::{
+    CoreCreateConfig, CoreLaunchConfig, SF_BACKEND_CPU_MOCK, SF_CORE_CREATE_FLAG_DETERMINISTIC,
+    WeightLoadConfig,
+};
 use rk_kv::KvBudget;
 use rk_scheduler::{
     CoordinatorRendezvous, DEFAULT_RENDEZVOUS_TIMEOUT, EngineConfig, SchedulerConfig, SpecMode,
@@ -162,13 +165,17 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
             device_index: rank0_device,
             max_batch_slots: resolved.max_batch_size.min(u32::MAX as usize) as u32,
             max_seq_len: resolved.max_context_tokens.min(u32::MAX as usize) as u32,
+            flags: if resolved.deterministic {
+                SF_CORE_CREATE_FLAG_DETERMINISTIC
+            } else {
+                0
+            },
             topology: if active_topology.is_distributed() {
                 Some(active_topology.clone())
             } else {
                 resolved.topology.clone()
             },
             core_options_json: resolved.core_options_json.clone(),
-            ..Default::default()
         },
         weights: WeightLoadConfig {
             model_dir: resolved.model.clone(),
@@ -227,6 +234,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
                     aux_dir: resolved.aux_dir.as_deref(),
                     spill_dir: resolved.spill_dir.as_deref(),
                     core_options_json: resolved.core_options_json.as_deref(),
+                    deterministic: resolved.deterministic,
                     drafter: resolved.drafter_spec.as_deref(),
                     spec_mode: resolved.spec_mode,
                     max_batch_size: resolved.max_batch_size,

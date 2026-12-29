@@ -48,6 +48,7 @@ pub struct Scheduler {
     pub(crate) draining: Vec<DrainingStream>,
     pub(crate) next_request_id: u64,
     pub(crate) core_supports_batched_prefill: bool,
+    pub(crate) core_supports_deterministic: bool,
     pub(crate) core_supports_logits_topk: bool,
     pub(crate) core_supports_sampled_step: bool,
     pub(crate) core_supports_vision: bool,
@@ -161,6 +162,7 @@ impl Scheduler {
             draining: Vec::new(),
             next_request_id: 1,
             core_supports_batched_prefill: features.batched_prefill,
+            core_supports_deterministic: features.deterministic,
             core_supports_logits_topk: features.logits_topk,
             core_supports_sampled_step: features.sampled_step,
             core_supports_vision: features.vision_encode,
@@ -170,6 +172,15 @@ impl Scheduler {
             physical_slot_state_uncertain: None,
             health: None,
         })
+    }
+
+    #[inline]
+    pub(crate) const fn deterministic_step_flag(&self) -> u32 {
+        if self.core_supports_deterministic {
+            rk_abi::SF_STEP_FLAG_DETERMINISTIC
+        } else {
+            0
+        }
     }
 
     pub(crate) fn set_generation(&mut self, generation: u64) {

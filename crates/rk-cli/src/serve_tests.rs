@@ -238,6 +238,7 @@ fn build_worker_args_isolates_manifest_and_forwards_token() {
         aux_dir: None,
         spill_dir: None,
         core_options_json: None,
+        deterministic: false,
         drafter: None,
         spec_mode: SpecMode::Auto,
         max_batch_size: 8,
@@ -249,10 +250,12 @@ fn build_worker_args_isolates_manifest_and_forwards_token() {
     let argv = build_worker_args(&no_manifest_spec, 1, 1, "127.0.0.1:9000");
     assert!(argv.windows(2).any(|w| w == ["--drafter", "none"]));
     assert!(argv.iter().any(|a| a == "--no-manifest"));
+    assert!(!argv.iter().any(|a| a == "--deterministic"));
 
     let alt_manifest = Path::new("/opt/alt/subframe.toml");
     let with_manifest_spec = WorkerSpawnSpec {
         manifest_path: Some(alt_manifest),
+        deterministic: true,
         drafter: Some("mock"),
         ..no_manifest_spec
     };
@@ -265,6 +268,7 @@ fn build_worker_args_isolates_manifest_and_forwards_token() {
     );
     assert!(!argv2.iter().any(|a| a == "--no-manifest"));
     assert!(argv2.windows(2).any(|w| w == ["--drafter", "mock"]));
+    assert!(argv2.iter().any(|a| a == "--deterministic"));
     assert!(
         argv2
             .windows(2)

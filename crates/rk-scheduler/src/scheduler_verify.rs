@@ -9,8 +9,8 @@ use crate::scheduler::Scheduler;
 use crate::scheduler_steps::record_step_telemetry_parts;
 use crate::spec::{allocate_batch_widths_marginal, allocate_batch_widths_with_draft};
 use rk_abi::{
-    SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_RETURN_TOPK,
-    SF_STEP_VERIFY_REPLAY, StepInputView, StepOutputView, StepTelemetryView,
+    SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_VERIFY_REPLAY, StepInputView,
+    StepOutputView, StepTelemetryView,
 };
 use std::time::Instant;
 
@@ -285,7 +285,7 @@ impl Scheduler {
             0
         };
         let total_tokens = self.scratch.token_ids.len();
-        let flags = SF_STEP_FLAG_DETERMINISTIC
+        let flags = self.deterministic_step_flag()
             | if any_sampled {
                 SF_STEP_FLAG_RETURN_TOPK
             } else {

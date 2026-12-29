@@ -1,8 +1,8 @@
 //! Zero-dependency `subframe.toml` project manifest loader and auto-discovery.
 
 use rk_abi::{
-    CoreCreateConfig, CoreLaunchConfig, TopologyConfig, WeightLoadConfig, parse_comm_transport,
-    parse_kv_group_mode,
+    CoreCreateConfig, CoreLaunchConfig, SF_CORE_CREATE_FLAG_DETERMINISTIC, TopologyConfig,
+    WeightLoadConfig, parse_comm_transport, parse_kv_group_mode,
 };
 use rk_scheduler::SpecMode;
 use rk_tokenizer::ThinkTags;
@@ -26,6 +26,7 @@ pub(crate) struct Manifest {
     pub model_name: Option<String>,
     pub profile: Option<String>,
     pub device: Option<u32>,
+    pub deterministic: Option<bool>,
     pub drafter: Option<String>,
     pub spec_mode: Option<SpecMode>,
     pub topology: Option<TopologyConfig>,
@@ -154,6 +155,7 @@ impl Manifest {
                     }
                 }
                 ("core", "device") => m.device = Some(parse_u32(val, line_no)?),
+                ("core", "deterministic") => m.deterministic = Some(parse_bool(val, line_no)?),
                 ("core", "drafter") => {
                     let s = parse_string(val, line_no)?;
                     m.drafter = Some(resolve_special_path(&s, base_dir, &["mock", "none", ""]));
@@ -314,7 +316,11 @@ impl Manifest {
                 device_index,
                 max_batch_slots,
                 max_seq_len,
-                flags: 0,
+                flags: if manifest.and_then(|m| m.deterministic).unwrap_or(false) {
+                    SF_CORE_CREATE_FLAG_DETERMINISTIC
+                } else {
+                    0
+                },
                 topology: manifest.and_then(|m| m.topology.clone()),
                 core_options_json: manifest.and_then(|m| m.core_options_json.clone()),
             },

@@ -10,10 +10,10 @@ Any language that can compile a native shared library (`.so` on Linux, `.dylib` 
    ```c
    const SfCoreVtableV1 *sf_core_export_v1(void);
    ```
-2. Populate a static `SfCoreVtableV1` (`216` bytes on 64-bit) with:
-   - `struct_size = 216`, `abi_version = 0x00010000` (`SF_ABI_VERSION`).
+2. Populate a static `SfCoreVtableV1` (`232` bytes on 64-bit) with:
+   - `struct_size = 232`, `abi_version = 0x00010000` (`SF_ABI_VERSION`).
    - All **18 required function pointers** non-NULL (`probe_caps`, `core_create`, `core_load_weights`, `core_describe`, `core_capabilities_json`, `core_destroy`, `core_last_error`, `slot_alloc`, `slot_free`, `slot_reset`, `slot_clone_cow`, `slot_snapshot`, `slot_commit_batch`, `slot_rollback`, `slot_spill`, `slot_restore`, `slot_stats`, `step`).
-   - Optional `draft_*` (6 pointers) and `vision_*` (2 pointers) set to **all NULL** or **all non-NULL**.
+   - Optional `draft_*` (8 pointers) and `vision_*` (2 pointers) set to **all NULL** or **all non-NULL**.
 3. Follow the 5 runtime invariants:
    - Validate `struct_size` and `(abi_version >> 16) == 1` on inputs; set both on outputs.
    - `core_last_error(core)` never returns `NULL` (return `""` when clear; thread-local when `core == NULL`).

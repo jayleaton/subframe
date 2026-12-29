@@ -9,7 +9,7 @@ use crate::spill_store::{CoreKvSpillStore, KvSpillRecord, KvSpillStore};
 use crate::{KvBlockId, KvTier, TierUsage, VisionHashSpan};
 use rk_abi::{
     AbiError, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
-    StatusCode,
+    SF_DRAFTER_FLAG_SUPPORTS_SPILL, StatusCode,
 };
 use rk_telemetry::MetricsRegistry;
 use std::sync::Arc;
@@ -22,6 +22,7 @@ pub(crate) struct CachedPrefixEntry {
     pub(crate) estimated_bytes: u64,
     pub(crate) hit_count: u64,
     pub(crate) last_used_tick: u64,
+    pub(crate) drafter_synced: bool,
 }
 
 impl CachedPrefixEntry {
@@ -235,6 +236,16 @@ impl PrefixCache {
                 return self.quarantine_on_recoverable_err(exec, entry_idx, err, metrics);
             }
             self.move_entry_tier(entry_idx, KvTier::Device);
+            if let Some(desc) = exec.drafter_desc() {
+                let supports_spill = (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_SPILL) != 0;
+                if self.entries[entry_idx].drafter_synced && supports_spill {
+                    if let Err(err) = exec.draft_restore_slot(src_slot) {
+                        return self.quarantine_on_recoverable_err(exec, entry_idx, err, metrics);
+                    }
+                } else {
+                    self.entries[entry_idx].drafter_synced = false;
+                }
+            }
             if let Some(m) = metrics {
                 m.record_prefix_restore();
             }
@@ -284,11 +295,18 @@ impl PrefixCache {
         };
 
         if let Some(adopted) = adopted_entry {
-            if let Some(desc) = exec.drafter_desc()
-                && (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) == 0
-            {
-                let _ = exec.draft_reset_slot(dst_slot_id);
-            }
+            let drafter_state_synced = if let Some(desc) = exec.drafter_desc() {
+                let supports_clone =
+                    (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0;
+                if adopted.drafter_synced && supports_clone {
+                    true
+                } else {
+                    let _ = exec.draft_reset_slot(dst_slot_id);
+                    false
+                }
+            } else {
+                true
+            };
             let first_greedy_token = if exact_prompt_match {
                 Some(adopted.first_greedy_token)
             } else {
@@ -304,21 +322,28 @@ impl PrefixCache {
                 exact_prompt_match,
                 first_greedy_token,
                 cache_block_id,
+                drafter_state_synced,
             }));
         }
 
-        if let Some(desc) = exec.drafter_desc() {
-            if (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0 {
+        let entry_drafter_synced = self.entries[entry_idx].drafter_synced;
+        let drafter_state_synced = if let Some(desc) = exec.drafter_desc() {
+            let supports_clone = (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0;
+            if entry_drafter_synced && supports_clone {
                 if let Err(err) =
                     exec.draft_clone_slot(src_slot, dst_slot_id, matched_tokens as u32)
                 {
                     let _ = exec.slot_free(dst_slot_id);
                     return Err(err);
                 }
+                true
             } else {
                 let _ = exec.draft_reset_slot(dst_slot_id);
+                false
             }
-        }
+        } else {
+            true
+        };
 
         self.tick += 1;
         let entry = &mut self.entries[entry_idx];
@@ -341,6 +366,7 @@ impl PrefixCache {
             exact_prompt_match,
             first_greedy_token,
             cache_block_id,
+            drafter_state_synced,
         }))
     }
 
@@ -353,6 +379,31 @@ impl PrefixCache {
         tokens: &[u32],
         vision_spans: &[VisionHashSpan],
         first_greedy_token: u32,
+        metrics: Option<&MetricsRegistry>,
+    ) -> Result<Option<KvBlockId>, AbiError> {
+        self.cache_post_prefill_with_drafter_sync_exec(
+            exec,
+            src_slot_id,
+            tokens,
+            vision_spans,
+            first_greedy_token,
+            true,
+            metrics,
+        )
+    }
+
+    /// Snapshot a post-prefill slot while recording whether `src_slot_id`'s external drafter
+    /// state is synced to `tokens`. When `src_drafter_synced` is `false`, the cached slot keeps
+    /// target KV only and resets its drafter slot instead of cloning stale drafter state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_post_prefill_with_drafter_sync_exec<E: KvSlotExecutor>(
+        &mut self,
+        exec: &mut E,
+        src_slot_id: u32,
+        tokens: &[u32],
+        vision_spans: &[VisionHashSpan],
+        first_greedy_token: u32,
+        src_drafter_synced: bool,
         metrics: Option<&MetricsRegistry>,
     ) -> Result<Option<KvBlockId>, AbiError> {
         if !self.config.supports_slot_cow
@@ -410,15 +461,24 @@ impl PrefixCache {
             }
         };
 
-        if let Some(desc) = exec.drafter_desc()
-            && (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0
-            && exec
-                .draft_clone_slot(src_slot_id, cache_slot, tokens.len() as u32)
-                .is_err()
-        {
-            let _ = exec.slot_free(cache_slot);
-            return Ok(None);
-        }
+        let drafter_synced = if let Some(desc) = exec.drafter_desc() {
+            if src_drafter_synced && (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) != 0
+            {
+                if exec
+                    .draft_clone_slot(src_slot_id, cache_slot, tokens.len() as u32)
+                    .is_err()
+                {
+                    let _ = exec.slot_free(cache_slot);
+                    return Ok(None);
+                }
+                true
+            } else {
+                let _ = exec.draft_reset_slot(cache_slot);
+                false
+            }
+        } else {
+            false
+        };
 
         self.tick += 1;
         let content_id = key.content_id;
@@ -432,6 +492,7 @@ impl PrefixCache {
             estimated_bytes,
             hit_count: 0,
             last_used_tick: self.tick,
+            drafter_synced,
         });
         self.usage.device_bytes_used = self.usage.device_bytes_used.saturating_add(estimated_bytes);
         self.usage.cached_entries += 1;

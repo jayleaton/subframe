@@ -1,11 +1,18 @@
 //! Positive and negative optional-capability probes for `subframe check-abi`.
 
 use rk_abi::{
-    AbiError, CoreHandle, CoreMetadata, SF_CORE_CAP_DETERMINISTIC, SF_INVALID_SLOT_ID,
-    SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_DETERMINISTIC,
-    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL, StatusCode, StepInputView,
-    StepOutputView,
+    AbiError, CoreHandle, CoreMetadata, SF_INVALID_SLOT_ID, SF_STEP_DECODE,
+    SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_RETURN_TOPK,
+    SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL, StatusCode, StepInputView, StepOutputView,
 };
+
+fn det_flag(meta: &CoreMetadata) -> u32 {
+    if meta.supports_deterministic() {
+        SF_STEP_FLAG_DETERMINISTIC
+    } else {
+        0
+    }
+}
 
 pub(crate) fn validate_topk_rows(
     label: &str,
@@ -95,7 +102,7 @@ pub(crate) fn verify_and_free_cow_slot(
         .step(
             &StepInputView {
                 mode: SF_STEP_DECODE,
-                flags: SF_STEP_FLAG_DETERMINISTIC,
+                flags: det_flag(meta),
                 top_k: 0,
                 slot_ids: &[cow_slot],
                 pos_offsets: &[pos_offset],
@@ -121,9 +128,7 @@ pub(crate) fn verify_and_free_cow_slot(
             cow_decode_out[0], meta.model.vocab_size
         ));
     }
-    if (meta.model.core_cap_flags & SF_CORE_CAP_DETERMINISTIC) != 0
-        && cow_decode_out[0] != expected_src_tok
-    {
+    if meta.supports_deterministic() && cow_decode_out[0] != expected_src_tok {
         return Err(format!(
             "slot_clone_cow dst diverged from src under SF_CORE_CAP_DETERMINISTIC: dst={} != src={expected_src_tok}",
             cow_decode_out[0]
@@ -136,10 +141,12 @@ pub(crate) fn verify_and_free_cow_slot(
 
 pub(crate) fn check_positive_logits_topk(
     handle: &mut CoreHandle,
+    meta: &CoreMetadata,
     slot_id: u32,
     prompt: &[u32],
-    vocab_size: u32,
 ) -> Result<(), String> {
+    let vocab_size = meta.model.vocab_size;
+    let df = det_flag(meta);
     let k = 4u32.min(vocab_size) as usize;
     let n_rows = prompt.len();
 
@@ -151,9 +158,7 @@ pub(crate) fn check_positive_logits_topk(
         .step(
             &StepInputView {
                 mode: SF_STEP_PREFILL,
-                flags: SF_STEP_FLAG_DETERMINISTIC
-                    | SF_STEP_FLAG_RETURN_TOPK
-                    | SF_STEP_FLAG_ALL_ROW_LOGITS,
+                flags: df | SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_ALL_ROW_LOGITS,
                 top_k: k as u32,
                 slot_ids: &[slot_id],
                 pos_offsets: &[0],
@@ -199,7 +204,7 @@ pub(crate) fn check_positive_logits_topk(
         .step(
             &StepInputView {
                 mode: SF_STEP_DECODE,
-                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_RETURN_TOPK,
+                flags: df | SF_STEP_FLAG_RETURN_TOPK,
                 top_k: k as u32,
                 slot_ids: &[slot_id],
                 pos_offsets: &[n_rows as u32],
@@ -251,13 +256,14 @@ pub(crate) fn check_positive_in_model_mtp(
     }
     let max_emit = meta.model.max_draft_width as usize + 1;
     let vocab_size = meta.model.vocab_size;
+    let df = det_flag(meta);
 
     let mut prefill_tok = [0u32; 1];
     handle
         .step(
             &StepInputView {
                 mode: SF_STEP_PREFILL,
-                flags: SF_STEP_FLAG_DETERMINISTIC,
+                flags: df,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[0],
@@ -284,7 +290,7 @@ pub(crate) fn check_positive_in_model_mtp(
         .step(
             &StepInputView {
                 mode: SF_STEP_DECODE,
-                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_USE_MTP,
+                flags: df | SF_STEP_FLAG_USE_MTP,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[prompt.len() as u32],
@@ -319,7 +325,7 @@ pub(crate) fn check_positive_in_model_mtp(
         }
     }
 
-    if (meta.model.core_cap_flags & SF_CORE_CAP_DETERMINISTIC) != 0 {
+    if meta.supports_deterministic() {
         handle
             .slot_reset(slot_id)
             .map_err(|e| format!("slot_reset for MTP parity check failed: {e}"))?;
@@ -328,7 +334,7 @@ pub(crate) fn check_positive_in_model_mtp(
             .step(
                 &StepInputView {
                     mode: SF_STEP_PREFILL,
-                    flags: SF_STEP_FLAG_DETERMINISTIC,
+                    flags: df,
                     top_k: 0,
                     slot_ids: &[slot_id],
                     pos_offsets: &[0],
@@ -356,7 +362,7 @@ pub(crate) fn check_positive_in_model_mtp(
                 .step(
                     &StepInputView {
                         mode: SF_STEP_DECODE,
-                        flags: SF_STEP_FLAG_DETERMINISTIC,
+                        flags: df,
                         top_k: 0,
                         slot_ids: &[slot_id],
                         pos_offsets: &[(prompt.len() + j) as u32],
@@ -395,6 +401,7 @@ pub(crate) fn check_unsupported_flags(
     pos_offset: u32,
     tok: u32,
 ) -> Result<(), String> {
+    let df = det_flag(meta);
     if !meta.supports_logits_topk() {
         let mut out_tok = [0u32; 1];
         let mut ids = [0u32; 4];
@@ -403,7 +410,7 @@ pub(crate) fn check_unsupported_flags(
         let res = handle.step(
             &StepInputView {
                 mode: SF_STEP_DECODE,
-                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_RETURN_TOPK,
+                flags: df | SF_STEP_FLAG_RETURN_TOPK,
                 top_k: 4,
                 slot_ids: &[slot_id],
                 pos_offsets: &[pos_offset],
@@ -441,7 +448,7 @@ pub(crate) fn check_unsupported_flags(
         let res = handle.step(
             &StepInputView {
                 mode: SF_STEP_DECODE,
-                flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_USE_MTP,
+                flags: df | SF_STEP_FLAG_USE_MTP,
                 top_k: 0,
                 slot_ids: &[slot_id],
                 pos_offsets: &[pos_offset],

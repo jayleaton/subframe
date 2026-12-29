@@ -11,11 +11,11 @@ use crate::dist_follower_ops::{
 };
 use crate::dist_proto::{
     Decoder, FLAG_REQUIRE_ACK, OP_ACK, OP_DRAFT_ABSORB, OP_DRAFT_CLONE_SLOT, OP_DRAFT_PROPOSE,
-    OP_DRAFT_RESET_SLOT, OP_HELLO, OP_RELOAD, OP_SHUTDOWN, OP_SLOT_ALLOC, OP_SLOT_CLONE_COW,
-    OP_SLOT_COMMIT_BATCH, OP_SLOT_FREE, OP_SLOT_RESET, OP_SLOT_RESTORE, OP_SLOT_ROLLBACK,
-    OP_SLOT_SNAPSHOT, OP_SLOT_SPILL, OP_STEP, OP_VISION_ENCODE, OP_VISION_SPAN_FREE, OP_WELCOME,
-    PROTO_MAGIC, PROTO_VERSION, begin_frame, encode_ready_frame, encode_status_frame, finish_frame,
-    put_bytes_u32_len, put_u32, read_frame_into, write_frame,
+    OP_DRAFT_RESET_SLOT, OP_DRAFT_RESTORE, OP_DRAFT_SPILL, OP_HELLO, OP_RELOAD, OP_SHUTDOWN,
+    OP_SLOT_ALLOC, OP_SLOT_CLONE_COW, OP_SLOT_COMMIT_BATCH, OP_SLOT_FREE, OP_SLOT_RESET,
+    OP_SLOT_RESTORE, OP_SLOT_ROLLBACK, OP_SLOT_SNAPSHOT, OP_SLOT_SPILL, OP_STEP, OP_VISION_ENCODE,
+    OP_VISION_SPAN_FREE, OP_WELCOME, PROTO_MAGIC, PROTO_VERSION, begin_frame, encode_ready_frame,
+    encode_status_frame, finish_frame, put_bytes_u32_len, put_u32, read_frame_into, write_frame,
 };
 use crate::dist_rendezvous::DEFAULT_RENDEZVOUS_TIMEOUT;
 use rk_abi::{
@@ -348,6 +348,24 @@ pub fn run_follower(mut cfg: FollowerConfig) -> Result<(), EngineError> {
             }
             OP_DRAFT_PROPOSE => {
                 handle_draft_propose_cmd(&mut stream, drafter.as_mut(), flags, &mut scratch)?;
+            }
+            OP_DRAFT_SPILL => {
+                let mut dec = Decoder::new(&scratch.rx_buf);
+                let slot_id = dec.read_u32().map_err(proto_err)?;
+                let res = match drafter.as_mut() {
+                    Some(d) => d.spill_slot(slot_id),
+                    None => Ok(()),
+                };
+                send_unit_result(&mut stream, &mut scratch.tx_buf, flags, res)?;
+            }
+            OP_DRAFT_RESTORE => {
+                let mut dec = Decoder::new(&scratch.rx_buf);
+                let slot_id = dec.read_u32().map_err(proto_err)?;
+                let res = match drafter.as_mut() {
+                    Some(d) => d.restore_slot(slot_id),
+                    None => Ok(()),
+                };
+                send_unit_result(&mut stream, &mut scratch.tx_buf, flags, res)?;
             }
             OP_VISION_ENCODE => {
                 let mut dec = Decoder::new(&scratch.rx_buf);

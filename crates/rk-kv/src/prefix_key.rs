@@ -176,6 +176,10 @@ pub struct PrefixMatch {
     pub exact_prompt_match: bool,
     pub first_greedy_token: Option<u32>,
     pub cache_block_id: KvBlockId,
+    /// `true` when either no external drafter is attached or `dst_slot_id`'s drafter state
+    /// is synced to `matched_tokens`; `false` when the drafter lacked clone or spill parity
+    /// and its slot was reset instead.
+    pub drafter_state_synced: bool,
 }
 
 /// Read-only inspection summary of one cached prefix entry.

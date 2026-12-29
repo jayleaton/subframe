@@ -14,7 +14,7 @@ const SfCoreVtableV1 *sf_core_export_v1(void);
 
 - `SF_ABI_VERSION_MAJOR = 1u`, `SF_ABI_VERSION_MINOR = 0u`, `SF_ABI_VERSION = (1u << 16u) | 0u` (`0x00010000`).
 - Returned pointer must be non-NULL and valid for the lifetime of the loaded library.
-- **Candidate v1.0 baseline layout & additive extensions**: `SfCoreVtableV1` baseline is `SF_CORE_VTABLE_V1_0_MIN_SIZE = 216` bytes on 64-bit (`8 + 26 * sizeof(void*)`). The loader requires `vtable->struct_size >= SF_CORE_VTABLE_V1_0_MIN_SIZE` and `(vtable->abi_version >> 16u) == SF_ABI_VERSION_MAJOR`. Additive extensions do not alter baseline struct offsets; cores may export the optional symbol declared directly in `include/subframe_core.h`:
+- **Candidate v1.0 baseline layout & additive extensions**: `SfCoreVtableV1` baseline is `SF_CORE_VTABLE_V1_0_MIN_SIZE = 232` bytes on 64-bit (`8 + 28 * sizeof(void*)`). The loader requires `vtable->struct_size >= SF_CORE_VTABLE_V1_0_MIN_SIZE` and `(vtable->abi_version >> 16u) == SF_ABI_VERSION_MAJOR`. Additive extensions do not alter baseline struct offsets; cores may export the optional symbol declared directly in `include/subframe_core.h`:
   ```c
   typedef struct SfExtensionHeader {
       uint32_t struct_size;
@@ -37,7 +37,7 @@ const SfCoreVtableV1 *sf_core_export_v1(void);
 6. **Threading (`!Send + !Sync`, non-reentrant)**: `core_create`, `core_load_weights`, `slot_*`, `step`, `draft_*`, `vision_*`, and `core_destroy` are called strictly on the shell's dedicated engine thread. The shell snapshots `probe_caps()`, `core_describe()`, and `core_capabilities_json()` once at startup before serving HTTP traffic.
 7. **Error string contract**: `core_last_error(core)` returns a NUL-terminated UTF-8 string and **never returns NULL** (return `""` when no error). When `core == NULL`, return the calling thread's last error from `probe_caps()` or a failed `core_create()`. Returned pointers remain valid until the next ABI call on that core/thread or `core_destroy(core)`.
 8. **Exact JSON capacity contract**: `core_capabilities_json(core, buf, buf_cap, out_len)` must always set `*out_len = strlen(json)` (excluding NUL) and return `SF_ERR_BUFFER_TOO_SMALL` whenever `buf == NULL || buf_cap < len + 1` (including exact boundary `buf_cap == len`, e.g., a 4096-byte JSON payload in a 4096-byte buffer). The shell retries with `out_len + 1`.
-9. **Explicit rejection of unsupported flags**: if a core does not advertise `SF_CORE_CAP_LOGITS_TOPK`, `step()` with `SF_STEP_FLAG_RETURN_TOPK` **must** return `SF_ERR_UNSUPPORTED`. Same for `SF_CORE_CAP_IN_MODEL_MTP` + `SF_STEP_FLAG_USE_MTP`. `subframe check-abi` enforces both.
+9. **Explicit rejection of unsupported flags**: if a core does not advertise `SF_CORE_CAP_LOGITS_TOPK`, `step()` with `SF_STEP_FLAG_RETURN_TOPK` **must** return `SF_ERR_UNSUPPORTED`. Same for `SF_CORE_CAP_IN_MODEL_MTP` + `SF_STEP_FLAG_USE_MTP`. `subframe check-abi` enforces both. The shell only sets `SF_STEP_FLAG_DETERMINISTIC` when `SfModelDesc.core_cap_flags & SF_CORE_CAP_DETERMINISTIC != 0`, and passes `SF_CORE_CREATE_FLAG_DETERMINISTIC` (`1 << 0`) in `SfCoreCreateParams.flags` when `--deterministic` or `[core].deterministic = true` is configured so cores can choose deterministic kernel/graph setups at load time.
 
 ## 3. Vtable Function Groups (`SfCoreVtableV1`)
 
@@ -46,7 +46,7 @@ const SfCoreVtableV1 *sf_core_export_v1(void);
 | Group | Function | Role |
 | --- | --- | --- |
 | **Lifecycle & Discovery (7)** | `probe_caps(device_index, out_isa, out_dev)` | Populate `SfIsaCaps` and `SfDeviceCaps` before core creation |
-| | `core_create(params, out_core)` | Allocate core instance; honor `device_index`, `max_batch_slots`, `max_seq_len`, optional `topology`, optional `core_options_json` |
+| | `core_create(params, out_core)` | Allocate core instance; honor `device_index`, `max_batch_slots`, `max_seq_len`, `flags` (`SF_CORE_CREATE_FLAG_DETERMINISTIC`), optional `topology`, optional `core_options_json` |
 | | `core_load_weights(core, params)` | Load weights from `params->model_dir` (optional `aux_dir`, `spill_dir`) |
 | | `core_describe(core, out_desc)` | Fill `SfModelDesc` (`vocab_size > 0`, `max_batch_slots > 0`, `model_id` NUL-terminated) |
 | | `core_capabilities_json(core, buf, buf_cap, out_len)` | Write valid JSON **object**; always set `*out_len = strlen(json)`; return `SF_ERR_BUFFER_TOO_SMALL` if `buf == NULL \|\| buf_cap < len + 1` |
@@ -65,7 +65,7 @@ const SfCoreVtableV1 *sf_core_export_v1(void);
 
 #### Slot State Edge Semantics
 
-- **`slot_clone_cow(core, src, prefix_tokens, out_dst)`**: allocates and returns a new opaque slot handle in `*out_dst` (unlike `draft_clone_slot`, which copies into an existing `dst_slot_id`) with sequence length set to `prefix_tokens`. Must reject `prefix_tokens > src_seq_len` with `SF_ERR_INVALID_ARG` (or `SF_ERR_STATE_NOT_REPLAYABLE` for hybrid/recurrent cores that only support exact-prefix cloning), full slot table with `SF_ERR_NO_FREE_SLOTS`, and unadvertised `SF_CORE_CAP_SLOT_COW` with `SF_ERR_UNSUPPORTED`.
+- **`slot_clone_cow(core, src, prefix_tokens, out_dst)`**: allocates and returns a new opaque slot handle in `*out_dst` (unlike `draft_clone_slot`, which copies into an existing `dst_slot_id`) with sequence length set to `prefix_tokens`. Must reject `prefix_tokens > src_seq_len` with `SF_ERR_INVALID_ARG`, full slot table with `SF_ERR_NO_FREE_SLOTS`, and unadvertised `SF_CORE_CAP_SLOT_COW` with `SF_ERR_UNSUPPORTED`. For `SF_STATE_RECURRENT_SSM` cores without intermediate recurrent checkpoints, `prefix_tokens < src_seq_len` (prefix truncation) MUST return `SF_ERR_STATE_NOT_REPLAYABLE`; only exact-length cloning (`prefix_tokens == src_seq_len`) succeeds unless the core checkpoints intermediate recurrent states.
 - **`slot_commit_batch(core, slot_ids, accepted_tokens, num_slots)`**: `accepted_tokens[i]` is counted relative to the pre-`VERIFY_REPLAY` snapshot (`0` = full rollback to the snapshot; `1 + accepted_drafts` when the anchor token plus `accepted_drafts` verified drafts are retained).
 - **`slot_snapshot` / `slot_rollback`**: `SF_STEP_VERIFY_REPLAY` auto-snapshots each slot before verification; callers may also snapshot/rollback explicitly around speculative updates.
 
@@ -73,9 +73,9 @@ const SfCoreVtableV1 *sf_core_export_v1(void);
 
 `CoreLibrary` loader rejects partially populated groups with `IncompleteOptionalGroup`. Populating an entire optional hook group while leaving its `SF_CORE_CAP_*` bit clear (**present-but-disabled**) is legal; the shell enforces `ValidatedCoreFeatures` and never invokes disabled optional hook groups. By contrast, required vtable slot functions (`slot_clone_cow`, `slot_spill`, `slot_restore`) must always be non-NULL and return `SF_ERR_UNSUPPORTED` when their capability bit is clear.
 
-- **External Drafter (6 hooks)** — all non-NULL if `SF_CORE_CAP_EXT_DRAFTER` (or present-but-disabled), else all `NULL`:
-  `draft_load`, `draft_destroy`, `draft_reset_slot`, `draft_clone_slot`, `draft_absorb`, `draft_propose`.
-  `draft_absorb` is called both immediately post-`PREFILL` (`accepted_counts[i] == chunk_tokens`) and immediately post-`slot_commit_batch`.
+- **External Drafter (8 hooks)** — all non-NULL if `SF_CORE_CAP_EXT_DRAFTER` (or present-but-disabled), else all `NULL`:
+  `draft_load`, `draft_destroy`, `draft_reset_slot`, `draft_clone_slot`, `draft_absorb`, `draft_propose`, `draft_spill`, `draft_restore`.
+  `draft_absorb` is called both immediately post-`PREFILL` (`accepted_counts[i] == chunk_tokens`) and immediately post-`slot_commit_batch`. When `SfDrafterDesc.drafter_flags` sets `SF_DRAFTER_FLAG_SUPPORTS_SPILL` (`1 << 3`), the KV prefix cache calls `draft_spill` / `draft_restore` in lockstep with `slot_spill` / `slot_restore`; otherwise `draft_spill` / `draft_restore` return `SF_ERR_UNSUPPORTED` and the shell resets the drafter slot on spill/restore and disables external-drafter speculation on restored prefix hits. Note: core-owned tree/speculative drafters that keep draft trees internal to the core can use `SF_CORE_CAP_IN_MODEL_MTP` (and `SF_EXT_SAMPLING_STEP_V1` for sampled decode) without implementing external `draft_*` hooks.
 - **Multimodal Vision (2 hooks — experimental, subject to change before 1.0 freeze)** — both non-NULL if `SF_CORE_CAP_VISION_ENCODE` (or present-but-disabled), else both `NULL`:
   `vision_encode`, `vision_span_free`. Note: these are ABI-level hooks only; HTTP multimodal ingress (`image_url`, `input_audio`) is planned for v1.1 and currently fails closed with HTTP `400`.
 
@@ -151,7 +151,7 @@ Verified by compile-time `SF_STATIC_ASSERT` in `include/subframe_core.h` and mir
 | `SfDraftProposeInput` | `48` | `pos_offsets @ 24` |
 | `SfDraftProposeOutput` | `40` | `out_draft_tokens @ 16` |
 | `SfVisionInput` *(experimental)* | `48` | `data_bytes @ 32`, `data @ 40` |
-| `SfCoreVtableV1` | `216` | `probe_caps @ 8`, `slot_commit_batch @ 104`, `step @ 144`, `draft_clone_slot @ 176`, `vision_encode @ 200` |
+| `SfCoreVtableV1` | `232` | `probe_caps @ 8`, `slot_commit_batch @ 104`, `step @ 144`, `draft_clone_slot @ 176`, `vision_encode @ 216` |
 
 ## 7. Key Enum & Bitmask Quick Reference
 

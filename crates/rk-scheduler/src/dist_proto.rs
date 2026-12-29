@@ -44,6 +44,8 @@ pub const OP_DRAFT_RESET_SLOT: u8 = 0x30;
 pub const OP_DRAFT_CLONE_SLOT: u8 = 0x31;
 pub const OP_DRAFT_ABSORB: u8 = 0x32;
 pub const OP_DRAFT_PROPOSE: u8 = 0x33;
+pub const OP_DRAFT_SPILL: u8 = 0x34;
+pub const OP_DRAFT_RESTORE: u8 = 0x35;
 
 // Vision span opcodes
 pub const OP_VISION_ENCODE: u8 = 0x40;

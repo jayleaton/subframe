@@ -430,7 +430,6 @@ int q4_w10_head_screen_step(
         sa.y_kind = 0; sa.M = (int)cnt; sa.K = (int)K; sa.N = (int)N;
         if (cnt == 1u)       tf_exl3_head_screen_m1<<<nb, 128u, 0, stream>>>(sa);
         else if (cnt <= 4u)  tf_exl3_head_screen_m4<<<nb, 128u, 0, stream>>>(sa);
-        else if (cnt <= 8u)  tf_exl3_head_screen_m8<<<nb, 128u, 0, stream>>>(sa);
         else if (cnt <= 16u) tf_exl3_head_screen_w12<<<nb, 128u, 0, stream>>>(sa);
         else                 tf_exl3_head_screen_w12_m32<<<nb, 128u, 0, stream>>>(sa);
 

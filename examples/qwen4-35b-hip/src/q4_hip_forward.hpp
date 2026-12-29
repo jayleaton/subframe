@@ -28,14 +28,6 @@ static int q4_launch_hc_step(Q4Backend *be, const Q4DevHc &hc, const uint16_t *b
             if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
             return 0;
         }
-        if (!skip_norm_inject && M >= 2u && M <= 4u) {
-            uint16_t *h_out = (branch != nullptr) ? *h_alt : *h_cur;
-            q4_w10_hc_norm_gates_mix_wmma(*h_cur, branch, (branch != nullptr) ? *inj_cur : nullptr, h_out, be->d_x_norm,
-                hc.hc_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, be->w10.hc_work, M, be->cfg.rms_norm_eps, stream);
-            if (branch != nullptr) { uint16_t *t = *h_cur; *h_cur = *h_alt; *h_alt = t; }
-            if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
-            return 0;
-        }
         if (M >= 96u && !skip_norm_inject && be->w10.arena != nullptr) {
             const Q4W10HcTp2Peer *peer_p = nullptr;
 #ifdef Q4_ENABLE_TP2
@@ -550,7 +542,8 @@ static void q4_launch_forward_chunk(
             lm_in = be->d_logit_in;
         }
     }
-    if (!all_row_logits && top_k == 0u && logit_rows <= 4u && be->head_screen.ready) {
+    if (!all_row_logits && be->head_screen.ready
+        && ((top_k == 0u && logit_rows <= 16u) || (top_k > 0u && top_k <= 32u && logit_rows <= 8u))) {
         const Q4W10HeadTp2Peer *tp2_hp = nullptr;
 #ifdef Q4_ENABLE_TP2
         Q4W10HeadTp2Peer tp2_h{};

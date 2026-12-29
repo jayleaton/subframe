@@ -496,12 +496,45 @@ tf_exl3_hc_mix_iu8_wmma_mt2_b(const void* __restrict__ act, const int8_t* __rest
 #endif
 }
 
+#include "plain_hc_1launch_iu8.hpp"
+
+static inline int q4_hc_device_cu_count() {
+    static int s_cu[16] = {};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return 0;
+    if (s_cu[dev] == 0) {
+        int cu = 0;
+        if (hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && cu > 0) {
+            s_cu[dev] = cu;
+        }
+    }
+    return s_cu[dev];
+}
+
 void q4_w10_hc_norm_gates_mix_iu8(
     void *h_cur, const void *branch, const void *inj_in, void *x_out,
     int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w,
     void *act, void *inj_out, void *mixed, void *hc_work,
     uint32_t rows, float eps, hipStream_t stream
 ) {
+    if (rows <= 16u && q4_hc_device_cu_count() >= 32) {
+        tf_exl3::Hc1LaunchIu8Args a{};
+        a.h = static_cast<uint16_t *>(h_cur);
+        a.branch = static_cast<const uint16_t *>(branch);
+        a.inj_in = static_cast<const uint16_t *>(inj_in);
+        a.x_out = static_cast<uint16_t *>(x_out);
+        a.x_q = x_q; a.x_sc = x_sc; a.scale = scale;
+        a.dn_q = w->dn_q; a.dn_sc = w->dn_sc;
+        a.up_q = w->up_q; a.up_sc = w->up_sc;
+        a.act = static_cast<uint16_t *>(act);
+        a.inj_out = static_cast<uint16_t *>(inj_out);
+        a.mixed = static_cast<uint16_t *>(mixed);
+        a.work = hc_work; a.eps = eps;
+        a.rows = (int)rows; a.n_down = (int)w->n_down;
+        if (rows <= 8u) tf_exl3_hc_1launch_iu8_wmma_m8_b<<<64u, 256u, 0, stream>>>(a);
+        else            tf_exl3_hc_1launch_iu8_wmma_mt1_b<<<64u, 256u, 0, stream>>>(a);
+        return;
+    }
     tf_exl3::q4_hc_norm_inject_q8_b<<<dim3(4u, rows, 1u), 256u, 0, stream>>>(
         static_cast<uint16_t *>(h_cur), static_cast<const uint16_t *>(branch),
         static_cast<const uint16_t *>(inj_in), static_cast<uint16_t *>(x_out),

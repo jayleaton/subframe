@@ -15,7 +15,7 @@ Core for **Qwen4-35B-A3B** (`EXL3` + `INT8_W32` + Rank-0-local `DFlash2`) on
     via a device-side monotonic epoch counter (`dev_epoch`), with deterministic
     sum order (`Rank 0: local + peer`, `Rank 1: peer + local`).
   - Uses `sf_comm_select_schedule()` to select single-launch direct FP32 P2P
-    for decode/verify (`<= 256 KiB`) and multi-block BF16 exchange for prefill.
+    for decode/verify (`<= 256 KiB`) and multi-block exact FP32 exchange for prefill.
 - **Load-Time EXL3 + EP2 Sharding** (`src/q4_tp2_shard.hpp`):
   - Every sharded dimension is an exact multiple of `128` (EXL3 `fwht128` block):
     - `GDN`: 8 K-heads / 16 V-heads per rank (`in_proj_qkv` 3-span sliced, `out_proj` row-sliced).

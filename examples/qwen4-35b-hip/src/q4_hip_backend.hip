@@ -13,49 +13,6 @@ static uint64_t q4_now_ns(void) {
     return (uint64_t)duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-static SfStatus q4_ensure_slot_buffers(Q4Backend *be, Q4HipSlot *s, char *err, size_t err_cap) {
-    if (!be->has_real_weights || s->gdn_ssm != nullptr) return SF_OK;
-    const size_t ssm_b = (size_t)30u * be->gdn_v_heads * 128u * 128u * sizeof(float);
-    const size_t conv_b = (size_t)30u * 3u * be->gdn_conv_ch * sizeof(uint16_t);
-    const size_t kv_b = (size_t)10u * be->qsa_kv_heads * be->max_seq_len * 256u * sizeof(uint16_t);
-    const size_t idx_r = (size_t)10u * Q4_PREFILL_CHUNK * 128u * sizeof(uint16_t);
-    const size_t idx_p = (size_t)10u * ((be->max_seq_len + 3u) / 4u) * 128u * sizeof(uint16_t);
-    const size_t ple_b = (size_t)9u * 8192u * sizeof(uint16_t);
-    const size_t tap_b = (size_t)Q4_TAP_RING_ROWS * Q4_DFLASH_TAPS * be->cfg.hidden_size * sizeof(uint16_t);
-
-    const size_t qkv_rep_b = (size_t)30u * Q4_MAX_VERIFY_ROWS * (be->gdn_kw + be->gdn_vw + 2u * be->gdn_v_heads) * sizeof(float);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_ssm, ssm_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv, conv_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv_snap, conv_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_qkv_replay, qkv_rep_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv_replay, conv_b * Q4_MAX_VERIFY_ROWS), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->qsa_k, kv_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->qsa_v, kv_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->qsa_idx_raw, idx_r), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->qsa_idx_pooled, idx_p), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->ple_tail, ple_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->ple_tail_snap, ple_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->ple_tail_replay, (size_t)(Q4_MAX_VERIFY_ROWS + 9u) * 8192u * 2u), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->tap_ring, tap_b), err, err_cap);
-    return SF_OK;
-}
-
-static void q4_zero_slot_state(Q4Backend *be, Q4HipSlot *s) {
-    s->seq_len = 0u;
-    s->has_snap = 0u;
-    s->snap_len = 0u;
-    s->pooled_blocks = 0u;
-    s->replay_count = 0u;
-    s->tap_written = 0u;
-    for (uint32_t i = 0u; i < Q4_NGRAM_CTX; ++i) s->ngram_hist[i] = be->cfg.ple.eos_token_id;
-    if (s->gdn_ssm == nullptr) return;
-    const size_t ssm_b = (size_t)30u * be->gdn_v_heads * 128u * 128u * sizeof(float);
-    const size_t conv_b = (size_t)30u * 3u * be->gdn_conv_ch * sizeof(uint16_t);
-    (void)hipMemsetAsync(s->gdn_ssm, 0, ssm_b, be->stream);
-    (void)hipMemsetAsync(s->gdn_conv, 0, conv_b, be->stream);
-    (void)hipMemsetAsync(s->ple_tail, 0, (size_t)9u * 8192u * 2u, be->stream);
-}
-
 extern "C" SfStatus q4_backend_probe_caps(
     uint32_t device_index, SfIsaCaps *out_isa, SfDeviceCaps *out_dev, char *err, size_t err_cap
 ) {
@@ -67,6 +24,9 @@ extern "C" SfStatus q4_backend_probe_caps(
     }
     hipDeviceProp_t prop{};
     Q4_HIP_CK(hipGetDeviceProperties(&prop, (int)device_index), err, err_cap);
+    memset(out_isa, 0, sizeof(*out_isa));
+    out_isa->struct_size = (uint32_t)sizeof(SfIsaCaps);
+    out_isa->abi_version = SF_ABI_VERSION;
     out_isa->backend_kind = SF_BACKEND_HIP;
     out_isa->arch_id = (uint32_t)(prop.major * 100 + prop.minor);
     out_isa->arch_variant = 0u;
@@ -74,6 +34,9 @@ extern "C" SfStatus q4_backend_probe_caps(
     out_isa->feature_flags = SF_ISA_FEAT_FP16_MMA | SF_ISA_FEAT_BF16_MMA
                            | SF_ISA_FEAT_INT8_WMMA | SF_ISA_FEAT_WMMA12;
 
+    memset(out_dev, 0, sizeof(*out_dev));
+    out_dev->struct_size = (uint32_t)sizeof(SfDeviceCaps);
+    out_dev->abi_version = SF_ABI_VERSION;
     out_dev->device_index = device_index;
     out_dev->sm_or_cu_count = (uint32_t)prop.multiProcessorCount;
     out_dev->vram_bytes = (uint64_t)prop.totalGlobalMem;
@@ -93,7 +56,7 @@ extern "C" SfStatus q4_backend_create(
     Q4Backend *be = (Q4Backend *)calloc(1u, sizeof(Q4Backend));
     if (be == nullptr) return SF_ERR_OUT_OF_MEMORY;
     be->device_index = device_index;
-    be->max_slots = (max_slots > 0u && max_slots <= Q4_MAX_SLOTS) ? max_slots : 8u;
+    be->max_slots = (max_slots > 0u && max_slots <= 8u) ? max_slots : 8u;
     be->max_seq_len = (max_seq_len > 0u) ? max_seq_len : 32768u;
     if (topo != nullptr) be->topo = *topo; else { be->topo.tp_size = 1u; be->topo.world_size = 1u; }
     if (be->topo.tp_size <= 1u && be->max_seq_len > 36864u) be->max_seq_len = 36864u;
@@ -108,7 +71,7 @@ extern "C" SfStatus q4_backend_create(
     be->sh_inter_local = be->cfg.shared_intermediate_size / tp;
     be->vocab_local = be->cfg.vocab_size / tp; be->vocab_start = be->topo.tp_rank * be->vocab_local;
     be->has_lm_head = 1;
-    SfStatus s = q4_tp2_comm_init(&be->comm, &be->topo, (size_t)Q4_PREFILL_CHUNK * 2048u * 4u, err, err_cap);
+    SfStatus s = q4_tp2_comm_init(&be->comm, be->device_index, &be->topo, (size_t)Q4_PREFILL_CHUNK * 2048u * 4u, err, err_cap);
     if (s != SF_OK) { q4_backend_destroy(be); return s; }
     *out_be = be;
     return SF_OK;
@@ -253,6 +216,7 @@ extern "C" SfStatus q4_backend_slot_snapshot(Q4Backend *be, uint32_t slot_id) {
 extern "C" SfStatus q4_backend_slot_commit_batch(
     Q4Backend *be, const uint32_t *slot_ids, const uint32_t *accepted_tokens, uint32_t num_slots
 ) {
+    if (num_slots > 8u) return SF_ERR_INVALID_ARG;
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t sid = slot_ids[i];
         if (sid >= be->max_slots || !be->slots[sid].in_use) return SF_ERR_INVALID_SLOT;
@@ -356,13 +320,32 @@ extern "C" SfStatus q4_backend_step(
         return SF_ERR_BUFFER_TOO_SMALL;
     }
 
+    if (want_topk && in->top_k > 64u) {
+        snprintf(err, err_cap, "top_k=%u exceeds supported max top_k=64", in->top_k);
+        return SF_ERR_UNSUPPORTED;
+    }
+    if (in->num_slots > 8u) {
+        snprintf(err, err_cap, "num_slots=%u exceeds HIP backend limit 8", in->num_slots);
+        return SF_ERR_INVALID_ARG;
+    }
+    const uint32_t max_vr = be->has_real_weights ? be->max_logit_rows : 64u;
+    if (is_verify && in->total_tokens > max_vr) {
+        snprintf(err, err_cap, "verify total_tokens=%u exceeds max_logit_rows=%u", in->total_tokens, max_vr);
+        return SF_ERR_INVALID_ARG;
+    }
     for (uint32_t b = 0u; b < in->num_slots; ++b) {
         uint32_t sid = in->slot_ids[b];
         if (sid >= be->max_slots || !be->slots[sid].in_use) return SF_ERR_INVALID_SLOT;
-        if (is_verify) {
+        if (is_verify && in->row_counts[b] > Q4_MAX_VERIFY_ROWS) {
+            snprintf(err, err_cap, "verify row_counts[%u]=%u exceeds max %u", b, in->row_counts[b], Q4_MAX_VERIFY_ROWS);
+            return SF_ERR_INVALID_ARG;
+        }
+    }
+    if (is_verify) {
+        for (uint32_t b = 0u; b < in->num_slots; ++b) {
+            uint32_t sid = in->slot_ids[b];
             if (!be->slots[sid].has_snap) (void)q4_backend_slot_snapshot(be, sid);
-            be->slots[sid].replay_count = (in->row_counts[b] <= Q4_MAX_VERIFY_ROWS)
-                ? in->row_counts[b] : Q4_MAX_VERIFY_ROWS;
+            be->slots[sid].replay_count = in->row_counts[b];
         }
     }
 
@@ -525,7 +508,7 @@ extern "C" SfStatus q4_backend_step(
         return SF_OK;
     };
 
-    if (in->total_tokens <= Q4_PREFILL_CHUNK && (!all_rows || in->total_tokens <= be->max_logit_rows)) {
+    if (in->total_tokens <= Q4_PREFILL_CHUNK && ((!all_rows && !is_verify) || in->total_tokens <= be->max_logit_rows)) {
         SfStatus s = run_chunk(
             in->slot_ids, in->pos_offsets, in->row_counts, in->num_slots,
             in->token_ids, in->total_tokens, !no_logits, all_rows,

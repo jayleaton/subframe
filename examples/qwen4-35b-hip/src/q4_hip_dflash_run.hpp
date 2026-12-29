@@ -13,10 +13,22 @@ extern "C" SfStatus q4_backend_draft_load(
 ) {
     Q4DrafterBe *dr = (Q4DrafterBe *)calloc(1u, sizeof(Q4DrafterBe));
     if (dr == nullptr) return SF_ERR_OUT_OF_MEMORY;
+    Q4StIndex *st = nullptr;
+    float *d_wtmp = nullptr;
+    size_t d_wtmp_cap = 0u;
+    size_t *vb = &dr->vram_bytes;
+    uint32_t max_w = 7u;
+    auto hip_ck = [&](hipError_t e) -> SfStatus {
+        if (e != hipSuccess) {
+            snprintf(err, err_cap, "HIP error %d: %s", (int)e, hipGetErrorString(e));
+            return SF_ERR_BACKEND;
+        }
+        return SF_OK;
+    };
 
     int found = 0;
     SfStatus s = q4_dflash_config_load(params->drafter_dir, &dr->cfg, &found, err, err_cap);
-    if (s != SF_OK) { free(dr); return s; }
+    if (s != SF_OK) goto fail;
 
     /* Configure DFlash2 tap capture layers on the target model (layers 20, 24, 28, 32, 36). */
     memset(be->tap_layer_map, 0, sizeof(be->tap_layer_map));
@@ -26,7 +38,7 @@ extern "C" SfStatus q4_backend_draft_load(
     }
     q4_hip_clear_graphs(be);
 
-    uint32_t max_w = (dr->cfg.block_size > 1u) ? (dr->cfg.block_size - 1u) : 7u;
+    max_w = (dr->cfg.block_size > 1u) ? (dr->cfg.block_size - 1u) : 7u;
     if (params->max_draft_width > 0u && params->max_draft_width < max_w) {
         max_w = params->max_draft_width;
     }
@@ -38,10 +50,10 @@ extern "C" SfStatus q4_backend_draft_load(
 
     /* Drafter-only fast lm_head plane (target verify keeps exact full-precision lm_head!). */
     if (be->has_real_weights && be->has_lm_head) {
-        Q4_HIP_CK(hipSetDevice((int)be->device_index), err, err_cap);
+        if ((s = hip_ck(hipSetDevice((int)be->device_index))) != SF_OK) goto fail;
         if (be->lm_head.kind == Q4_PROJ_INT8_W32_TILED) {
             s = q4_clone_tiled_i8_to_i4(&be->lm_head, &dr->lm_head_i4, &dr->vram_bytes, be->stream, err, err_cap);
-            if (s != SF_OK) { q4_backend_draft_destroy(be, dr); return s; }
+            if (s != SF_OK) goto fail;
             be->lm_head_i4_ref = &dr->lm_head_i4;
         } else if (be->lm_head.kind == Q4_PROJ_EXL3) {
             (void)q4_w10_head2b_build(
@@ -59,17 +71,13 @@ extern "C" SfStatus q4_backend_draft_load(
         return SF_OK;
     }
 
-    Q4StIndex *st = nullptr;
-    Q4_HIP_CK(hipSetDevice((int)be->device_index), err, err_cap);
+    if ((s = hip_ck(hipSetDevice((int)be->device_index))) != SF_OK) goto fail;
     s = q4_st_open(params->drafter_dir, &st, err, err_cap);
     if (s != SF_OK || st == nullptr || st->num_shards == 0u) {
-        if (st != nullptr) q4_st_close(st);
-        free(dr);
         if (s == SF_OK) { snprintf(err, err_cap, "no safetensors in drafter_dir"); s = SF_ERR_WEIGHTS; }
-        return s;
+        goto fail;
     }
 
-    size_t *vb = &dr->vram_bytes;
     if ((s = q4_df_upload_int8(st, "fc.weight", &dr->fc, vb, err, err_cap)) != SF_OK) goto fail;
     if ((s = q4_df_upload_norm(st, "hidden_norm.weight", dr->cfg.hidden_size, &dr->hidden_norm, vb, err, err_cap)) != SF_OK) goto fail;
     if ((s = q4_df_upload_norm(st, "norm.weight", dr->cfg.hidden_size, &dr->final_norm, vb, err, err_cap)) != SF_OK) goto fail;
@@ -130,8 +138,6 @@ extern "C" SfStatus q4_backend_draft_load(
 
     /* Pack DFlash2 5-layer matrices, fc, and sel_proj to exact INT8_W32_TILED for high acceptance rate */
     {
-        float *d_wtmp = nullptr;
-        size_t d_wtmp_cap = 0u;
         auto cvt8 = [&](Q4DevProj *p) -> SfStatus {
             return q4_convert_proj_to_tiled_i8(p, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap);
         };
@@ -144,7 +150,7 @@ extern "C" SfStatus q4_backend_draft_load(
                 || (s = cvt8(&L->gate_proj)) != SF_OK || (s = cvt8(&L->up_proj)) != SF_OK
                 || (s = cvt8(&L->down_proj)) != SF_OK) goto fail;
         }
-        if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
+        if (d_wtmp != nullptr) { (void)hipFree(d_wtmp); d_wtmp = nullptr; }
     }
 
     dr->max_slots = be->max_slots;
@@ -155,14 +161,13 @@ extern "C" SfStatus q4_backend_draft_load(
         const uint32_t I = dr->cfg.intermediate_size;
         const uint32_t C = Q4_TAP_RING_ROWS;
         auto am = [&](auto **p, size_t n) -> SfStatus {
-            Q4_HIP_CK(hipMalloc((void **)p, n * sizeof(**p)), err, err_cap);
-            return SF_OK;
+            return hip_ck(hipMalloc((void **)p, n * sizeof(**p)));
         };
-        Q4_HIP_CK(hipHostMalloc((void **)&dr->h_prop_args, sizeof(Q4DfProposeArgs), 0), err, err_cap);
-        Q4_HIP_CK(hipMalloc((void **)&dr->d_prop_args, sizeof(Q4DfProposeArgs)), err, err_cap);
-        Q4_HIP_CK(hipHostMalloc((void **)&dr->h_abs_args, sizeof(Q4DfAbsorbArgs), 0), err, err_cap);
-        Q4_HIP_CK(hipMalloc((void **)&dr->d_abs_args, sizeof(Q4DfAbsorbArgs)), err, err_cap);
-        Q4_HIP_CK(hipHostMalloc((void **)&dr->h_absorb_start, 4u, 0), err, err_cap);
+        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_prop_args, sizeof(Q4DfProposeArgs), 0))) != SF_OK) goto fail;
+        if ((s = hip_ck(hipMalloc((void **)&dr->d_prop_args, sizeof(Q4DfProposeArgs)))) != SF_OK) goto fail;
+        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_abs_args, sizeof(Q4DfAbsorbArgs), 0))) != SF_OK) goto fail;
+        if ((s = hip_ck(hipMalloc((void **)&dr->d_abs_args, sizeof(Q4DfAbsorbArgs)))) != SF_OK) goto fail;
+        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_absorb_start, 4u, 0))) != SF_OK) goto fail;
         if ((s = am(&dr->d_absorb_start, 1u)) != SF_OK) goto fail;
         if ((s = am(&dr->d_pos, C)) != SF_OK) goto fail;
         if ((s = am(&dr->d_ctx_in, (size_t)C * Q4_DFLASH_TAPS * D)) != SF_OK) goto fail;
@@ -182,8 +187,8 @@ extern "C" SfStatus q4_backend_draft_load(
         if ((s = am(&dr->d_sel, (size_t)R * Q4_DFLASH_SEL_RANK)) != SF_OK) goto fail;
         if ((s = am(&dr->d_draft_out, be->max_logit_rows)) != SF_OK) goto fail;
         if ((s = am(&dr->d_conf_out, be->max_logit_rows)) != SF_OK) goto fail;
-        Q4_HIP_CK(hipHostMalloc((void **)&dr->h_draft_out, (size_t)be->max_logit_rows * 4u, 0), err, err_cap);
-        Q4_HIP_CK(hipHostMalloc((void **)&dr->h_conf_out, (size_t)be->max_logit_rows * 4u, 0), err, err_cap);
+        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_draft_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK) goto fail;
+        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_conf_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK) goto fail;
     }
 
     dr->active = 1u;
@@ -191,6 +196,7 @@ extern "C" SfStatus q4_backend_draft_load(
     return SF_OK;
 
 fail:
+    if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     if (st != nullptr) q4_st_close(st);
     q4_backend_draft_destroy(be, dr);
     return s;
@@ -378,7 +384,12 @@ extern "C" SfStatus q4_backend_draft_propose(
         uint32_t w = (in->target_widths[b] > max_w) ? max_w : in->target_widths[b];
         if (w > batch_w) batch_w = w;
     }
-    if (batch_w == 0u) return SF_OK;
+    if (batch_w == 0u) {
+        if (out->out_widths != nullptr) {
+            memset(out->out_widths, 0, (size_t)in->num_slots * sizeof(uint32_t));
+        }
+        return SF_OK;
+    }
     const uint32_t block_rows = batch_w + 1u;
     const uint32_t total_rows = in->num_slots * block_rows;
     const uint32_t draft_rows = in->num_slots * batch_w;

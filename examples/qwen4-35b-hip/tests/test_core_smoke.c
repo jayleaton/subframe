@@ -44,7 +44,13 @@ int main(void) {
     isa.abi_version = SF_ABI_VERSION;
     dev.struct_size = (uint32_t)sizeof(dev);
     dev.abi_version = SF_ABI_VERSION;
+    /* Verify ABI output-struct short struct_size rejection on probe_caps */
+    SfIsaCaps short_isa;
+    memset(&short_isa, 0, sizeof(short_isa));
+    short_isa.struct_size = 4u;
+    assert(vt->probe_caps(0u, &short_isa, &dev) == SF_ERR_INVALID_ARG);
     assert(vt->probe_caps(0u, &isa, &dev) == SF_OK);
+    assert(isa.abi_version == SF_ABI_VERSION && dev.abi_version == SF_ABI_VERSION);
 
     SfCoreCreateParams cp;
     memset(&cp, 0, sizeof(cp));
@@ -108,6 +114,15 @@ int main(void) {
 
     /* COW clone + verify/commit/rollback + DFlash2 external drafter hooks */
     assert(vt->slot_clone_cow(core, s0, 4u, &s1) == SF_OK);
+    SfSlotStats stats;
+    memset(&stats, 0, sizeof(stats));
+    stats.struct_size = 4u;
+    assert(vt->slot_stats(core, &stats) == SF_ERR_INVALID_ARG);
+    stats.struct_size = (uint32_t)sizeof(stats);
+    stats.abi_version = SF_ABI_VERSION;
+    assert(vt->slot_stats(core, &stats) == SF_OK);
+    assert(stats.active_slots == 2u);
+
     SfDraftLoadParams dlp;
     SfDrafterDesc ddesc;
     SfDrafter *dr = NULL;
@@ -116,6 +131,11 @@ int main(void) {
     dlp.abi_version = SF_ABI_VERSION;
     dlp.drafter_dir = "nonexistent-drafter-dir";
     dlp.max_draft_width = 7u;
+    memset(&ddesc, 0, sizeof(ddesc));
+    ddesc.struct_size = 4u;
+    assert(vt->draft_load(core, &dlp, &dr, &ddesc) == SF_ERR_INVALID_ARG);
+    ddesc.struct_size = (uint32_t)sizeof(ddesc);
+    ddesc.abi_version = SF_ABI_VERSION;
     assert(vt->draft_load(core, &dlp, &dr, &ddesc) == SF_OK);
     assert(ddesc.max_draft_width == 7u);
     uint32_t acc = 4u;

@@ -24,7 +24,7 @@ struct Q4Tp2IpcMsg {
     hipIpcMemHandle_t buf_handle;
     hipIpcMemHandle_t flag_handle;
     uint32_t          rank;
-    uint32_t          _pad;
+    uint32_t          device_index;
 };
 
 struct Q4Tp2Comm {
@@ -75,6 +75,7 @@ static SfStatus q4_sock_read_all(int fd, void *buf, size_t n) {
 
 static SfStatus q4_tp2_comm_init(
     Q4Tp2Comm *comm,
+    uint32_t device_index,
     const Q4Topo *topo,
     size_t max_payload_bytes,
     char *err,
@@ -93,20 +94,10 @@ static SfStatus q4_tp2_comm_init(
     comm->enabled = 1u;
     comm->rank = topo->tp_rank;
     comm->world_size = 2u;
-    /* Align ping-pong slot to 4 KiB; minimum 16 MiB handles up to 4096 prefill rows BF16 */
+    /* Align ping-pong slot to 4 KiB; minimum 16 MiB handles up to 2048 prefill rows FP32 */
     size_t aligned = (max_payload_bytes + 4095u) & ~(size_t)4095u;
     if (aligned < (16u * 1024u * 1024u)) aligned = 16u * 1024u * 1024u;
     comm->slot_bytes = aligned;
-
-    int peer_dev = (int)(1u - topo->tp_rank);
-    int can_p2p = 0;
-    Q4_HIP_CK(hipDeviceCanAccessPeer(&can_p2p, (int)topo->tp_rank, peer_dev), err, err_cap);
-    if (can_p2p) {
-        hipError_t pe = hipDeviceEnablePeerAccess(peer_dev, 0);
-        if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) {
-            Q4_HIP_CK(pe, err, err_cap);
-        }
-    }
 
     Q4_HIP_CK(hipExtMallocWithFlags(&comm->local_recv, 2u * comm->slot_bytes,
                                     hipDeviceMallocUncached), err, err_cap);
@@ -121,6 +112,7 @@ static SfStatus q4_tp2_comm_init(
 
     Q4Tp2IpcMsg my_msg{}, peer_msg{};
     my_msg.rank = topo->tp_rank;
+    my_msg.device_index = device_index;
     Q4_HIP_CK(hipIpcGetMemHandle(&my_msg.buf_handle, comm->local_recv), err, err_cap);
     Q4_HIP_CK(hipIpcGetMemHandle(&my_msg.flag_handle, comm->local_flag), err, err_cap);
 
@@ -174,6 +166,17 @@ static SfStatus q4_tp2_comm_init(
         if (st == SF_OK) st = q4_sock_write_all(conn_fd, &my_msg, sizeof(my_msg));
         close(conn_fd);
         if (st != SF_OK) { snprintf(err, err_cap, "Rank 1 IPC exchange failed"); return st; }
+    }
+
+    if (peer_msg.device_index != device_index) {
+        int can_p2p = 0;
+        Q4_HIP_CK(hipDeviceCanAccessPeer(&can_p2p, (int)device_index, (int)peer_msg.device_index), err, err_cap);
+        if (can_p2p) {
+            hipError_t pe = hipDeviceEnablePeerAccess((int)peer_msg.device_index, 0);
+            if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) {
+                Q4_HIP_CK(pe, err, err_cap);
+            }
+        }
     }
 
     Q4_HIP_CK(hipIpcOpenMemHandle(&comm->peer_recv, peer_msg.buf_handle,
@@ -526,8 +529,8 @@ static inline void q4_tp2_bcast_bf16(
 #else
 
 struct Q4Tp2Comm { uint32_t enabled; };
-static inline SfStatus q4_tp2_comm_init(Q4Tp2Comm *c, const Q4Topo *t, size_t b, char *e, size_t ec) {
-    (void)t; (void)b; (void)e; (void)ec; c->enabled = 0u; return SF_OK;
+static inline SfStatus q4_tp2_comm_init(Q4Tp2Comm *c, uint32_t dev, const Q4Topo *t, size_t b, char *e, size_t ec) {
+    (void)dev; (void)t; (void)b; (void)e; (void)ec; c->enabled = 0u; return SF_OK;
 }
 static inline void q4_tp2_comm_destroy(Q4Tp2Comm *c) { (void)c; }
 static inline void q4_tp2_allreduce_f32_to_bf16(

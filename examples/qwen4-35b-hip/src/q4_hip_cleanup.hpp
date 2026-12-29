@@ -6,6 +6,49 @@
 
 #include "q4_hip_loader.hpp"
 
+static inline SfStatus q4_ensure_slot_buffers(Q4Backend *be, Q4HipSlot *s, char *err, size_t err_cap) {
+    if (!be->has_real_weights || s->gdn_ssm != nullptr) return SF_OK;
+    const size_t ssm_b = (size_t)30u * be->gdn_v_heads * 128u * 128u * sizeof(float);
+    const size_t conv_b = (size_t)30u * 3u * be->gdn_conv_ch * sizeof(uint16_t);
+    const size_t kv_b = (size_t)10u * be->qsa_kv_heads * be->max_seq_len * 256u * sizeof(uint16_t);
+    const size_t idx_r = (size_t)10u * Q4_PREFILL_CHUNK * 128u * sizeof(uint16_t);
+    const size_t idx_p = (size_t)10u * ((be->max_seq_len + 3u) / 4u) * 128u * sizeof(uint16_t);
+    const size_t ple_b = (size_t)9u * 8192u * sizeof(uint16_t);
+    const size_t tap_b = (size_t)Q4_TAP_RING_ROWS * Q4_DFLASH_TAPS * be->cfg.hidden_size * sizeof(uint16_t);
+
+    const size_t qkv_rep_b = (size_t)30u * Q4_MAX_VERIFY_ROWS * (be->gdn_kw + be->gdn_vw + 2u * be->gdn_v_heads) * sizeof(float);
+    Q4_HIP_CK(hipMalloc((void **)&s->gdn_ssm, ssm_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv, conv_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv_snap, conv_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->gdn_qkv_replay, qkv_rep_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv_replay, conv_b * Q4_MAX_VERIFY_ROWS), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->qsa_k, kv_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->qsa_v, kv_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->qsa_idx_raw, idx_r), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->qsa_idx_pooled, idx_p), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->ple_tail, ple_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->ple_tail_snap, ple_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->ple_tail_replay, (size_t)(Q4_MAX_VERIFY_ROWS + 9u) * 8192u * 2u), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->tap_ring, tap_b), err, err_cap);
+    return SF_OK;
+}
+
+static inline void q4_zero_slot_state(Q4Backend *be, Q4HipSlot *s) {
+    s->seq_len = 0u;
+    s->has_snap = 0u;
+    s->snap_len = 0u;
+    s->pooled_blocks = 0u;
+    s->replay_count = 0u;
+    s->tap_written = 0u;
+    for (uint32_t i = 0u; i < Q4_NGRAM_CTX; ++i) s->ngram_hist[i] = be->cfg.ple.eos_token_id;
+    if (s->gdn_ssm == nullptr) return;
+    const size_t ssm_b = (size_t)30u * be->gdn_v_heads * 128u * 128u * sizeof(float);
+    const size_t conv_b = (size_t)30u * 3u * be->gdn_conv_ch * sizeof(uint16_t);
+    (void)hipMemsetAsync(s->gdn_ssm, 0, ssm_b, be->stream);
+    (void)hipMemsetAsync(s->gdn_conv, 0, conv_b, be->stream);
+    (void)hipMemsetAsync(s->ple_tail, 0, (size_t)9u * 8192u * 2u, be->stream);
+}
+
 static inline void q4_free_hc(Q4DevHc *hc) {
     if (hc->hc_norm != nullptr) (void)hipFree(hc->hc_norm);
     q4_free_proj(&hc->down);

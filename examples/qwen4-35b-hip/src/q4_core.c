@@ -56,6 +56,17 @@ static SfStatus core_probe_caps(
         copy_str(g_thread_err, sizeof(g_thread_err), "probe_caps received NULL pointer");
         return SF_ERR_INVALID_ARG;
     }
+    if (out_isa->struct_size < (uint32_t)sizeof(SfIsaCaps)
+        || out_dev->struct_size < (uint32_t)sizeof(SfDeviceCaps)) {
+        copy_str(g_thread_err, sizeof(g_thread_err), "probe_caps output struct_size too small");
+        return SF_ERR_INVALID_ARG;
+    }
+    memset(out_isa, 0, sizeof(*out_isa));
+    out_isa->struct_size = (uint32_t)sizeof(SfIsaCaps);
+    out_isa->abi_version = SF_ABI_VERSION;
+    memset(out_dev, 0, sizeof(*out_dev));
+    out_dev->struct_size = (uint32_t)sizeof(SfDeviceCaps);
+    out_dev->abi_version = SF_ABI_VERSION;
     return q4_backend_probe_caps(device_index, out_isa, out_dev, g_thread_err, sizeof(g_thread_err));
 }
 
@@ -141,8 +152,8 @@ static SfStatus core_create(const SfCoreCreateParams *params, SfCore **out_core)
     if (st != SF_OK) { free(core); return st; }
 
     core->device_index = params->device_index;
-    core->max_slots = (params->max_batch_slots == 0u || params->max_batch_slots > Q4_MAX_SLOTS)
-        ? 16u
+    core->max_slots = (params->max_batch_slots == 0u || params->max_batch_slots > 8u)
+        ? 8u
         : params->max_batch_slots;
     core->max_seq_len = (params->max_seq_len == 0u) ? 131072u : params->max_seq_len;
 
@@ -206,7 +217,7 @@ static SfStatus core_load_weights(SfCore *core, const SfWeightLoadParams *params
 
 static SfStatus core_describe(const SfCore *core, SfModelDesc *out_desc) {
     if (core == NULL || out_desc == NULL) return SF_ERR_INVALID_ARG;
-    if (out_desc->struct_size != 0u && out_desc->struct_size < (uint32_t)sizeof(SfModelDesc)) {
+    if (out_desc->struct_size < (uint32_t)sizeof(SfModelDesc)) {
         return SF_ERR_INVALID_ARG;
     }
     memset(out_desc, 0, sizeof(*out_desc));
@@ -326,6 +337,7 @@ static SfStatus core_slot_restore(SfCore *core, uint32_t slot_id) {
 
 static SfStatus core_slot_stats(const SfCore *core, SfSlotStats *out_stats) {
     if (core == NULL || out_stats == NULL) return SF_ERR_INVALID_ARG;
+    if (out_stats->struct_size < (uint32_t)sizeof(SfSlotStats)) return SF_ERR_INVALID_ARG;
     memset(out_stats, 0, sizeof(*out_stats));
     out_stats->struct_size = (uint32_t)sizeof(SfSlotStats);
     out_stats->abi_version = SF_ABI_VERSION;
@@ -397,6 +409,9 @@ static SfStatus core_draft_load(
     }
     if ((params->abi_version >> 16u) != SF_ABI_VERSION_MAJOR) {
         return fail_core(core, SF_ERR_ABI_MISMATCH, "SfDraftLoadParams ABI major mismatch");
+    }
+    if (out_desc->struct_size < (uint32_t)sizeof(SfDrafterDesc)) {
+        return fail_core(core, SF_ERR_INVALID_ARG, "SfDrafterDesc.struct_size too small");
     }
     SfDrafter *dr = (SfDrafter *)calloc(1u, sizeof(SfDrafter));
     if (dr == NULL) return fail_core(core, SF_ERR_OUT_OF_MEMORY, "OOM allocating SfDrafter");

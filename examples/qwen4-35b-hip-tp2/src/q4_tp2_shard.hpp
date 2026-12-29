@@ -10,9 +10,12 @@
  *   - QSA q_proj [8192]: column-sliced [4096] (8 Q heads + 8 gate heads).
  *   - QSA k_proj/v_proj [512]: column-sliced [256] (1 KV head per rank).
  *   - QSA o_proj [2048, 4096]: row-sliced K=[2048] per rank -> partial sum.
- *   - MoE routed experts: EP2 (Rank 0: 0..127, Rank 1: 128..255).
+ *   - MoE routed experts: balanced TP=2 across all 256 experts (gate/up
+ *     column-sliced 512->256, down row-sliced 512->256 per rank).
  *   - MoE shared_expert: gate/up column-sliced 512->256, down row-sliced 512->256.
- *   - lm_head + DFlash2: Rank-0 local (Rank 1 skips both, saving ~1.5 GiB VRAM).
+ *   - lm_head: vocab-sharded across both ranks (124,160 rows/rank) with P2P merge.
+ *   - DFlash2: 5-layer drafter runs on Rank 0; draft hidden states broadcast to
+ *     both ranks for sharded lm_head evaluation.
  */
 #ifndef Q4_TP2_SHARD_HPP
 #define Q4_TP2_SHARD_HPP

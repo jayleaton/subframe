@@ -22,38 +22,37 @@ extern "C" void q4_backend_draft_destroy(Q4Backend *be, Q4DrafterBe *dr) {
     q4_df_clear_graphs(dr);
     q4_w10_head2b_free(&dr->head2b);
     q4_free_proj(&dr->lm_head_i4);
-    if (dr->active) {
-        q4_free_proj(&dr->fc);
-        q4_free_proj(&dr->sel_proj);
-        if (dr->hidden_norm) (void)hipFree(dr->hidden_norm);
-        if (dr->final_norm) (void)hipFree(dr->final_norm);
-        for (uint32_t i = 0u; i < dr->cfg.num_layers; ++i) {
-            Q4DfDevLayer *L = &dr->layers[i];
-            if (L->in_norm) (void)hipFree(L->in_norm);
-            if (L->post_norm) (void)hipFree(L->post_norm);
-            if (L->q_norm) (void)hipFree(L->q_norm);
-            if (L->k_norm) (void)hipFree(L->k_norm);
-            if (L->attn_base_k) (void)hipFree(L->attn_base_k);
-            if (L->mlp_base_k) (void)hipFree(L->mlp_base_k);
-            q4_free_proj(&L->attn_kp); q4_free_proj(&L->mlp_kp);
-            q4_free_proj(&L->q_proj); q4_free_proj(&L->k_proj);
-            q4_free_proj(&L->v_proj); q4_free_proj(&L->o_proj);
-            q4_free_proj(&L->gate_proj); q4_free_proj(&L->up_proj); q4_free_proj(&L->down_proj);
-        }
-        for (uint32_t s = 0u; s < Q4_MAX_SLOTS; ++s) {
-            if (dr->slots[s].k_cache) (void)hipFree(dr->slots[s].k_cache);
-            if (dr->slots[s].v_cache) (void)hipFree(dr->slots[s].v_cache);
-        }
-        auto df = [](void *p) { if (p) (void)hipFree(p); };
-        auto hf = [](void *p) { if (p) (void)hipHostFree(p); };
-        df(dr->d_pred_cb); df(dr->d_succ_cb); hf(dr->h_prop_args); df(dr->d_prop_args);
-        hf(dr->h_abs_args); df(dr->d_abs_args);
-        hf(dr->h_absorb_start); df(dr->d_absorb_start); df(dr->d_pos); df(dr->d_ctx_in);
-        df(dr->d_ctx_h); df(dr->d_h); df(dr->d_xn); df(dr->d_conv_out); df(dr->d_dyn);
-        df(dr->d_q); df(dr->d_k); df(dr->d_v); df(dr->d_qf); df(dr->d_kf);
-        df(dr->d_attn); df(dr->d_g); df(dr->d_u); df(dr->d_sel);
-        df(dr->d_draft_out); df(dr->d_conf_out); hf(dr->h_draft_out); hf(dr->h_conf_out);
+    q4_free_proj(&dr->fc);
+    q4_free_proj(&dr->sel_proj);
+    if (dr->hidden_norm) (void)hipFree(dr->hidden_norm);
+    if (dr->final_norm) (void)hipFree(dr->final_norm);
+    uint32_t nl = (dr->cfg.num_layers < Q4_DFLASH_MAX_LAYERS) ? dr->cfg.num_layers : Q4_DFLASH_MAX_LAYERS;
+    for (uint32_t i = 0u; i < nl; ++i) {
+        Q4DfDevLayer *L = &dr->layers[i];
+        if (L->in_norm) (void)hipFree(L->in_norm);
+        if (L->post_norm) (void)hipFree(L->post_norm);
+        if (L->q_norm) (void)hipFree(L->q_norm);
+        if (L->k_norm) (void)hipFree(L->k_norm);
+        if (L->attn_base_k) (void)hipFree(L->attn_base_k);
+        if (L->mlp_base_k) (void)hipFree(L->mlp_base_k);
+        q4_free_proj(&L->attn_kp); q4_free_proj(&L->mlp_kp);
+        q4_free_proj(&L->q_proj); q4_free_proj(&L->k_proj);
+        q4_free_proj(&L->v_proj); q4_free_proj(&L->o_proj);
+        q4_free_proj(&L->gate_proj); q4_free_proj(&L->up_proj); q4_free_proj(&L->down_proj);
     }
+    for (uint32_t s = 0u; s < Q4_MAX_SLOTS; ++s) {
+        if (dr->slots[s].k_cache) (void)hipFree(dr->slots[s].k_cache);
+        if (dr->slots[s].v_cache) (void)hipFree(dr->slots[s].v_cache);
+    }
+    auto df = [](void *p) { if (p) (void)hipFree(p); };
+    auto hf = [](void *p) { if (p) (void)hipHostFree(p); };
+    df(dr->d_pred_cb); df(dr->d_succ_cb); hf(dr->h_prop_args); df(dr->d_prop_args);
+    hf(dr->h_abs_args); df(dr->d_abs_args);
+    hf(dr->h_absorb_start); df(dr->d_absorb_start); df(dr->d_pos); df(dr->d_ctx_in);
+    df(dr->d_ctx_h); df(dr->d_h); df(dr->d_xn); df(dr->d_conv_out); df(dr->d_dyn);
+    df(dr->d_q); df(dr->d_k); df(dr->d_v); df(dr->d_qf); df(dr->d_kf);
+    df(dr->d_attn); df(dr->d_g); df(dr->d_u); df(dr->d_sel);
+    df(dr->d_draft_out); df(dr->d_conf_out); hf(dr->h_draft_out); hf(dr->h_conf_out);
     free(dr);
 }
 

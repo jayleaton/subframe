@@ -7,9 +7,29 @@
 
 #include "q4_hip_common.hpp"
 
-typedef short    q4_lds_bf16x8 __attribute__((ext_vector_type(8)));
+typedef __bf16   q4_lds_bf16x8 __attribute__((ext_vector_type(8)));
 typedef _Float16 q4_lds_f16x8  __attribute__((ext_vector_type(8)));
 typedef float    q4_lds_f32x8  __attribute__((ext_vector_type(8)));
+
+static __device__ __forceinline__ q4_lds_f16x8 q4_lds_load_bf16x8_as_f16x8(const uint16_t *p) {
+    const uint4 raw = *reinterpret_cast<const uint4 *>(p);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    auto pk = [](uint32_t w) -> uint32_t {
+        const float f0 = __builtin_bit_cast(float, w << 16u);
+        const float f1 = __builtin_bit_cast(float, w & 0xFFFF0000u);
+        return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(f0, f1));
+    };
+    const uint4 out = { pk(raw.x), pk(raw.y), pk(raw.z), pk(raw.w) };
+    return __builtin_bit_cast(q4_lds_f16x8, out);
+#else
+    q4_lds_f16x8 v;
+    v[0] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.x & 0xFFFFu)); v[1] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.x >> 16u));
+    v[2] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.y & 0xFFFFu)); v[3] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.y >> 16u));
+    v[4] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.z & 0xFFFFu)); v[5] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.z >> 16u));
+    v[6] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.w & 0xFFFFu)); v[7] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.w >> 16u));
+    return v;
+#endif
+}
 
 template <int IS_F16, int OUT_F32>
 __global__ void __launch_bounds__(256) q4_dense_bf16_lds_wmma_kernel(
@@ -121,6 +141,89 @@ __global__ void __launch_bounds__(256) q4_dense_bf16_lds_wmma_kernel(
     }
 #else
     (void)x_bf16; (void)w_u16; (void)y_out; (void)M; (void)K; (void)N;
+#endif
+}
+
+/* Fused paired BF16/F16 WMMA projection (N_a == N_b <= 32, e.g. GDN in_a + in_b): 100% wave util, 1x X read. */
+template <int IS_F16>
+__global__ void __launch_bounds__(128) q4_dense_wmma_pair_kernel(
+    const uint16_t *__restrict__ x_bf16,
+    const uint16_t *__restrict__ wa,
+    const uint16_t *__restrict__ wb,
+    uint16_t       *__restrict__ ya_bf16,
+    uint16_t       *__restrict__ yb_bf16,
+    uint32_t M, uint32_t K, uint32_t N
+) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int wm = wave >> 1, wn = wave & 1;
+    const int lane16 = lane & 15, khalf = lane >> 4;
+    const uint32_t m0 = blockIdx.y * 64u + (uint32_t)(wm * 16);
+    const uint16_t *w_sel = wn ? wb : wa;
+    uint16_t *y_sel = wn ? yb_bf16 : ya_bf16;
+    q4_lds_f32x8 acc[2][2];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        acc[mt][0] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        acc[mt][1] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+    for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
+        const uint32_t koff = k0 + (uint32_t)(khalf * 8);
+        if constexpr (IS_F16) {
+            q4_lds_f16x8 av[2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const uint32_t mr = m0 + (uint32_t)(mt * 32 + lane16);
+                av[mt] = (mr < M) ? q4_lds_load_bf16x8_as_f16x8(x_bf16 + (size_t)mr * K + koff)
+                                  : q4_lds_f16x8{0,0,0,0,0,0,0,0};
+            }
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const uint32_t col = (uint32_t)(t * 16 + lane16);
+                const q4_lds_f16x8 bv = (col < N)
+                    ? *reinterpret_cast<const q4_lds_f16x8 *>(w_sel + (size_t)col * K + koff)
+                    : q4_lds_f16x8{0,0,0,0,0,0,0,0};
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt)
+                    acc[mt][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av[mt], bv, acc[mt][t]);
+            }
+        } else {
+            q4_lds_bf16x8 av[2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const uint32_t mr = m0 + (uint32_t)(mt * 32 + lane16);
+                av[mt] = (mr < M) ? *reinterpret_cast<const q4_lds_bf16x8 *>(x_bf16 + (size_t)mr * K + koff)
+                                  : q4_lds_bf16x8{0,0,0,0,0,0,0,0};
+            }
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const uint32_t col = (uint32_t)(t * 16 + lane16);
+                const q4_lds_bf16x8 bv = (col < N)
+                    ? *reinterpret_cast<const q4_lds_bf16x8 *>(w_sel + (size_t)col * K + koff)
+                    : q4_lds_bf16x8{0,0,0,0,0,0,0,0};
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt)
+                    acc[mt][t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av[mt], bv, acc[mt][t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const uint32_t out_r0 = m0 + (uint32_t)(mt * 32 + khalf * 8);
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const uint32_t col = (uint32_t)(t * 16 + lane16);
+            if (col < N) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const uint32_t r = out_r0 + (uint32_t)e;
+                    if (r < M) y_sel[(size_t)r * N + col] = q4_f32_to_bf16(acc[mt][t][e]);
+                }
+            }
+        }
+    }
+#else
+    (void)x_bf16; (void)wa; (void)wb; (void)ya_bf16; (void)yb_bf16; (void)M; (void)K; (void)N;
 #endif
 }
 

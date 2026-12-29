@@ -46,11 +46,14 @@ struct Q4W10MoeTable {
 };
 
 struct Q4W10Scratch {
-    void     *hc_work;      /* 512 + 2*16*4128*4 bytes, zeroed at init (self-clearing) */
-    uint32_t *exl3_flags;   /* 16384 * 4 bytes, zeroed at init (self-clearing) */
-    void     *sel_work;     /* 64 * 43072 bytes, zeroed at init (self-clearing) */
-    uint8_t  *arena;        /* 256 MiB reusable device scratch for MoE / W4A8 / QSA / WY */
-    size_t    arena_bytes;
+    void       *hc_work;      /* 512 + 2*16*4128*4 bytes, zeroed at init (self-clearing) */
+    uint32_t   *exl3_flags;   /* 16384 * 4 bytes, zeroed at init (self-clearing) */
+    void       *sel_work;     /* 64 * 43072 bytes, zeroed at init (self-clearing) */
+    uint8_t    *arena;        /* 512 MiB reusable device scratch for MoE / W4A8 / QSA / WY */
+    size_t      arena_bytes;
+    hipStream_t aux_stream;   /* Secondary stream for GDN WY 2-stream ping-pong overlap */
+    hipEvent_t  wy_ready[2];
+    hipEvent_t  wy_free[2];
 };
 
 struct Q4W10HeadScreen {
@@ -204,17 +207,18 @@ struct Q4W10HeadTp2Peer {
     size_t          slot_f32;
 };
 
-struct Q4W10MoeHcFuse {
-    void       *h_cur;    /* [M, 4, 2048] BF16 residual streams (NT updated in-place) */
-    const void *inj_in;   /* [M, 4] BF16 inject weights */
-    float      *part_sq;  /* [M, 4, 16] F32 per-nb partial sum-of-squares for next HC rinv */
-};
-
 void q4_w10_hc_prefill_fused(
     void *h_cur, const void *branch, const void *inj_in, const float *scale,
     const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed,
     float *rinv_scratch, uint32_t rows, float eps,
     const Q4W10HcTp2Peer *tp2_peer, const float *part_sq, hipStream_t stream
+);
+
+void q4_w10_hc_gates_mix_planar(
+    const void *h_planar, const float *part_sq, float *rinv, const float *hc_norm,
+    const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed,
+    uint32_t rows, uint32_t h_row_stride, uint32_t h_stream_stride,
+    float eps, hipStream_t stream, uint32_t row_start = 0u
 );
 
 /* --- 2. EXL3 MoE Decode & Verify (`q4_w10_moe.hip`) --- */
@@ -238,6 +242,7 @@ void q4_w10_moe_decode_verify(
 /* --- 3. EXL3 W4A8 INT8 WMMA Prefill (`q4_w10_w4a8.hip`) --- */
 void q4_w10_w4a8_moe_prefill(
     const void *x_bf16, const uint32_t *top_ids, const float *top_w, const float *sh_gate,
+    uint32_t wts_stride,
     const void *exp_g_tr, const void *exp_g_suh, const void *exp_g_svh,
     const void *exp_u_tr, const void *exp_u_suh, const void *exp_u_svh,
     const void *exp_d_tr, const void *exp_d_suh, const void *exp_d_svh,
@@ -247,8 +252,18 @@ void q4_w10_w4a8_moe_prefill(
     const void *sh_u_tr, const void *sh_u_suh, const void *sh_u_svh,
     const void *sh_d_tr, const void *sh_d_suh, const void *sh_d_svh,
     uint32_t sh_gu_halves, uint32_t sh_dn_halves,
-    void *out, int out_is_f32, const Q4W10MoeHcFuse *hc_fuse,
+    void *out, int out_is_f32,
+    void *hc_h, const void *hc_inj, float *hc_part_sq,
+    uint32_t h_row_stride, uint32_t h_stream_stride,
     uint32_t M, uint32_t D, uint32_t inter_local, uint32_t experts,
+    Q4W10Scratch *sc, hipStream_t stream
+);
+
+int q4_w10_w4a8_dense_hc(
+    const void *x_bf16, const void *t_ptr, const void *suh_ptr, const void *svh_ptr,
+    void *hc_h, const void *hc_inj, float *hc_part_sq,
+    uint32_t halves, uint32_t M, uint32_t K, uint32_t N,
+    uint32_t h_row_stride, uint32_t h_stream_stride,
     Q4W10Scratch *sc, hipStream_t stream
 );
 
@@ -257,13 +272,6 @@ int q4_w10_w4a8_dense_group(
     const void *const *t_ptrs, const void *const *suh_ptrs, const void *const *svh_ptrs,
     void *const *y_ptrs, const uint32_t *ns, const int *y_is_f32,
     uint32_t halves, uint32_t M, uint32_t K,
-    Q4W10Scratch *sc, hipStream_t stream
-);
-
-int q4_w10_w4a8_dense_hc(
-    const void *x_bf16, const void *t_ptr, const void *suh_ptr, const void *svh_ptr,
-    void *h_cur, const void *inj_in, float *part_sq,
-    uint32_t halves, uint32_t M, uint32_t K, uint32_t N,
     Q4W10Scratch *sc, hipStream_t stream
 );
 
@@ -284,6 +292,16 @@ void q4_w10_qsa_prefill(
     int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream
 );
 
+void q4_w10_qsa_prefill_v2(
+    const void *qg_bf16, const void *k_raw_bf16, const void *v_raw_bf16, const void *idx_qkv_bf16,
+    const float *q_norm, const float *k_norm, const float *iq_norm, const float *ik_norm,
+    void *k_cache_bf16, void *v_cache_bf16, void *idx_raw_cache_bf16, void *idx_pool_cache_bf16,
+    const uint32_t *pos, void *out_bf16,
+    uint32_t rows, uint32_t pos_start, uint32_t heads, uint32_t kv_heads, uint32_t idx_heads,
+    uint32_t max_seq, int is_sparse, float scale, float theta, float eps,
+    Q4W10Scratch *sc, hipStream_t stream
+);
+
 /* --- 5. EXL3 Small-M Native Dense (`q4_w10_dense.hip`) --- */
 int q4_w10_mm16_dense(
     const void *x_bf16, int count,
@@ -302,7 +320,7 @@ void q4_w10_gdn_wy_prefill(
     int sigmoid_gate, float eps, Q4W10Scratch *sc, hipStream_t stream
 );
 
-/* --- 7. EXL3 W4A8 256x128 & 256x256 Prepacked-B Dense (`q4_w10_ptw1.hip`) --- */
+/* --- 7. EXL3 W4A8 256x128 & 256x256 Prepacked-B Dense + Router (`q4_w10_ptw1.hip`) --- */
 int q4_w10_ptw1_dense_group(
     uint32_t halves, int count,
     const int8_t *const *xqs, const float *const *xscs, const float *const *xsms,
@@ -313,11 +331,20 @@ int q4_w10_ptw1_dense_group(
 );
 
 int q4_w10_ptw1_dense_hc(
-    uint32_t halves, const int8_t *xq, const float *xsc, const float *xsm,
-    const void *t_ptr, const void *svh_ptr,
-    void *h_cur, const void *inj_in, float *part_sq,
+    uint32_t halves,
+    const int8_t *xq, const float *x_scale, const float *x_sum,
+    const void *t, const void *svh,
+    void *h, const void *inject, float *part_sq,
     uint32_t M, uint32_t K, uint32_t N,
+    uint32_t streams, uint32_t h_row_stride, uint32_t h_stream_stride,
     uint8_t *prepack_buf, size_t prepack_bytes, hipStream_t stream
+);
+
+void q4_w10_moe_router_prefill(
+    const void *x_bf16, const void *router257_w, int w_is_f16,
+    uint32_t *top_ids, float *top_w, float *sh_raw,
+    uint32_t M, uint32_t K, uint32_t experts, uint32_t top_k, uint32_t wts_stride,
+    hipStream_t stream
 );
 
 /* --- 8. Unified Certified 4b+4b Target & Exact-Rescored 2b Drafter Head Screen (`q4_w10_head2b.hip`) --- */

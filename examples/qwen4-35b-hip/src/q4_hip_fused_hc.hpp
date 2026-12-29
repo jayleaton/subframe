@@ -323,14 +323,14 @@ __global__ void __launch_bounds__(256) q4_qsa_prep_fused_kernel(
         return;
     }
     const uint32_t width = (idx_heads + 1u) * 128u;
-    if (d < 128u) raw_cache[(size_t)(p & (Q4_PREFILL_CHUNK - 1u)) * 128u + d] = idx_qkv[(size_t)r * width + (size_t)idx_heads * 128u + d];
+    if (d < 128u) raw_cache[(size_t)(p & (Q4_IDX_RAW_RING - 1u)) * 128u + d] = idx_qkv[(size_t)r * width + (size_t)idx_heads * 128u + d];
     if (!do_pool || (p & 3u) != 3u) return;
     __syncthreads();
     const uint32_t b = p >> 2u;
     float x = 0.0f;
     if (d < 128u) {
         float mean = 0.0f;
-        for (uint32_t k = 0u; k < 4u; ++k) mean += q4_bf16_to_f32(raw_cache[(size_t)((b * 4u + k) & (Q4_PREFILL_CHUNK - 1u)) * 128u + d]);
+        for (uint32_t k = 0u; k < 4u; ++k) mean += q4_bf16_to_f32(raw_cache[(size_t)((b * 4u + k) & (Q4_IDX_RAW_RING - 1u)) * 128u + d]);
         x = q4_round_bf16(mean * 0.25f);
     }
     float tot = q4_block_sum(x * x, smem);

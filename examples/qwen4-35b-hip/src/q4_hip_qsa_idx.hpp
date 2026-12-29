@@ -29,7 +29,7 @@ __global__ void __launch_bounds__(128) q4_qsa_idx_pool_only_kernel(
     if ((p & 3u) != 3u) return;
     const uint32_t b = p >> 2u;
     float mean = 0.0f;
-    for (uint32_t k = 0u; k < 4u; ++k) mean += q4_bf16_to_f32(raw_cache[(size_t)((b * 4u + k) & (Q4_PREFILL_CHUNK - 1u)) * 128u + d]);
+    for (uint32_t k = 0u; k < 4u; ++k) mean += q4_bf16_to_f32(raw_cache[(size_t)((b * 4u + k) & (Q4_IDX_RAW_RING - 1u)) * 128u + d]);
     float x = q4_round_bf16(mean * 0.25f);
     float ws = q4_wave_sum(x * x);
     if ((d & 31u) == 0u) smem[d >> 5u] = ws;

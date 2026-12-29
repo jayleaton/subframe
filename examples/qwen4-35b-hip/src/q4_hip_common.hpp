@@ -19,16 +19,7 @@
 #include <cmath>
 
 static constexpr uint32_t Q4_PREFILL_CHUNK = 8192u;
-
-struct Q4PleAsync {
-    int             pending;
-    const uint16_t *cur_buf;
-    uint32_t        cur_rows;
-    int             has_next;
-    const uint32_t *next_ids;
-    uint32_t        next_rows;
-    uint16_t       *next_buf;
-};
+static constexpr uint32_t Q4_IDX_RAW_RING  = 2048u;
 
 #define Q4_HIP_CK(expr, err_buf, err_cap)                                         \
     do {                                                                          \

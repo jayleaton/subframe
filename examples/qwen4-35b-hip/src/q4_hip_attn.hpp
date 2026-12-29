@@ -362,7 +362,7 @@ __global__ void __launch_bounds__(128) q4_idx_write_pool_kernel(
 
     const uint32_t width = (idx_heads + 1u) * 128u;
     const uint32_t p = pos[r];
-    raw_cache[(size_t)p * 128u + d] = idx_qkv[(size_t)r * width + (size_t)idx_heads * 128u + d];
+    raw_cache[(size_t)(p & (Q4_IDX_RAW_RING - 1u)) * 128u + d] = idx_qkv[(size_t)r * width + (size_t)idx_heads * 128u + d];
     __syncthreads();
 
     /* If this token completes a 4-token block (p % 4 == 3), pool blocks b = p / 4 */
@@ -370,7 +370,7 @@ __global__ void __launch_bounds__(128) q4_idx_write_pool_kernel(
     const uint32_t b = p >> 2u;
     float mean = 0.0f;
     for (uint32_t k = 0u; k < 4u; ++k) {
-        mean += q4_bf16_to_f32(raw_cache[((size_t)b * 4u + k) * 128u + d]);
+        mean += q4_bf16_to_f32(raw_cache[(size_t)((b * 4u + k) & (Q4_IDX_RAW_RING - 1u)) * 128u + d]);
     }
     float x = q4_round_bf16(mean * 0.25f);
     __shared__ float smem[4];

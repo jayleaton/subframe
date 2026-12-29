@@ -11,7 +11,7 @@ static inline SfStatus q4_ensure_slot_buffers(Q4Backend *be, Q4HipSlot *s, char 
     const size_t ssm_b = (size_t)30u * be->gdn_v_heads * 128u * 128u * sizeof(float);
     const size_t conv_b = (size_t)30u * 3u * be->gdn_conv_ch * sizeof(uint16_t);
     const size_t kv_b = (size_t)10u * be->qsa_kv_heads * be->max_seq_len * 256u * sizeof(uint16_t);
-    const size_t idx_r = (size_t)10u * Q4_PREFILL_CHUNK * 128u * sizeof(uint16_t);
+    const size_t idx_r = (size_t)10u * Q4_IDX_RAW_RING * 128u * sizeof(uint16_t);
     const size_t idx_p = (size_t)10u * ((be->max_seq_len + 3u) / 4u) * 128u * sizeof(uint16_t);
     const size_t ple_b = (size_t)9u * 8192u * sizeof(uint16_t);
     const size_t tap_b = (size_t)Q4_TAP_RING_ROWS * Q4_DFLASH_TAPS * be->cfg.hidden_size * sizeof(uint16_t);
@@ -129,16 +129,16 @@ static inline void q4_hip_free_slots_and_weights(Q4Backend *be) {
 
     df(be->d_token_ids);     df(be->d_pos);          df(be->d_slot_rings);
     df(be->d_slot_meta);     df(be->d_commit_meta);
-    const int ple_aliased = (be->w10.arena != nullptr && (void *)be->d_ple_kv == (void *)be->w10.arena);
     df(be->d_h);             df(be->d_h_alt);        df(be->d_x_norm);
+    df(be->d_part_sq);       df(be->d_hc_rinv);
     q4_w10_free_scratch(&be->w10);
     df(be->d_hc_down);
     df(be->d_hc_inj_f32);    df(be->d_hc_act);       df(be->d_hc_inj);
     df(be->d_hc_done);       df(be->d_hc_up);        df(be->d_mixed);
     df(be->d_branch_bf16);   df(be->d_branch_f32);   df(be->d_xh);
-    df(be->d_ple_emb);
-    if (!ple_aliased) { df(be->d_ple_kv); df(be->d_ple_gated); df(be->d_ple_normed); }
-    df(be->d_ple_conv_in);
+    df(be->d_ple_emb_buf[0]); df(be->d_ple_emb_buf[1]);
+    df(be->d_ple_kv);        df(be->d_ple_gated);
+    df(be->d_ple_normed);    df(be->d_ple_conv_in);
     df(be->d_qkv);           df(be->d_z);            df(be->d_a);
     df(be->d_b);             df(be->d_q_f32);        df(be->d_k_f32);
     df(be->d_v_f32);         df(be->d_gate_f32);     df(be->d_beta_f32);

@@ -35,26 +35,22 @@ __global__ void __launch_bounds__(2 * NW_K * 32) q4_tiled_i8_w128_m64_kernel(
     const uint32_t m_base = (uint32_t)(mw * 32);
     const bool mv0 = (m_base + (uint32_t)lane16) < M;
     const bool mv1 = (m_base + 16u + (uint32_t)lane16) < M;
-    q4_f32x8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    q4_f32x8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    q4_iu8_i32x8 d0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    q4_iu8_i32x8 d1 = {0, 0, 0, 0, 0, 0, 0, 0};
 
     __shared__ union {
         struct {
             uint4 w[2][NW_K][4][32]; /* 8 KB (NW_K=2) or 16 KB (NW_K=4) */
-            float sc[2][NW_K][16];
         } stg;
         float red[2][NW_K][16][16];
     } sm;
 
-    const uint16_t *sc_base = args.sc[pi] + ((size_t)nt * nkb) * 16u;
     const uint4 *w_base = static_cast<const uint4 *>(args.w[pi]) + ((size_t)nt * ng) * 32u;
 
     if ((uint32_t)kw < nkb) {
         const uint4 *w_kb = w_base + ((size_t)kw * 4u) * 32u;
         sm.stg.w[0][kw][mw * 2 + 0][lane] = q4_nt_load_u4(w_kb + (size_t)(mw * 2 + 0) * 32u + lane);
         sm.stg.w[0][kw][mw * 2 + 1][lane] = q4_nt_load_u4(w_kb + (size_t)(mw * 2 + 1) * 32u + lane);
-        if (mw == 0 && lane < 16)
-            sm.stg.sc[0][kw][lane] = (float)__builtin_bit_cast(_Float16, sc_base[(size_t)kw * 16u + (uint32_t)lane]);
     }
 
     uint32_t buf = 0u;
@@ -62,20 +58,14 @@ __global__ void __launch_bounds__(2 * NW_K * 32) q4_tiled_i8_w128_m64_kernel(
         __syncthreads();
         const uint32_t kb_nxt = kb0 + (uint32_t)NW_K + (uint32_t)kw;
         uint4 rn0{}, rn1{};
-        float sc_nxt = 0.0f;
         if (kb_nxt < nkb) {
             const uint4 *w_kn = w_base + ((size_t)kb_nxt * 4u) * 32u;
             rn0 = q4_nt_load_u4(w_kn + (size_t)(mw * 2 + 0) * 32u + lane);
             rn1 = q4_nt_load_u4(w_kn + (size_t)(mw * 2 + 1) * 32u + lane);
-            if (mw == 0 && lane < 16)
-                sc_nxt = (float)__builtin_bit_cast(_Float16, sc_base[(size_t)kb_nxt * 16u + (uint32_t)lane]);
         }
 
         const uint32_t kb = kb0 + (uint32_t)kw;
         if (kb < nkb) {
-            const float wsc = sm.stg.sc[buf][kw][lane16];
-            q4_iu8_i32x8 d0 = {0, 0, 0, 0, 0, 0, 0, 0};
-            q4_iu8_i32x8 d1 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
             for (uint32_t g = 0u; g < 4u; ++g) {
                 const uint4 wc = sm.stg.w[buf][kw][g][lane];
@@ -97,22 +87,23 @@ __global__ void __launch_bounds__(2 * NW_K * 32) q4_tiled_i8_w128_m64_kernel(
                 d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xb0, true, wb0, d1, false);
                 d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xb1, true, wb1, d1, false);
             }
-            const float xs0 = (mv0 && khalf == 0) ? x_sc[(size_t)(m_base + (uint32_t)lane16) * nkb + kb] : 0.0f;
-            const float xs1 = (mv1 && khalf == 0) ? x_sc[(size_t)(m_base + 16u + (uint32_t)lane16) * nkb + kb] : 0.0f;
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                acc0[e] = fmaf((float)d0[e] * __shfl(xs0, khalf * 8 + e, 32), wsc, acc0[e]);
-                acc1[e] = fmaf((float)d1[e] * __shfl(xs1, khalf * 8 + e, 32), wsc, acc1[e]);
-            }
         }
         if (kb_nxt < nkb) {
             sm.stg.w[buf ^ 1u][kw][mw * 2 + 0][lane] = rn0;
             sm.stg.w[buf ^ 1u][kw][mw * 2 + 1][lane] = rn1;
-            if (mw == 0 && lane < 16) sm.stg.sc[buf ^ 1u][kw][lane] = sc_nxt;
         }
     }
 
     const uint32_t col = (nt << 4u) + (uint32_t)lane16;
+    const float wsc = (float)__builtin_bit_cast(_Float16, args.sc[pi][col]);
+    const float xs0 = (mv0 && khalf == 0) ? x_sc[m_base + (uint32_t)lane16] : 0.0f;
+    const float xs1 = (mv1 && khalf == 0) ? x_sc[m_base + 16u + (uint32_t)lane16] : 0.0f;
+    q4_f32x8 acc0, acc1;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        acc0[e] = (float)d0[e] * (__shfl(xs0, khalf * 8 + e, 32) * wsc);
+        acc1[e] = (float)d1[e] * (__shfl(xs1, khalf * 8 + e, 32) * wsc);
+    }
     void *y_out = args.y[pi];
     const int r0 = khalf * 8;
     auto emit_tile = [&](const q4_f32x8 &acc, uint32_t row_off) {
@@ -170,13 +161,13 @@ __global__ void __launch_bounds__(256, 2) q4_tiled_i8_w128_lds_prefill_kernel(
     const int lane16 = lane & 15, khalf = lane >> 4;
     const uint32_t nt0 = bx * 8u + (uint32_t)(wn * 2), nt1 = nt0 + 1u;
     const bool nv0 = ((nt0 << 4u) < N), nv1 = ((nt1 << 4u) < N);
-    const uint32_t nkb = K >> 7u, ng = K >> 5u, n64 = ng >> 1u;
+    const uint32_t ng = K >> 5u, n64 = ng >> 1u;
     if (n64 == 0u) return;
 
     const uint4 *w0_base = w_tiled + ((size_t)nt0 * ng) * 32u;
     const uint4 *w1_base = w0_base + (size_t)ng * 32u;
-    const uint16_t *sc0_base = sc_tiled + ((size_t)nt0 * nkb) * 16u;
-    const uint16_t *sc1_base = sc0_base + (size_t)nkb * 16u;
+    const _Float16 hs0 = nv0 ? __builtin_bit_cast(_Float16, sc_tiled[(nt0 << 4u) + (uint32_t)lane16]) : (_Float16)0.0f;
+    const _Float16 hs1 = nv1 ? __builtin_bit_cast(_Float16, sc_tiled[(nt1 << 4u) + (uint32_t)lane16]) : (_Float16)0.0f;
 
     __shared__ __attribute__((aligned(16))) _Float16 s_x[2][128][64];
     const uint32_t r0 = tid >> 3u, c8 = tid & 7u, sw0 = c8 ^ (r0 & 7u);
@@ -202,8 +193,6 @@ __global__ void __launch_bounds__(256, 2) q4_tiled_i8_w128_lds_prefill_kernel(
     fetch_x(0u);
     uint4 w0_c = nv0 ? w0_base[lane] : make_uint4(0,0,0,0);
     uint4 w1_c = nv1 ? w1_base[lane] : make_uint4(0,0,0,0);
-    _Float16 hs0 = nv0 ? __builtin_bit_cast(_Float16, sc0_base[lane16]) : (_Float16)0.0f;
-    _Float16 hs1 = nv1 ? __builtin_bit_cast(_Float16, sc1_base[lane16]) : (_Float16)0.0f;
     stash_x(0u);
     q4_lds_barrier();
 
@@ -247,17 +236,12 @@ __global__ void __launch_bounds__(256, 2) q4_tiled_i8_w128_lds_prefill_kernel(
         const uint4 w0_1 = nv0 ? w0_base[(size_t)g1 * 32u + lane] : make_uint4(0,0,0,0);
         const uint4 w1_1 = nv1 ? w1_base[(size_t)g1 * 32u + lane] : make_uint4(0,0,0,0);
         if (nv0) run_w32(cur, 0u, hs0, hs1, w0_c, w1_c);
-        const _Float16 hs0_1 = hs0, hs1_1 = hs1;
         if (s + 1u < n64) {
             const uint32_t g2 = (s + 1u) * 2u;
             if (nv0) w0_c = w0_base[(size_t)g2 * 32u + lane];
             if (nv1) w1_c = w1_base[(size_t)g2 * 32u + lane];
-            if ((g2 & 3u) == 0u) {
-                if (nv0) hs0 = __builtin_bit_cast(_Float16, sc0_base[(size_t)(g2 >> 2u) * 16u + (uint32_t)lane16]);
-                if (nv1) hs1 = __builtin_bit_cast(_Float16, sc1_base[(size_t)(g2 >> 2u) * 16u + (uint32_t)lane16]);
-            }
         }
-        if (nv0) run_w32(cur, 1u, hs0_1, hs1_1, w0_1, w1_1);
+        if (nv0) run_w32(cur, 1u, hs0, hs1, w0_1, w1_1);
         if (s + 1u < n64) { stash_x(cur ^ 1u); q4_lds_barrier(); }
     }
 
@@ -330,8 +314,8 @@ static inline void q4_project_tiled_i8_w128_multi(
             uint4 *x_q = static_cast<uint4 *>(xh_scratch);
             float *x_sc = reinterpret_cast<float *>(static_cast<uint8_t *>(xh_scratch) + q_bytes);
             if (!pre_quant) {
-                q4_quant_x_i8_w128_kernel<<<dim3((nkb + 1u) >> 1u, M), 32, 0, stream>>>(
-                    x_bf16, reinterpret_cast<uint2 *>(x_q), x_sc, K, nkb
+                q4_quant_x_i8_w128_kernel<<<M, 256, 0, stream>>>(
+                    x_bf16, reinterpret_cast<uint2 *>(x_q), x_sc, K
                 );
             }
             if (use_8w) q4_tiled_i8_w128_m64_kernel<OUT_F32, 4><<<tot_nt, 256, 0, stream>>>(x_q, x_sc, args, M, K);

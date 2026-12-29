@@ -11,7 +11,7 @@ const SLOT_ANCHOR_RATIOS: [f32; 7] = [1.00, 1.12, 1.35, 1.85, 2.85, 5.20, 9.80];
 /// Dimensionless initial marginal per-draft-row slope relative to single-row latency `T(1, 1)`.
 const PRIOR_ROW_SLOPE_RATIO: f32 = 0.012;
 const MIN_ROW_SLOPE_RATIO: f32 = 0.004;
-const MAX_ROW_SLOPE_RATIO: f32 = 0.030;
+const MAX_ROW_SLOPE_RATIO: f32 = 0.150;
 
 /// Zero-allocation online batch-aware verify latency model:
 /// `T_verify(n_slots, total_rows) = T_anchor(n_slots) + row_slope_us(n_slots) * (total_rows - n_slots)`.
@@ -150,7 +150,23 @@ impl VerifyLatencyCurve {
                     self.base_1r_us * MIN_ROW_SLOPE_RATIO,
                     self.base_1r_us * MAX_ROW_SLOPE_RATIO,
                 );
-                self.row_slope_us[idx] = 0.80 * self.row_slope_us[idx] + 0.20 * bounded;
+                let s_alpha = if self.observations < 16 { 0.35 } else { 0.20 };
+                self.row_slope_us[idx] =
+                    (1.0 - s_alpha) * self.row_slope_us[idx] + s_alpha * bounded;
+            }
+        } else if n_slots >= 2 && total_rows >= n_slots + 8 {
+            let anchor_est = self.anchor_us(n_slots);
+            if clamped_obs > anchor_est * 1.15 {
+                let raw_slope = (clamped_obs - anchor_est) / extra;
+                if raw_slope.is_finite() && raw_slope > 0.0 {
+                    let bounded = raw_slope.clamp(
+                        self.base_1r_us * MIN_ROW_SLOPE_RATIO,
+                        self.base_1r_us * MAX_ROW_SLOPE_RATIO,
+                    );
+                    let s_alpha = if self.observations < 16 { 0.30 } else { 0.15 };
+                    self.row_slope_us[idx] =
+                        (1.0 - s_alpha) * self.row_slope_us[idx] + s_alpha * bounded;
+                }
             }
         }
         self.last_n_by_bucket[idx] = n_slots;

@@ -99,13 +99,15 @@ impl EngineHandle {
     /// Spawn a multi-rank Rank 0 coordinator engine thread bound to `rendezvous`.
     pub fn spawn_distributed(
         library: Arc<CoreLibrary>,
-        create_cfg: CoreCreateConfig,
+        mut create_cfg: CoreCreateConfig,
         weight_cfg: WeightLoadConfig,
         drafter_cfg: Option<DrafterLoadConfig>,
         engine_cfg: EngineConfig,
         metrics: Arc<MetricsRegistry>,
         rendezvous: CoordinatorRendezvous,
     ) -> Result<Self, EngineError> {
+        // Ensure Rank 0 sees the concrete bound rendezvous addr/port (e.g. when port 0 was bound).
+        create_cfg.topology = Some(rendezvous.topology().clone());
         Self::spawn_inner(
             library,
             create_cfg,

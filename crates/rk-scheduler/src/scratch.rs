@@ -146,7 +146,7 @@ impl StepScratchBuffers {
         let top_k = max_top_k.max(1);
         let verify_tokens = slots.saturating_mul(draft_stride + 1);
         let step_toks = max_step_tokens.max(verify_tokens).max(slots);
-        let topk_rows = slots.max(1);
+        let topk_rows = verify_tokens.max(slots).max(1);
 
         Self {
             max_batch_slots: slots,

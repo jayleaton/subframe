@@ -2,14 +2,13 @@
 
 use crate::api::{
     EngineError, FinishReason, MAX_TEACHER_FORCE_ENTRIES, TeacherForceMode, TeacherForceRequest,
-    TeacherForceResponse, VisionPayload,
+    TeacherForceResponse,
 };
-use crate::core_cluster::{CoreCluster, TrackedVisionSpan};
 use crate::sampler::sample_from_topk;
 use crate::scheduler::{Scheduler, SlotPhase};
 use crate::scheduler_steps::record_step_telemetry_parts;
 use rk_abi::{
-    AbiError, SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_CAPTURE_PHASE,
+    SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_CAPTURE_PHASE,
     SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_PREFILL, StepInputView,
     StepOutputView, StepTelemetryView, VisionSpanHandle,
 };
@@ -597,30 +596,4 @@ impl Scheduler {
         }
         Ok(())
     }
-}
-
-pub(crate) fn encode_vision_spans(
-    cluster: &mut CoreCluster,
-    payloads: &[VisionPayload],
-    skip_before_pos: u32,
-) -> Result<Vec<(u32, TrackedVisionSpan)>, AbiError> {
-    if payloads.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity(payloads.len());
-    for v in payloads {
-        if v.insert_token_pos < skip_before_pos {
-            continue;
-        }
-        let span = cluster.vision_encode(
-            v.dtype,
-            v.width,
-            v.height,
-            v.channels,
-            v.insert_token_pos,
-            &v.data,
-        )?;
-        out.push((v.insert_token_pos, span));
-    }
-    Ok(out)
 }

@@ -308,17 +308,8 @@ mod tests {
         let mut counts = [0u64; 4];
         let trials = 20_000u64;
         for pos in 0..trials {
-            let tok = sample_from_topk_keyed(
-                &ids,
-                &logits,
-                lse,
-                temp,
-                1.0,
-                0.0,
-                42,
-                pos,
-                &mut scratch,
-            );
+            let tok =
+                sample_from_topk_keyed(&ids, &logits, lse, temp, 1.0, 0.0, 42, pos, &mut scratch);
             let idx = ids.iter().position(|&id| id == tok).expect("valid id");
             counts[idx] += 1;
         }

@@ -1,10 +1,10 @@
 //! Waiting-queue admission and cooperative cancellation helpers for `Scheduler`.
 
-use crate::api::{EngineError, FinishReason, TokenEvent};
+use crate::api::{EngineError, FinishReason, TokenEvent, VisionPayload};
+use crate::core_cluster::{CoreCluster, TrackedVisionSpan};
 use crate::policy::{AdmissionContext, WaitingCandidate};
 use crate::sampler::DEFAULT_SAMPLING_SEED;
 use crate::scheduler::{NotifyingSender, Scheduler, SlotPhase, WaitingRequest};
-use crate::scheduler_prefill::encode_vision_spans;
 use rk_abi::{AbiError, StatusCode};
 use rk_kv::VisionHashSpan;
 use rk_telemetry::TokenHasher;
@@ -274,4 +274,30 @@ impl Scheduler {
         }
         Ok(())
     }
+}
+
+fn encode_vision_spans(
+    cluster: &mut CoreCluster,
+    payloads: &[VisionPayload],
+    skip_before_pos: u32,
+) -> Result<Vec<(u32, TrackedVisionSpan)>, AbiError> {
+    if payloads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(payloads.len());
+    for v in payloads {
+        if v.insert_token_pos < skip_before_pos {
+            continue;
+        }
+        let span = cluster.vision_encode(
+            v.dtype,
+            v.width,
+            v.height,
+            v.channels,
+            v.insert_token_pos,
+            &v.data,
+        )?;
+        out.push((v.insert_token_pos, span));
+    }
+    Ok(out)
 }

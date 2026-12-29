@@ -298,11 +298,7 @@ impl Scheduler {
         if n > 1 {
             let max_batch_rows = self.scratch.max_step_tokens.min(256).max(n);
             let min_k_floor = if self.cluster.has_drafter() {
-                if n < 4 {
-                    3
-                } else {
-                    1
-                }
+                if n < 4 { 3 } else { 1 }
             } else {
                 0
             };

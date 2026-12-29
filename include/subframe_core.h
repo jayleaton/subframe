@@ -532,10 +532,8 @@ typedef struct SfSamplingStepExtV1 {
 
 typedef struct SfDraftProposeSampledExtV1 {
     SfExtensionHeader header;
-    SfStatus (*draft_propose_sampled)(SfCore *core, SfDrafter *drafter,
-                                      const SfDraftProposeInput *in,
-                                      const SfSlotSamplingParamsV1 *slot_sampling,
-                                      SfDraftProposeOutput *out);
+    SfStatus (*draft_propose_sampled)(SfCore *core, SfDrafter *drafter, const SfDraftProposeInput *in,
+                                      const SfSlotSamplingParamsV1 *slot_sampling, SfDraftProposeOutput *out);
 } SfDraftProposeSampledExtV1;
 
 /* Compile-Time ABI Layout Assertions (mirrored in crates/rk-abi) */

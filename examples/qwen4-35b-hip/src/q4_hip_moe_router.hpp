@@ -466,7 +466,8 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_swiglu_down_m16_kernel(
     uint32_t        N
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    using W_t = typename std::conditional<(BITS == 4), uint32_t, uint64_t>::type;
+    using W_t = typename std::conditional<(BITS == 4 || BITS == 40), uint32_t, uint64_t>::type;
+    using S_t = typename std::conditional<(BITS == 40), uint32_t, uint16_t>::type;
     const int lane = threadIdx.x & 31;
     const int wave = threadIdx.x >> 5;
     const int lane16 = lane & 15;
@@ -477,7 +478,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_swiglu_down_m16_kernel(
     const uint32_t nt = blockIdx.x;
     if ((nt << 4u) >= N || (!M1 && m0 >= M)) return;
     const uint32_t ng = K >> 5u;
-    const uint16_t *sc_base = sc_tiled + ((size_t)nt * ng) * 16u;
+    const S_t *sc_base = reinterpret_cast<const S_t *>(sc_tiled) + ((size_t)nt * ng) * 16u;
     const W_t *w_base = static_cast<const W_t *>(w_tiled) + ((size_t)nt * ng) * 64u;
     q4_f32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
@@ -495,9 +496,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_swiglu_down_m16_kernel(
     };
 
     for (uint32_t kg = (uint32_t)wave; kg < ng; kg += (uint32_t)NW_K) {
-        const _Float16 sc = __builtin_bit_cast(
-            _Float16, __builtin_nontemporal_load(sc_base + (size_t)kg * 16u + (uint32_t)lane16)
-        );
+        const S_t sc = __builtin_nontemporal_load(sc_base + (size_t)kg * 16u + (uint32_t)lane16);
         const W_t *wt = w_base + (size_t)kg * 64u;
         const W_t r0 = __builtin_nontemporal_load(wt + lane);
         const W_t r1 = __builtin_nontemporal_load(wt + 32u + lane);
@@ -505,14 +504,16 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_swiglu_down_m16_kernel(
 
         q4_dense_f16x8 av = {0,0,0,0,0,0,0,0};
         if (m_valid) av = load_sw(gate_bf16 + off, up_bf16 + off);
-        if constexpr (BITS == 4) acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_i4x8_to_f16x8(r0, sc), acc);
-        else acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_i8x8_to_f16x8(r0, sc), acc);
+        if constexpr (BITS == 40) acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_a4x8_to_f16x8(r0, sc), acc);
+        else if constexpr (BITS == 4) acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_i4x8_to_f16x8(r0, __builtin_bit_cast(_Float16, sc)), acc);
+        else acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_i8x8_to_f16x8(r0, __builtin_bit_cast(_Float16, sc)), acc);
         __builtin_amdgcn_sched_barrier(0);
 
         av = {0,0,0,0,0,0,0,0};
         if (m_valid) av = load_sw(gate_bf16 + off + 16u, up_bf16 + off + 16u);
-        if constexpr (BITS == 4) acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_i4x8_to_f16x8(r1, sc), acc);
-        else acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_i8x8_to_f16x8(r1, sc), acc);
+        if constexpr (BITS == 40) acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_a4x8_to_f16x8(r1, sc), acc);
+        else if constexpr (BITS == 4) acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_i4x8_to_f16x8(r1, __builtin_bit_cast(_Float16, sc)), acc);
+        else acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, q4_dequant_i8x8_to_f16x8(r1, __builtin_bit_cast(_Float16, sc)), acc);
     }
 
     const uint32_t col = (nt << 4u) + (uint32_t)lane16;

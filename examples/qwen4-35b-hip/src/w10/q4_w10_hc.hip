@@ -542,21 +542,17 @@ void q4_w10_hc_norm_gates_mix_wmma(
     ga.rows = (int)rows; ga.n_down = (int)w->n_down;
     if (rows <= 8u) {
         tf_exl3_hc_norm_gates_i8_wmma_m8_b<<<dim3(16u, 4u, 1u), 256u, 0, stream>>>(ga);
-        tf_exl3_hc_mix_i8_wmma_mt1_b<<<dim3(64u, 1u, 1u), 256u, 0, stream>>>(
-            act, w->up_q, w->up_sc, x_out, mixed, (int)rows);
+        tf_exl3_hc_mix_i8_wmma_mt1_b<<<dim3(64u, 1u, 1u), 256u, 0, stream>>>(act, w->up_q, w->up_sc, x_out, mixed, (int)rows);
     } else if (rows <= 16u) {
         tf_exl3_hc_norm_gates_i8_wmma_mt1_b<<<dim3(16u, 4u, 1u), 256u, 0, stream>>>(ga);
-        tf_exl3_hc_mix_i8_wmma_mt1_b<<<dim3(64u, 1u, 1u), 256u, 0, stream>>>(
-            act, w->up_q, w->up_sc, x_out, mixed, (int)rows);
+        tf_exl3_hc_mix_i8_wmma_mt1_b<<<dim3(64u, 1u, 1u), 256u, 0, stream>>>(act, w->up_q, w->up_sc, x_out, mixed, (int)rows);
     } else if (rows <= 32u) {
         tf_exl3_hc_norm_gates_i8_wmma_mt2_b<<<dim3(16u, 4u, 1u), 256u, 0, stream>>>(ga);
-        tf_exl3_hc_mix_i8_wmma_mt2_b<<<dim3(64u, 1u, 1u), 256u, 0, stream>>>(
-            act, w->up_q, w->up_sc, x_out, mixed, (int)rows);
+        tf_exl3_hc_mix_i8_wmma_mt2_b<<<dim3(64u, 1u, 1u), 256u, 0, stream>>>(act, w->up_q, w->up_sc, x_out, mixed, (int)rows);
     } else {
         const uint32_t mz = (rows + 31u) >> 5u;
         tf_exl3_hc_norm_gates_i8_wmma_mt2_b<<<dim3(16u, 4u, mz), 256u, 0, stream>>>(ga);
-        tf_exl3_hc_mix_i8_wmma_mt2_b<<<dim3(64u, mz, 1u), 256u, 0, stream>>>(
-            act, w->up_q, w->up_sc, x_out, mixed, (int)rows);
+        tf_exl3_hc_mix_i8_wmma_mt2_b<<<dim3(64u, mz, 1u), 256u, 0, stream>>>(act, w->up_q, w->up_sc, x_out, mixed, (int)rows);
     }
 }
 

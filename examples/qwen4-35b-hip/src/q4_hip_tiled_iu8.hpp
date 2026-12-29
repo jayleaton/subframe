@@ -522,7 +522,7 @@ static inline int q4_project_tiled_iu8_multi(
     const uint32_t ng = K >> 5u;
     const size_t q_bytes = ((size_t)M * K + 255u) & ~size_t(255u);
     const size_t sc_bytes = (size_t)M * ng * sizeof(float);
-    if (xh_scratch == nullptr || M == 0u || M > 64u || (q_bytes + sc_bytes) > (size_t)64u * 8192u * 2u) return 0;
+    if (xh_scratch == nullptr || M <= 16u || M > 64u || (q_bytes + sc_bytes) > (size_t)64u * 8192u * 2u) return 0;
 
     int8_t *x_q = static_cast<int8_t *>(xh_scratch);
     float *x_sc = reinterpret_cast<float *>(x_q + q_bytes);

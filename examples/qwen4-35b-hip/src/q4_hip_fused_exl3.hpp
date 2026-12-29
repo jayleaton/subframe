@@ -499,7 +499,7 @@ static inline void q4_project_exl3_multi(
 ) {
     uint32_t K = projs[0]->K;
     uint32_t k0 = projs[0]->kind;
-    bool all_tiled = (k0 == Q4_PROJ_INT8_W32_TILED || k0 == Q4_PROJ_INT4_W32_TILED);
+    bool all_tiled = (k0 == Q4_PROJ_INT8_W32_TILED || k0 == Q4_PROJ_INT4_W32_TILED || k0 == Q4_PROJ_AFFINE4_W32_TILED);
     for (uint32_t i = 0u; i < count && all_tiled; ++i) {
         if (projs[i]->kind != k0 || projs[i]->K != K) all_tiled = false;
     }

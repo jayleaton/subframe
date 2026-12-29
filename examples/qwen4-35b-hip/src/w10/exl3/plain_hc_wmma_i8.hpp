@@ -230,6 +230,7 @@ __device__ __forceinline__ void hc_gates_i8_wmma_body(const HcGatesWmmaArgs& a) 
 }
 
 // Packed W_up + sigmoid mix BF16 WMMA: Grid (64, cdiv(rows, MT*16), 1) x 256T, 32 dims/WG, low VGPRs/LDS.
+// 2-deep HBM prefetch over pp=0..7.
 template <int DIMS, int STREAMS, int LOW, int MT>
 __device__ __forceinline__ void hc_mix_i8_wmma_body(const void* act, const int8_t* up_q, const float* up_sc,
                                                     const void* x_streams, void* mixed, int rows) {
@@ -272,13 +273,19 @@ __device__ __forceinline__ void hc_mix_i8_wmma_body(const void* act, const int8_
         da[mt] = hc_f32x8{};
         db[mt] = hc_f32x8{};
     }
+    const long long up_s_off = ((long long)s * 32 + d_pair) * 512;
+    const long long off0 = ((long long)q * 16 + p0) * 65536 + up_s_off;
+    u32x4 u_cur = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(up_q + off0) + lane));
 #pragma unroll 2
     for (int pp = 0; pp < 8; ++pp) {
         const int p = p0 + pp;
-        const long long off = (((long long)q * 16 + p) * 65536) + ((long long)s * 32 + d_pair) * 512;
-        const u32x4 u = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(up_q + off) + lane));
-        const hc_bf16x8 b0 = hc_i8x8_to_bf16x8(make_uint2(u[0], u[1]));
-        const hc_bf16x8 b1 = hc_i8x8_to_bf16x8(make_uint2(u[2], u[3]));
+        u32x4 u_nxt = u_cur;
+        if (pp + 1 < 8) {
+            const long long offn = ((long long)q * 16 + p + 1) * 65536 + up_s_off;
+            u_nxt = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(up_q + offn) + lane));
+        }
+        const hc_bf16x8 b0 = hc_i8x8_to_bf16x8(make_uint2(u_cur[0], u_cur[1]));
+        const hc_bf16x8 b1 = hc_i8x8_to_bf16x8(make_uint2(u_cur[2], u_cur[3]));
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             const int rr = mt * 16 + wm_m;
@@ -288,6 +295,7 @@ __device__ __forceinline__ void hc_mix_i8_wmma_body(const void* act, const int8_
             da[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(xa, b0, da[mt]);
             db[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(xa, b1, db[mt]);
         }
+        u_cur = u_nxt;
     }
 
     const float sc_a = up_sc[((long long)s * DIMS + d0 + wm_c) * N_KB + kb];
@@ -297,12 +305,14 @@ __device__ __forceinline__ void hc_mix_i8_wmma_body(const void* act, const int8_
     for (int mt = 0; mt < MT; ++mt) {
         const int r_base = mt * 16;
         __syncthreads();
+        if (r_base + 8 * wm_h < R) {
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int r = 8 * wm_h + e;
-            if (r_base + r < R) {
-                sm.g[s][kb][r][wm_c] = da[mt][e] * sc_a;
-                sm.g[s][kb][r][16 + wm_c] = db[mt][e] * sc_b;
+            for (int e = 0; e < 8; ++e) {
+                const int r = 8 * wm_h + e;
+                if (r_base + r < R) {
+                    sm.g[s][kb][r][wm_c] = da[mt][e] * sc_a;
+                    sm.g[s][kb][r][16 + wm_c] = db[mt][e] * sc_b;
+                }
             }
         }
         __syncthreads();

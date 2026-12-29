@@ -6,9 +6,8 @@ use crate::sampler::sample_from_topk;
 pub(crate) use crate::scheduler::record_step_telemetry_parts;
 use crate::scheduler::{Scheduler, SlotPhase};
 use rk_abi::{
-    SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_DETERMINISTIC,
-    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, SfSlotSamplingParamsV1, StepInputView,
-    StepOutputView, StepTelemetryView,
+    SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP,
+    SfSlotSamplingParamsV1, StepInputView, StepOutputView, StepTelemetryView,
 };
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -129,7 +128,7 @@ impl Scheduler {
             }
         }
 
-        let flags = SF_STEP_FLAG_DETERMINISTIC
+        let flags = self.deterministic_step_flag()
             | SF_STEP_FLAG_USE_MTP
             | if self.config.capture_phase {
                 SF_STEP_FLAG_CAPTURE_PHASE
@@ -266,7 +265,7 @@ impl Scheduler {
             self.scratch.token_ids.push(slot.anchor_token);
         }
 
-        let flags = SF_STEP_FLAG_DETERMINISTIC
+        let flags = self.deterministic_step_flag()
             | if self.config.capture_phase {
                 SF_STEP_FLAG_CAPTURE_PHASE
             } else {
@@ -344,7 +343,7 @@ impl Scheduler {
         }
 
         let top_k = self.sampling_policy.top_k;
-        let flags = SF_STEP_FLAG_DETERMINISTIC
+        let flags = self.deterministic_step_flag()
             | SF_STEP_FLAG_RETURN_TOPK
             | if self.config.capture_phase {
                 SF_STEP_FLAG_CAPTURE_PHASE

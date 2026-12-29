@@ -40,6 +40,7 @@ pub(super) struct ServeArgs {
     pub prefill_chunk_cold: Option<usize>,
     pub burst_coalesce_ms: Option<u64>,
     pub device: Option<u32>,
+    pub deterministic: Option<bool>,
     pub topology: TopologyCliArgs,
 }
 
@@ -94,6 +95,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
                 cfg.burst_coalesce_ms = Some(parse_u64(next_arg(args, &mut i, f)?, f)?)
             }
             "--device" => cfg.device = Some(parse_u32(next_arg(args, &mut i, f)?, f)?),
+            "--deterministic" => cfg.deterministic = Some(true),
             "--help" | "-h" => return Ok(None),
             other => {
                 if !try_parse_topology_flag(args, &mut i, &mut cfg.topology)? {
@@ -150,6 +152,7 @@ pub(super) struct ResolvedServeConfig {
     pub host: String,
     pub port: u16,
     pub device: u32,
+    pub deterministic: bool,
     pub allow_reload: bool,
     pub allow_teacher_force: Option<bool>,
     pub reload_allowed_dirs: Vec<PathBuf>,
@@ -255,6 +258,10 @@ pub(super) fn resolve_serve_config(
             .device
             .or_else(|| manifest.and_then(|m| m.device))
             .unwrap_or(0),
+        deterministic: args
+            .deterministic
+            .or_else(|| manifest.and_then(|m| m.deterministic))
+            .unwrap_or(false),
         allow_reload: args
             .allow_reload
             .or_else(|| manifest.and_then(|m| m.allow_reload))

@@ -160,6 +160,32 @@ impl DrafterHandle {
         };
         self.core.check(status)
     }
+
+    #[inline]
+    pub fn spill_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let f = self
+            .core
+            .library
+            .vtable()
+            .draft_spill
+            .ok_or(AbiError::Unsupported("draft_spill"))?;
+        // SAFETY: Both core and drafter pointers are live.
+        let status = unsafe { f(self.core.raw.as_ptr(), self.raw.as_ptr(), slot_id) };
+        self.core.check(status)
+    }
+
+    #[inline]
+    pub fn restore_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let f = self
+            .core
+            .library
+            .vtable()
+            .draft_restore
+            .ok_or(AbiError::Unsupported("draft_restore"))?;
+        // SAFETY: Both core and drafter pointers are live.
+        let status = unsafe { f(self.core.raw.as_ptr(), self.raw.as_ptr(), slot_id) };
+        self.core.check(status)
+    }
 }
 
 impl Drop for DrafterHandle {

@@ -4,10 +4,10 @@ use crate::api::EngineError;
 use crate::dist_coordinator::CoordinatorCluster;
 use crate::dist_proto::{
     Decoder, FLAG_HAS_CONFIDENCES, FLAG_REQUIRE_ACK, FLAG_RETURN_OUTPUT, OP_DRAFT_ABSORB,
-    OP_DRAFT_CLONE_SLOT, OP_DRAFT_OUTPUT, OP_DRAFT_PROPOSE, OP_DRAFT_RESET_SLOT, OP_RELOAD,
-    OP_SHUTDOWN, OP_VISION_ENCODE, OP_VISION_SPAN_FREE, begin_frame, finish_frame,
-    put_bytes_u32_len, put_u8, put_u32, put_u32_slice, put_u64, read_frame_into, set_frame_flags,
-    write_frame,
+    OP_DRAFT_CLONE_SLOT, OP_DRAFT_OUTPUT, OP_DRAFT_PROPOSE, OP_DRAFT_RESET_SLOT, OP_DRAFT_RESTORE,
+    OP_DRAFT_SPILL, OP_RELOAD, OP_SHUTDOWN, OP_VISION_ENCODE, OP_VISION_SPAN_FREE, begin_frame,
+    finish_frame, put_bytes_u32_len, put_u8, put_u32, put_u32_slice, put_u64, read_frame_into,
+    set_frame_flags, write_frame,
 };
 use rk_abi::{AbiError, CoreHandle, DrafterHandle, SF_OK, VisionSpanHandle};
 
@@ -23,6 +23,34 @@ impl CoordinatorCluster {
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
         let res = drafter.reset_slot(slot_id);
+        self.finish_ack_op(res, |_| None)
+    }
+
+    pub fn draft_spill_slot(
+        &mut self,
+        drafter: &mut DrafterHandle,
+        slot_id: u32,
+    ) -> Result<(), AbiError> {
+        self.check_healthy()?;
+        begin_frame(&mut self.tx_buf, OP_DRAFT_SPILL, FLAG_REQUIRE_ACK);
+        put_u32(&mut self.tx_buf, slot_id);
+        finish_frame(&mut self.tx_buf);
+        self.broadcast_tx()?;
+        let res = drafter.spill_slot(slot_id);
+        self.finish_ack_op(res, |_| None)
+    }
+
+    pub fn draft_restore_slot(
+        &mut self,
+        drafter: &mut DrafterHandle,
+        slot_id: u32,
+    ) -> Result<(), AbiError> {
+        self.check_healthy()?;
+        begin_frame(&mut self.tx_buf, OP_DRAFT_RESTORE, FLAG_REQUIRE_ACK);
+        put_u32(&mut self.tx_buf, slot_id);
+        finish_frame(&mut self.tx_buf);
+        self.broadcast_tx()?;
+        let res = drafter.restore_slot(slot_id);
         self.finish_ack_op(res, |_| None)
     }
 

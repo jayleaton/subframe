@@ -10,11 +10,11 @@ use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
 
 /// Baseline minimum byte size of the `v1.0-candidate` (`0.x` pre-freeze) `SfCoreVtableV1`
-/// (`struct_size` + `abi_version` + 26 function pointers = 216 bytes on 64-bit).
+/// (`struct_size` + `abi_version` + 28 function pointers = 232 bytes on 64-bit).
 ///
 /// Additive v1.x extensions must be queried via `sf_core_query_extension_v1` or gated
 /// behind `vtable.struct_size` checks rather than raising this baseline minimum.
-pub const SF_CORE_VTABLE_V1_0_MIN_SIZE: u32 = (8 + 26 * size_of::<usize>()) as u32;
+pub const SF_CORE_VTABLE_V1_0_MIN_SIZE: u32 = (8 + 28 * size_of::<usize>()) as u32;
 
 /// Optional C symbol exported by v1.x cores to expose named extension tables without
 /// altering the baseline v1.0 `SfCoreVtableV1` layout.
@@ -145,6 +145,8 @@ pub struct SfCoreVtableV1 {
             *mut SfDraftProposeOutput,
         ) -> SfStatus,
     >,
+    pub draft_spill: Option<unsafe extern "C" fn(*mut SfCore, *mut SfDrafter, u32) -> SfStatus>,
+    pub draft_restore: Option<unsafe extern "C" fn(*mut SfCore, *mut SfDrafter, u32) -> SfStatus>,
 
     // Optional vision hooks
     pub vision_encode: Option<
@@ -204,12 +206,12 @@ const _: () = {
     assert!(size_of::<SfVisionInput>() == 48);
     assert!(offset_of!(SfVisionInput, data_bytes) == 32);
     assert!(offset_of!(SfVisionInput, data) == 40);
-    assert!(size_of::<SfCoreVtableV1>() == 216);
+    assert!(size_of::<SfCoreVtableV1>() == 232);
     assert!(offset_of!(SfCoreVtableV1, probe_caps) == 8);
     assert!(offset_of!(SfCoreVtableV1, slot_commit_batch) == 104);
     assert!(offset_of!(SfCoreVtableV1, step) == 144);
     assert!(offset_of!(SfCoreVtableV1, draft_clone_slot) == 176);
-    assert!(offset_of!(SfCoreVtableV1, vision_encode) == 200);
+    assert!(offset_of!(SfCoreVtableV1, vision_encode) == 216);
     assert!(size_of::<SfSamplingStepExtV1>() == 16);
     assert!(offset_of!(SfSamplingStepExtV1, step_sampled) == 8);
 };

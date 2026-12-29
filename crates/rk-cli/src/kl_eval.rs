@@ -3,8 +3,9 @@
 use crate::manifest::Manifest;
 use crate::{help, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize};
 use rk_abi::{
-    SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_DETERMINISTIC,
-    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_PREFILL, StepInputView, StepOutputView,
+    SF_CORE_CREATE_FLAG_DETERMINISTIC, SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS,
+    SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_PREFILL, StepInputView,
+    StepOutputView,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -47,6 +48,7 @@ struct KlArgs {
     tokens: usize,
     top_k: u32,
     device: Option<u32>,
+    deterministic: Option<bool>,
     model: Option<String>,
     ref_model: Option<String>,
     out: Option<String>,
@@ -72,6 +74,7 @@ fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
             "--tokens" => cfg.tokens = parse_usize(next_arg(args, &mut i, a)?, a)?,
             "--top-k" => cfg.top_k = parse_u32(next_arg(args, &mut i, a)?, a)?,
             "--device" => cfg.device = Some(parse_u32(next_arg(args, &mut i, a)?, a)?),
+            "--deterministic" => cfg.deterministic = Some(true),
             "--model" => cfg.model = Some(next_arg(args, &mut i, a)?.into()),
             "--ref-model" => cfg.ref_model = Some(next_arg(args, &mut i, a)?.into()),
             "--out" => cfg.out = Some(next_arg(args, &mut i, a)?.into()),
@@ -156,7 +159,11 @@ fn trace_in_process(
     cfg: &KlArgs,
     ids: &[u32],
 ) -> Result<TeacherForceTrace, String> {
-    let launch = Manifest::resolve_launch_config(m, model.into(), dev, 4, (ids.len() + 16) as u32)?;
+    let mut launch =
+        Manifest::resolve_launch_config(m, model.into(), dev, 4, (ids.len() + 16) as u32)?;
+    if cfg.deterministic == Some(true) {
+        launch.create.flags |= SF_CORE_CREATE_FLAG_DETERMINISTIC;
+    }
     let (_lib, mut core) = open_loaded_core_with_launch(spec, &launch)?;
     let meta = core.snapshot_metadata().map_err(|e| e.to_string())?;
     if !meta.supports_logits_topk() {
@@ -164,7 +171,12 @@ fn trace_in_process(
     }
     let slot = core.slot_alloc().map_err(|e| e.to_string())?;
     let k = cfg.top_k.min(meta.model.vocab_size) as usize;
-    let flags = SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_RETURN_TOPK;
+    let det_flag = if meta.supports_deterministic() {
+        SF_STEP_FLAG_DETERMINISTIC
+    } else {
+        0
+    };
+    let flags = det_flag | SF_STEP_FLAG_RETURN_TOPK;
     let res = if cfg.mode == "prefill" {
         let f = flags | SF_STEP_FLAG_ALL_ROW_LOGITS;
         run_topk_step(&mut core, slot, SF_STEP_PREFILL, f, 0, ids, k)
@@ -500,11 +512,10 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
     let doc = json!({
         "backend": cand.backend, "model_id": cand.model_id, "mode": cfg.mode,
         "estimator": ESTIMATOR_NAME, "fallback_policy": FALLBACK_POLICY,
-        "tokens_compared": n, "top_k": cfg.top_k,
-        "missing_support_count": miss_c, "missing_support_rows": miss_r, "ref_support_entries": ref_e,
-        "mean_kl": mean_kl, "peak_kl": kls.last().copied().unwrap_or(0.0),
-        "p95_kl": percentile_f64(&kls, 0.95), "p99_kl": percentile_f64(&kls, 0.99),
-        "top1_match_rate": (top1 as f64) / (n as f64),
+        "tokens_compared": n, "top_k": cfg.top_k, "missing_support_count": miss_c,
+        "missing_support_rows": miss_r, "ref_support_entries": ref_e, "mean_kl": mean_kl,
+        "peak_kl": kls.last().copied().unwrap_or(0.0), "p95_kl": percentile_f64(&kls, 0.95),
+        "p99_kl": percentile_f64(&kls, 0.99), "top1_match_rate": (top1 as f64) / (n as f64),
     });
     let pretty = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
     if let Some(out) = &cfg.out {
@@ -519,80 +530,5 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row(ids: &[u32], logits: &[f32], row_lse: f32) -> TopKRow {
-        TopKRow {
-            top_ids: ids.to_vec(),
-            top_logits: logits.to_vec(),
-            row_lse,
-        }
-    }
-
-    #[test]
-    fn kld_controls_reversed_ids_and_missing_support() {
-        let ctrl = row(&[1, 2], &[0.9f32.ln(), 0.1f32.ln()], 0.0);
-        let same = row_top_and_kld(&ctrl, &ctrl, Some(16), Some(16)).unwrap();
-        assert_eq!((same.kl, same.missing_support), (0.0, 0));
-        let rev_row = row(&[2, 1], &[0.9f32.ln(), 0.1f32.ln()], 0.0);
-        let rev = row_top_and_kld(&ctrl, &rev_row, Some(16), Some(16)).unwrap();
-        assert!((rev.kl - 1.757_779_7).abs() < 1e-3);
-        let lse = (2.0f64.exp() + 1.0f64.exp()).ln() as f32;
-        let m_row = row(&[3, 4], &[2.0, 1.0], lse);
-        let miss = row_top_and_kld(&ctrl, &m_row, Some(16), Some(16)).unwrap();
-        assert!(miss.missing_support == 2 && miss.kl > 0.5 && miss.kl.is_finite());
-    }
-
-    #[test]
-    fn kld_rejects_empty_bad_width_duplicate_oob_nan_and_overflow() {
-        let ctrl = row(&[1, 2], &[0.9f32.ln(), 0.1f32.ln()], 0.0);
-        let empty = row(&[], &[], 0.0);
-        assert!(row_top_and_kld(&empty, &empty, Some(16), Some(16)).is_err());
-        for bad in [
-            row(&[1], &[-0.1], 0.0),
-            row(&[1, 1], &[-0.7, -0.7], 0.0),
-            row(&[1, 16], &[-0.1, -2.3], 0.0),
-            row(&[1, 2], &[f32::NAN, 0.0], 0.0),
-            row(&[1, 2], &[f32::INFINITY, 0.0], 0.0),
-            row(&[1, 2], &[1e30, 0.0], 0.0),
-        ] {
-            assert!(row_top_and_kld(&ctrl, &bad, Some(16), Some(16)).is_err());
-        }
-        for doc in [
-            json!({"rows":[{"top_ids":[1,2],"top_logits":[1e50,0.0],"row_lse":0.0}]}),
-            json!({"rows":[{"top_ids":[1,"x"],"top_logits":[-0.1,-2.3],"row_lse":0.0}]}),
-        ] {
-            assert!(parse_http_trace(&doc).is_err());
-        }
-    }
-
-    #[test]
-    fn decode_chunked_bytes_and_cli_flags() {
-        let payload = "{\"sym\":\"€🚀\"}".as_bytes();
-        let mut wire = Vec::new();
-        for part in [&payload[..9], &payload[9..12], &payload[12..]] {
-            wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
-            wire.extend_from_slice(part);
-            wire.extend_from_slice(b"\r\n");
-        }
-        wire.extend_from_slice(b"0\r\n\r\n");
-        let decoded = decode_chunked_bytes(&wire).unwrap();
-        assert_eq!(std::str::from_utf8(&decoded).unwrap(), "{\"sym\":\"€🚀\"}");
-        let bads: &[&[u8]] = &[
-            b"",
-            b"2\r\n{}\r\n",
-            b"2\r\n{}",
-            b"2\r\n{}EXTRA",
-            b"2\r\n{}EXTRA\r\n0\r\n\r\n",
-            b"2\r\n{}\r\n0\r\n",
-        ];
-        for bad in bads {
-            assert!(decode_chunked_bytes(bad).is_err());
-        }
-        let args =
-            ["--core", "mock", "--device", "2", "--tokens", "8", "--json"].map(str::to_string);
-        let cfg = parse_args(&args).unwrap().unwrap();
-        assert_eq!((cfg.device, cfg.tokens), (Some(2), 8));
-    }
-}
+#[path = "kl_eval_tests.rs"]
+mod tests;

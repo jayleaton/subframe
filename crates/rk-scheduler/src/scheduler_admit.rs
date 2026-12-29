@@ -5,7 +5,7 @@ use crate::policy::{AdmissionContext, WaitingCandidate};
 use crate::sampler::DEFAULT_SAMPLING_SEED;
 use crate::scheduler::{NotifyingSender, Scheduler, SlotPhase, WaitingRequest};
 use crate::scheduler_prefill::encode_vision_spans;
-use rk_abi::{AbiError, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, StatusCode};
+use rk_abi::{AbiError, StatusCode};
 use rk_kv::VisionHashSpan;
 use rk_telemetry::TokenHasher;
 use std::sync::atomic::Ordering;
@@ -177,36 +177,42 @@ impl Scheduler {
                 None
             };
 
-            let (core_slot_id, matched_tokens, exact_first_token, had_prefix_hit) =
-                if let Some(hit) = prefix_hit {
-                    (
-                        hit.dst_slot_id,
-                        hit.matched_tokens,
-                        hit.first_greedy_token,
-                        true,
-                    )
-                } else {
-                    match self
-                        .prefix_cache
-                        .alloc_slot_with_eviction_exec(&mut self.cluster, self.metrics.as_deref())
-                    {
-                        Ok(slot_id) => (slot_id, 0usize, None, false),
-                        Err(AbiError::Status {
-                            code: StatusCode::NoFreeSlots,
-                            ..
-                        }) => {
-                            self.waiting.push_front(waiting);
-                            break;
-                        }
-                        Err(err) => {
-                            Self::send_waiting_err(&waiting, err.to_string());
-                            if let Some(m) = &self.metrics {
-                                m.requests_failed_total.fetch_add(1, Ordering::Relaxed);
-                            }
-                            return Err(err.into());
-                        }
+            let (
+                core_slot_id,
+                matched_tokens,
+                exact_first_token,
+                had_prefix_hit,
+                drafter_state_synced,
+            ) = if let Some(hit) = prefix_hit {
+                (
+                    hit.dst_slot_id,
+                    hit.matched_tokens,
+                    hit.first_greedy_token,
+                    true,
+                    hit.drafter_state_synced,
+                )
+            } else {
+                match self
+                    .prefix_cache
+                    .alloc_slot_with_eviction_exec(&mut self.cluster, self.metrics.as_deref())
+                {
+                    Ok(slot_id) => (slot_id, 0usize, None, false, true),
+                    Err(AbiError::Status {
+                        code: StatusCode::NoFreeSlots,
+                        ..
+                    }) => {
+                        self.waiting.push_front(waiting);
+                        break;
                     }
-                };
+                    Err(err) => {
+                        Self::send_waiting_err(&waiting, err.to_string());
+                        if let Some(m) = &self.metrics {
+                            m.requests_failed_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Err(err.into());
+                    }
+                }
+            };
 
             let vision_spans = match encode_vision_spans(
                 &mut self.cluster,
@@ -229,12 +235,9 @@ impl Scheduler {
                 }
             };
 
-            let drafter_lacks_clone = self
-                .cluster
-                .drafter_desc()
-                .is_some_and(|d| (d.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT) == 0);
+            let drafter_unsynced = self.cluster.has_drafter() && !drafter_state_synced;
             let allow_speculation =
-                waiting.req.allow_speculation && !(had_prefix_hit && drafter_lacks_clone);
+                waiting.req.allow_speculation && !(had_prefix_hit && drafter_unsynced);
 
             let seed = waiting.req.sampling.seed.unwrap_or(DEFAULT_SAMPLING_SEED);
             let mut slot = waiting.into_active_slot(
@@ -243,6 +246,7 @@ impl Scheduler {
                 vision_spans,
                 matched_tokens,
                 allow_speculation,
+                !drafter_unsynced,
                 seed,
             );
 

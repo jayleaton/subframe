@@ -368,6 +368,7 @@ impl MockCoreState {
 /// Per-slot state inside the mock external drafter.
 #[derive(Clone, Copy)]
 pub struct DrafterSlot {
+    pub spilled: bool,
     pub absorbed_state: u64,
     pub absorbed_len: usize,
     pub last_absorbed_count: u32,
@@ -376,6 +377,7 @@ pub struct DrafterSlot {
 impl Default for DrafterSlot {
     fn default() -> Self {
         Self {
+            spilled: false,
             absorbed_state: INIT_STATE,
             absorbed_len: 0,
             last_absorbed_count: 0,

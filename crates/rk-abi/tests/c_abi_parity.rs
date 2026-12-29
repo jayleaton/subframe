@@ -208,7 +208,7 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
                 slot_free, slot_reset, slot_clone_cow, slot_snapshot, slot_commit_batch,
                 slot_rollback, slot_spill, slot_restore, slot_stats, step, draft_load,
                 draft_destroy, draft_reset_slot, draft_clone_slot, draft_absorb, draft_propose,
-                vision_encode, vision_span_free,
+                draft_spill, draft_restore, vision_encode, vision_span_free,
             },
         }
         rk_only_structs {
@@ -259,12 +259,13 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
             SF_CORE_CAP_SLOT_COW, SF_CORE_CAP_SLOT_SPILL, SF_CORE_CAP_IN_MODEL_MTP,
             SF_CORE_CAP_EXT_DRAFTER, SF_CORE_CAP_VISION_ENCODE, SF_CORE_CAP_LOGITS_TOPK,
             SF_CORE_CAP_BATCHED_PREFILL, SF_CORE_CAP_DETERMINISTIC,
+            SF_CORE_CREATE_FLAG_DETERMINISTIC,
             SF_STEP_PREFILL, SF_STEP_DECODE, SF_STEP_VERIFY_REPLAY,
             SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_USE_MTP, SF_STEP_FLAG_RETURN_TOPK,
             SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_ALL_ROW_LOGITS,
             SF_STEP_FLAG_PREFILL_NO_LOGITS,
             SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
-            SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+            SF_DRAFTER_FLAG_EMITS_CONFIDENCES, SF_DRAFTER_FLAG_SUPPORTS_SPILL,
             SF_DTYPE_U8, SF_DTYPE_FP16, SF_DTYPE_BF16, SF_DTYPE_FP32,
         }
     }

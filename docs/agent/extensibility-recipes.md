@@ -1,6 +1,6 @@
 # SubFrame Extensibility Recipes & v1.x Roadmap
 
-Concrete recipes for extending SubFrame without breaking the `v1.0-candidate` (`0.x` pre-freeze) C11 ABI baseline (`include/subframe_core.h`, `sizeof(SfCoreVtableV1) == 216` on 64-bit).
+Concrete recipes for extending SubFrame without breaking the `v1.0-candidate` (`0.x` pre-freeze) C11 ABI baseline (`include/subframe_core.h`, `sizeof(SfCoreVtableV1) == 232` on 64-bit).
 
 ## 1. Recipe: Adding a New Hardware Backend
 
@@ -33,7 +33,7 @@ Every verification gate in `testkit/` MUST pass clean on the stand-in server AND
 
 ## 3. v1.x Extension-Table Contract (`sf_core_query_extension_v1`)
 
-Declared directly in `include/subframe_core.h`. To add non-causal execution interfaces (e.g., diffusion denoisers, audio encoders, TTS codecs, or extended telemetry) without changing `SfCoreVtableV1` (`216` bytes):
+Declared directly in `include/subframe_core.h`. To add non-causal execution interfaces (e.g., diffusion denoisers, audio encoders, TTS codecs, or extended telemetry) without changing `SfCoreVtableV1` (`232` bytes):
 
 ```c
 typedef struct SfExtensionHeader {

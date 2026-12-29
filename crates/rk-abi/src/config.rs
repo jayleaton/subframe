@@ -4,8 +4,9 @@ use crate::consts::{
     SF_ABI_VERSION_MAJOR, SF_COMM_NONE, SF_COMM_ROCE, SF_COMM_ROCE_MULTI, SF_COMM_ROCE_RELAY,
     SF_CORE_CAP_BATCHED_PREFILL, SF_CORE_CAP_DETERMINISTIC, SF_CORE_CAP_EXT_DRAFTER,
     SF_CORE_CAP_IN_MODEL_MTP, SF_CORE_CAP_LOGITS_TOPK, SF_CORE_CAP_SLOT_COW,
-    SF_CORE_CAP_SLOT_SPILL, SF_CORE_CAP_VISION_ENCODE, SF_KV_GROUP_UNEVEN_SPLIT,
-    SF_STATE_RECURRENT_REPLAY, SF_STATE_RECURRENT_SSM, backend_kind_str, fixed_c_str,
+    SF_CORE_CAP_SLOT_SPILL, SF_CORE_CAP_VISION_ENCODE, SF_CORE_CREATE_FLAG_DETERMINISTIC,
+    SF_KV_GROUP_UNEVEN_SPLIT, SF_STATE_RECURRENT_REPLAY, SF_STATE_RECURRENT_SSM, backend_kind_str,
+    fixed_c_str,
 };
 use crate::error::AbiError;
 use crate::ext_handles::VisionSpanHandle;
@@ -209,6 +210,11 @@ impl CoreMetadata {
     pub const fn supports_sampled_step(&self) -> bool {
         self.features.sampled_step
     }
+
+    #[must_use]
+    pub const fn supports_deterministic(&self) -> bool {
+        self.features.deterministic
+    }
 }
 
 /// Safe owned configuration for `CoreHandle::create`.
@@ -225,10 +231,10 @@ pub struct CoreCreateConfig {
 impl CoreCreateConfig {
     /// Validate creation flags, optional topology invariants, and string fields before FFI.
     pub fn validate(&self) -> Result<(), AbiError> {
-        if self.flags != 0 {
+        if (self.flags & !SF_CORE_CREATE_FLAG_DETERMINISTIC) != 0 {
             return Err(AbiError::InvalidConfig {
                 field: "create.flags",
-                reason: format!("reserved v1.0 flags must be 0, got {:#x}", self.flags),
+                reason: format!("unknown SfCoreCreateParams.flags bits: {:#x}", self.flags),
             });
         }
         if let Some(topo) = &self.topology {

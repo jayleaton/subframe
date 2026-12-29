@@ -315,6 +315,8 @@ fn validate_vtable_ptr(ptr: *const SfCoreVtableV1) -> Result<(), AbiError> {
         vt.draft_clone_slot.is_some(),
         vt.draft_absorb.is_some(),
         vt.draft_propose.is_some(),
+        vt.draft_spill.is_some(),
+        vt.draft_restore.is_some(),
     ];
     if drafter.iter().any(|&p| p) && !drafter.iter().all(|&p| p) {
         return Err(AbiError::IncompleteOptionalGroup("draft_*"));

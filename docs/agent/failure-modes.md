@@ -10,10 +10,10 @@ Lookup table of real errors produced by `subframe`, `rk-abi`, `rk-server`, `rk-s
 | `failed to load core library: ... cannot open shared object file` | On Linux, `dlopen("libfoo.so")` searches `LD_LIBRARY_PATH` instead of `.` when the file is missing or in another dir; or a transitive `.so` dependency is missing | Prefix local paths with `./libfoo.so` (all `subframe new` C/C++ manifests emit `./lib...`). Check missing deps with `ldd ./libfoo.so` (Linux) or `otool -L ./libfoo.dylib` (macOS) |
 | `core library missing sf_core_export_v1 symbol` | Symbol is mangled (C++ missing `extern "C"`), private (`static` / hidden visibility), or crate missing `#[unsafe(no_mangle)] pub extern "C" fn` / `crate-type = ["cdylib"]` | Export unmangled `const SfCoreVtableV1 *sf_core_export_v1(void)` and verify with `nm -D ./libfoo.so \| grep sf_core_export_v1` |
 | `sf_core_export_v1 returned NULL` | Exported function returned null pointer | Return `&kCoreVtable` (static lifetime) |
-| `vtable struct_size <found> < expected 216` | Uninitialized `struct_size` or stale header copy | Set `.struct_size = (uint32_t)sizeof(SfCoreVtableV1)` using current `include/subframe_core.h` |
+| `vtable struct_size <found> < expected 232` | Uninitialized `struct_size` or stale header copy | Set `.struct_size = (uint32_t)sizeof(SfCoreVtableV1)` using current `include/subframe_core.h` |
 | `incompatible core ABI version <M>.<m> (expected major 1)` | Wrong `abi_version` | Set `.abi_version = SF_ABI_VERSION` (`0x00010000`) in vtable, `SfIsaCaps`, `SfDeviceCaps`, `SfModelDesc`, and `SfSlotStats` |
 | `core vtable missing required fn \`<name>\`` | One of the 18 required vtable pointers is `NULL` | Implement all 18 required functions; for unsupported optional slot ops (`slot_clone_cow`, `slot_spill`, `slot_restore`), supply a stub returning `SF_ERR_UNSUPPORTED` |
-| `core vtable partially populated optional \`draft_*\` hooks` (or `vision_*`) | Only some pointers in an optional group are non-NULL | Set **all 6** `draft_*` (or **both** `vision_*`) pointers either all non-NULL or all `NULL` |
+| `core vtable partially populated optional \`draft_*\` hooks` (or `vision_*`) | Only some pointers in an optional group are non-NULL | Set **all 8** `draft_*` (or **both** `vision_*`) pointers either all non-NULL or all `NULL` |
 
 ## 2. `subframe check-abi` & `subframe kl-eval` Failures
 

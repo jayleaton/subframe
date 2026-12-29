@@ -9,9 +9,9 @@ use crate::{
     help, load_core_library, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize,
 };
 use rk_abi::{
-    CoreHandle, SF_BACKEND_CPU_MOCK, SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE,
-    SF_STEP_FLAG_DETERMINISTIC, SF_STEP_PREFILL, SfPhaseSample, StepInputView, StepOutputView,
-    StepTelemetryView, TopologyConfig,
+    CoreHandle, SF_BACKEND_CPU_MOCK, SF_CORE_CREATE_FLAG_DETERMINISTIC, SF_STEP_DECODE,
+    SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_PREFILL, SfPhaseSample,
+    StepInputView, StepOutputView, StepTelemetryView, TopologyConfig,
 };
 use rk_scheduler::{
     CoordinatorCluster, CoordinatorRendezvous, DEFAULT_RENDEZVOUS_TIMEOUT, SpecMode,
@@ -30,6 +30,7 @@ struct BenchArgs {
     warmup: usize,
     profile: bool,
     device: Option<u32>,
+    deterministic: Option<bool>,
     json_out: bool,
     topology: TopologyCliArgs,
 }
@@ -46,6 +47,7 @@ impl Default for BenchArgs {
             warmup: 8,
             profile: false,
             device: None,
+            deterministic: None,
             json_out: false,
             topology: TopologyCliArgs::default(),
         }
@@ -78,6 +80,7 @@ fn parse_args(args: &[String]) -> Result<Option<BenchArgs>, String> {
             "--device" => {
                 cfg.device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
             }
+            "--deterministic" => cfg.deterministic = Some(true),
             "--json" => cfg.json_out = true,
             "--help" | "-h" => return Ok(None),
             other => {
@@ -183,6 +186,9 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         max_slots,
         min_seq,
     )?;
+    if cfg.deterministic == Some(true) {
+        launch.create.flags |= SF_CORE_CREATE_FLAG_DETERMINISTIC;
+    }
 
     let mut worker_group: Option<WorkerProcessGroup> = None;
     let (active_topo, _lib, mut core, mut coord) = if let Some(topo) = resolved_topo.topology {
@@ -213,6 +219,7 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
                     aux_dir: launch.weights.aux_dir.as_deref(),
                     spill_dir: launch.weights.spill_dir.as_deref(),
                     core_options_json: launch.create.core_options_json.as_deref(),
+                    deterministic: (launch.create.flags & SF_CORE_CREATE_FLAG_DETERMINISTIC) != 0,
                     drafter: None,
                     spec_mode: SpecMode::Off,
                     max_batch_size: max_slots as usize,
@@ -256,6 +263,12 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         .collect();
     let mut next_tokens = vec![0u32; cfg.batch_size];
 
+    let det_flag = if meta.supports_deterministic() {
+        SF_STEP_FLAG_DETERMINISTIC
+    } else {
+        0
+    };
+
     // Prefill each slot once.
     for (idx, &slot_id) in slots.iter().enumerate() {
         let slot_arr = [slot_id];
@@ -264,7 +277,7 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         let mut out = [0u32; 1];
         let step_in = StepInputView {
             mode: SF_STEP_PREFILL,
-            flags: SF_STEP_FLAG_DETERMINISTIC,
+            flags: det_flag,
             top_k: 0,
             slot_ids: &slot_arr,
             pos_offsets: &pos_arr,
@@ -290,9 +303,9 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     let row_counts = vec![1u32; cfg.batch_size];
     let mut out_tokens = vec![0u32; cfg.batch_size];
     let flags = if cfg.profile {
-        SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_CAPTURE_PHASE
+        det_flag | SF_STEP_FLAG_CAPTURE_PHASE
     } else {
-        SF_STEP_FLAG_DETERMINISTIC
+        det_flag
     };
 
     // Warmup decode steps.

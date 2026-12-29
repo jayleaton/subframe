@@ -212,13 +212,35 @@ fn base_vtable() -> SfCoreVtableV1 {
         draft_clone_slot: None,
         draft_absorb: None,
         draft_propose: None,
+        draft_spill: None,
+        draft_restore: None,
         vision_encode: None,
         vision_span_free: None,
     }
 }
 
+fn with_stub_drafter(mut vt: SfCoreVtableV1) -> SfCoreVtableV1 {
+    vt.draft_load = Some(stub_draft_load);
+    vt.draft_destroy = Some(stub_draft_destroy);
+    vt.draft_reset_slot = Some(stub_draft_reset);
+    vt.draft_clone_slot = Some(stub_draft_clone);
+    vt.draft_absorb = Some(stub_draft_absorb);
+    vt.draft_propose = Some(stub_draft_propose);
+    vt.draft_spill = Some(stub_draft_reset);
+    vt.draft_restore = Some(stub_draft_reset);
+    vt
+}
+
 fn leak_vt(vt: SfCoreVtableV1) -> &'static SfCoreVtableV1 {
     Box::leak(Box::new(vt))
+}
+
+fn handle_for(vt: SfCoreVtableV1) -> CoreHandle {
+    CoreHandle::create(
+        unsafe { CoreLibrary::from_static(leak_vt(vt)) }.unwrap(),
+        &CoreCreateConfig::default(),
+    )
+    .unwrap()
 }
 
 #[repr(C)]
@@ -306,16 +328,18 @@ fn p1_1_vtable_size_floor_and_extension_query_contract() {
 
 #[test]
 fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
-    // 1. Present-but-disabled optional hooks (hooks non-null, capability bits clear) are legal.
-    let mut vt_disabled = base_vtable();
-    vt_disabled.draft_load = Some(stub_draft_load);
-    vt_disabled.draft_destroy = Some(stub_draft_destroy);
-    vt_disabled.draft_reset_slot = Some(stub_draft_reset);
-    vt_disabled.draft_clone_slot = Some(stub_draft_clone);
-    vt_disabled.draft_absorb = Some(stub_draft_absorb);
-    vt_disabled.draft_propose = Some(stub_draft_propose);
+    // 1. Present-but-disabled optional hooks (hooks non-null, capability bits clear) are legal;
+    //    omitting draft_spill/draft_restore fails the 8-hook optional group check.
+    let mut vt_disabled = with_stub_drafter(base_vtable());
     vt_disabled.vision_encode = Some(stub_vision_encode);
     vt_disabled.vision_span_free = Some(stub_vision_free);
+    let mut vt_partial = vt_disabled;
+    vt_partial.draft_spill = None;
+    vt_partial.draft_restore = None;
+    assert!(matches!(
+        unsafe { CoreLibrary::from_static(leak_vt(vt_partial)) },
+        Err(AbiError::IncompleteOptionalGroup("draft_*"))
+    ));
     let lib_disabled = unsafe { CoreLibrary::from_static(leak_vt(vt_disabled)) }.unwrap();
     let handle = CoreHandle::create(lib_disabled, &CoreCreateConfig::default()).unwrap();
     let meta = handle
@@ -338,11 +362,7 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     }
     let mut vt_bad_draft = base_vtable();
     vt_bad_draft.core_describe = Some(desc_ext_drafter);
-    let h = CoreHandle::create(
-        unsafe { CoreLibrary::from_static(leak_vt(vt_bad_draft)) }.unwrap(),
-        &CoreCreateConfig::default(),
-    )
-    .unwrap();
+    let h = handle_for(vt_bad_draft);
     assert!(matches!(
         h.snapshot_metadata(),
         Err(AbiError::CapabilityMismatch {
@@ -365,11 +385,7 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     }
     let mut vt_bad_vis = base_vtable();
     vt_bad_vis.core_describe = Some(desc_vision);
-    let h = CoreHandle::create(
-        unsafe { CoreLibrary::from_static(leak_vt(vt_bad_vis)) }.unwrap(),
-        &CoreCreateConfig::default(),
-    )
-    .unwrap();
+    let h = handle_for(vt_bad_vis);
     assert!(matches!(
         h.snapshot_metadata(),
         Err(AbiError::CapabilityMismatch {
@@ -393,11 +409,7 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     }
     let mut vt_bad_mtp = base_vtable();
     vt_bad_mtp.core_describe = Some(desc_mtp_zero);
-    let h = CoreHandle::create(
-        unsafe { CoreLibrary::from_static(leak_vt(vt_bad_mtp)) }.unwrap(),
-        &CoreCreateConfig::default(),
-    )
-    .unwrap();
+    let h = handle_for(vt_bad_mtp);
     assert!(matches!(
         h.snapshot_metadata(),
         Err(AbiError::CapabilityMismatch {
@@ -420,11 +432,7 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     }
     let mut vt_major = base_vtable();
     vt_major.core_describe = Some(desc_bad_major);
-    let h = CoreHandle::create(
-        unsafe { CoreLibrary::from_static(leak_vt(vt_major)) }.unwrap(),
-        &CoreCreateConfig::default(),
-    )
-    .unwrap();
+    let h = handle_for(vt_major);
     assert!(matches!(
         h.snapshot_metadata(),
         Err(AbiError::AbiVersionMismatch { found_major: 2, .. })
@@ -442,11 +450,7 @@ fn p1_2_snapshot_metadata_validates_descriptors_and_capabilities() {
     }
     let mut vt_vocab = base_vtable();
     vt_vocab.core_describe = Some(desc_zero_vocab);
-    let h = CoreHandle::create(
-        unsafe { CoreLibrary::from_static(leak_vt(vt_vocab)) }.unwrap(),
-        &CoreCreateConfig::default(),
-    )
-    .unwrap();
+    let h = handle_for(vt_vocab);
     assert!(matches!(
         h.snapshot_metadata(),
         Err(AbiError::InvalidDescriptor {
@@ -575,13 +579,9 @@ fn t20_slot_stats_and_drafter_desc_validate_headers() {
     unsafe extern "C" fn counting_draft_destroy(_c: *mut SfCore, _d: *mut SfDrafter) {
         DRAFTER_DESTROYS.fetch_add(1, Ordering::SeqCst);
     }
-    let mut vt_draft = base_vtable();
+    let mut vt_draft = with_stub_drafter(base_vtable());
     vt_draft.draft_load = Some(draft_load_short);
     vt_draft.draft_destroy = Some(counting_draft_destroy);
-    vt_draft.draft_reset_slot = Some(stub_draft_reset);
-    vt_draft.draft_clone_slot = Some(stub_draft_clone);
-    vt_draft.draft_absorb = Some(stub_draft_absorb);
-    vt_draft.draft_propose = Some(stub_draft_propose);
     let mut h = CoreHandle::create(
         unsafe { CoreLibrary::from_static(leak_vt(vt_draft)) }.unwrap(),
         &CoreCreateConfig::default(),

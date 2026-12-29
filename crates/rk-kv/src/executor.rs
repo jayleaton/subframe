@@ -22,6 +22,8 @@ pub trait KvSlotExecutor {
         prefix_tokens: u32,
     ) -> Result<(), AbiError>;
     fn draft_reset_slot(&mut self, slot_id: u32) -> Result<(), AbiError>;
+    fn draft_spill_slot(&mut self, slot_id: u32) -> Result<(), AbiError>;
+    fn draft_restore_slot(&mut self, slot_id: u32) -> Result<(), AbiError>;
 }
 
 /// Direct single-rank adapter pairing `&mut CoreHandle` and optional `&mut DrafterHandle`.
@@ -79,6 +81,24 @@ impl KvSlotExecutor for DirectSlotExecutor<'_> {
     fn draft_reset_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
         if let Some(d) = self.drafter.as_deref_mut() {
             d.reset_slot(slot_id)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn draft_spill_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        if let Some(d) = self.drafter.as_deref_mut() {
+            d.spill_slot(slot_id)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn draft_restore_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        if let Some(d) = self.drafter.as_deref_mut() {
+            d.restore_slot(slot_id)
         } else {
             Ok(())
         }
@@ -150,13 +170,11 @@ impl PrefixCache {
     pub fn spill_lru(
         &mut self,
         core: &mut CoreHandle,
+        drafter: Option<&mut DrafterHandle>,
         exclude_slot: Option<u32>,
         metrics: Option<&MetricsRegistry>,
     ) -> Result<bool, AbiError> {
-        let mut exec = DirectSlotExecutor {
-            core,
-            drafter: None,
-        };
+        let mut exec = DirectSlotExecutor { core, drafter };
         self.spill_lru_exec(&mut exec, exclude_slot, metrics)
     }
 

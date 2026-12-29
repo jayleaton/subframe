@@ -209,7 +209,11 @@ fn custom_kv_spill_store_controls_tier_spill_restore_and_evict_hooks() {
     core.slot_free(hit.dst_slot_id).expect("free clone");
 
     // Spill p2 explicitly, then clear cache and verify on_evict fires for the spilled entry.
-    assert!(cache.spill_lru(&mut core, None, None).expect("spill lru"));
+    assert!(
+        cache
+            .spill_lru(&mut core, None, None, None)
+            .expect("spill lru")
+    );
     assert_eq!(cache.usage().spilled_entries, 1);
     cache.clear(&mut core, None).expect("clear");
     assert_eq!(store.evicted_slots.lock().unwrap().len(), 1);
@@ -251,7 +255,7 @@ fn out_of_core_kv_spill_store_works_without_core_slot_spill_capability() {
     );
     core.slot_free(s1).expect("free s1");
 
-    assert!(cache.spill_lru(&mut core, None, None).expect("spill"));
+    assert!(cache.spill_lru(&mut core, None, None, None).expect("spill"));
     assert_eq!(cache.usage().nvme_bytes_used, 6 * 64);
     assert_eq!(store.spilled.lock().unwrap().len(), 1);
 
@@ -337,7 +341,11 @@ fn spill_store_returning_device_tier_is_rejected_and_falls_back_to_eviction() {
     core.slot_free(s1).expect("free s1");
 
     // Direct spill_lru must reject KvTier::Device and not call spill_store.spill().
-    assert!(!cache.spill_lru(&mut core, None, None).expect("spill lru"));
+    assert!(
+        !cache
+            .spill_lru(&mut core, None, None, None)
+            .expect("spill lru")
+    );
     assert_eq!(
         store.spill_calls.load(std::sync::atomic::Ordering::Relaxed),
         0

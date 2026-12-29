@@ -92,6 +92,14 @@ impl KvSlotExecutor for FaultExecutor {
     fn draft_reset_slot(&mut self, _slot_id: u32) -> Result<(), AbiError> {
         Ok(())
     }
+
+    fn draft_spill_slot(&mut self, _slot_id: u32) -> Result<(), AbiError> {
+        Ok(())
+    }
+
+    fn draft_restore_slot(&mut self, _slot_id: u32) -> Result<(), AbiError> {
+        Ok(())
+    }
 }
 
 fn test_cache() -> PrefixCache {

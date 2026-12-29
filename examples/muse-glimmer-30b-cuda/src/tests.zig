@@ -12,7 +12,7 @@ test "ABI struct sizes match SubFrame v1.0-candidate contract" {
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(sf.SfStepInput));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(sf.SfStepOutput));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(sf.SfStepTelemetry));
-    try std.testing.expectEqual(@as(usize, 216), @sizeOf(sf.SfCoreVtableV1));
+    try std.testing.expectEqual(@as(usize, 232), @sizeOf(sf.SfCoreVtableV1));
 }
 
 fn f32ToBf16(v: f32) u16 {

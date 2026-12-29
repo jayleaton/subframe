@@ -467,6 +467,18 @@ static SfStatus core_draft_propose(
                                     core->last_error, sizeof(core->last_error));
 }
 
+static SfStatus core_draft_spill(SfCore *core, SfDrafter *drafter, uint32_t slot_id) {
+    (void)slot_id;
+    if (core == NULL || drafter == NULL) return SF_ERR_INVALID_ARG;
+    return SF_ERR_UNSUPPORTED;
+}
+
+static SfStatus core_draft_restore(SfCore *core, SfDrafter *drafter, uint32_t slot_id) {
+    (void)slot_id;
+    if (core == NULL || drafter == NULL) return SF_ERR_INVALID_ARG;
+    return SF_ERR_UNSUPPORTED;
+}
+
 static const SfCoreVtableV1 g_vtable = {
     .struct_size          = (uint32_t)sizeof(SfCoreVtableV1),
     .abi_version          = SF_ABI_VERSION,
@@ -494,6 +506,8 @@ static const SfCoreVtableV1 g_vtable = {
     .draft_clone_slot     = core_draft_clone_slot,
     .draft_absorb         = core_draft_absorb,
     .draft_propose        = core_draft_propose,
+    .draft_spill          = core_draft_spill,
+    .draft_restore        = core_draft_restore,
     .vision_encode        = NULL,
     .vision_span_free     = NULL,
 };

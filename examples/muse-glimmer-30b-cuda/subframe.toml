@@ -1,0 +1,19 @@
+[project]
+name = "muse-glimmer-30b-cuda"
+language = "zig"
+backend = "cuda"
+
+[core]
+library = "libmuse_glimmer_30b_cuda.so"
+model = "mock/weights"
+model_name = "muse-glimmer-30b-cuda"
+device = 0
+spec_mode = "auto"
+drafter = "none"
+
+[serve]
+host = "127.0.0.1"
+port = 8080
+max_batch_size = 8
+max_context_tokens = 32768
+allow_reload = false

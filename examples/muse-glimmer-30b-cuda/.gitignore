@@ -1,0 +1,4 @@
+zig-out/
+.zig-cache/
+libmuse_glimmer_30b_cuda.so
+libmuse_glimmer_30b_cuda.dylib

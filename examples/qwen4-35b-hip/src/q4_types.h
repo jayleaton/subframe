@@ -50,7 +50,8 @@ enum Q4ProjKind {
     Q4_PROJ_INT8_W32       = 4u,
     Q4_PROJ_INT8_W32_TILED    = 5u,
     Q4_PROJ_INT4_W32_TILED    = 6u,
-    Q4_PROJ_AFFINE4_W32_TILED = 7u
+    Q4_PROJ_AFFINE4_W32_TILED = 7u,
+    Q4_PROJ_INT8_W128_TILED   = 8u
 };
 
 typedef struct Q4PleParams {

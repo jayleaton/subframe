@@ -573,25 +573,24 @@ static SfStatus q4_hip_load_all_weights(
         if (s != SF_OK) return s;
     }
 
-    /* 5. Convert 8-bit EXL3 GDN/QSA dense projections + PLE/non-W10 fallback to native INT8_W32_TILED (zero trellis/FWHT!). */
+    /* 5. Convert 8-bit EXL3 GDN/QSA/PLE dense projections to W128 uint4 tiled INT8; fallbacks to W32. */
     float *d_wtmp = nullptr;
     size_t d_wtmp_cap = 0u;
-    auto cvt = [&](Q4DevProj *p) -> SfStatus {
-        return q4_convert_proj_to_tiled_i8(p, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap);
-    };
     for (uint32_t i = 0u; i < be->cfg.num_layers; ++i) {
         Q4DevLayer *L = &be->layers[i];
-        Q4DevProj *ps[12];
-        int np = 0;
-        if (!L->is_full_attn) { ps[np++] = &L->gdn.in_qkv; ps[np++] = &L->gdn.in_z; ps[np++] = &L->gdn.out_proj; }
-        else { ps[np++] = &L->qsa.q_proj; ps[np++] = &L->qsa.k_proj; ps[np++] = &L->qsa.v_proj; ps[np++] = &L->qsa.o_proj; ps[np++] = &L->qsa.idx_qkv; }
+        Q4DevProj *p128[8], *ps[8];
+        int n128 = 0, np = 0;
+        if (!L->is_full_attn) { p128[n128++] = &L->gdn.in_qkv; p128[n128++] = &L->gdn.in_z; p128[n128++] = &L->gdn.out_proj; }
+        else { p128[n128++] = &L->qsa.q_proj; p128[n128++] = &L->qsa.k_proj; p128[n128++] = &L->qsa.v_proj; p128[n128++] = &L->qsa.o_proj; p128[n128++] = &L->qsa.idx_qkv; }
         if (!L->ahc.w10.dn_q) { ps[np++] = &L->ahc.down; ps[np++] = &L->ahc.up; }
         if (!L->mhc.w10.dn_q) { ps[np++] = &L->mhc.down; ps[np++] = &L->mhc.up; }
         if (!L->moe.w10.ready) { ps[np++] = &L->moe.sh_gate_proj; ps[np++] = &L->moe.sh_up_proj; ps[np++] = &L->moe.sh_down_proj; }
-        for (int j = 0; j < np; ++j) if ((s = cvt(ps[j])) != SF_OK) goto cvt_done;
+        for (int j = 0; j < n128; ++j) if ((s = q4_convert_proj_to_tiled_i8_w128(p128[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+        for (int j = 0; j < np; ++j) if ((s = q4_convert_proj_to_tiled_i8(ps[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
     }
-    if (be->ple.enabled && (s = cvt(&be->ple.kv_proj)) != SF_OK) goto cvt_done;
-    if (!be->final_hc.w10.dn_q && ((s = cvt(&be->final_hc.down)) != SF_OK || (s = cvt(&be->final_hc.up)) != SF_OK)) goto cvt_done;
+    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+    if (!be->final_hc.w10.dn_q && ((s = q4_convert_proj_to_tiled_i8(&be->final_hc.down, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
+        || (s = q4_convert_proj_to_tiled_i8(&be->final_hc.up, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK)) goto cvt_done;
 cvt_done:
     if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     return s;

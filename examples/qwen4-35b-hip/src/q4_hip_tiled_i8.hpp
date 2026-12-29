@@ -494,6 +494,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
 #include "q4_hip_tiled_i8_nt2.hpp"
 #include "q4_hip_tiled_i8_prefill.hpp"
 #include "q4_hip_tiled_iu8.hpp"
+#include "q4_hip_tiled_i8_w128.hpp"
 
 template <int BITS, int OUT_F32>
 static inline void q4_project_tiled_bits_multi(
@@ -564,7 +565,9 @@ static inline void q4_project_tiled_i8_multi(
     const uint16_t *x_bf16, const Q4DevProj *const *ps, void *const *ys,
     uint32_t count, uint32_t M, hipStream_t stream, void *xh_scratch = nullptr, int pre_quant = 0
 ) {
-    if (ps[0]->kind == Q4_PROJ_AFFINE4_W32_TILED)
+    if (ps[0]->kind == Q4_PROJ_INT8_W128_TILED)
+        q4_project_tiled_i8_w128_multi<OUT_F32>(x_bf16, ps, ys, count, M, stream, xh_scratch, pre_quant);
+    else if (ps[0]->kind == Q4_PROJ_AFFINE4_W32_TILED)
         q4_project_tiled_bits_multi<40, OUT_F32>(x_bf16, ps, ys, count, M, stream, xh_scratch, pre_quant);
     else if (ps[0]->kind == Q4_PROJ_INT4_W32_TILED)
         q4_project_tiled_bits_multi<4, OUT_F32>(x_bf16, ps, ys, count, M, stream, xh_scratch, pre_quant);

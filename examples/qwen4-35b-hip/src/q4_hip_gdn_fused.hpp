@@ -53,7 +53,9 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
     const uint16_t       *__restrict__ z_in,
     uint16_t             *__restrict__ attn_out,
     float                *__restrict__ part_ss,
-    uint32_t              use_silu
+    uint32_t              use_silu,
+    uint32_t             *__restrict__ out_q_u32 = nullptr,
+    float                *__restrict__ out_q_sc = nullptr
 ) {
     constexpr int WAVES = 8;
     constexpr int RPW = 4;
@@ -361,18 +363,51 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
         if (s_gn_last) {
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
             if ((uint32_t)wave < rc) {
+                const uint32_t gr = ro + (uint32_t)wave;
                 const size_t pbase = ((size_t)(b * v_heads + vh) * 8u + (uint32_t)wave) * 4u;
                 const float ss = (part_ss[pbase + 0u] + part_ss[pbase + 1u])
                                + (part_ss[pbase + 2u] + part_ss[pbase + 3u]);
                 const float rinv = rsqrtf(ss * (1.0f / 128.0f) + eps);
-                const size_t base = ((size_t)(ro + (uint32_t)wave) * v_heads + vh) * 128u;
+                const size_t base = ((size_t)gr * v_heads + vh) * 128u;
+                const uint32_t d0 = (uint32_t)lane * 4u;
+                const float4 y4 = *reinterpret_cast<const float4 *>(y_out + base + d0);
+                const float4 nw4 = *reinterpret_cast<const float4 *>(norm_w + d0);
+                const uint2 z2 = *reinterpret_cast<const uint2 *>(z_in + base + d0);
+                const float zf[4] = {
+                    __uint_as_float(z2.x << 16u), __uint_as_float(z2.x & 0xFFFF0000u),
+                    __uint_as_float(z2.y << 16u), __uint_as_float(z2.y & 0xFFFF0000u)
+                };
+                const float yf[4] = { y4.x, y4.y, y4.z, y4.w };
+                const float nf[4] = { nw4.x, nw4.y, nw4.z, nw4.w };
+                float of[4];
+                float amax = 0.0f;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const uint32_t d = (uint32_t)(lane + j * 32);
-                    const float yv = y_out[base + d];
-                    const float z = q4_bf16_to_f32(z_in[base + d]);
-                    const float gate = use_silu ? q4_silu(z) : q4_sigmoid(z);
-                    attn_out[base + d] = q4_f32_to_bf16((yv * rinv * norm_w[d]) * gate);
+                    const float gate = use_silu ? q4_silu(zf[j]) : q4_sigmoid(zf[j]);
+                    const float v = (yf[j] * rinv * nf[j]) * gate;
+                    of[j] = v;
+                    amax = fmaxf(amax, fabsf(v));
+                }
+                const uint2 ob = make_uint2(
+                    (uint32_t)q4_f32_to_bf16(of[0]) | ((uint32_t)q4_f32_to_bf16(of[1]) << 16u),
+                    (uint32_t)q4_f32_to_bf16(of[2]) | ((uint32_t)q4_f32_to_bf16(of[3]) << 16u)
+                );
+                *reinterpret_cast<uint2 *>(attn_out + base + d0) = ob;
+                if (out_q_u32 != nullptr) {
+                    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                    const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+                    if (lane == 0) out_q_sc[(size_t)gr * v_heads + vh] = amax * (1.0f / 127.0f);
+                    const uint32_t ng = v_heads * 4u;
+                    const uint32_t kg = vh * 4u + ((uint32_t)lane >> 3u);
+                    const uint32_t sub = ((uint32_t)lane >> 2u) & 1u;
+                    const uint32_t khalf = ((uint32_t)lane >> 1u) & 1u;
+                    const uint32_t w4 = (uint32_t)lane & 1u;
+                    out_q_u32[((((size_t)gr * ng + kg) * 2u + khalf) * 2u + sub) * 2u + w4] =
+                        q4_iu8_pack_i8x4(of[0], of[1], of[2], of[3], inv);
                 }
             }
         }
@@ -417,19 +452,19 @@ static inline void q4_launch_gdn_fused_meta(
     float *y_out, uint32_t *qk_flags, uint32_t num_slots,
     uint32_t D, uint32_t k_heads, uint32_t v_heads, float eps,
     const float *norm_w, const uint16_t *z_in, uint16_t *attn_out, float *part_ss, uint32_t use_silu,
-    int is_verify, hipStream_t stream
+    int is_verify, hipStream_t stream, uint32_t *out_q_u32 = nullptr, float *out_q_sc = nullptr
 ) {
     dim3 g(4u, v_heads, num_slots);
     if (is_verify) {
         if (is_f16) q4_gdn_fused_conv_ab_recur_meta_kernel<1, 1><<<g, 256, 0, stream>>>(
-            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
+            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu, out_q_u32, out_q_sc);
         else q4_gdn_fused_conv_ab_recur_meta_kernel<1, 0><<<g, 256, 0, stream>>>(
-            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
+            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu, out_q_u32, out_q_sc);
     } else {
         if (is_f16) q4_gdn_fused_conv_ab_recur_meta_kernel<0, 1><<<g, 256, 0, stream>>>(
-            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
+            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu, out_q_u32, out_q_sc);
         else q4_gdn_fused_conv_ab_recur_meta_kernel<0, 0><<<g, 256, 0, stream>>>(
-            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
+            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu, out_q_u32, out_q_sc);
     }
 }
 

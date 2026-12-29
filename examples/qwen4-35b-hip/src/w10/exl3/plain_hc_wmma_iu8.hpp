@@ -531,9 +531,9 @@ void q4_w10_hc_norm_gates_mix_iu8(
         a.mixed = static_cast<uint16_t *>(mixed);
         a.work = hc_work; a.eps = eps;
         a.rows = (int)rows; a.n_down = (int)w->n_down;
-        if (rows <= 8u)       tf_exl3_hc_1launch_iu8_wmma_m8_b<<<64u, 256u, 0, stream>>>(a);
-        else if (rows <= 16u) tf_exl3_hc_1launch_iu8_wmma_mt1_b<<<64u, 256u, 0, stream>>>(a);
-        else                  tf_exl3_hc_1launch_iu8_wmma_mt2_b<<<64u, 256u, 0, stream>>>(a);
+        if (rows <= 8u)       tf_exl3_hc_1launch_iu8_wmma_m8_b<<<64u, 512u, 0, stream>>>(a);
+        else if (rows <= 16u) tf_exl3_hc_1launch_iu8_wmma_mt1_b<<<64u, 512u, 0, stream>>>(a);
+        else                  tf_exl3_hc_1launch_iu8_wmma_mt2_b<<<64u, 512u, 0, stream>>>(a);
         return;
     }
     tf_exl3::q4_hc_norm_inject_q8_b<<<dim3(4u, rows, 1u), 256u, 0, stream>>>(

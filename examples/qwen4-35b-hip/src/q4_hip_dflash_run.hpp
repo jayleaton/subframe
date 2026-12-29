@@ -138,7 +138,7 @@ extern "C" SfStatus q4_backend_draft_load(
         goto fail;
     }
 
-    if ((s = q4_df_upload_int8(st, "fc.weight", &dr->fc, vb, err, err_cap)) != SF_OK) goto fail;
+    if ((s = q4_df_upload_affine4(st, "fc.weight", &dr->fc, vb, err, err_cap)) != SF_OK) goto fail;
     if ((s = q4_df_upload_norm(st, "hidden_norm.weight", dr->cfg.hidden_size, &dr->hidden_norm, vb, err, err_cap)) != SF_OK) goto fail;
     if ((s = q4_df_upload_norm(st, "norm.weight", dr->cfg.hidden_size, &dr->final_norm, vb, err, err_cap)) != SF_OK) goto fail;
     if ((s = q4_df_upload_int8(st, "candidate_selector.hidden_projection.weight", &dr->sel_proj, vb, err, err_cap)) != SF_OK) goto fail;
@@ -205,7 +205,7 @@ extern "C" SfStatus q4_backend_draft_load(
         auto cvt8 = [&](Q4DevProj *p) -> SfStatus {
             return q4_convert_proj_to_tiled_i8(p, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap);
         };
-        if ((s = cvt8(&dr->fc)) != SF_OK || (s = cvt8(&dr->sel_proj)) != SF_OK) goto fail;
+        if ((s = cvt8(&dr->sel_proj)) != SF_OK) goto fail;
         for (uint32_t i = 0u; i < dr->cfg.num_layers; ++i) {
             Q4DfDevLayer *L = &dr->layers[i];
             if ((s = cvt8(&L->attn_kp)) != SF_OK || (s = cvt8(&L->mlp_kp)) != SF_OK) goto fail;

@@ -543,7 +543,7 @@ static void q4_launch_forward_chunk(
         }
     }
     if (!all_row_logits && be->head_screen.ready
-        && ((top_k == 0u && logit_rows <= 16u) || (top_k > 0u && top_k <= 32u && logit_rows <= 8u))) {
+        && ((top_k == 0u && logit_rows <= 16u) || (top_k > 0u && top_k <= 32u && logit_rows <= 4u))) {
         const Q4W10HeadTp2Peer *tp2_hp = nullptr;
 #ifdef Q4_ENABLE_TP2
         Q4W10HeadTp2Peer tp2_h{};

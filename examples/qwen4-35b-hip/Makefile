@@ -58,10 +58,12 @@ build/q4_ple_io.o: src/q4_ple_io.c src/q4_safetensors.h src/q4_types.h | build
 build/q4_cpu_smoke.o: src/q4_cpu_smoke.c src/q4_types.h | build
 	$(CC) $(CFLAGS) $(BACKEND_DEFS) $(INCLUDES) -c $< -o $@
 
-build/q4_hip_backend.o: src/q4_hip_backend.hip src/q4_types.h src/q4_safetensors.h src/q4_slot_meta.h src/q4_w10_api.hpp src/q4_w10_setup.hpp src/q4_hip_common.hpp src/q4_hip_math.hpp src/q4_hip_dense.hpp src/q4_hip_exl3.hpp src/q4_hip_tiled_i8.hpp src/q4_hip_tiled_iu8.hpp src/q4_hip_attn.hpp src/q4_hip_qsa_idx.hpp src/q4_hip_batch_verify.hpp src/q4_hip_moe_router.hpp src/q4_hip_moe_prefill.hpp src/q4_hip_moe.hpp src/q4_hip_dflash.hpp src/q4_hip_dflash_batch.hpp src/q4_hip_dflash_absorb.hpp src/q4_hip_loader.hpp src/q4_hip_fused_hc.hpp src/q4_hip_hc_wmma.hpp src/q4_hip_batch_attn.hpp src/q4_hip_fused_exl3.hpp src/q4_hip_dflash_run.hpp src/q4_hip_forward.hpp | build
+HIP_HDRS := $(wildcard src/*.h src/*.hpp src/w10/*.hpp src/w10/exl3/*.hpp)
+
+build/q4_hip_backend.o: src/q4_hip_backend.hip $(HIP_HDRS) | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
-build/q4_w10_%.o: src/w10/q4_w10_%.hip src/q4_w10_api.hpp src/q4_slot_meta.h src/w10/exl3/mm32.hpp src/w10/exl3/head_screen_draft2b.hpp | build
+build/q4_w10_%.o: src/w10/q4_w10_%.hip $(HIP_HDRS) | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
 $(TARGET): $(COMMON_OBJS) $(BACKEND_OBJ)

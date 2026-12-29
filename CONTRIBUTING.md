@@ -91,7 +91,13 @@ If you are contributing from a fork:
 
 1. Cut your topic branch from `dev`, make your change, and open the PR against `dev` from your fork.
 2. Run `make check` on your exact head (or the relevant subset) and paste the command and result summary in the PR description. Leave the `Local verification` section untouched: it is filled only by `make ci-local`.
-3. A maintainer imports your commits onto a branch of `jayleaton/subframe` preserving your authorship, attests that head with `make ci-local RAN="<what you ran>"`, and opens or continues the merge PR from that branch (linking back to your fork PR). The `Secret scan` and `Local verification` checks then run on the trusted base, and the normal review rules apply.
+3. A maintainer then:
+   1. imports your commits onto a branch of `jayleaton/subframe` (preserving your authorship) and pushes it;
+   2. opens or updates the merge PR from that branch against `dev`, linking back to your fork PR;
+   3. runs the required checks on that exact imported head; and
+   4. runs `make ci-local RAN="<what they ran>"` to post `local-ci`, fill the merge PR's `Local verification` section, and trigger `Secret scan` and `Local verification`.
+
+The `Secret scan` and `Local verification` checks then run on the trusted base, and the normal review rules apply.
 
 Do not open fork PRs against `main`; release promotions come from `dev` via a maintainer PR.
 

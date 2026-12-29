@@ -105,45 +105,19 @@ pub fn probeCapsFn(device_index: u32, out_isa: ?*sf.SfIsaCaps, out_dev: ?*sf.SfD
     return sf.SF_OK;
 }
 
-pub fn coreCreateFn(params_opt: ?*const sf.SfCoreCreateParams, out_core_opt: ?*?*sf.SfCore) callconv(.c) sf.SfStatus {
-    state.tls_last_err[0] = 0;
-    const params = params_opt orelse {
-        h.setErrBuf(&state.tls_last_err, "core_create: params is null", .{});
-        return sf.SF_ERR_INVALID_ARG;
-    };
-    const out_core = out_core_opt orelse {
-        h.setErrBuf(&state.tls_last_err, "core_create: out_core is null", .{});
-        return sf.SF_ERR_INVALID_ARG;
-    };
-    if (params.struct_size < @sizeOf(sf.SfCoreCreateParams)) {
-        h.setErrBuf(&state.tls_last_err, "core_create: struct_size too small", .{});
-        return sf.SF_ERR_INVALID_ARG;
-    }
-    if (!state.checkAbiVersion(params.abi_version)) {
-        h.setErrBuf(&state.tls_last_err, "core_create: ABI major mismatch", .{});
-        return sf.SF_ERR_ABI_MISMATCH;
-    }
-    if (params.flags != 0) {
-        h.setErrBuf(&state.tls_last_err, "core_create: reserved flags must be 0", .{});
-        return sf.SF_ERR_UNSUPPORTED;
-    }
-    if (params.topology) |top| {
-        if (top.world_size > 1 or top.tp_size > 1 or top.pp_size > 1) {
-            h.setErrBuf(&state.tls_last_err, "core_create: multi-rank topology unsupported on single-GPU core", .{});
-            return sf.SF_ERR_UNSUPPORTED;
-        }
-    }
+const CreateErr = error{ OutOfMemory, Backend };
 
+fn coreCreateImpl(params: *const sf.SfCoreCreateParams) CreateErr!*CoreState {
     const gpa = std.heap.c_allocator;
     const st = gpa.create(CoreState) catch {
         h.setErrBuf(&state.tls_last_err, "core_create: OOM", .{});
-        return sf.SF_ERR_OUT_OF_MEMORY;
+        return error.OutOfMemory;
     };
     errdefer gpa.destroy(st);
 
     var driver = cuda.Driver.open() catch |e| {
         h.setErrBuf(&state.tls_last_err, "core_create: cuda.Driver.open: {s}", .{@errorName(e)});
-        return sf.SF_ERR_BACKEND;
+        return error.Backend;
     };
     errdefer driver.close();
 
@@ -151,13 +125,13 @@ pub fn coreCreateFn(params_opt: ?*const sf.SfCoreCreateParams, out_core_opt: ?*?
 
     var ctx = cuda.Context.init(&driver, @intCast(params.device_index)) catch |e| {
         h.setErrBuf(&state.tls_last_err, "core_create: cuda.Context.init: {s}", .{@errorName(e)});
-        return sf.SF_ERR_BACKEND;
+        return error.Backend;
     };
     errdefer ctx.deinit();
 
     var stream = cuda.Stream.init(&driver, true) catch |e| {
         h.setErrBuf(&state.tls_last_err, "core_create: cuda.Stream.init: {s}", .{@errorName(e)});
-        return sf.SF_ERR_BACKEND;
+        return error.Backend;
     };
     errdefer stream.deinit();
 
@@ -188,10 +162,181 @@ pub fn coreCreateFn(params_opt: ?*const sf.SfCoreCreateParams, out_core_opt: ?*?
     };
     st.ctx.d = &st.driver;
     st.stream.d = &st.driver;
-
     h.copyCstr(&st.model_id, "muse-glimmer-1.5-30b-nvfp4");
+    return st;
+}
+
+pub fn coreCreateFn(params_opt: ?*const sf.SfCoreCreateParams, out_core_opt: ?*?*sf.SfCore) callconv(.c) sf.SfStatus {
+    state.tls_last_err[0] = 0;
+    const params = params_opt orelse {
+        h.setErrBuf(&state.tls_last_err, "core_create: params is null", .{});
+        return sf.SF_ERR_INVALID_ARG;
+    };
+    const out_core = out_core_opt orelse {
+        h.setErrBuf(&state.tls_last_err, "core_create: out_core is null", .{});
+        return sf.SF_ERR_INVALID_ARG;
+    };
+    if (params.struct_size < @sizeOf(sf.SfCoreCreateParams)) {
+        h.setErrBuf(&state.tls_last_err, "core_create: struct_size too small", .{});
+        return sf.SF_ERR_INVALID_ARG;
+    }
+    if (!state.checkAbiVersion(params.abi_version)) {
+        h.setErrBuf(&state.tls_last_err, "core_create: ABI major mismatch", .{});
+        return sf.SF_ERR_ABI_MISMATCH;
+    }
+    if (params.flags != 0) {
+        h.setErrBuf(&state.tls_last_err, "core_create: reserved flags must be 0", .{});
+        return sf.SF_ERR_UNSUPPORTED;
+    }
+    if (params.topology) |top| {
+        if (top.world_size > 1 or top.tp_size > 1 or top.pp_size > 1) {
+            h.setErrBuf(&state.tls_last_err, "core_create: multi-rank topology unsupported on single-GPU core", .{});
+            return sf.SF_ERR_UNSUPPORTED;
+        }
+    }
+
+    const st = coreCreateImpl(params) catch |e| return switch (e) {
+        error.OutOfMemory => sf.SF_ERR_OUT_OF_MEMORY,
+        error.Backend => sf.SF_ERR_BACKEND,
+    };
     out_core.* = @ptrCast(st);
     return sf.SF_OK;
+}
+
+const LoadErr = error{ Backend, Weights, OutOfMemory };
+
+fn coreLoadWeightsImpl(st: *CoreState, dir: []const u8, aux_opt: ?[]const u8) LoadErr!void {
+    st.kernels = kern.Kernels.load(&st.ctx, null) catch |e| {
+        st.setErr("core_load_weights: Kernels.load failed: {s}", .{@errorName(e)});
+        return error.Backend;
+    };
+    errdefer st.kernels.deinit();
+
+    st.weights = wts.load(st.gpa, st.io, &st.driver, st.stream, &st.kernels, dir, null) catch |e| {
+        st.setErr("core_load_weights: weights.load({s}) failed: {s}", .{ dir, @errorName(e) });
+        return error.Weights;
+    };
+    errdefer st.weights.deinit();
+
+    const context: usize = @max(@as(usize, st.max_seq_len) + 16, 512);
+    st.model = mdl.Model.init(st.gpa, &st.driver, st.stream, &st.weights, &st.kernels, context, 1, true) catch |e| {
+        st.setErr("core_load_weights: Model.init failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.model.deinit();
+
+    const pages_per_slot = (context + kern.page - 1) / kern.page;
+    const raw_pages = @as(usize, st.max_slots) * pages_per_slot;
+    const pool_pages: usize = @max(@min(raw_pages, 4096), pages_per_slot);
+    st.pool = kv.Pool.init(st.gpa, @intCast(pool_pages), st.model.pageBytes()) catch |e| {
+        st.setErr("core_load_weights: kv.Pool.init failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.pool.deinit();
+
+    st.model.attach(st.stream, st.max_slots - 1, pool_pages) catch |e| {
+        st.setErr("core_load_weights: Model.attach(slots={d}, pages={d}) failed: {s}", .{ st.max_slots, pool_pages, @errorName(e) });
+        return error.OutOfMemory;
+    };
+    st.pool_pages = pool_pages;
+    errdefer st.pool_pages = 0;
+
+    const rr = state.ROUND_ROWS;
+    st.picks_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * @sizeOf(Pick)) catch |e| {
+        st.setErr("core_load_weights: picks_dev alloc failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.picks_dev.free();
+
+    st.picks_host = cuda.HostBuffer.alloc(&st.driver, rr * @sizeOf(Pick)) catch |e| {
+        st.setErr("core_load_weights: picks_host alloc failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.picks_host.free();
+
+    st.draw_meta_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * @sizeOf(i32)) catch |e| {
+        st.setErr("core_load_weights: draw_meta_dev alloc failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.draw_meta_dev.free();
+
+    st.draw_rules_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * @sizeOf(cuda.sample.Rule)) catch |e| {
+        st.setErr("core_load_weights: draw_rules_dev alloc failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.draw_rules_dev.free();
+
+    st.draw_scratch_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * cuda.sample.Draws.row_scratch) catch |e| {
+        st.setErr("core_load_weights: draw_scratch_dev alloc failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.draw_scratch_dev.free();
+
+    st.draw_toks_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * @sizeOf(u32)) catch |e| {
+        st.setErr("core_load_weights: draw_toks_dev alloc failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.draw_toks_dev.free();
+
+    st.draw_meta_host = cuda.HostBuffer.alloc(&st.driver, rr * @sizeOf(i32)) catch |e| {
+        st.setErr("core_load_weights: draw_meta_host alloc failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.draw_meta_host.free();
+
+    st.draw_rules_host = cuda.HostBuffer.alloc(&st.driver, rr * @sizeOf(cuda.sample.Rule)) catch |e| {
+        st.setErr("core_load_weights: draw_rules_host alloc failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.draw_rules_host.free();
+
+    st.draw_toks_host = cuda.HostBuffer.alloc(&st.driver, rr * @sizeOf(u32)) catch |e| {
+        st.setErr("core_load_weights: draw_toks_host alloc failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+    errdefer st.draw_toks_host.free();
+
+    if (aux_opt) |aux| {
+        const dr = dfl.Drafter.open(st.gpa, st.io, &st.driver, &st.model, &st.kernels, st.stream, aux) catch |e| {
+            st.setErr("core_load_weights: aux_dir drafter open failed: {s}", .{@errorName(e)});
+            return error.Weights;
+        };
+        errdefer dr.deinit();
+
+        st.model.setTaps(st.stream, &dr.cfg.taps) catch |e| {
+            st.setErr("core_load_weights: setTaps failed: {s}", .{@errorName(e)});
+            return error.Backend;
+        };
+        dr.reserve(st.max_slots) catch |e| {
+            st.setErr("core_load_weights: drafter.reserve failed: {s}", .{@errorName(e)});
+            return error.OutOfMemory;
+        };
+        _ = dr.calibrate() catch |e| {
+            st.setErr("core_load_weights: drafter.calibrate failed: {s}", .{@errorName(e)});
+            return error.Backend;
+        };
+        var timed: [dc.windows + dc.shared_widths.len]lanes.allocate.Cost = undefined;
+        var n_timed: usize = 0;
+        for (dr.costs[0..dr.n_costs]) |cc| {
+            timed[n_timed] = .{ .width = cc.width, .ms = cc.ms };
+            n_timed += 1;
+        }
+        for (dr.shared[0..dr.n_shared]) |cc| {
+            timed[n_timed] = .{ .width = cc.width, .ms = cc.ms };
+            n_timed += 1;
+        }
+        if (n_timed > 0) {
+            st.shared_costs = lanes.allocate.extendCosts(st.gpa, timed[0..n_timed], rr) catch |e| {
+                st.setErr("core_load_weights: extendCosts failed: {s}", .{@errorName(e)});
+                return error.OutOfMemory;
+            };
+        }
+        st.drafter = dr;
+    }
+
+    const base = std.fs.path.basename(dir);
+    if (base.len > 0) h.copyCstr(&st.model_id, base);
+    st.loaded = true;
 }
 
 pub fn coreLoadWeightsFn(core_ptr: ?*sf.SfCore, params_opt: ?*const sf.SfWeightLoadParams) callconv(.c) sf.SfStatus {
@@ -218,144 +363,16 @@ pub fn coreLoadWeightsFn(core_ptr: ?*sf.SfCore, params_opt: ?*const sf.SfWeightL
         st.setErr("core_load_weights: weights already loaded", .{});
         return sf.SF_ERR_INVALID_ARG;
     }
+    const aux_opt: ?[]const u8 = if (params.aux_dir) |aux_c| blk: {
+        const s = std.mem.span(aux_c);
+        break :blk if (s.len > 0) s else null;
+    } else null;
 
-    st.kernels = kern.Kernels.load(&st.ctx, null) catch |e| {
-        st.setErr("core_load_weights: Kernels.load failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_BACKEND;
+    coreLoadWeightsImpl(st, dir, aux_opt) catch |e| return switch (e) {
+        error.Backend => sf.SF_ERR_BACKEND,
+        error.Weights => sf.SF_ERR_WEIGHTS,
+        error.OutOfMemory => sf.SF_ERR_OUT_OF_MEMORY,
     };
-    errdefer st.kernels.deinit();
-
-    st.weights = wts.load(st.gpa, st.io, &st.driver, st.stream, &st.kernels, dir, null) catch |e| {
-        st.setErr("core_load_weights: weights.load({s}) failed: {s}", .{ dir, @errorName(e) });
-        return sf.SF_ERR_WEIGHTS;
-    };
-    errdefer st.weights.deinit();
-
-    const context: usize = @max(@as(usize, st.max_seq_len) + 16, 512);
-    st.model = mdl.Model.init(st.gpa, &st.driver, st.stream, &st.weights, &st.kernels, context, 1, true) catch |e| {
-        st.setErr("core_load_weights: Model.init failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.model.deinit();
-
-    const pages_per_slot = (context + kern.page - 1) / kern.page;
-    const raw_pages = @as(usize, st.max_slots) * pages_per_slot;
-    const pool_pages: usize = @max(@min(raw_pages, 4096), pages_per_slot);
-    st.pool = kv.Pool.init(st.gpa, @intCast(pool_pages), st.model.pageBytes()) catch |e| {
-        st.setErr("core_load_weights: kv.Pool.init failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.pool.deinit();
-
-    st.model.attach(st.stream, st.max_slots - 1, pool_pages) catch |e| {
-        st.setErr("core_load_weights: Model.attach(slots={d}, pages={d}) failed: {s}", .{ st.max_slots, pool_pages, @errorName(e) });
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    st.pool_pages = pool_pages;
-
-    const rr = state.ROUND_ROWS;
-    st.picks_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * @sizeOf(Pick)) catch |e| {
-        st.setErr("core_load_weights: picks_dev alloc failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.picks_dev.free();
-
-    st.picks_host = cuda.HostBuffer.alloc(&st.driver, rr * @sizeOf(Pick)) catch |e| {
-        st.setErr("core_load_weights: picks_host alloc failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.picks_host.free();
-
-    st.draw_meta_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * @sizeOf(i32)) catch |e| {
-        st.setErr("core_load_weights: draw_meta_dev alloc failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.draw_meta_dev.free();
-
-    st.draw_rules_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * @sizeOf(cuda.sample.Rule)) catch |e| {
-        st.setErr("core_load_weights: draw_rules_dev alloc failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.draw_rules_dev.free();
-
-    st.draw_scratch_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * cuda.sample.Draws.row_scratch) catch |e| {
-        st.setErr("core_load_weights: draw_scratch_dev alloc failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.draw_scratch_dev.free();
-
-    st.draw_toks_dev = cuda.DeviceBuffer.alloc(&st.driver, rr * @sizeOf(u32)) catch |e| {
-        st.setErr("core_load_weights: draw_toks_dev alloc failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.draw_toks_dev.free();
-
-    st.draw_meta_host = cuda.HostBuffer.alloc(&st.driver, rr * @sizeOf(i32)) catch |e| {
-        st.setErr("core_load_weights: draw_meta_host alloc failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.draw_meta_host.free();
-
-    st.draw_rules_host = cuda.HostBuffer.alloc(&st.driver, rr * @sizeOf(cuda.sample.Rule)) catch |e| {
-        st.setErr("core_load_weights: draw_rules_host alloc failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.draw_rules_host.free();
-
-    st.draw_toks_host = cuda.HostBuffer.alloc(&st.driver, rr * @sizeOf(u32)) catch |e| {
-        st.setErr("core_load_weights: draw_toks_host alloc failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    errdefer st.draw_toks_host.free();
-
-    const base = std.fs.path.basename(dir);
-    if (base.len > 0) h.copyCstr(&st.model_id, base);
-
-    st.loaded = true;
-
-    if (params.aux_dir) |aux_c| {
-        const aux = std.mem.span(aux_c);
-        if (aux.len > 0) {
-            const dr = dfl.Drafter.open(st.gpa, st.io, &st.driver, &st.model, &st.kernels, st.stream, aux) catch |e| {
-                st.setErr("core_load_weights: aux_dir drafter open failed: {s}", .{@errorName(e)});
-                return sf.SF_ERR_WEIGHTS;
-            };
-            st.model.setTaps(st.stream, &dr.cfg.taps) catch |e| {
-                dr.deinit();
-                st.setErr("core_load_weights: setTaps failed: {s}", .{@errorName(e)});
-                return sf.SF_ERR_BACKEND;
-            };
-            dr.reserve(st.max_slots) catch |e| {
-                dr.deinit();
-                st.setErr("core_load_weights: drafter.reserve failed: {s}", .{@errorName(e)});
-                return sf.SF_ERR_OUT_OF_MEMORY;
-            };
-            _ = dr.calibrate() catch |e| {
-                dr.deinit();
-                st.setErr("core_load_weights: drafter.calibrate failed: {s}", .{@errorName(e)});
-                return sf.SF_ERR_BACKEND;
-            };
-            var timed: [dc.windows + dc.shared_widths.len]lanes.allocate.Cost = undefined;
-            var n_timed: usize = 0;
-            for (dr.costs[0..dr.n_costs]) |cc| {
-                timed[n_timed] = .{ .width = cc.width, .ms = cc.ms };
-                n_timed += 1;
-            }
-            for (dr.shared[0..dr.n_shared]) |cc| {
-                timed[n_timed] = .{ .width = cc.width, .ms = cc.ms };
-                n_timed += 1;
-            }
-            if (n_timed > 0) {
-                st.shared_costs = lanes.allocate.extendCosts(st.gpa, timed[0..n_timed], rr) catch |e| {
-                    dr.deinit();
-                    st.setErr("core_load_weights: extendCosts failed: {s}", .{@errorName(e)});
-                    return sf.SF_ERR_OUT_OF_MEMORY;
-                };
-            }
-            st.drafter = dr;
-        }
-    }
-
     return sf.SF_OK;
 }
 
@@ -405,9 +422,8 @@ pub fn coreCapabilitiesJsonFn(core_ptr: ?*const sf.SfCore, buf_opt: ?[*]u8, buf_
         .{ kv_name, st.max_slots, st.max_seq_len, st.emits_confidences },
     ) catch return sf.SF_ERR_INTERNAL;
     out_len.* = json_str.len;
-    if (buf_opt == null or buf_cap == 0) return sf.SF_OK;
+    const buf = buf_opt orelse return sf.SF_ERR_BUFFER_TOO_SMALL;
     if (buf_cap < json_str.len + 1) return sf.SF_ERR_BUFFER_TOO_SMALL;
-    const buf = buf_opt.?;
     @memcpy(buf[0..json_str.len], json_str);
     buf[json_str.len] = 0;
     return sf.SF_OK;

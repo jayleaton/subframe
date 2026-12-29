@@ -149,11 +149,12 @@ pub const CoreState = struct {
         const valid_from: u64 = @max(src_lane.from, src_lane.end -| ring_rows);
         const clamped_end: u64 = @min(src_lane.end, @as(u64, prefix_tokens));
         if (clamped_end > valid_from) {
-            if (dst_lane.from == valid_from and dst_lane.end == clamped_end) return;
-            try self.driver.check(
-                self.driver.api.cuMemcpyDtoDAsync_v2(dst_lane.ring.ptr, src_lane.ring.ptr, src_lane.ring.len, self.stream.handle),
-                "cuMemcpyDtoDAsync(drafter_lane)",
-            );
+            if (src_slot != dst_slot) {
+                try self.driver.check(
+                    self.driver.api.cuMemcpyDtoDAsync_v2(dst_lane.ring.ptr, src_lane.ring.ptr, src_lane.ring.len, self.stream.handle),
+                    "cuMemcpyDtoDAsync(drafter_lane)",
+                );
+            }
             dst_lane.from = valid_from;
             dst_lane.end = clamped_end;
         } else {

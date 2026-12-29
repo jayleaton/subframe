@@ -10,6 +10,41 @@ const dfl = mg_q.dflash2;
 const MAX_SLOTS = state.MAX_SLOTS;
 const MAX_DRAFT_WIDTH = state.MAX_DRAFT_WIDTH;
 
+const DraftLoadErr = error{ Weights, Backend, OutOfMemory };
+
+fn draftLoadImpl(st: *state.CoreState, dir: []const u8) DraftLoadErr!*dfl.Drafter {
+    const dr = dfl.Drafter.open(st.gpa, st.io, &st.driver, &st.model, &st.kernels, st.stream, dir) catch |e| {
+        st.setErr("draft_load: Drafter.open({s}) failed: {s}", .{ dir, @errorName(e) });
+        return error.Weights;
+    };
+    errdefer dr.deinit();
+
+    st.model.setTaps(st.stream, &dr.cfg.taps) catch |e| {
+        st.setErr("draft_load: setTaps failed: {s}", .{@errorName(e)});
+        return error.Backend;
+    };
+    dr.reserve(st.max_slots) catch |e| {
+        st.setErr("draft_load: drafter.reserve failed: {s}", .{@errorName(e)});
+        return error.OutOfMemory;
+    };
+
+    var opened: [MAX_SLOTS]bool = @splat(false);
+    errdefer for (0..st.max_slots) |j| {
+        if (opened[j]) dr.drafter().release(&st.slot_streams[j]);
+    };
+    for (0..st.max_slots) |i| {
+        if (st.slots[i].active) {
+            st.slot_streams[i] = std.mem.zeroes(lanes.Stream);
+            dr.drafter().open(&st.slot_streams[i]) catch |e| {
+                st.setErr("draft_load: drafter.open(slot={d}) failed: {s}", .{ i, @errorName(e) });
+                return error.OutOfMemory;
+            };
+            opened[i] = true;
+        }
+    }
+    return dr;
+}
+
 pub fn draftLoadFn(
     core_ptr: ?*sf.SfCore,
     params_opt: ?*const sf.SfDraftLoadParams,
@@ -29,30 +64,18 @@ pub fn draftLoadFn(
     const dir = std.mem.span(dir_c);
 
     if (st.drafter) |existing| {
+        for (0..st.max_slots) |i| {
+            if (st.slots[i].active) existing.drafter().release(&st.slot_streams[i]);
+        }
         existing.deinit();
         st.drafter = null;
     }
 
-    const dr = dfl.Drafter.open(st.gpa, st.io, &st.driver, &st.model, &st.kernels, st.stream, dir) catch |e| {
-        st.setErr("draft_load: Drafter.open({s}) failed: {s}", .{ dir, @errorName(e) });
-        return sf.SF_ERR_WEIGHTS;
+    const dr = draftLoadImpl(st, dir) catch |e| return switch (e) {
+        error.Weights => sf.SF_ERR_WEIGHTS,
+        error.Backend => sf.SF_ERR_BACKEND,
+        error.OutOfMemory => sf.SF_ERR_OUT_OF_MEMORY,
     };
-    errdefer dr.deinit();
-
-    st.model.setTaps(st.stream, &dr.cfg.taps) catch |e| {
-        st.setErr("draft_load: setTaps failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_BACKEND;
-    };
-    dr.reserve(st.max_slots) catch |e| {
-        st.setErr("draft_load: drafter.reserve failed: {s}", .{@errorName(e)});
-        return sf.SF_ERR_OUT_OF_MEMORY;
-    };
-    for (0..st.max_slots) |i| {
-        if (st.slots[i].active) {
-            st.slot_streams[i] = std.mem.zeroes(lanes.Stream);
-            dr.drafter().open(&st.slot_streams[i]) catch return sf.SF_ERR_OUT_OF_MEMORY;
-        }
-    }
     st.drafter = dr;
     out_dr.* = @ptrCast(dr);
 

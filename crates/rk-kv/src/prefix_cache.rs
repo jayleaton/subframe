@@ -240,6 +240,7 @@ impl PrefixCache {
                 let supports_spill = (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_SPILL) != 0;
                 if self.entries[entry_idx].drafter_synced && supports_spill {
                     if let Err(err) = exec.draft_restore_slot(src_slot) {
+                        self.entries[entry_idx].drafter_synced = false;
                         return self.quarantine_on_recoverable_err(exec, entry_idx, err, metrics);
                     }
                 } else {

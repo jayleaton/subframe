@@ -139,8 +139,13 @@ impl PrefixCache {
         if let Some(desc) = exec.drafter_desc() {
             if drafter_synced && (desc.drafter_flags & SF_DRAFTER_FLAG_SUPPORTS_SPILL) != 0 {
                 if let Err(err) = exec.draft_spill_slot(victim_slot) {
-                    let rollback_record = self.entries[victim_idx].spill_record();
-                    let _ = self.spill_store.restore(&rollback_record, exec);
+                    let mut rollback_record = self.entries[victim_idx].spill_record();
+                    rollback_record.tier = target_tier;
+                    if self.spill_store.restore(&rollback_record, exec).is_err() {
+                        self.move_entry_tier(victim_idx, target_tier);
+                        let _ = exec.draft_reset_slot(victim_slot);
+                        self.entries[victim_idx].drafter_synced = false;
+                    }
                     return Err(err);
                 }
             } else {

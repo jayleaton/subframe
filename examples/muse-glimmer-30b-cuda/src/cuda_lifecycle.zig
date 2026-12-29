@@ -184,8 +184,8 @@ pub fn coreCreateFn(params_opt: ?*const sf.SfCoreCreateParams, out_core_opt: ?*?
         h.setErrBuf(&state.tls_last_err, "core_create: ABI major mismatch", .{});
         return sf.SF_ERR_ABI_MISMATCH;
     }
-    if (params.flags != 0) {
-        h.setErrBuf(&state.tls_last_err, "core_create: reserved flags must be 0", .{});
+    if ((params.flags & ~sf.SF_CORE_CREATE_FLAG_DETERMINISTIC) != 0) {
+        h.setErrBuf(&state.tls_last_err, "core_create: unknown create flags", .{});
         return sf.SF_ERR_UNSUPPORTED;
     }
     if (params.topology) |top| {

@@ -60,6 +60,8 @@ pub const SF_STEP_PREFILL: u32 = 0;
 pub const SF_STEP_DECODE: u32 = 1;
 pub const SF_STEP_VERIFY_REPLAY: u32 = 2;
 
+pub const SF_CORE_CREATE_FLAG_DETERMINISTIC: u32 = 1 << 0;
+
 pub const SF_STEP_FLAG_DETERMINISTIC: u32 = 1 << 0;
 pub const SF_STEP_FLAG_USE_MTP: u32 = 1 << 1;
 pub const SF_STEP_FLAG_RETURN_TOPK: u32 = 1 << 2;
@@ -70,6 +72,7 @@ pub const SF_STEP_FLAG_PREFILL_NO_LOGITS: u32 = 1 << 5;
 pub const SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB: u32 = 1 << 0;
 pub const SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT: u32 = 1 << 1;
 pub const SF_DRAFTER_FLAG_EMITS_CONFIDENCES: u32 = 1 << 2;
+pub const SF_DRAFTER_FLAG_SUPPORTS_SPILL: u32 = 1 << 3;
 
 pub const SfCore = opaque {};
 pub const SfDrafter = opaque {};
@@ -330,6 +333,8 @@ pub const SfCoreVtableV1 = extern struct {
     draft_clone_slot: ?*const fn (?*SfCore, ?*SfDrafter, u32, u32, u32) callconv(.c) SfStatus,
     draft_absorb: ?*const fn (?*SfCore, ?*SfDrafter, ?[*]const u32, ?[*]const u32, u32) callconv(.c) SfStatus,
     draft_propose: ?*const fn (?*SfCore, ?*SfDrafter, ?*const SfDraftProposeInput, ?*SfDraftProposeOutput) callconv(.c) SfStatus,
+    draft_spill: ?*const fn (?*SfCore, ?*SfDrafter, u32) callconv(.c) SfStatus,
+    draft_restore: ?*const fn (?*SfCore, ?*SfDrafter, u32) callconv(.c) SfStatus,
     vision_encode: ?*const fn (?*SfCore, ?*const SfVisionInput, ?*?*SfVisionSpan) callconv(.c) SfStatus,
     vision_span_free: ?*const fn (?*SfCore, ?*SfVisionSpan) callconv(.c) void,
 };
@@ -361,9 +366,9 @@ comptime {
     if (@sizeOf(SfSamplingStepExtV1) != 16) @compileError("SfSamplingStepExtV1 size");
     if (@offsetOf(SfSamplingStepExtV1, "step_sampled") != 8) @compileError("SfSamplingStepExtV1.step_sampled offset");
     if (@sizeOf(SfVisionInput) != 48) @compileError("SfVisionInput size");
-    if (@sizeOf(SfCoreVtableV1) != 216) @compileError("SfCoreVtableV1 size");
+    if (@sizeOf(SfCoreVtableV1) != 232) @compileError("SfCoreVtableV1 size");
     if (@offsetOf(SfCoreVtableV1, "slot_commit_batch") != 104) @compileError("slot_commit_batch offset");
     if (@offsetOf(SfCoreVtableV1, "step") != 144) @compileError("step offset");
     if (@offsetOf(SfCoreVtableV1, "draft_clone_slot") != 176) @compileError("draft_clone_slot offset");
-    if (@offsetOf(SfCoreVtableV1, "vision_encode") != 200) @compileError("vision_encode offset");
+    if (@offsetOf(SfCoreVtableV1, "vision_encode") != 216) @compileError("vision_encode offset");
 }

@@ -196,3 +196,15 @@ pub fn draftProposeFn(
     };
     return sf.SF_OK;
 }
+
+pub fn draftSpillFn(core_ptr: ?*sf.SfCore, drafter_ptr: ?*sf.SfDrafter, _: u32) callconv(.c) sf.SfStatus {
+    const st = state.fromCore(core_ptr) orelse return sf.SF_ERR_INVALID_ARG;
+    if (drafter_ptr == null or st.drafter == null) return sf.SF_ERR_INVALID_ARG;
+    return sf.SF_ERR_UNSUPPORTED;
+}
+
+pub fn draftRestoreFn(core_ptr: ?*sf.SfCore, drafter_ptr: ?*sf.SfDrafter, _: u32) callconv(.c) sf.SfStatus {
+    const st = state.fromCore(core_ptr) orelse return sf.SF_ERR_INVALID_ARG;
+    if (drafter_ptr == null or st.drafter == null) return sf.SF_ERR_INVALID_ARG;
+    return sf.SF_ERR_UNSUPPORTED;
+}

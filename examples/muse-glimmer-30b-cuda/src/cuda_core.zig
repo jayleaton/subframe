@@ -33,6 +33,8 @@ const VTABLE: sf.SfCoreVtableV1 = .{
     .draft_clone_slot = draft_ext.draftCloneSlotFn,
     .draft_absorb = draft_ext.draftAbsorbFn,
     .draft_propose = draft_ext.draftProposeFn,
+    .draft_spill = draft_ext.draftSpillFn,
+    .draft_restore = draft_ext.draftRestoreFn,
     .vision_encode = null,
     .vision_span_free = null,
 };

@@ -562,6 +562,15 @@ fn draftProposeFn(core: ?*sf.SfCore, _: ?*sf.SfDrafter, in_opt: ?*const sf.SfDra
     return sf.SF_OK;
 }
 
+fn draftSpillFn(core: ?*sf.SfCore, dr: ?*sf.SfDrafter, _: u32) callconv(.c) sf.SfStatus {
+    if (asState(core) == null or dr == null) return sf.SF_ERR_INVALID_ARG;
+    return sf.SF_ERR_UNSUPPORTED;
+}
+fn draftRestoreFn(core: ?*sf.SfCore, dr: ?*sf.SfDrafter, _: u32) callconv(.c) sf.SfStatus {
+    if (asState(core) == null or dr == null) return sf.SF_ERR_INVALID_ARG;
+    return sf.SF_ERR_UNSUPPORTED;
+}
+
 const VTABLE: sf.SfCoreVtableV1 = .{
     .struct_size = @sizeOf(sf.SfCoreVtableV1), .abi_version = sf.SF_ABI_VERSION,
     .probe_caps = probeCapsFn, .core_create = coreCreateFn, .core_load_weights = coreLoadWeightsFn,
@@ -574,6 +583,7 @@ const VTABLE: sf.SfCoreVtableV1 = .{
     .step = stepFn, .draft_load = draftLoadFn, .draft_destroy = draftDestroyFn,
     .draft_reset_slot = draftResetSlotFn, .draft_clone_slot = draftCloneSlotFn,
     .draft_absorb = draftAbsorbFn, .draft_propose = draftProposeFn,
+    .draft_spill = draftSpillFn, .draft_restore = draftRestoreFn,
     .vision_encode = null, .vision_span_free = null,
 };
 pub export fn sf_core_export_v1() callconv(.c) *const sf.SfCoreVtableV1 { return &VTABLE; }

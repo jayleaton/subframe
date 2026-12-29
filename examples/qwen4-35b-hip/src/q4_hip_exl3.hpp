@@ -527,7 +527,7 @@ static inline void q4_project(
     if (p.kind == Q4_PROJ_INT8_W32_TILED || p.kind == Q4_PROJ_INT4_W32_TILED) {
         const Q4DevProj *pp = &p;
         void *yo = y_out;
-        q4_project_tiled_i8_multi<OUT_F32>(x_bf16, &pp, &yo, 1u, M, stream);
+        q4_project_tiled_i8_multi<OUT_F32>(x_bf16, &pp, &yo, 1u, M, stream, xh_scratch);
         return;
     }
     if (p.kind == Q4_PROJ_EXL3) {

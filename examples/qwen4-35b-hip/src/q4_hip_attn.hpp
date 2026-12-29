@@ -201,19 +201,22 @@ __global__ void __launch_bounds__(128) q4_gdn_recur_kernel(
     sp[lane] = sv;
 }
 
-/* Gated RMSNorm on GDN output: out = rmsnorm(y, direct_w) * gate(z) -> BF16. */
-__global__ void __launch_bounds__(256) q4_gdn_gnorm_out_kernel(
+/* Gated RMSNorm on GDN output: out = rmsnorm(y, direct_w) * gate(z) -> BF16 (+ optional per-32-K INT8). */
+template <int WAVES>
+__global__ void __launch_bounds__(WAVES * 32) q4_gdn_gnorm_out_kernel(
     const float    *__restrict__ y_f32,    /* [rows * v_heads, 128] */
     const float    *__restrict__ norm_w,   /* [128] F32 (direct, NOT +1) */
     const uint16_t *__restrict__ z_bf16,   /* [rows * v_heads, 128] */
     uint16_t       *__restrict__ out_bf16, /* [rows * v_heads, 128] */
+    int8_t         *__restrict__ out_q,    /* optional [rows * v_heads, 128] int8 */
+    float          *__restrict__ out_sc,   /* optional [rows * v_heads, 4] f32 */
     uint32_t        total_heads,
     uint32_t        use_silu,
     float           eps
 ) {
     const int lane = threadIdx.x & 31;
     const int wave = threadIdx.x >> 5;
-    const uint32_t g = blockIdx.x * 8u + (uint32_t)wave;
+    const uint32_t g = blockIdx.x * (uint32_t)WAVES + (uint32_t)wave;
     if (g >= total_heads) return;
 
     const size_t base = (size_t)g * 128u;
@@ -232,7 +235,20 @@ __global__ void __launch_bounds__(256) q4_gdn_gnorm_out_kernel(
         float z = q4_bf16_to_f32(z_bf16[base + d]);
         float gate = use_silu ? q4_silu(z) : q4_sigmoid(z);
         float v = (yv[j] * rinv * norm_w[d]) * gate;
-        out_bf16[base + d] = q4_f32_to_bf16(v);
+        const uint16_t bf = q4_f32_to_bf16(v);
+        out_bf16[base + d] = bf;
+        if (out_q != nullptr) {
+            const float vf = q4_bf16_to_f32(bf);
+            float amax = fabsf(vf);
+            amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+            const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+            out_q[base + d] = (int8_t)__float2int_rn(fminf(fmaxf(vf * inv, -127.0f), 127.0f));
+            if (lane == 0) out_sc[(size_t)g * 4u + (uint32_t)j] = amax * (1.0f / 127.0f);
+        }
     }
 }
 

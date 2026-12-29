@@ -344,9 +344,13 @@ __global__ void __launch_bounds__(256) q4_logits_stage1_kernel(
     __shared__ float    s_max[8];
     __shared__ uint32_t s_idx[8];
     __shared__ double   s_sum[8];
+    __shared__ float    s_wv[8][64];
+    __shared__ uint32_t s_wi[8][64];
 
     const uint32_t sp = blockIdx.x;
     const uint32_t row = blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5u;
     const uint32_t chunk = (vocab_local + Q4_LOGIT_SPLITS - 1u) / Q4_LOGIT_SPLITS;
     const uint32_t start = sp * chunk;
     const uint32_t end = (start + chunk < vocab_local) ? (start + chunk) : vocab_local;
@@ -375,11 +379,13 @@ __global__ void __launch_bounds__(256) q4_logits_stage1_kernel(
     }
 
     if (part_sum != nullptr) {
-        double lsum = 0.0;
-        for (uint32_t j = 0u; j < cnt; ++j) lsum += (double)expf(vals[j] - bmax);
+        /* Accumulate 16 non-negative expf terms in FP32 (32x faster than FP64 on RDNA4), reduce in FP64. */
+        float fsum = 0.0f;
+        for (uint32_t j = 0u; j < cnt; ++j) fsum += expf(vals[j] - bmax);
+        double lsum = (double)fsum;
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) lsum += __shfl_xor(lsum, mask, 32);
-        if ((threadIdx.x & 31) == 0) s_sum[threadIdx.x >> 5] = lsum;
+        if (lane == 0u) s_sum[wave] = lsum;
         __syncthreads();
         if (threadIdx.x == 0) {
             double tot = 0.0;
@@ -394,17 +400,47 @@ __global__ void __launch_bounds__(256) q4_logits_stage1_kernel(
         float kv = best_v;
         uint32_t ki = best_i;
         for (uint32_t k = 0u; k < K; ++k) {
-            float mv; uint32_t mi;
-            q4_block_argmax_pair(kv, ki, s_max, s_idx, &mv, &mi);
-            if (threadIdx.x == 0) {
-                part_top_ids[t_base + k] = mi;
-                part_top_vals[t_base + k] = mv;
+            float wv = kv;
+            uint32_t wi = ki;
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                float ov = __shfl_xor(wv, mask, 32);
+                uint32_t oi = __shfl_xor(wi, mask, 32);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
             }
-            if (ki == mi) {
+            if (lane == 0u) { s_wv[wave][k] = wv; s_wi[wave][k] = wi; }
+            if (ki == wi && wi != 0xFFFFFFFFu) {
                 kv = -INFINITY; ki = 0xFFFFFFFFu;
                 for (uint32_t j = 0u; j < cnt; ++j) {
-                    if (ids[j] == mi) { vals[j] = -INFINITY; }
+                    if (ids[j] == wi) { vals[j] = -INFINITY; }
                     else if (vals[j] > kv || (vals[j] == kv && ids[j] < ki)) { kv = vals[j]; ki = ids[j]; }
+                }
+            }
+        }
+        __syncthreads();
+        if (wave == 0u) {
+            uint32_t ptr = 0u;
+            float cv = (lane < 8u) ? s_wv[lane][0] : -INFINITY;
+            uint32_t ci = (lane < 8u) ? s_wi[lane][0] : 0xFFFFFFFFu;
+            for (uint32_t k = 0u; k < K; ++k) {
+                float mv = cv;
+                uint32_t mi = ci;
+                uint32_t mw = lane;
+#pragma unroll
+                for (int mask = 4; mask > 0; mask >>= 1) {
+                    float ov = __shfl_xor(mv, mask, 32);
+                    uint32_t oi = __shfl_xor(mi, mask, 32);
+                    uint32_t ow = __shfl_xor(mw, mask, 32);
+                    if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; mw = ow; }
+                }
+                if (lane == 0u) {
+                    part_top_ids[t_base + k] = mi;
+                    part_top_vals[t_base + k] = mv;
+                }
+                if (lane == mw && lane < 8u) {
+                    ++ptr;
+                    if (ptr < K) { cv = s_wv[lane][ptr]; ci = s_wi[lane][ptr]; }
+                    else { cv = -INFINITY; ci = 0xFFFFFFFFu; }
                 }
             }
         }
@@ -431,8 +467,12 @@ __global__ void __launch_bounds__(256) q4_logits_stage2_kernel(
     __shared__ float    s_max[8];
     __shared__ uint32_t s_idx[8];
     __shared__ double   s_sum[8];
+    __shared__ float    s_wv[8][64];
+    __shared__ uint32_t s_wi[8][64];
 
     const uint32_t row = blockIdx.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5u;
     const size_t p_base = (size_t)row * Q4_LOGIT_SPLITS;
     float lv = (threadIdx.x < Q4_LOGIT_SPLITS) ? part_max[p_base + threadIdx.x] : -INFINITY;
     uint32_t li = (threadIdx.x < Q4_LOGIT_SPLITS) ? part_idx[p_base + threadIdx.x] : 0xFFFFFFFFu;
@@ -451,7 +491,7 @@ __global__ void __launch_bounds__(256) q4_logits_stage2_kernel(
         }
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) term += __shfl_xor(term, mask, 32);
-        if ((threadIdx.x & 31) == 0) s_sum[threadIdx.x >> 5] = term;
+        if (lane == 0u) s_sum[wave] = term;
         __syncthreads();
         if (threadIdx.x == 0) {
             double tot = 0.0;
@@ -476,17 +516,47 @@ __global__ void __launch_bounds__(256) q4_logits_stage2_kernel(
             if (v > kv || (v == kv && id < ki)) { kv = v; ki = id; }
         }
         for (uint32_t k = 0u; k < K; ++k) {
-            float mv; uint32_t mi;
-            q4_block_argmax_pair(kv, ki, s_max, s_idx, &mv, &mi);
-            if (threadIdx.x == 0) {
-                out_ids[(size_t)row * top_k + k] = mi;
-                out_vals[(size_t)row * top_k + k] = mv;
+            float wv = kv;
+            uint32_t wi = ki;
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                float ov = __shfl_xor(wv, mask, 32);
+                uint32_t oi = __shfl_xor(wi, mask, 32);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
             }
-            if (ki == mi) {
+            if (lane == 0u) { s_wv[wave][k] = wv; s_wi[wave][k] = wi; }
+            if (ki == wi && wi != 0xFFFFFFFFu) {
                 kv = -INFINITY; ki = 0xFFFFFFFFu;
                 for (uint32_t j = 0u; j < cnt; ++j) {
-                    if (ci[j] == mi) { cv[j] = -INFINITY; }
+                    if (ci[j] == wi) { cv[j] = -INFINITY; }
                     else if (cv[j] > kv || (cv[j] == kv && ci[j] < ki)) { kv = cv[j]; ki = ci[j]; }
+                }
+            }
+        }
+        __syncthreads();
+        if (wave == 0u) {
+            uint32_t ptr = 0u;
+            float fv = (lane < 8u) ? s_wv[lane][0] : -INFINITY;
+            uint32_t fi = (lane < 8u) ? s_wi[lane][0] : 0xFFFFFFFFu;
+            for (uint32_t k = 0u; k < K; ++k) {
+                float mv = fv;
+                uint32_t mi = fi;
+                uint32_t mw = lane;
+#pragma unroll
+                for (int mask = 4; mask > 0; mask >>= 1) {
+                    float ov = __shfl_xor(mv, mask, 32);
+                    uint32_t oi = __shfl_xor(mi, mask, 32);
+                    uint32_t ow = __shfl_xor(mw, mask, 32);
+                    if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; mw = ow; }
+                }
+                if (lane == 0u) {
+                    out_ids[(size_t)row * top_k + k] = mi;
+                    out_vals[(size_t)row * top_k + k] = mv;
+                }
+                if (lane == mw && lane < 8u) {
+                    ++ptr;
+                    if (ptr < K) { fv = s_wv[lane][ptr]; fi = s_wi[lane][ptr]; }
+                    else { fv = -INFINITY; fi = 0xFFFFFFFFu; }
                 }
             }
         }

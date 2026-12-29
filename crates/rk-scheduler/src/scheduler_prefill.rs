@@ -1,7 +1,7 @@
 //! Chunked prefill execution, vision span encoding, and teacher-force diagnostics.
 
 use crate::api::{
-    EngineError, MAX_TEACHER_FORCE_ENTRIES, TeacherForceMode, TeacherForceRequest,
+    EngineError, FinishReason, MAX_TEACHER_FORCE_ENTRIES, TeacherForceMode, TeacherForceRequest,
     TeacherForceResponse, VisionPayload,
 };
 use crate::core_cluster::{CoreCluster, TrackedVisionSpan};
@@ -192,46 +192,36 @@ impl Scheduler {
 
         // When an external drafter requires immediate prefill tap absorption, prefill one slot
         // at a time and absorb its hidden-state taps before the next slot overwrites tap scratch.
-        let serial_prefill_absorb = self.drafter_requires_prefill_absorb;
+        let serial = self.drafter_requires_prefill_absorb;
+        let batched = self.core_supports_batched_prefill;
 
         // 1. Intermediate prefill chunks (SF_STEP_FLAG_PREFILL_NO_LOGITS — skips HC/LM-head).
-        let nonfinal_total = self.scratch.prefill_nonfinal_idx.len();
-        if nonfinal_total > 0 {
-            if serial_prefill_absorb {
-                for k in 0..nonfinal_total {
-                    self.execute_prefill_nonfinal_range(k, k + 1, chunk_budget)?;
-                }
-            } else {
-                let count = if self.core_supports_batched_prefill {
-                    nonfinal_total
-                } else {
-                    1
-                };
-                self.execute_prefill_nonfinal_range(0, count, chunk_budget)?;
+        let n_nonfinal = self.scratch.prefill_nonfinal_idx.len();
+        if serial {
+            for k in 0..n_nonfinal {
+                self.execute_prefill_nonfinal_range(k, k + 1, chunk_budget)?;
             }
+        } else if n_nonfinal > 0 {
+            self.execute_prefill_nonfinal_range(
+                0,
+                if batched { n_nonfinal } else { 1 },
+                chunk_budget,
+            )?;
         }
 
-        // 2-3. Final greedy and stochastic prefill chunks.
+        // 2. Final greedy & stochastic prefill chunks.
         for sampled in [false, true] {
             let total = if sampled {
                 self.scratch.prefill_final_sampled_idx.len()
             } else {
                 self.scratch.prefill_final_greedy_idx.len()
             };
-            if total == 0 {
-                continue;
-            }
-            if serial_prefill_absorb {
+            if serial {
                 for k in 0..total {
                     self.execute_prefill_final_range(k, k + 1, sampled)?;
                 }
-            } else {
-                let count = if self.core_supports_batched_prefill {
-                    total
-                } else {
-                    1
-                };
-                self.execute_prefill_final_range(0, count, sampled)?;
+            } else if total > 0 {
+                self.execute_prefill_final_range(0, if batched { total } else { 1 }, sampled)?;
             }
         }
 
@@ -410,7 +400,24 @@ impl Scheduler {
         );
         let any_vision = !vision_refs.is_empty();
         let top_k = if sampled {
-            self.sampling_policy.top_k
+            let mut max_req_k = 0u32;
+            let mut any_unbounded = false;
+            for k in 0..admitted {
+                let idx = self.scratch.prefill_final_sampled_idx[start_k + k];
+                if let Some(s) = self.active[idx].as_ref() {
+                    match s.top_k {
+                        Some(tk) => {
+                            max_req_k = max_req_k.max(tk.clamp(1, self.sampling_policy.top_k))
+                        }
+                        None => any_unbounded = true,
+                    }
+                }
+            }
+            if any_unbounded || max_req_k == 0 {
+                self.sampling_policy.top_k
+            } else {
+                max_req_k
+            }
         } else {
             0
         };
@@ -463,10 +470,10 @@ impl Scheduler {
             &tel,
         );
 
-        // Immediately absorb target hidden-state taps post-prefill for slots with synced drafters.
-        self.absorb_synced_prefill_slots(if sampled { 2 } else { 1 }, start_k, admitted)?;
-
+        // Emit the first token immediately after prefill sampling so TTFT excludes
+        // post-prefill drafter tap absorption and prefix-cache COW snapshotting.
         let top_k_usize = top_k as usize;
+        let mut finish_reasons: [Option<FinishReason>; 64] = [None; 64];
         for k in 0..admitted {
             let idx = if sampled {
                 self.scratch.prefill_final_sampled_idx[start_k + k]
@@ -494,27 +501,46 @@ impl Scheduler {
                 greedy_tok
             };
 
-            let (core_slot_id, mut released_spans) = {
+            let mut released_spans = {
                 let slot = self.active[idx].as_mut().expect("active slot");
                 slot.prefill_cursor = slot.prompt_tokens.len();
                 slot.pos = slot.prompt_tokens.len() as u32;
                 slot.phase = SlotPhase::Decode;
                 slot.anchor_token = first_tok;
                 self.copy_indices[idx].push_slice(&slot.prompt_tokens);
-                (slot.core_slot_id, std::mem::take(&mut slot.vision_spans))
+                std::mem::take(&mut slot.vision_spans)
             };
             self.cluster.release_vision_spans(&mut released_spans);
+            if k < finish_reasons.len() {
+                finish_reasons[k] = self.emit_token(idx, first_tok);
+            } else if let Some(reason) = self.emit_token(idx, first_tok) {
+                self.finish_slot(idx, reason)?;
+            }
+        }
 
+        // Absorb target hidden-state taps post-prefill for synced drafter slots before snapshotting.
+        self.absorb_synced_prefill_slots(if sampled { 2 } else { 1 }, start_k, admitted)?;
+
+        for k in 0..admitted {
+            let idx = if sampled {
+                self.scratch.prefill_final_sampled_idx[start_k + k]
+            } else {
+                self.scratch.prefill_final_greedy_idx[start_k + k]
+            };
+            if self.active[idx].is_none() {
+                continue;
+            }
             if self.config.enable_prefix_cache {
-                let (prompt_ref, vision_ref, drafter_synced) = {
+                let greedy_tok = self.scratch.out_tokens[k];
+                let (core_slot_id, prompt_ref, vision_ref, drafter_synced) = {
                     let slot = self.active[idx].as_ref().expect("active slot");
                     (
+                        slot.core_slot_id,
                         slot.prompt_tokens.as_slice(),
                         slot.vision_hashes.as_slice(),
                         slot.drafter_state_synced,
                     )
                 };
-                // Snapshot post-prefill `(cache_slot, first_greedy_token)` (with absorbed drafter).
                 let _ = self
                     .prefix_cache
                     .cache_post_prefill_with_drafter_sync_exec(
@@ -527,8 +553,9 @@ impl Scheduler {
                         self.metrics.as_deref(),
                     )?;
             }
-
-            if let Some(reason) = self.emit_token(idx, first_tok) {
+            if k < finish_reasons.len()
+                && let Some(reason) = finish_reasons[k]
+            {
                 self.finish_slot(idx, reason)?;
             }
         }

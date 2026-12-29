@@ -113,7 +113,7 @@ pub(crate) async fn completions_handler(
         .logprobs
         .as_ref()
         .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
-    let sampling = validate_common(
+    let mut sampling = validate_common(
         req.model.as_deref(),
         &state.config.model_name,
         meta.model_id(),
@@ -130,6 +130,23 @@ pub(crate) async fn completions_handler(
         req.seed,
         req.ignore_eos,
     )?;
+    if sampling.temperature > 0.0 {
+        if req.top_p.is_none()
+            && let Some(tp) = tokenizer_config.default_top_p
+        {
+            sampling.top_p = tp;
+        }
+        if req.min_p.is_none()
+            && let Some(mp) = tokenizer_config.default_min_p
+        {
+            sampling.min_p = mp;
+        }
+        if req.top_k.is_none()
+            && let Some(tk) = tokenizer_config.default_top_k
+        {
+            sampling.top_k = Some(tk);
+        }
+    }
     validate_unsupported_params(
         req.repetition_penalty.as_ref(),
         req.logit_bias.as_ref(),
@@ -260,8 +277,10 @@ pub(crate) async fn chat_completions_handler(
     }
     let snap = state.snapshot();
     let meta = state.backend.metadata();
+    let tokenizer = Arc::clone(&snap.tokenizer);
+    let tokenizer_config = Arc::clone(&snap.tokenizer_config);
     let max_tok_req = req.max_completion_tokens.or(req.max_tokens);
-    let sampling = validate_common(
+    let mut sampling = validate_common(
         req.model.as_deref(),
         &state.config.model_name,
         meta.model_id(),
@@ -278,6 +297,23 @@ pub(crate) async fn chat_completions_handler(
         req.seed,
         req.ignore_eos,
     )?;
+    if sampling.temperature > 0.0 {
+        if req.top_p.is_none()
+            && let Some(tp) = tokenizer_config.default_top_p
+        {
+            sampling.top_p = tp;
+        }
+        if req.min_p.is_none()
+            && let Some(mp) = tokenizer_config.default_min_p
+        {
+            sampling.min_p = mp;
+        }
+        if req.top_k.is_none()
+            && let Some(tk) = tokenizer_config.default_top_k
+        {
+            sampling.top_k = Some(tk);
+        }
+    }
     let tools = req.tools.filter(|t| !t.is_empty());
     validate_unsupported_params(
         req.repetition_penalty.as_ref(),
@@ -298,8 +334,6 @@ pub(crate) async fn chat_completions_handler(
     let allow_tools = tools.is_some() && tool_choice_str != Some("none");
     let prompt_tools = allow_tools.then_some(tools).flatten();
 
-    let tokenizer = Arc::clone(&snap.tokenizer);
-    let tokenizer_config = Arc::clone(&snap.tokenizer_config);
     let think_tags = state.effective_think_tags_for(&tokenizer_config);
     let prompt_formatter = state.prompt_formatter();
     let output_codec = state.output_codec();

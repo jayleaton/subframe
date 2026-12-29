@@ -53,12 +53,37 @@ struct Q4W10Scratch {
     size_t    arena_bytes;
 };
 
-struct Q4W10Head2b {
-    void       *codes;      /* [K/64, N] 16-byte packed 2-bit codes */
-    void       *scales;     /* [K/128, N] FP16 per-128 scales */
-    void       *bmax;       /* [8, N/128] FP32 block max scratch */
-    void       *xh;         /* [max_rows, K] FP16 rotated input scratch */
-    const void *suh;        /* borrowed [K] FP16 input Hadamard sign vector */
+struct Q4W10HeadScreen {
+    /* Certified 4b + 4b residual target greedy screen */
+    void       *codes4;     /* [K/32, N] 16B packed 4-bit Plane 1 */
+    void       *scales4;    /* [K/128, N] FP16 Plane 1 scales */
+    void       *codes2;     /* [N, K/32] 16B col-major 4-bit Plane 2 residual */
+    void       *scales2;    /* [N, K/128] FP16 Plane 2 scales */
+    float      *enorm4;     /* [N] FP32 certified L2 error bound after Plane 1 */
+    float      *enorm6;     /* [N] FP32 certified L2 error bound after Plane 1+2 */
+    /* Fast 2-bit drafter screen (rescored with exact EXL3 top-32 blocks) */
+    void       *codes2b;    /* [K/64, N] 16B packed 2-bit codes */
+    void       *scales2b;   /* [K/128, N] FP16 per-128 scales */
+    /* Reusable device scratch for 32-row chunks */
+    void       *xh;         /* [max_rows, K] FP16 rotated input */
+    float      *y_f32;      /* [32, N] FP32 Stage 1 exact yhat4 */
+    float      *bmax;       /* [32, N/128] FP32 block max */
+    float      *bsum;       /* [32, N/128] FP32 block exp-sum relative to bmax */
+    float      *bub4;       /* [32, (N/128)*4] FP32 Stage 1 per-wave upper bounds */
+    float      *xstats;     /* [32 + 32*(K/32)] FP32 xnorm + gsum32 */
+    int        *list;       /* [32 * 64] picked block indices */
+    int        *uniq_list;  /* [32 * 64] deduplicated block indices (-1 for dups) */
+    float      *best_val;   /* [32] exact threshold per row (global on TP=2) */
+    float      *local_best; /* [32] pre-exchange local threshold per row */
+    int        *k_req;      /* [32] per-row top-k count for exact screen */
+    uint8_t    *need_s2;    /* [N/128] 4-bit wave refinement mask */
+    int        *surv_list;  /* [N/128] surviving block indices (-1 if pruned) */
+    unsigned   *flags;      /* [2] self-clearing device sync for mark */
+    /* Borrowed exact EXL3 lm_head pointers for exact rescore */
+    const void *trellis;
+    const void *suh;
+    const void *svh;
+    uint32_t    halves;
     uint32_t    K;
     uint32_t    N;
     uint32_t    max_rows;
@@ -149,7 +174,48 @@ void q4_w10_hc_gates_mix_wmma(
     void *hc_work, uint32_t rows, hipStream_t stream
 );
 
+void q4_w10_hc_norm_gates_mix_wmma(
+    const void *h_in, const void *branch, const void *inj_in, void *h_out, void *x_out,
+    const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed,
+    void *hc_work, uint32_t rows, float eps, hipStream_t stream
+);
+
+struct Q4W10HcTp2Peer {
+    const void     *local_recv;
+    const uint32_t *dev_epoch;
+    size_t          slot_bytes;
+    size_t          sc_off_bytes; /* 0 = BF16 recv; >0 = per-128-group INT8 recv + F32 scales at sc_off_bytes */
+    uint32_t        rank;
+};
+
+struct Q4W10HeadTp2Peer {
+    float          *peer_recv_f32;
+    const float    *local_recv_f32;
+    uint32_t       *peer_flag;
+    uint32_t       *local_flag;
+    uint32_t       *dev_epoch;
+    size_t          slot_f32;
+};
+
+struct Q4W10MoeHcFuse {
+    void       *h_cur;    /* [M, 4, 2048] BF16 residual streams (NT updated in-place) */
+    const void *inj_in;   /* [M, 4] BF16 inject weights */
+    float      *part_sq;  /* [M, 4, 16] F32 per-nb partial sum-of-squares for next HC rinv */
+};
+
+void q4_w10_hc_prefill_fused(
+    void *h_cur, const void *branch, const void *inj_in, const float *scale,
+    const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed,
+    float *rinv_scratch, uint32_t rows, float eps,
+    const Q4W10HcTp2Peer *tp2_peer, const float *part_sq, hipStream_t stream
+);
+
 /* --- 2. EXL3 MoE Decode & Verify (`q4_w10_moe.hip`) --- */
+void q4_w10_router257_wmma(
+    const void *x_bf16, const void *w_272, int w_is_f16, float *out_257,
+    uint32_t M, uint32_t D, Q4W10Scratch *sc, hipStream_t stream
+);
+
 void q4_w10_moe_decode_m1(
     const float *logits257, const void *x_bf16, const Q4W10MoeTable *tbl,
     void *out, int out_is_f32, uint32_t d, uint32_t experts, uint32_t top_k,
@@ -174,7 +240,7 @@ void q4_w10_w4a8_moe_prefill(
     const void *sh_u_tr, const void *sh_u_suh, const void *sh_u_svh,
     const void *sh_d_tr, const void *sh_d_suh, const void *sh_d_svh,
     uint32_t sh_gu_halves, uint32_t sh_dn_halves,
-    void *out, int out_is_f32,
+    void *out, int out_is_f32, const Q4W10MoeHcFuse *hc_fuse,
     uint32_t M, uint32_t D, uint32_t inter_local, uint32_t experts,
     Q4W10Scratch *sc, hipStream_t stream
 );
@@ -184,6 +250,13 @@ int q4_w10_w4a8_dense_group(
     const void *const *t_ptrs, const void *const *suh_ptrs, const void *const *svh_ptrs,
     void *const *y_ptrs, const uint32_t *ns, const int *y_is_f32,
     uint32_t halves, uint32_t M, uint32_t K,
+    Q4W10Scratch *sc, hipStream_t stream
+);
+
+int q4_w10_w4a8_dense_hc(
+    const void *x_bf16, const void *t_ptr, const void *suh_ptr, const void *svh_ptr,
+    void *h_cur, const void *inj_in, float *part_sq,
+    uint32_t halves, uint32_t M, uint32_t K, uint32_t N,
     Q4W10Scratch *sc, hipStream_t stream
 );
 
@@ -197,7 +270,7 @@ void q4_w10_qsa_decode_meta(
 );
 
 void q4_w10_qsa_prefill(
-    const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
+    const void *q_in, int q_is_bf16, const void *qg_bf16, const float *idx_q_f32,
     const void *k_bf16, const void *v_bf16, const void *idx_pooled_bf16,
     const uint32_t *pos, void *out_bf16,
     uint32_t rows, uint32_t pos_start, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
@@ -232,15 +305,37 @@ int q4_w10_ptw1_dense_group(
     uint8_t *prepack_buf, size_t prepack_bytes, hipStream_t stream
 );
 
-/* --- 8. Drafter-Only 2-Bit Head Screen (`q4_w10_head2b.hip`) --- */
-int q4_w10_head2b_build(
+int q4_w10_ptw1_dense_hc(
+    uint32_t halves, const int8_t *xq, const float *xsc, const float *xsm,
+    const void *t_ptr, const void *svh_ptr,
+    void *h_cur, const void *inj_in, float *part_sq,
+    uint32_t M, uint32_t K, uint32_t N,
+    uint8_t *prepack_buf, size_t prepack_bytes, hipStream_t stream
+);
+
+/* --- 8. Unified Certified 4b+4b Target & Exact-Rescored 2b Drafter Head Screen (`q4_w10_head2b.hip`) --- */
+int q4_w10_head_screen_build(
     const void *trellis, const void *suh, const void *svh,
     uint32_t halves, uint32_t K, uint32_t N, uint32_t max_rows,
-    Q4W10Head2b *out, size_t *vram_bytes, hipStream_t stream
+    Q4W10HeadScreen *out, size_t *vram_bytes, hipStream_t stream
 );
-void q4_w10_head2b_free(Q4W10Head2b *h);
-int q4_w10_head2b_run(
-    const Q4W10Head2b *h, const void *x_bf16, float *out_f32, uint32_t rows, hipStream_t stream
+void q4_w10_head_screen_free(Q4W10HeadScreen *h);
+int q4_w10_head_screen_step(
+    const Q4W10HeadScreen *h, const void *x_bf16, float *y_scratch,
+    uint32_t *out_tokens, float *out_max, float *out_lse,
+    uint32_t *out_top_ids, float *out_top_vals,
+    uint32_t rows, uint32_t top_k, uint32_t vocab_start,
+    const Q4W10HeadTp2Peer *tp2, hipStream_t stream
+);
+int q4_w10_head_screen_greedy(
+    const Q4W10HeadScreen *h, const void *x_bf16, float *y_scratch,
+    uint32_t *out_tokens, float *out_max, uint32_t rows, uint32_t vocab_start,
+    hipStream_t stream
+);
+int q4_w10_head_screen_draft_topk(
+    const Q4W10HeadScreen *h, const void *x_bf16, float *y_scratch,
+    float *out_max, uint32_t *out_top_ids, float *out_top_vals,
+    uint32_t rows, uint32_t top_k, uint32_t vocab_start, int narrow, hipStream_t stream
 );
 
 #endif /* Q4_W10_API_HPP */

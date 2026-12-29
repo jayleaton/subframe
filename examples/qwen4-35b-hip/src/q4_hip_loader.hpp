@@ -20,7 +20,6 @@
 #include <chrono>
 #include <vector>
 
-static constexpr uint32_t Q4_PREFILL_CHUNK   = 2048u;
 static constexpr uint32_t Q4_MAX_VERIFY_ROWS = 8u;
 static constexpr uint32_t Q4_TAP_RING_ROWS   = 2048u;
 static constexpr uint32_t Q4_GRAPH_CACHE_CAP = 128u;
@@ -45,12 +44,16 @@ struct Q4StepHostBuf {
     Q4SlotCommitMeta commit_meta;
     uint32_t         ple_ids[Q4_PREFILL_CHUNK * Q4_NGRAM_HEADS];
     uint32_t         out_tokens[64u];
+    uint32_t         out_top_ids[64u * 64u];
+    float            out_top_vals[64u * 64u], out_lse[64u];
 };
 
 struct Q4GraphEntry {
-    Q4GraphKey    key;
-    hipGraph_t    graph;
+    Q4GraphKey     key;
+    hipGraph_t     graph;
     hipGraphExec_t exec;
+    hipGraph_t     graph_b;
+    hipGraphExec_t exec_b;
 };
 
 struct Q4Backend {
@@ -76,20 +79,17 @@ struct Q4Backend {
     uint32_t       vocab_start;
     uint32_t       vocab_local;
 
-    /* Embeddings (BF16 or INT8_W32) */
+    /* Embeddings (BF16 or INT8_W32) + PLE + 40 layers + final HC + lm_head */
     uint32_t       embed_kind;
     void          *embed_w;
     void          *embed_scales;
-
-    /* PLE weights + non-owning pointer to Q4StIndex (owns 128-shard host mmap) */
     Q4DevPle       ple;
     const Q4StIndex *st_ref;
-
-    /* 40 hybrid layers + final HC mixer + Rank-0 lm_head */
     Q4DevLayer     layers[Q4_MAX_LAYERS];
     Q4DevHc        final_hc;
     Q4DevProj      lm_head;
     const Q4DevProj *lm_head_i4_ref;
+    Q4W10HeadScreen head_screen;
     int            has_lm_head;
 
     /* Slots (GPU buffers allocated lazily on first slot_alloc) */
@@ -120,7 +120,7 @@ struct Q4Backend {
 
     /* PLE & zero-alloc pinned host step scratch */
     Q4StepHostBuf *h_step_pinned;
-    uint16_t      *h_ple_pinned;     /* pinned host [Q4_PREFILL_CHUNK, 2048] BF16 */
+    uint16_t      *h_ple_pinned[2];  /* double-buffered pinned host [Q4_PREFILL_CHUNK, 2048] BF16 */
     uint16_t      *d_ple_emb;        /* [M, 2048] BF16 */
     uint16_t      *d_ple_kv;         /* [M, 10240] BF16 */
     uint16_t      *d_ple_gated;      /* [M, 8192] BF16 */
@@ -193,6 +193,8 @@ static void q4_hip_clear_graphs(Q4Backend *be) {
     for (uint32_t i = 0u; i < Q4_GRAPH_CACHE_CAP; ++i) {
         if (be->graphs[i].exec) (void)hipGraphExecDestroy(be->graphs[i].exec);
         if (be->graphs[i].graph) (void)hipGraphDestroy(be->graphs[i].graph);
+        if (be->graphs[i].exec_b) (void)hipGraphExecDestroy(be->graphs[i].exec_b);
+        if (be->graphs[i].graph_b) (void)hipGraphDestroy(be->graphs[i].graph_b);
         memset(&be->graphs[i], 0, sizeof(be->graphs[i]));
     }
 }
@@ -337,11 +339,11 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     if ((s = am(&be->d_slot_meta, 1u)) != SF_OK) return s;
     if ((s = am(&be->d_commit_meta, 1u)) != SF_OK) return s;
     if ((s = am(&be->d_h, (size_t)M * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_h_alt, (size_t)4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_x_norm, (size_t)M * 4u * D)) != SF_OK) return s;
+    if ((s = am(&be->d_h_alt, (size_t)64u * 4u * D)) != SF_OK) return s;
     if ((s = q4_w10_alloc_scratch(&be->w10, err, err_cap)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_down, (size_t)M * 256u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_inj_f32, (size_t)M * 4u * 8u)) != SF_OK) return s;
+    if ((s = am(&be->d_x_norm, (size_t)((be->w10.arena != nullptr) ? 256u : M) * 4u * D)) != SF_OK) return s;
+    if ((s = am(&be->d_hc_down, (size_t)64u * 256u)) != SF_OK) return s;
+    if ((s = am(&be->d_hc_inj_f32, (size_t)64u * 4u * 8u)) != SF_OK) return s;
     if ((s = am(&be->d_hc_act, (size_t)M * 256u)) != SF_OK) return s;
     if ((s = am(&be->d_hc_inj, (size_t)2u * M * 4u)) != SF_OK) return s;
     if ((s = am(&be->d_hc_done, 32u)) != SF_OK) return s;
@@ -349,36 +351,35 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     if ((s = am(&be->d_hc_up, (size_t)64u * 4u * D)) != SF_OK) return s;
     if ((s = am(&be->d_mixed, (size_t)M * D)) != SF_OK) return s;
     if ((s = am(&be->d_branch_bf16, (size_t)M * D)) != SF_OK) return s;
-    if ((s = am(&be->d_branch_f32, (size_t)M * D)) != SF_OK) return s;
+    if ((s = am(&be->d_branch_f32, (size_t)64u * D)) != SF_OK) return s;
     if ((s = am(&be->d_xh, (size_t)64u * 8192u)) != SF_OK) return s;
 
     Q4_HIP_CK(hipHostMalloc((void **)&be->h_step_pinned, sizeof(Q4StepHostBuf), 0), err, err_cap);
-    Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned, (size_t)M * D * 2u, 0), err, err_cap);
+    Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned[0], (size_t)M * D * 2u, 0), err, err_cap);
+    Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned[1], (size_t)M * D * 2u, 0), err, err_cap);
     if ((s = am(&be->d_ple_emb, (size_t)M * D)) != SF_OK) return s;
     Q4_HIP_CK(hipMemset(be->d_ple_emb, 0, (size_t)M * D * 2u), err, err_cap);
-    if ((s = am(&be->d_ple_kv, (size_t)M * 5u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_ple_gated, (size_t)M * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_ple_normed, (size_t)M * 4u * D)) != SF_OK) return s;
+    if (be->w10.arena != nullptr && be->w10.arena_bytes >= (size_t)M * 13u * D * 2u) {
+        /* Layer-2 PLE scratch lifetime is strictly disjoint from w10.arena (-416 MiB VRAM!). */
+        be->d_ple_kv     = (uint16_t *)(be->w10.arena);
+        be->d_ple_gated  = (uint16_t *)(be->w10.arena + (size_t)M * 5u * D * 2u);
+        be->d_ple_normed = (uint16_t *)(be->w10.arena + (size_t)M * 9u * D * 2u);
+    } else {
+        if ((s = am(&be->d_ple_kv, (size_t)M * 5u * D)) != SF_OK) return s;
+        if ((s = am(&be->d_ple_gated, (size_t)M * 4u * D)) != SF_OK) return s;
+        if ((s = am(&be->d_ple_normed, (size_t)M * 4u * D)) != SF_OK) return s;
+    }
     if ((s = am(&be->d_ple_conv_in, (size_t)(M + 9u) * 4u * D)) != SF_OK) return s;
 
-    if ((s = am(&be->d_qkv, (size_t)M * 8192u)) != SF_OK) return s;
-    if ((s = am(&be->d_z, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_a, (size_t)M * 32u)) != SF_OK) return s;
-    if ((s = am(&be->d_b, (size_t)M * 32u)) != SF_OK) return s;
-    if ((s = am(&be->d_q_f32, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_k_f32, (size_t)M * 2048u)) != SF_OK) return s;
-    if ((s = am(&be->d_v_f32, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_gate_f32, (size_t)M * 32u)) != SF_OK) return s;
-    if ((s = am(&be->d_beta_f32, (size_t)M * 32u)) != SF_OK) return s;
-    if ((s = am(&be->d_gdn_y, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_attn_out, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_idx_qkv, (size_t)M * 640u)) != SF_OK) return s;
-    if ((s = am(&be->d_idx_q_f32, (size_t)M * 512u)) != SF_OK) return s;
-    if ((s = am(&be->d_idx_scores, (size_t)16u * max_blk)) != SF_OK) return s;
-    if ((s = am(&be->d_sel_blocks, (size_t)16u * Q4_QSA_TOP_BLOCKS)) != SF_OK) return s;
-    if ((s = am(&be->d_sel_counts, 16u)) != SF_OK) return s;
-    if ((s = am(&be->d_qsa_part_o, 1u)) != SF_OK) return s;
-    if ((s = am(&be->d_qsa_part_ml, 1u)) != SF_OK) return s;
+    if ((s = am(&be->d_qkv, (size_t)M * 8192u)) != SF_OK || (s = am(&be->d_z, (size_t)M * 4096u)) != SF_OK
+        || (s = am(&be->d_a, (size_t)M * 32u)) != SF_OK || (s = am(&be->d_b, (size_t)M * 32u)) != SF_OK
+        || (s = am(&be->d_q_f32, (size_t)M * 4096u)) != SF_OK || (s = am(&be->d_k_f32, (size_t)64u * 2048u)) != SF_OK
+        || (s = am(&be->d_v_f32, (size_t)64u * 4096u)) != SF_OK || (s = am(&be->d_gate_f32, (size_t)64u * 32u)) != SF_OK
+        || (s = am(&be->d_beta_f32, (size_t)64u * 32u)) != SF_OK || (s = am(&be->d_gdn_y, (size_t)64u * 4096u)) != SF_OK
+        || (s = am(&be->d_attn_out, (size_t)M * 4096u)) != SF_OK || (s = am(&be->d_idx_qkv, (size_t)M * 640u)) != SF_OK
+        || (s = am(&be->d_idx_q_f32, (size_t)M * 512u)) != SF_OK || (s = am(&be->d_idx_scores, (size_t)16u * max_blk)) != SF_OK
+        || (s = am(&be->d_sel_blocks, (size_t)16u * Q4_QSA_TOP_BLOCKS)) != SF_OK || (s = am(&be->d_sel_counts, 16u)) != SF_OK
+        || (s = am(&be->d_qsa_part_o, 1u)) != SF_OK || (s = am(&be->d_qsa_part_ml, 1u)) != SF_OK) return s;
     if (be->w10.arena == nullptr) {
         if ((s = q4_gdn_wy_alloc(&be->gdn_wy, M, be->gdn_v_heads, err, err_cap)) != SF_OK) return s;
     }
@@ -404,6 +405,11 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
             || (s = am(&be->d_out_lse, lr)) != SF_OK
             || (s = am(&be->d_out_top_ids, lr * 64u)) != SF_OK
             || (s = am(&be->d_out_top_vals, lr * 64u)) != SF_OK) return s;
+        if (be->lm_head.kind == Q4_PROJ_EXL3) {
+            (void)q4_w10_head_screen_build(
+                be->lm_head.w, be->lm_head.suh, be->lm_head.svh, be->lm_head.k_bits * 2u,
+                be->lm_head.K, be->lm_head.N, be->max_logit_rows, &be->head_screen, &be->weight_vram_bytes, be->stream);
+        }
     }
     return SF_OK;
 }
@@ -567,7 +573,7 @@ static SfStatus q4_hip_load_all_weights(
         if (s != SF_OK) return s;
     }
 
-    /* 5. Keep all EXL3 GDN/QSA/MoE/lm_head native for Wave 10 mm16 + W4A8 (0 KL loss!); pack PLE & non-W10 fallback only. */
+    /* 5. Convert 8-bit EXL3 GDN/QSA dense projections + PLE/non-W10 fallback to native INT8_W32_TILED (zero trellis/FWHT!). */
     float *d_wtmp = nullptr;
     size_t d_wtmp_cap = 0u;
     auto cvt = [&](Q4DevProj *p) -> SfStatus {
@@ -575,8 +581,10 @@ static SfStatus q4_hip_load_all_weights(
     };
     for (uint32_t i = 0u; i < be->cfg.num_layers; ++i) {
         Q4DevLayer *L = &be->layers[i];
-        Q4DevProj *ps[8];
+        Q4DevProj *ps[12];
         int np = 0;
+        if (!L->is_full_attn) { ps[np++] = &L->gdn.in_qkv; ps[np++] = &L->gdn.in_z; ps[np++] = &L->gdn.out_proj; }
+        else { ps[np++] = &L->qsa.q_proj; ps[np++] = &L->qsa.k_proj; ps[np++] = &L->qsa.v_proj; ps[np++] = &L->qsa.o_proj; ps[np++] = &L->qsa.idx_qkv; }
         if (!L->ahc.w10.dn_q) { ps[np++] = &L->ahc.down; ps[np++] = &L->ahc.up; }
         if (!L->mhc.w10.dn_q) { ps[np++] = &L->mhc.down; ps[np++] = &L->mhc.up; }
         if (!L->moe.w10.ready) { ps[np++] = &L->moe.sh_gate_proj; ps[np++] = &L->moe.sh_up_proj; ps[np++] = &L->moe.sh_down_proj; }

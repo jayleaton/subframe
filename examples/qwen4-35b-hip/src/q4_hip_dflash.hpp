@@ -18,14 +18,15 @@
 
 #include <vector>
 
-static constexpr uint32_t Q4_DF_GRAPH_CAP = 16u;
-static constexpr uint32_t Q4_DF_ABSORB_GRAPH_CAP = 16u;
+static constexpr uint32_t Q4_DF_GRAPH_CAP = 32u;
+static constexpr uint32_t Q4_DF_ABSORB_GRAPH_CAP = 8u;
 
 struct Q4DfGraphKey {
     uint32_t num_slots;
     uint32_t batch_w;
+    uint8_t  narrow;
     uint8_t  valid;
-    uint8_t  _pad[3];
+    uint8_t  _pad[2];
 };
 
 struct Q4DfGraphEntry {
@@ -51,6 +52,9 @@ struct Q4DfProposeArgs {
     uint32_t  pos[128];
     uint32_t  kv_lens[8];
     uint32_t  anchors[8];
+    uint32_t  slot_pos0[8];
+    float     slot_temp[8];
+    uint64_t  slot_seed[8];
     uint16_t *k_cache[8];
     uint16_t *v_cache[8];
 };
@@ -89,7 +93,21 @@ struct Q4DfSlotState {
     uint16_t *k_cache;       /* [5, 2, 2048, 128] BF16 */
     uint16_t *v_cache;       /* [5, 2, 2048, 128] BF16 */
     uint32_t  kv_len;        /* total context tokens written into drafter KV */
+    uint32_t  sl_out_bits;   /* 32-token sliding window of out-of-shortlist committed anchors */
+    uint32_t  sl_total;
+    uint8_t   sl_widened;
 };
+
+static inline void q4_df_sl_observe(Q4DfSlotState *st, uint32_t tok) {
+    if (st->sl_widened) return;
+    const bool out = (tok >= 98304u && tok < 247936u);
+    st->sl_out_bits = (st->sl_out_bits << 1u) | (out ? 1u : 0u);
+    st->sl_total += 1u;
+    const uint32_t cnt = (uint32_t)__builtin_popcount(st->sl_out_bits);
+    if (cnt >= 6u || (st->sl_total <= 32u && cnt >= 4u && cnt * 2u >= st->sl_total)) {
+        st->sl_widened = 1u;
+    }
+}
 
 struct Q4DrafterBe {
     uint32_t       active;     /* 0 on TP=2 Rank 1 (sharded lm_head participant) */
@@ -102,7 +120,6 @@ struct Q4DrafterBe {
     float         *final_norm; /* [2048] F32 (direct) */
     Q4DevProj      sel_proj;   /* [256, 2048] INT8_W32_TILED */
     Q4DevProj      lm_head_i4; /* Drafter-only INT4_W32_TILED lm_head (target verify keeps exact INT8!) */
-    Q4W10Head2b    head2b;     /* Drafter-only 2-bit lm_head screen built from EXL3 lm_head at load */
     Q4DfDevLayer   layers[Q4_DFLASH_MAX_LAYERS];
 
     uint32_t       max_slots;
@@ -398,18 +415,24 @@ __global__ void __launch_bounds__(256) q4_df_qk_rope_kernel(
 
     const uint32_t p = pos[r];
     const uint32_t ring_p = p % win;
+    const float neg_log2_theta = -log2f(theta);
+    const float fp = (float)p;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        uint32_t d = (uint32_t)(lane + j * 32);
-        uint32_t f = (d < 64u) ? d : (d - 64u);
-        float freq = 1.0f / powf(theta, (float)f / 64.0f);
-        float ang = (float)p * freq;
-        float c = cosf(ang), s = sinf(ang);
-        float y = (d < 64u)
-            ? (s_v[wave][f] * c - s_v[wave][f + 64u] * s)
-            : (s_v[wave][f] * s + s_v[wave][f + 64u] * c);
-        if (out_f32 != nullptr) out_f32[(size_t)g * 128u + d] = y;
-        if (kv_ring != nullptr) kv_ring[((size_t)h * win + ring_p) * 128u + d] = q4_f32_to_bf16(y);
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t f = (uint32_t)lane + (uint32_t)j * 32u;
+        float s, c;
+        sincosf(fp * exp2f(neg_log2_theta * ((float)f * (1.0f / 64.0f))), &s, &c);
+        const float a = s_v[wave][f], b = s_v[wave][f + 64u];
+        const float y0 = fmaf(a, c, -b * s);
+        const float y1 = fmaf(a, s,  b * c);
+        if (out_f32 != nullptr) {
+            out_f32[(size_t)g * 128u + f] = y0;
+            out_f32[(size_t)g * 128u + f + 64u] = y1;
+        }
+        if (kv_ring != nullptr) {
+            kv_ring[((size_t)h * win + ring_p) * 128u + f] = q4_f32_to_bf16(y0);
+            kv_ring[((size_t)h * win + ring_p) * 128u + f + 64u] = q4_f32_to_bf16(y1);
+        }
     }
 }
 
@@ -438,7 +461,8 @@ __global__ void __launch_bounds__(256) q4_df_attn_kernel(
     size_t                 layer_kv_elems,
     uint16_t              *__restrict__ out_bf16,
     uint32_t               block_rows,
-    uint32_t               win
+    uint32_t               win,
+    uint32_t               is_causal
 ) {
     __shared__ float s_mx[8], s_ls[8], s_ov[8][128];
     const int lane = threadIdx.x & 31;
@@ -456,7 +480,9 @@ __global__ void __launch_bounds__(256) q4_df_attn_kernel(
     float ov[4] = {0.f, 0.f, 0.f, 0.f};
 
     float mx = -INFINITY, lsum = 0.0f;
-    const uint32_t ctx_start = (ctx_len > win) ? (ctx_len - win) : 0u;
+    const uint32_t end_pos = ctx_len + r;
+    uint32_t ctx_start = (end_pos >= win) ? (end_pos + 1u - win) : 0u;
+    if (ctx_start > ctx_len) ctx_start = ctx_len;
     const uint16_t *kr = args->k_cache[slot_b] + layer_kv_elems + (size_t)kvh * win * 128u;
     const uint16_t *vr = args->v_cache[slot_b] + layer_kv_elems + (size_t)kvh * win * 128u;
 
@@ -480,7 +506,8 @@ __global__ void __launch_bounds__(256) q4_df_attn_kernel(
         mx = nmx;
     }
 
-    for (uint32_t b = (uint32_t)wave; b < block_rows; b += 8u) {
+    const uint32_t blk_lim = is_causal ? (r + 1u) : block_rows;
+    for (uint32_t b = (uint32_t)wave; b < blk_lim; b += 8u) {
         const float4 kf = reinterpret_cast<const float4 *>(blk_k_f32 + ((r_base + b) * 2u + kvh) * 128u)[lane];
         const uint64_t pv = reinterpret_cast<const uint64_t *>(blk_v_bf16 + ((r_base + b) * 2u + kvh) * 128u)[lane];
         float dot = fmaf(qv.w, kf.w, fmaf(qv.z, kf.z, fmaf(qv.y, kf.y, qv.x * kf.x)));

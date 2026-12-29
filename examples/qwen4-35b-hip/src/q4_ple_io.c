@@ -1,9 +1,8 @@
 /*
- * q4_ple_io.c — Parallel POSIX pread() + POSIX_FADV_RANDOM PLE n-gram table reader.
+ * q4_ple_io.c — Parallel POSIX pread() + LBA offset-sorted async PLE n-gram table reader.
  *
- * Avoids Linux default mmap 128 KB readahead & single-threaded page-fault stalls on
- * 39 GiB ngram_embedding.safetensors by using a persistent zero-alloc 16-worker pool
- * issuing concurrent random 256-byte pread() calls at NVMe queue depth 16.
+ * Uses a persistent 32-worker pool with LBA sorting for large prefill batches (>= 256 heads)
+ * and async start/wait hooks so chunk PLE I/O overlaps with GPU compute.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -16,7 +15,13 @@
 #include <string.h>
 #include <unistd.h>
 
-#define Q4_PLE_WORKERS 16u
+#define Q4_PLE_WORKERS 32u
+
+typedef struct Q4PleItem {
+    uint64_t file_offset;
+    uint32_t out_idx;
+    uint32_t valid;
+} Q4PleItem;
 
 typedef struct Q4PlePool {
     pthread_t       threads[Q4_PLE_WORKERS];
@@ -25,17 +30,26 @@ typedef struct Q4PlePool {
     pthread_cond_t  cv_done;
     uint32_t        gen;
     uint32_t        active_workers;
+    int             in_flight;
     int             stop;
-    /* Current batch parameters (read-only by workers during active gen) */
+    /* Current batch parameters (owned by pool during active gen) */
     const Q4StIndex *idx;
-    const uint32_t  *row_ids;
     uint16_t        *dst_bf16;
+    Q4PleItem       *items;
+    uint32_t         items_cap;
     uint32_t         total_heads;
+    uint32_t         chunk_step;
     _Atomic uint32_t next_item;
 } Q4PlePool;
 
-static void q4_ple_read_one(
-    const Q4StIndex *idx, uint64_t row, uint32_t dim, uint16_t *dst
+static int q4_ple_item_cmp(const void *a, const void *b) {
+    uint64_t oa = ((const Q4PleItem *)a)->file_offset;
+    uint64_t ob = ((const Q4PleItem *)b)->file_offset;
+    return (oa > ob) - (oa < ob);
+}
+
+static Q4PleItem q4_ple_resolve_item(
+    const Q4StIndex *idx, uint64_t row, uint32_t dim, uint32_t out_idx
 ) {
     const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
     uint64_t per_shard = idx->ple_shards[0].num_rows;
@@ -47,20 +61,34 @@ static void q4_ple_read_one(
         ++sid;
     }
     uint64_t local = row - idx->ple_shards[sid].row_start;
+    Q4PleItem it;
+    it.out_idx = out_idx;
     if (local < idx->ple_shards[sid].num_rows && idx->ple_fd >= 0) {
-        off_t off = (off_t)(idx->ple_shards[sid].file_offset + local * (uint64_t)row_bytes);
-        size_t done = 0u;
-        uint8_t *out = (uint8_t *)dst;
-        while (done < row_bytes) {
-            ssize_t n = pread(idx->ple_fd, out + done, row_bytes - done, off + (off_t)done);
-            if (n <= 0) {
-                memset(out + done, 0, row_bytes - done);
-                break;
-            }
-            done += (size_t)n;
-        }
+        it.file_offset = idx->ple_shards[sid].file_offset + local * (uint64_t)row_bytes;
+        it.valid = 1u;
     } else {
-        memset(dst, 0, row_bytes);
+        it.file_offset = 0ull;
+        it.valid = 0u;
+    }
+    return it;
+}
+
+static void q4_ple_read_item(int fd, const Q4PleItem *it, uint32_t dim, uint16_t *dst_base) {
+    const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
+    uint8_t *out = (uint8_t *)(dst_base + (size_t)it->out_idx * dim);
+    if (!it->valid || fd < 0) {
+        memset(out, 0, row_bytes);
+        return;
+    }
+    off_t off = (off_t)it->file_offset;
+    size_t done = 0u;
+    while (done < row_bytes) {
+        ssize_t n = pread(fd, out + done, row_bytes - done, off + (off_t)done);
+        if (n <= 0) {
+            memset(out + done, 0, row_bytes - done);
+            break;
+        }
+        done += (size_t)n;
     }
 }
 
@@ -77,17 +105,21 @@ static void *q4_ple_worker_main(void *arg) {
             return NULL;
         }
         seen_gen = p->gen;
-        const Q4StIndex *idx = p->idx;
-        const uint32_t *row_ids = p->row_ids;
+        const int fd = p->idx->ple_fd;
+        const Q4PleItem *items = p->items;
         uint16_t *dst = p->dst_bf16;
-        uint32_t total = p->total_heads;
-        uint32_t dim = (idx->ple_dim > 0u) ? idx->ple_dim : 128u;
+        const uint32_t total = p->total_heads;
+        const uint32_t step = p->chunk_step;
+        const uint32_t dim = (p->idx->ple_dim > 0u) ? p->idx->ple_dim : 128u;
         pthread_mutex_unlock(&p->mu);
 
         for (;;) {
-            uint32_t i = atomic_fetch_add_explicit(&p->next_item, 1u, memory_order_relaxed);
-            if (i >= total) break;
-            q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
+            uint32_t base = atomic_fetch_add_explicit(&p->next_item, step, memory_order_relaxed);
+            if (base >= total) break;
+            uint32_t end = (base + step < total) ? (base + step) : total;
+            for (uint32_t i = base; i < end; ++i) {
+                q4_ple_read_item(fd, &items[i], dim, dst);
+            }
         }
 
         pthread_mutex_lock(&p->mu);
@@ -131,6 +163,7 @@ void q4_ple_pool_destroy(Q4StIndex *idx) {
     if (idx == NULL) return;
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
     if (p != NULL) {
+        q4_st_gather_ple_bf16_wait(idx);
         pthread_mutex_lock(&p->mu);
         p->stop = 1;
         pthread_cond_broadcast(&p->cv_work);
@@ -141,6 +174,7 @@ void q4_ple_pool_destroy(Q4StIndex *idx) {
         pthread_cond_destroy(&p->cv_done);
         pthread_cond_destroy(&p->cv_work);
         pthread_mutex_destroy(&p->mu);
+        free(p->items);
         free(p);
         idx->ple_pool = NULL;
     }
@@ -150,7 +184,18 @@ void q4_ple_pool_destroy(Q4StIndex *idx) {
     }
 }
 
-void q4_st_gather_ple_bf16(
+void q4_st_gather_ple_bf16_wait(const Q4StIndex *idx) {
+    if (idx == NULL || idx->ple_pool == NULL) return;
+    Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
+    pthread_mutex_lock(&p->mu);
+    while (p->in_flight && p->active_workers > 0u) {
+        pthread_cond_wait(&p->cv_done, &p->mu);
+    }
+    p->in_flight = 0;
+    pthread_mutex_unlock(&p->mu);
+}
+
+void q4_st_gather_ple_bf16_start(
     const Q4StIndex *idx,
     const uint32_t *row_ids,
     uint32_t total_heads,
@@ -164,21 +209,50 @@ void q4_st_gather_ple_bf16(
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
     if (p == NULL || total_heads < 4u) {
         for (uint32_t i = 0u; i < total_heads; ++i) {
-            q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst_bf16 + (size_t)i * dim);
+            Q4PleItem it = q4_ple_resolve_item(idx, (uint64_t)row_ids[i], dim, i);
+            q4_ple_read_item(idx->ple_fd, &it, dim, dst_bf16);
         }
         return;
     }
+    q4_st_gather_ple_bf16_wait(idx);
+    if (total_heads > p->items_cap) {
+        Q4PleItem *ni = (Q4PleItem *)realloc(p->items, (size_t)total_heads * sizeof(Q4PleItem));
+        if (ni == NULL) {
+            for (uint32_t i = 0u; i < total_heads; ++i) {
+                Q4PleItem it = q4_ple_resolve_item(idx, (uint64_t)row_ids[i], dim, i);
+                q4_ple_read_item(idx->ple_fd, &it, dim, dst_bf16);
+            }
+            return;
+        }
+        p->items = ni;
+        p->items_cap = total_heads;
+    }
+    for (uint32_t i = 0u; i < total_heads; ++i) {
+        p->items[i] = q4_ple_resolve_item(idx, (uint64_t)row_ids[i], dim, i);
+    }
+    if (total_heads >= 256u) {
+        qsort(p->items, total_heads, sizeof(Q4PleItem), q4_ple_item_cmp);
+    }
+
     pthread_mutex_lock(&p->mu);
     p->idx = idx;
-    p->row_ids = row_ids;
     p->dst_bf16 = dst_bf16;
     p->total_heads = total_heads;
+    p->chunk_step = (total_heads >= 256u) ? 8u : 1u;
     atomic_store_explicit(&p->next_item, 0u, memory_order_relaxed);
     p->active_workers = Q4_PLE_WORKERS;
+    p->in_flight = 1;
     p->gen += 1u;
     pthread_cond_broadcast(&p->cv_work);
-    while (p->active_workers > 0u) {
-        pthread_cond_wait(&p->cv_done, &p->mu);
-    }
     pthread_mutex_unlock(&p->mu);
+}
+
+void q4_st_gather_ple_bf16(
+    const Q4StIndex *idx,
+    const uint32_t *row_ids,
+    uint32_t total_heads,
+    uint16_t *dst_bf16
+) {
+    q4_st_gather_ple_bf16_start(idx, row_ids, total_heads, dst_bf16);
+    q4_st_gather_ple_bf16_wait(idx);
 }

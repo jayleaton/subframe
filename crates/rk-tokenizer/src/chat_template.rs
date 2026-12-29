@@ -94,6 +94,10 @@ pub struct TokenizerConfig {
     pub eos_token_ids: Vec<u32>,
     /// Token string -> numeric ID entries extracted from `added_tokens_decoder`.
     pub added_token_ids: Vec<(String, u32)>,
+    /// Optional default stochastic sampling parameters from `generation_config.json`.
+    pub default_top_p: Option<f32>,
+    pub default_top_k: Option<u32>,
+    pub default_min_p: Option<f32>,
     add_bos_token_explicit: Option<bool>,
     explicit_config: bool,
 }
@@ -172,6 +176,28 @@ impl TokenizerConfig {
             if self.bos_token_id.is_none() {
                 self.bos_token_id = extract_single_token_id(doc.get("bos_token_id"));
             }
+            if self.default_top_p.is_none()
+                && let Some(tp) = doc.get("top_p").and_then(Value::as_f64).map(|v| v as f32)
+                && tp.is_finite()
+                && tp > 0.0
+                && tp <= 1.0
+            {
+                self.default_top_p = Some(tp);
+            }
+            if self.default_top_k.is_none()
+                && let Some(tk) = doc.get("top_k").and_then(Value::as_u64)
+                && tk > 0
+                && let Ok(tk_u32) = u32::try_from(tk)
+            {
+                self.default_top_k = Some(tk_u32);
+            }
+            if self.default_min_p.is_none()
+                && let Some(mp) = doc.get("min_p").and_then(Value::as_f64).map(|v| v as f32)
+                && mp.is_finite()
+                && (0.0..=1.0).contains(&mp)
+            {
+                self.default_min_p = Some(mp);
+            }
         }
         let model_cfg_path = dir.join("config.json");
         if model_cfg_path.is_file() {
@@ -242,6 +268,7 @@ impl TokenizerConfig {
             added_token_ids,
             add_bos_token_explicit,
             explicit_config: true,
+            ..Self::default()
         };
         for id in eos_token_ids.drain(..) {
             push_unique_u32(&mut cfg.eos_token_ids, id);

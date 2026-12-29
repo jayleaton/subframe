@@ -33,8 +33,9 @@ pub use rk_weights as weights;
 
 pub use rk_abi::{
     AbiError, CoreCreateConfig, CoreHandle, CoreLaunchConfig, CoreLibrary, CoreMetadata,
-    SF_ABI_VERSION, SF_ABI_VERSION_MAJOR, SF_ABI_VERSION_MINOR, SF_EXT_SAMPLING_STEP_V1,
-    SfCoreQueryExtensionV1Fn, SfCoreVtableV1, SfExtensionHeader, SfSamplingStepExtV1,
+    SF_ABI_VERSION, SF_ABI_VERSION_MAJOR, SF_ABI_VERSION_MINOR, SF_EXT_SAMPLED_DRAFT_V1,
+    SF_EXT_SAMPLING_STEP_V1, SfCoreQueryExtensionV1Fn, SfCoreVtableV1,
+    SfDraftProposeSampledExtV1, SfDraftProposeSampledFn, SfExtensionHeader, SfSamplingStepExtV1,
     SfSamplingStepFn, SfSlotSamplingParamsV1, StatusCode, TopologyConfig, ValidatedCoreFeatures,
     WeightLoadConfig,
 };

@@ -13,6 +13,9 @@ static SfStatus q4_df_ensure_slot(Q4DrafterBe *dr, uint32_t sid, char *err, size
     Q4_HIP_CK(hipMalloc((void **)&st->k_cache, kv_bytes), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&st->v_cache, kv_bytes), err, err_cap);
     st->kv_len = 0u;
+    st->sl_out_bits = 0u;
+    st->sl_total = 0u;
+    st->sl_widened = 0u;
     return SF_OK;
 }
 
@@ -20,7 +23,6 @@ extern "C" void q4_backend_draft_destroy(Q4Backend *be, Q4DrafterBe *dr) {
     if (dr == nullptr) return;
     if (be != nullptr && be->lm_head_i4_ref == &dr->lm_head_i4) be->lm_head_i4_ref = nullptr;
     q4_df_clear_graphs(dr);
-    q4_w10_head2b_free(&dr->head2b);
     q4_free_proj(&dr->lm_head_i4);
     q4_free_proj(&dr->fc);
     q4_free_proj(&dr->sel_proj);
@@ -59,6 +61,9 @@ extern "C" void q4_backend_draft_destroy(Q4Backend *be, Q4DrafterBe *dr) {
 extern "C" SfStatus q4_backend_draft_reset_slot(Q4Backend *be, Q4DrafterBe *dr, uint32_t slot_id) {
     if (slot_id >= be->max_slots) return SF_ERR_INVALID_SLOT;
     dr->slots[slot_id].kv_len = 0u;
+    dr->slots[slot_id].sl_out_bits = 0u;
+    dr->slots[slot_id].sl_total = 0u;
+    dr->slots[slot_id].sl_widened = 0u;
     return SF_OK;
 }
 
@@ -74,6 +79,9 @@ extern "C" SfStatus q4_backend_draft_clone_slot(
     (void)hipMemcpyAsync(dr->slots[dst_slot].k_cache, dr->slots[src_slot].k_cache, kv_bytes, hipMemcpyDeviceToDevice, be->stream);
     (void)hipMemcpyAsync(dr->slots[dst_slot].v_cache, dr->slots[src_slot].v_cache, kv_bytes, hipMemcpyDeviceToDevice, be->stream);
     dr->slots[dst_slot].kv_len = (prefix_tokens < dr->slots[src_slot].kv_len) ? prefix_tokens : dr->slots[src_slot].kv_len;
+    dr->slots[dst_slot].sl_out_bits = dr->slots[src_slot].sl_out_bits;
+    dr->slots[dst_slot].sl_total = dr->slots[src_slot].sl_total;
+    dr->slots[dst_slot].sl_widened = dr->slots[src_slot].sl_widened;
     return SF_OK;
 }
 
@@ -119,19 +127,34 @@ static void q4_df_launch_absorb_batch_body(
     );
     q4_project<0>(dr->d_ctx_in, dr->fc, dr->d_ctx_h, nullptr, total_want, stream);
     q4_df_rmsnorm_kernel<<<total_want, 256, 0, stream>>>(dr->d_ctx_h, dr->hidden_norm, dr->d_ctx_h, total_want, D, dr->cfg.rms_norm_eps);
-    for (uint32_t l = 0u; l < dr->cfg.num_layers; ++l) {
-        const Q4DevProj *kvp[2] = { &dr->layers[l].k_proj, &dr->layers[l].v_proj };
-        void *kvo[2] = { dr->d_k, dr->d_v };
-        q4_project_exl3_multi<0>(dr->d_ctx_h, kvp, kvo, 2u, nullptr, total_want, stream);
-        uint32_t kb = (total_want * 2u + 7u) / 8u;
-        q4_df_qk_rope_batch_kernel<<<kb, 256, 0, stream>>>(
-            dr->d_k, dr->layers[l].k_norm, dr->d_pos, dr->d_abs_args,
-            (size_t)l * layer_kv_elems, total_want, 2u, win, dr->cfg.rope_theta, dr->cfg.rms_norm_eps
-        );
-        uint32_t vb = (total_want * 256u + 255u) / 256u;
-        q4_df_kv_write_v_batch_kernel<<<vb, 256, 0, stream>>>(
-            dr->d_v, dr->d_pos, dr->d_abs_args, (size_t)l * layer_kv_elems, total_want, 2u, win
-        );
+    for (uint32_t l = 0u; l < dr->cfg.num_layers; ) {
+        const uint32_t n_pair = (l + 1u < dr->cfg.num_layers) ? 2u : 1u;
+        const size_t kv_stride = (size_t)total_want * 256u;
+        if (n_pair == 2u) {
+            const Q4DevProj *kvp[4] = {
+                &dr->layers[l].k_proj, &dr->layers[l].v_proj,
+                &dr->layers[l + 1u].k_proj, &dr->layers[l + 1u].v_proj
+            };
+            void *kvo[4] = { dr->d_k, dr->d_v, dr->d_k + kv_stride, dr->d_v + kv_stride };
+            q4_project_exl3_multi<0>(dr->d_ctx_h, kvp, kvo, 4u, nullptr, total_want, stream);
+        } else {
+            const Q4DevProj *kvp[2] = { &dr->layers[l].k_proj, &dr->layers[l].v_proj };
+            void *kvo[2] = { dr->d_k, dr->d_v };
+            q4_project_exl3_multi<0>(dr->d_ctx_h, kvp, kvo, 2u, nullptr, total_want, stream);
+        }
+        const uint32_t kb = (total_want * 2u + 7u) / 8u;
+        const uint32_t vb = (total_want * 256u + 255u) / 256u;
+        for (uint32_t j = 0u; j < n_pair; ++j) {
+            const uint32_t lj = l + j;
+            q4_df_qk_rope_batch_kernel<<<kb, 256, 0, stream>>>(
+                dr->d_k + j * kv_stride, dr->layers[lj].k_norm, dr->d_pos, dr->d_abs_args,
+                (size_t)lj * layer_kv_elems, total_want, 2u, win, dr->cfg.rope_theta, dr->cfg.rms_norm_eps
+            );
+            q4_df_kv_write_v_batch_kernel<<<vb, 256, 0, stream>>>(
+                dr->d_v + j * kv_stride, dr->d_pos, dr->d_abs_args, (size_t)lj * layer_kv_elems, total_want, 2u, win
+            );
+        }
+        l += n_pair;
     }
 }
 
@@ -142,11 +165,13 @@ extern "C" SfStatus q4_backend_draft_absorb(
     if (!dr->active || num_slots == 0u) return SF_OK;
     (void)accepted_counts;
 
+    const bool defer_nonfinal = (dr->cfg.sliding_window <= Q4_TAP_RING_ROWS);
     uint32_t total_want = 0u, n_active = 0u;
     int can_batch = (num_slots <= 8u);
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t sid = slot_ids[i];
         if (sid >= be->max_slots || !be->slots[sid].in_use) return SF_ERR_INVALID_SLOT;
+        if (defer_nonfinal && be->slots[sid].prefill_no_logits != 0u) continue;
         SfStatus s = q4_df_ensure_slot(dr, sid, err, err_cap);
         if (s != SF_OK) return s;
         uint32_t tlen = be->slots[sid].seq_len;
@@ -168,7 +193,7 @@ extern "C" SfStatus q4_backend_draft_absorb(
             uint32_t sid = slot_ids[i];
             Q4HipSlot *ts = &be->slots[sid];
             Q4DfSlotState *ds = &dr->slots[sid];
-            if (ts->seq_len <= ds->kv_len) continue;
+            if ((defer_nonfinal && ts->prefill_no_logits != 0u) || ts->seq_len <= ds->kv_len) continue;
             uint32_t w = ts->seq_len - ds->kv_len;
             aa->row_off[bi] = ro;
             aa->row_cnt[bi] = w;
@@ -182,7 +207,9 @@ extern "C" SfStatus q4_backend_draft_absorb(
             ++bi;
         }
         Q4_HIP_CK(hipMemcpyAsync(dr->d_abs_args, aa, sizeof(Q4DfAbsorbArgs), hipMemcpyHostToDevice, be->stream), err, err_cap);
-        Q4DfAbsorbGraphKey key{}; key.total_want = total_want; key.valid = 1u;
+        uint32_t cap_want = 2u;
+        while (cap_want < total_want && cap_want < 64u) cap_want <<= 1u;
+        Q4DfAbsorbGraphKey key{}; key.total_want = cap_want; key.valid = 1u;
         int found = -1, free_idx = 0;
         for (uint32_t g = 0u; g < Q4_DF_ABSORB_GRAPH_CAP; ++g) {
             if (dr->absorb_graphs[g].key.valid && memcmp(&dr->absorb_graphs[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }
@@ -196,7 +223,7 @@ extern "C" SfStatus q4_backend_draft_absorb(
             if (ent->graph != nullptr) (void)hipGraphDestroy(ent->graph);
             memset(ent, 0, sizeof(*ent));
             Q4_HIP_CK(hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal), err, err_cap);
-            q4_df_launch_absorb_batch_body(dr, total_want, be->stream);
+            q4_df_launch_absorb_batch_body(dr, cap_want, be->stream);
             Q4_HIP_CK(hipStreamEndCapture(be->stream, &ent->graph), err, err_cap);
             Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
             ent->key = key;
@@ -209,6 +236,7 @@ extern "C" SfStatus q4_backend_draft_absorb(
         uint32_t sid = slot_ids[i];
         Q4HipSlot *ts = &be->slots[sid];
         Q4DfSlotState *ds = &dr->slots[sid];
+        if (defer_nonfinal && ts->prefill_no_logits != 0u) continue;
         uint32_t target_len = ts->seq_len;
         if (target_len <= ds->kv_len) continue;
         uint32_t want = target_len - ds->kv_len;

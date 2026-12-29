@@ -18,6 +18,18 @@
 #include <cstring>
 #include <cmath>
 
+static constexpr uint32_t Q4_PREFILL_CHUNK = 8192u;
+
+struct Q4PleAsync {
+    int             pending;
+    const uint16_t *cur_buf;
+    uint32_t        cur_rows;
+    int             has_next;
+    const uint32_t *next_ids;
+    uint32_t        next_rows;
+    uint16_t       *next_buf;
+};
+
 #define Q4_HIP_CK(expr, err_buf, err_cap)                                         \
     do {                                                                          \
         hipError_t _e = (expr);                                                   \
@@ -220,6 +232,7 @@ struct Q4DevPle {
 struct Q4HipSlot {
     uint8_t   in_use;
     uint8_t   has_snap;
+    uint8_t   prefill_no_logits;
     uint32_t  seq_len;
     uint32_t  snap_len;
     uint32_t  pooled_blocks;
@@ -235,8 +248,12 @@ struct Q4HipSlot {
     uint16_t *gdn_conv;
     /* Snapshot + replay buffers for zero-snapshot verify/commit */
     uint16_t *gdn_conv_snap;
-    float    *gdn_qkv_replay;   /* [30, MAX_VERIFY, 2*kw + vw + 2*v_heads] F32 (~7.9 MB) */
-    uint16_t *gdn_conv_replay;  /* [30, MAX_VERIFY, 3, conv_ch_local] BF16 */
+    float    *gdn_qkv_replay;      /* [30, MAX_VERIFY, kw + vw + 2*v_heads] F32 (buf 0) */
+    float    *gdn_qkv_replay_alt;  /* double-buffer (buf 1) for fused lazy GDN SSM commit */
+    uint16_t *gdn_conv_replay;     /* [30, MAX_VERIFY, 3, conv_ch_local] BF16 */
+    uint32_t  pending_gdn_acc;     /* deferred GDN SSM commit steps (0..8) */
+    uint8_t   gdn_rep_cur;         /* active write buffer index (0 or 1) */
+    uint8_t   pending_gdn_buf;     /* buffer index holding pending_gdn_acc replay */
     /* QSA KV caches [10 layers]:
      *   k, v:   [10, kv_heads_local, max_seq, 256] BF16
      *   idx_k:  [10, max_seq, 128] BF16 (raw indexer keys)

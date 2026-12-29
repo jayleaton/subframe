@@ -108,6 +108,14 @@ static int json_get_f32(const char *json, const char *key, float *out) {
     return 1;
 }
 
+static int json_get_bool(const char *json, const char *key, uint32_t *out) {
+    const char *v = json_find_val(json, key);
+    if (v == NULL) return 0;
+    if (strncmp(v, "true", 4) == 0) { *out = 1u; return 1; }
+    if (strncmp(v, "false", 5) == 0) { *out = 0u; return 1; }
+    return 0;
+}
+
 static uint64_t splitmix64(uint64_t value) {
     uint64_t v = value + 0x9E3779B97F4A7C15ull;
     v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ull;
@@ -269,6 +277,7 @@ void q4_dflash_config_init_defaults(Q4DflashConfig *cfg) {
     cfg->conv_group_size = 16u;
     cfg->selector_rank = 256u;
     cfg->selector_top_k = 16u;
+    cfg->is_causal = 1u;
     cfg->num_target_layers = 5u;
     cfg->target_layer_ids[0] = 19u;
     cfg->target_layer_ids[1] = 23u;
@@ -430,9 +439,11 @@ SfStatus q4_dflash_config_load(
     (void)json_get_u32(text, "block_size", &cfg->block_size);
     (void)json_get_f32(text, "rope_theta", &cfg->rope_theta);
     (void)json_get_f32(text, "rms_norm_eps", &cfg->rms_norm_eps);
+    (void)json_get_bool(text, "is_causal", &cfg->is_causal);
 
     const char *dc = json_find_val(text, "dflash_config");
     if (dc != NULL) {
+        (void)json_get_bool(dc, "is_causal", &cfg->is_causal);
         (void)json_get_u32(dc, "block_size", &cfg->block_size);
         (void)json_get_u32(dc, "mask_token_id", &cfg->mask_token_id);
         (void)json_get_u32(dc, "conv_kernel_size", &cfg->conv_kernel_size);

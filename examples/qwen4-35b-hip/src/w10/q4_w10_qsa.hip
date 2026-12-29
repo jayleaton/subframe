@@ -194,7 +194,7 @@ void q4_w10_qsa_decode_meta(
 }
 
 void q4_w10_qsa_prefill(
-    const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
+    const void *q_in, int q_is_bf16, const void *qg_bf16, const float *idx_q_f32,
     const void *k_bf16, const void *v_bf16, const void *idx_pooled_bf16,
     const uint32_t *pos, void *out_bf16,
     uint32_t rows, uint32_t pos_start, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
@@ -207,8 +207,8 @@ void q4_w10_qsa_prefill(
     const uint32_t end_blk = (pos_start + rows) >> 2u;
     const uint32_t max_stride = (end_blk < 64u) ? 64u : ((end_blk + 63u) & ~63u);
 
-    /* Ensure scores_u16 + ids + q16 fit comfortably in sc->arena */
-    const size_t fixed_per_row = (size_t)heads * 256u * 2u + 520u * 4u
+    /* Ensure scores_u16 + ids (+ optional q16) fit comfortably in sc->arena */
+    const size_t fixed_per_row = (q_is_bf16 ? 0u : ((size_t)heads * 256u * 2u)) + 520u * 4u
                                + (size_t)max_stride * 2u + 256u;
     const size_t avail = (sc->arena_bytes > 16u * 1024u * 1024u) ? (sc->arena_bytes - 16u * 1024u * 1024u) : sc->arena_bytes;
     uint32_t chunk_cap = (uint32_t)(avail / fixed_per_row);
@@ -220,21 +220,27 @@ void q4_w10_qsa_prefill(
         const uint32_t rc = (rows - r0 < chunk_cap) ? (rows - r0) : chunk_cap;
         const uint32_t chunk_pos0 = pos_start + r0;
         const uint32_t active_blk = (chunk_pos0 + rc) >> 2u;
-        const float *q_c = q_f32 + (size_t)r0 * heads * 256u;
         const uint16_t *qg_c = static_cast<const uint16_t *>(qg_bf16) + (size_t)r0 * heads * 512u;
         const float *iq_c = idx_q_f32 ? (idx_q_f32 + (size_t)r0 * 512u) : nullptr;
         uint16_t *out_c = static_cast<uint16_t *>(out_bf16) + (size_t)r0 * heads * 256u;
 
         size_t off = 0u;
-        uint16_t *q16 = (uint16_t *)(sc->arena + off);
-        off += q4_qsa_align256((size_t)rc * heads * 256u * sizeof(uint16_t));
+        const uint16_t *q16 = nullptr;
+        if (q_is_bf16) {
+            q16 = static_cast<const uint16_t *>(q_in) + (size_t)r0 * heads * 256u;
+        } else {
+            uint16_t *q16_w = (uint16_t *)(sc->arena + off);
+            off += q4_qsa_align256((size_t)rc * heads * 256u * sizeof(uint16_t));
+            const float *q_c = static_cast<const float *>(q_in) + (size_t)r0 * heads * 256u;
+            const size_t n_vec4 = ((size_t)rc * heads * 256u) >> 2u;
+            q4_w10_pack_q16_bf16_k<<<(uint32_t)((n_vec4 + 255u) / 256u), 256u, 0, stream>>>(q_c, q16_w, n_vec4);
+            q16 = q16_w;
+        }
         int *complete = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
         int *ends     = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
         int *count    = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
         int *sparse   = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
 
-        const size_t n_vec4 = ((size_t)rc * heads * 256u) >> 2u;
-        q4_w10_pack_q16_bf16_k<<<(uint32_t)((n_vec4 + 255u) / 256u), 256u, 0, stream>>>(q_c, q16, n_vec4);
         const int chunk_sparse = (is_sparse && iq_c != nullptr && active_blk > (uint32_t)kTop) ? 1 : 0;
         q4_w10_qsa_prep_pos_k<<<(rc + 255u) / 256u, 256u, 0, stream>>>(
             pos + r0, complete, ends, count, sparse, rc, chunk_sparse);

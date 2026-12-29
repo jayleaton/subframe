@@ -101,14 +101,24 @@ __global__ void __launch_bounds__(128) q4_gdn_conv_qknorm_meta_kernel(
 
     const float w0 = conv_w[(size_t)c * 4u + 0u], w1 = conv_w[(size_t)c * 4u + 1u];
     const float w2 = conv_w[(size_t)c * 4u + 2u], w3 = conv_w[(size_t)c * 4u + 3u];
-    float s0 = q4_bf16_to_f32(conv_state[0u * ch + c]);
-    float s1 = q4_bf16_to_f32(conv_state[1u * ch + c]);
-    float s2 = q4_bf16_to_f32(conv_state[2u * ch + c]);
+    const uint16_t u_s0 = conv_state[0u * ch + c];
+    const uint16_t u_s1 = conv_state[1u * ch + c];
+    const uint16_t u_s2 = conv_state[2u * ch + c];
+    if (conv_replay != nullptr) {
+        conv_replay[0u * ch + c] = u_s0;
+        conv_replay[1u * ch + c] = u_s1;
+        conv_replay[2u * ch + c] = u_s2;
+    }
+    float s0 = q4_bf16_to_f32(u_s0);
+    float s1 = q4_bf16_to_f32(u_s1);
+    float s2 = q4_bf16_to_f32(u_s2);
     const float inv_dk = rsqrtf(128.0f);
 
     for (uint32_t r = 0u; r < rc; ++r) {
         const uint32_t gr = ro + r;
-        const float x = q4_bf16_to_f32(qkv_in[(size_t)gr * ch + c]);
+        const uint16_t xu = qkv_in[(size_t)gr * ch + c];
+        if (conv_replay != nullptr) conv_replay[(size_t)(3u + r) * ch + c] = xu;
+        const float x = q4_bf16_to_f32(xu);
         const float y = q4_silu(s0 * w0 + s1 * w1 + s2 * w2 + x * w3);
         if (blk < 2u * k_heads) {
             float ws = q4_wave_sum(y * y);
@@ -123,12 +133,6 @@ __global__ void __launch_bounds__(128) q4_gdn_conv_qknorm_meta_kernel(
             v_out[(size_t)gr * vw + (c - 2u * kw)] = y;
         }
         s0 = s1; s1 = s2; s2 = x;
-        if (conv_replay != nullptr) {
-            uint16_t *rs = conv_replay + (size_t)r * 3u * ch;
-            rs[0u * ch + c] = q4_f32_to_bf16(s0);
-            rs[1u * ch + c] = q4_f32_to_bf16(s1);
-            rs[2u * ch + c] = q4_f32_to_bf16(s2);
-        }
     }
     conv_state[0u * ch + c] = q4_f32_to_bf16(s0);
     conv_state[1u * ch + c] = q4_f32_to_bf16(s1);
@@ -165,7 +169,7 @@ __global__ void __launch_bounds__(128) q4_gdn_recur_meta_verify_kernel(
     const uint32_t kw = k_heads * 128u;
     const uint32_t vw = v_heads * 128u;
     const size_t step_f = (size_t)(kw + vw + 2u * v_heads);
-    const float *state = meta->gdn_ssm[b] + ssm_l;
+    float *state = meta->gdn_ssm[b] + ssm_l;
     float *qkv_replay_layer = meta->gdn_qkv_rep[b] + qkv_rep_l;
 
     __shared__ float sk[8][128];
@@ -174,9 +178,41 @@ __global__ void __launch_bounds__(128) q4_gdn_recur_meta_verify_kernel(
     __shared__ float sb[8];
 
     using f32x4 = float __attribute__((ext_vector_type(4)));
-    const f32x4 *sp0 = reinterpret_cast<const f32x4 *>(state + ((size_t)vh * 128u + dv0) * 128u);
+    f32x4 *sp0 = reinterpret_cast<f32x4 *>(state + ((size_t)vh * 128u + dv0) * 128u);
     f32x4 sv0 = __builtin_nontemporal_load(sp0 + lane);
     f32x4 sv1 = __builtin_nontemporal_load(sp0 + 32u + lane);
+
+    /* Fused lazy GDN SSM commit from previous verify step (0 extra 60MB/slot DRAM reads!). */
+    const uint32_t prev_acc = meta->prev_gdn_acc[b];
+    if (prev_acc > 0u) {
+        const float *prev_rp_layer = meta->prev_gdn_qkv_rep[b] + qkv_rep_l;
+        for (uint32_t t = 0u; t < prev_acc; ++t) {
+            const float *rp = prev_rp_layer + (size_t)t * step_f;
+            sk[t][threadIdx.x] = rp[(size_t)kh * 128u + threadIdx.x];
+            if (threadIdx.x == 0u) {
+                sg[t] = rp[kw + vw + vh];
+                sb[t] = rp[kw + vw + v_heads + vh];
+            }
+        }
+        __syncthreads();
+        for (uint32_t t = 0u; t < prev_acc; ++t) {
+            const float g = sg[t], bt = sb[t];
+            const f32x4 kv = reinterpret_cast<const f32x4 *>(sk[t])[lane];
+            const float *rv = prev_rp_layer + (size_t)t * step_f + kw + (size_t)vh * 128u + dv0;
+            const float vt0 = rv[0], vt1 = rv[1];
+            sv0 *= g; sv1 *= g;
+            float p0 = q4_wave_sum(fmaf(sv0[3], kv[3], fmaf(sv0[2], kv[2], fmaf(sv0[1], kv[1], sv0[0] * kv[0]))));
+            float p1 = q4_wave_sum(fmaf(sv1[3], kv[3], fmaf(sv1[2], kv[2], fmaf(sv1[1], kv[1], sv1[0] * kv[0]))));
+            const float d0 = (vt0 - p0) * bt, d1 = (vt1 - p1) * bt;
+            sv0[0] = fmaf(kv[0], d0, sv0[0]); sv0[1] = fmaf(kv[1], d0, sv0[1]);
+            sv0[2] = fmaf(kv[2], d0, sv0[2]); sv0[3] = fmaf(kv[3], d0, sv0[3]);
+            sv1[0] = fmaf(kv[0], d1, sv1[0]); sv1[1] = fmaf(kv[1], d1, sv1[1]);
+            sv1[2] = fmaf(kv[2], d1, sv1[2]); sv1[3] = fmaf(kv[3], d1, sv1[3]);
+        }
+        __builtin_nontemporal_store(sv0, sp0 + lane);
+        __builtin_nontemporal_store(sv1, sp0 + 32u + lane);
+        __syncthreads();
+    }
 
     for (uint32_t t = 0u; t < rc; ++t) {
         const uint32_t gr = ro + t;
@@ -408,8 +444,9 @@ __global__ void __launch_bounds__(256) q4_gdn_conv_ple_commit_batch_kernel(
             const uint4 *src = reinterpret_cast<const uint4 *>(cm->gdn_conv_snap[b]) + (size_t)seg * conv_le_u4;
             dst[idx] = src[idx];
         } else if (acc < rc) {
+            const uint32_t conv_row_u4 = conv_le_u4 / 3u;
             const uint4 *src = reinterpret_cast<const uint4 *>(cm->gdn_conv_rep[b])
-                             + ((size_t)seg * max_verify + (acc - 1u)) * conv_le_u4;
+                             + (size_t)seg * max_verify * conv_le_u4 + (size_t)acc * conv_row_u4;
             dst[idx] = src[idx];
         }
         return;

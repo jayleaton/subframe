@@ -121,6 +121,7 @@ typedef struct Q4DflashConfig {
     uint32_t conv_group_size;       /* 16 */
     uint32_t selector_rank;         /* 256 */
     uint32_t selector_top_k;        /* 16 */
+    uint32_t is_causal;             /* 1 = causal block attention, 0 = bidirectional */
     uint32_t num_target_layers;     /* 5 */
     uint32_t target_layer_ids[Q4_DFLASH_TAPS];
     float    rope_theta;            /* 1e7 */
@@ -202,6 +203,11 @@ SfStatus q4_backend_draft_absorb(Q4Backend *be, Q4DrafterBe *dr, const uint32_t 
 SfStatus q4_backend_draft_propose(Q4Backend *be, Q4DrafterBe *dr,
                                   const SfDraftProposeInput *in, SfDraftProposeOutput *out,
                                   char *err, size_t err_cap);
+SfStatus q4_backend_draft_propose_sampled(Q4Backend *be, Q4DrafterBe *dr,
+                                          const SfDraftProposeInput *in,
+                                          const SfSlotSamplingParamsV1 *slot_sampling,
+                                          SfDraftProposeOutput *out,
+                                          char *err, size_t err_cap);
 
 #ifdef __cplusplus
 }

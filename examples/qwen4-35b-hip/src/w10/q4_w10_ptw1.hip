@@ -52,6 +52,54 @@ static inline void q4_launch_prepack_nb_group(
     }
 }
 
+static inline void q4_launch_prepack_k(
+    uint32_t k2, const uint32_t *t, uint32_t *q, long long tiles, hipStream_t s
+) {
+    const uint32_t blocks = (uint32_t)((tiles + 7) >> 3);
+    switch (k2) {
+        case 4u:  tf_exl3_w4a8_prepack_k4<<<blocks, 256u, 0, s>>>(t, q, tiles); break;
+        case 6u:  tf_exl3_w4a8_prepack_k6<<<blocks, 256u, 0, s>>>(t, q, tiles); break;
+        case 8u:  tf_exl3_w4a8_prepack_k8<<<blocks, 256u, 0, s>>>(t, q, tiles); break;
+        case 10u: tf_exl3_w4a8_prepack_k10<<<blocks, 256u, 0, s>>>(t, q, tiles); break;
+        case 12u: tf_exl3_w4a8_prepack_k12<<<blocks, 256u, 0, s>>>(t, q, tiles); break;
+        case 16u: tf_exl3_w4a8_prepack_k16<<<blocks, 256u, 0, s>>>(t, q, tiles); break;
+        default: break;
+    }
+}
+
+int q4_w10_ptw1_dense_hc(
+    uint32_t halves, const int8_t *xq, const float *xsc, const float *xsm,
+    const void *t_ptr, const void *svh_ptr,
+    void *h_cur, const void *inj_in, float *part_sq,
+    uint32_t M, uint32_t K, uint32_t N,
+    uint8_t *prepack_buf, size_t prepack_bytes, hipStream_t stream
+) {
+    if (M < 512u || (K & 63u) != 0u || (N & 127u) != 0u || prepack_buf == nullptr) return 0;
+    if (halves != 4u && halves != 6u && halves != 8u && halves != 10u && halves != 12u && halves != 16u) return 0;
+    const size_t need_pre = q4_ptw1_align256((size_t)N * K);
+    if (need_pre > prepack_bytes) return 0;
+
+    uint32_t *qb = reinterpret_cast<uint32_t *>(prepack_buf);
+    const long long tiles = (long long)(K >> 4u) * (long long)(N >> 4u);
+    q4_launch_prepack_k(halves, (const uint32_t *)t_ptr, qb, tiles, stream);
+
+    tf::exl3::Exl3W4A8DenseHcArgs ha{};
+    ha.xq = xq; ha.x_scale = xsc; ha.x_sum = xsm;
+    ha.T = qb;
+    ha.stride_k = (long long)((N >> 4u) * 64u);
+    ha.stride_nb = 512;
+    ha.svh = (const __half *)svh_ptr;
+    ha.h = h_cur; ha.inject = inj_in; ha.part_sq = part_sq;
+    ha.kind = 2; ha.streams = 4;
+    ha.M = (int)M; ha.K = (int)K; ha.N = (int)N;
+    ha.m0 = 0; ha.m_count = (int)M; ha.nb0 = 0;
+    ha.h_row_stride = (int)(4u * N);
+    ha.h_stream_stride = (int)N;
+    const uint32_t my = (M + (uint32_t)tf::exl3::kPtwBM - 1u) / (uint32_t)tf::exl3::kPtwBM;
+    tf_exl3_w4a8_ptw1_dense_hc_pre<<<dim3(N >> 7u, my, 1u), 256u, 0, stream>>>(ha);
+    return 1;
+}
+
 int q4_w10_ptw1_dense_group(
     uint32_t halves, int count,
     const int8_t *const *xqs, const float *const *xscs, const float *const *xsms,
@@ -60,7 +108,7 @@ int q4_w10_ptw1_dense_group(
     uint32_t M, uint32_t K,
     uint8_t *prepack_buf, size_t prepack_bytes, hipStream_t stream
 ) {
-    if (count < 1 || count > tf::exl3::kW8MaxGroup || M < 128u || (K & 127u) != 0u) return 0;
+    if (count < 1 || count > tf::exl3::kW8MaxGroup || M < 96u || (K & 127u) != 0u) return 0;
     if (halves != 4u && halves != 6u && halves != 8u && halves != 10u && halves != 12u && halves != 16u) return 0;
 
     uint32_t tot_nb = 0u, tot_pairs = 0u;

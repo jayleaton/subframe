@@ -23,6 +23,9 @@ pub const SF_CORE_QUERY_EXTENSION_V1_SYMBOL: &[u8] = b"sf_core_query_extension_v
 /// Named v1.x extension ID for per-slot stochastic sampling inside `step()` (including `USE_MTP`).
 pub const SF_EXT_SAMPLING_STEP_V1: &str = "subframe.sampling_step.v1";
 
+/// Named v1.x extension ID for per-slot keyed stochastic draft proposal.
+pub const SF_EXT_SAMPLED_DRAFT_V1: &str = "subframe.sampled_draft.v1";
+
 /// Common leading header shared by every opt-in v1.x extension table returned by
 /// `sf_core_query_extension_v1`.
 #[repr(C)]
@@ -71,6 +74,23 @@ pub type SfSamplingStepFn = unsafe extern "C" fn(
 pub struct SfSamplingStepExtV1 {
     pub header: SfExtensionHeader,
     pub step_sampled: Option<SfSamplingStepFn>,
+}
+
+/// Function pointer type of [`SfDraftProposeSampledExtV1::draft_propose_sampled`].
+pub type SfDraftProposeSampledFn = unsafe extern "C" fn(
+    *mut SfCore,
+    *mut SfDrafter,
+    *const SfDraftProposeInput,
+    *const SfSlotSamplingParamsV1,
+    *mut SfDraftProposeOutput,
+) -> SfStatus;
+
+/// Opt-in v1.x extension table queried via `sf_core_query_extension_v1(SF_EXT_SAMPLED_DRAFT_V1)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SfDraftProposeSampledExtV1 {
+    pub header: SfExtensionHeader,
+    pub draft_propose_sampled: Option<SfDraftProposeSampledFn>,
 }
 
 /// Optional C export symbol (`sf_core_query_extension_v1`) allowing v1.x cores to expose
@@ -214,4 +234,6 @@ const _: () = {
     assert!(offset_of!(SfCoreVtableV1, vision_encode) == 216);
     assert!(size_of::<SfSamplingStepExtV1>() == 16);
     assert!(offset_of!(SfSamplingStepExtV1, step_sampled) == 8);
+    assert!(size_of::<SfDraftProposeSampledExtV1>() == 16);
+    assert!(offset_of!(SfDraftProposeSampledExtV1, draft_propose_sampled) == 8);
 };

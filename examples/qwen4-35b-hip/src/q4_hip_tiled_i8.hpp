@@ -442,6 +442,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
 }
 
 #include "q4_hip_tiled_i8_prefill.hpp"
+#include "q4_hip_tiled_iu8.hpp"
 
 template <int BITS, int OUT_F32>
 static inline void q4_project_tiled_bits_multi(
@@ -450,12 +451,16 @@ static inline void q4_project_tiled_bits_multi(
     void            *const *ys,
     uint32_t         count,
     uint32_t         M,
-    hipStream_t      stream
+    hipStream_t      stream,
+    void            *xh_scratch = nullptr,
+    int              pre_quant = 0
 ) {
+    uint32_t tot_nt = 0u;
+    for (uint32_t i = 0u; i < count; ++i) tot_nt += (ps[i]->N >> 4u);
     if (M <= 64u) {
         Q4TiledI8MultiArgs args{};
         args.count = count;
-        uint32_t tot_nt = 0u;
+        tot_nt = 0u;
         for (uint32_t i = 0u; i < count; ++i) {
             args.w[i] = ps[i]->w;
             args.sc[i] = (const uint16_t *)ps[i]->suh;
@@ -465,19 +470,24 @@ static inline void q4_project_tiled_bits_multi(
             tot_nt += (ps[i]->N >> 4u);
         }
         args.nt_off[count] = tot_nt;
-        const bool use_8w = (tot_nt <= 128u && (ps[0]->K >> 5u) >= 32u);
-        if (M == 1u) {
-            if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 1><<<tot_nt, 256, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
-            else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 1><<<tot_nt, 128, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
-        } else if (M <= 16u) {
-            if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
-            else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
-        } else {
-            dim3 g32(tot_nt, (M + 31u) >> 5u);
-            if (use_8w) q4_tiled_i8_multi_m32_kernel<BITS, OUT_F32, 8><<<g32, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
-            else q4_tiled_i8_multi_m32_kernel<BITS, OUT_F32, 4><<<g32, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+        if constexpr (BITS == 8) {
+            if (q4_project_tiled_iu8_multi<OUT_F32>(x_bf16, args, tot_nt, M, ps[0]->K, xh_scratch, stream, pre_quant)) return;
         }
-        return;
+        if (M <= 32u || tot_nt < 256u) {
+            const bool use_8w = (tot_nt <= 128u && (ps[0]->K >> 5u) >= 32u);
+            if (M == 1u) {
+                if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 1><<<tot_nt, 256, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
+                else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 1><<<tot_nt, 128, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
+            } else if (M <= 16u) {
+                if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+            } else {
+                dim3 g32(tot_nt, (M + 31u) >> 5u);
+                if (use_8w) q4_tiled_i8_multi_m32_kernel<BITS, OUT_F32, 8><<<g32, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                else q4_tiled_i8_multi_m32_kernel<BITS, OUT_F32, 4><<<g32, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+            }
+            return;
+        }
     }
     for (uint32_t i = 0u; i < count; ++i) {
         dim3 g((ps[i]->N + 127u) / 128u, (M + 127u) / 128u);
@@ -491,12 +501,12 @@ static inline void q4_project_tiled_bits_multi(
 template <int OUT_F32>
 static inline void q4_project_tiled_i8_multi(
     const uint16_t *x_bf16, const Q4DevProj *const *ps, void *const *ys,
-    uint32_t count, uint32_t M, hipStream_t stream
+    uint32_t count, uint32_t M, hipStream_t stream, void *xh_scratch = nullptr, int pre_quant = 0
 ) {
     if (ps[0]->kind == Q4_PROJ_INT4_W32_TILED)
-        q4_project_tiled_bits_multi<4, OUT_F32>(x_bf16, ps, ys, count, M, stream);
+        q4_project_tiled_bits_multi<4, OUT_F32>(x_bf16, ps, ys, count, M, stream, xh_scratch, pre_quant);
     else
-        q4_project_tiled_bits_multi<8, OUT_F32>(x_bf16, ps, ys, count, M, stream);
+        q4_project_tiled_bits_multi<8, OUT_F32>(x_bf16, ps, ys, count, M, stream, xh_scratch, pre_quant);
 }
 
 #endif /* Q4_HIP_TILED_I8_HPP */

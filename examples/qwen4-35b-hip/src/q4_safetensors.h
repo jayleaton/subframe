@@ -81,6 +81,9 @@ int      q4_st_find_lm(const Q4StIndex *idx, const char *suffix, Q4TensorView *o
 SfStatus q4_st_read_f32(const Q4TensorView *view, float *dst, size_t count, int add_one);
 
 /* Gather PLE BF16 rows [count * 16] from the 128-shard host-mmap table into dst_bf16 [count, 2048]. */
+void     q4_st_gather_ple_bf16_start(const Q4StIndex *idx, const uint32_t *row_ids,
+                                     uint32_t total_heads, uint16_t *dst_bf16);
+void     q4_st_gather_ple_bf16_wait(const Q4StIndex *idx);
 void     q4_st_gather_ple_bf16(const Q4StIndex *idx, const uint32_t *row_ids,
                                uint32_t total_heads, uint16_t *dst_bf16);
 

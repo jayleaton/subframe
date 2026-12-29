@@ -180,6 +180,13 @@ void q4_w10_hc_norm_gates_mix_wmma(
     void *hc_work, uint32_t rows, float eps, hipStream_t stream
 );
 
+void q4_w10_hc_norm_gates_mix_iu8(
+    void *h_cur, const void *branch, const void *inj_in, void *x_out,
+    int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w,
+    void *act, void *inj_out, void *mixed, void *hc_work,
+    uint32_t rows, float eps, hipStream_t stream
+);
+
 struct Q4W10HcTp2Peer {
     const void     *local_recv;
     const uint32_t *dev_epoch;

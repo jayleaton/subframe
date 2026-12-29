@@ -356,7 +356,7 @@ struct Q4TiledI8MultiArgs {
  *   - M1 == 1: tiny 256-512B LDS s_red for max CU occupancy on M=1 decode.
  *   - NW_K == 4 or 8: 1 N-tile = 16 cols/block, intra-block Split-K.
  */
-template <int BITS, int OUT_F32, int NW_K, int M1>
+template <int BITS, int OUT_F32, int NW_K, int M_MODE>
 __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
     const uint16_t     *__restrict__ x_bf16,
     Q4TiledI8MultiArgs  args,
@@ -368,7 +368,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane16 = lane & 15;
     const int khalf = lane >> 4;
-    const bool m_valid = M1 ? (lane16 == 0) : ((uint32_t)lane16 < M);
+    const bool m_valid = (M_MODE == 1) ? (lane16 == 0) : ((M_MODE == 8) ? (lane16 < (int)M && lane16 < 8) : ((uint32_t)lane16 < M));
     const uint32_t g_nt = blockIdx.x;
     if (g_nt >= args.nt_off[args.count]) return;
 
@@ -427,7 +427,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
     }
 
     const uint32_t col = (nt << 4u) + (uint32_t)lane16;
-    if constexpr (M1) {
+    if constexpr (M_MODE == 1) {
         __shared__ float s_red1[NW_K][16];
         if (khalf == 0) s_red1[wave][lane16] = acc[0];
         __syncthreads();
@@ -438,6 +438,29 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
             void *y_out = args.y[pi];
             if constexpr (OUT_F32) static_cast<float *>(y_out)[col] = tot;
             else static_cast<uint16_t *>(y_out)[col] = q4_f32_to_bf16(tot);
+        }
+        return;
+    }
+    if constexpr (M_MODE == 8) {
+        __shared__ float s_red8[NW_K][8][16];
+        if (khalf == 0) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) s_red8[wave][e][lane16] = acc[e];
+        }
+        __syncthreads();
+        if (wave == 0 && khalf == 0) {
+            void *y_out = args.y[pi];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if ((uint32_t)e < M) {
+                    float tot = s_red8[0][e][lane16];
+#pragma unroll
+                    for (int w = 1; w < NW_K; ++w) tot += s_red8[w][e][lane16];
+                    const size_t idx = (size_t)e * N + col;
+                    if constexpr (OUT_F32) static_cast<float *>(y_out)[idx] = tot;
+                    else static_cast<uint16_t *>(y_out)[idx] = q4_f32_to_bf16(tot);
+                }
+            }
         }
         return;
     }
@@ -468,6 +491,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
 #endif
 }
 
+#include "q4_hip_tiled_i8_nt2.hpp"
 #include "q4_hip_tiled_i8_prefill.hpp"
 #include "q4_hip_tiled_iu8.hpp"
 
@@ -506,8 +530,18 @@ static inline void q4_project_tiled_bits_multi(
                 if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 1><<<tot_nt, 256, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
                 else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 1><<<tot_nt, 128, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
             } else if (M <= 16u) {
-                if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
-                else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                bool all_n32 = (tot_nt >= 256u);
+                for (uint32_t i = 0u; all_n32 && i < count; ++i) if ((args.N[i] & 31u) != 0u) all_n32 = false;
+                if (all_n32) {
+                    if (M <= 8u) q4_tiled_i8_multi_m16_nt2_kernel<BITS, OUT_F32, 4, 1><<<tot_nt >> 1u, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                    else q4_tiled_i8_multi_m16_nt2_kernel<BITS, OUT_F32, 4, 0><<<tot_nt >> 1u, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                } else if (M <= 8u) {
+                    if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 8><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                    else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 8><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                } else {
+                    if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                    else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                }
             } else {
                 dim3 g32(tot_nt, (M + 31u) >> 5u);
                 if (use_8w) q4_tiled_i8_multi_m32_kernel<BITS, OUT_F32, 8><<<g32, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);

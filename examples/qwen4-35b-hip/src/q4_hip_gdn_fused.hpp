@@ -48,7 +48,12 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
     uint32_t              D,
     uint32_t              k_heads,
     uint32_t              v_heads,
-    float                 eps
+    float                 eps,
+    const float          *__restrict__ norm_w,
+    const uint16_t       *__restrict__ z_in,
+    uint16_t             *__restrict__ attn_out,
+    float                *__restrict__ part_ss,
+    uint32_t              use_silu
 ) {
     constexpr int WAVES = 8;
     constexpr int RPW = 4;
@@ -85,6 +90,7 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
     __shared__ float sab_a[4][8];
     __shared__ float sab_b[4][8];
     __shared__ int s_qk_last;
+    __shared__ int s_gn_last;
 
     /* Phase 0: Load 4 state rows/wave (coalesced lane + i*32, nontemporal). */
     float s[RPW][4];
@@ -337,6 +343,40 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
         const uint32_t d_loc = idx & 31u;
         y_out[((size_t)(ro + t) * v_heads + vh) * 128u + row_base + d_loc] = sv[t][d_loc];
     }
+    if (attn_out != nullptr) {
+        if ((uint32_t)wave < rc) {
+            const float yv = sv[wave][lane];
+            const float ps = q4_wave_sum(yv * yv);
+            if (lane == 0) part_ss[((size_t)(b * v_heads + vh) * 8u + (uint32_t)wave) * 4u + bx] = ps;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+            const uint32_t gidx = 256u + b * v_heads + vh;
+            const uint32_t prev = __scoped_atomic_fetch_add(qk_flags + gidx, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+            s_gn_last = (prev == 3u) ? 1 : 0;
+            if (s_gn_last) __scoped_atomic_store_n(qk_flags + gidx, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+        }
+        __syncthreads();
+        if (s_gn_last) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            if ((uint32_t)wave < rc) {
+                const size_t pbase = ((size_t)(b * v_heads + vh) * 8u + (uint32_t)wave) * 4u;
+                const float ss = (part_ss[pbase + 0u] + part_ss[pbase + 1u])
+                               + (part_ss[pbase + 2u] + part_ss[pbase + 3u]);
+                const float rinv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+                const size_t base = ((size_t)(ro + (uint32_t)wave) * v_heads + vh) * 128u;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t d = (uint32_t)(lane + j * 32);
+                    const float yv = y_out[base + d];
+                    const float z = q4_bf16_to_f32(z_in[base + d]);
+                    const float gate = use_silu ? q4_silu(z) : q4_sigmoid(z);
+                    attn_out[base + d] = q4_f32_to_bf16((yv * rinv * norm_w[d]) * gate);
+                }
+            }
+        }
+    }
 
     /* Phase 2D: Zero-WAR-race commit of Q/K conv_state, conv_replay, and K replay by last arriving WG. */
     if (s_qk_last) {
@@ -376,19 +416,20 @@ static inline void q4_launch_gdn_fused_meta(
     size_t conv_l, size_t ssm_l, size_t qkv_rep_l, uint32_t max_verify,
     float *y_out, uint32_t *qk_flags, uint32_t num_slots,
     uint32_t D, uint32_t k_heads, uint32_t v_heads, float eps,
+    const float *norm_w, const uint16_t *z_in, uint16_t *attn_out, float *part_ss, uint32_t use_silu,
     int is_verify, hipStream_t stream
 ) {
     dim3 g(4u, v_heads, num_slots);
     if (is_verify) {
         if (is_f16) q4_gdn_fused_conv_ab_recur_meta_kernel<1, 1><<<g, 256, 0, stream>>>(
-            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps);
+            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
         else q4_gdn_fused_conv_ab_recur_meta_kernel<1, 0><<<g, 256, 0, stream>>>(
-            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps);
+            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
     } else {
         if (is_f16) q4_gdn_fused_conv_ab_recur_meta_kernel<0, 1><<<g, 256, 0, stream>>>(
-            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps);
+            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
         else q4_gdn_fused_conv_ab_recur_meta_kernel<0, 0><<<g, 256, 0, stream>>>(
-            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps);
+            qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l, max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
     }
 }
 

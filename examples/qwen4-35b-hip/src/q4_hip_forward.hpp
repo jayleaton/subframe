@@ -53,12 +53,15 @@ static int q4_launch_hc_step(Q4Backend *be, const Q4DevHc &hc, const uint16_t *b
             if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
             return 0;
         }
-        if (!skip_norm_inject) {
-            q4_hc_norm_inject_kernel<0><<<dim3(be->cfg.hc_count, M), 256, 0, stream>>>(*h_cur, branch,
-                (branch != nullptr) ? *inj_cur : nullptr, be->d_x_norm, hc.hc_norm, be->cfg.hc_count, D, be->cfg.rms_norm_eps);
-        }
         (void)mixed_xh;
-        q4_w10_hc_gates_mix_wmma(be->d_x_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, be->w10.hc_work, M, stream);
+        if (!skip_norm_inject && M <= 64u) {
+            int8_t *xq = (int8_t *)be->d_xh;
+            q4_w10_hc_norm_gates_mix_iu8(*h_cur, branch, (branch != nullptr) ? *inj_cur : nullptr, be->d_x_norm,
+                xq, (float *)(xq + (size_t)M * 8192u), hc.hc_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, be->w10.hc_work, M, be->cfg.rms_norm_eps, stream);
+        } else {
+            if (!skip_norm_inject) q4_hc_norm_inject_kernel<0><<<dim3(be->cfg.hc_count, M), 256, 0, stream>>>(*h_cur, branch, (branch != nullptr) ? *inj_cur : nullptr, be->d_x_norm, hc.hc_norm, be->cfg.hc_count, D, be->cfg.rms_norm_eps);
+            q4_w10_hc_gates_mix_wmma(be->d_x_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, be->w10.hc_work, M, stream);
+        }
         if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
         return 0;
     }
@@ -311,10 +314,12 @@ static void q4_launch_forward_chunk(
                     ro += rc;
                 }
             } else if (use_fused_gdn) {
+                const bool fuse_gn = (M <= 16u);
                 q4_launch_gdn_fused_meta(be->d_qkv, L.gdn.conv_w, be->d_mixed,
                     (const uint16_t *)L.gdn.in_a.w, (const uint16_t *)L.gdn.in_b.w, (L.gdn.in_a.kind == Q4_PROJ_F16) ? 1 : 0,
                     L.gdn.a_log, L.gdn.dt_bias, be->d_slot_meta, conv_l, ssm_l, (size_t)L.type_index * Q4_MAX_VERIFY_ROWS * qkv_rep_step,
-                    Q4_MAX_VERIFY_ROWS, be->d_gdn_y, be->w10.exl3_flags, num_slots, D, be->gdn_k_heads, be->gdn_v_heads, be->cfg.rms_norm_eps, is_verify, stream);
+                    Q4_MAX_VERIFY_ROWS, be->d_gdn_y, be->w10.exl3_flags, num_slots, D, be->gdn_k_heads, be->gdn_v_heads, be->cfg.rms_norm_eps,
+                    L.gdn.norm_w, be->d_z, fuse_gn ? be->d_attn_out : nullptr, be->d_k_f32, be->cfg.gdn_gate_silu, is_verify, stream);
             } else if (use_meta) {
                 dim3 cg(2u * be->gdn_k_heads + be->gdn_v_heads, num_slots);
                 if (is_verify) q4_gdn_conv_qknorm_meta_kernel<1><<<cg, 128, 0, stream>>>(be->d_qkv, L.gdn.conv_w, be->d_slot_meta, conv_l, Q4_MAX_VERIFY_ROWS, be->d_q_f32, be->d_k_f32, be->d_v_f32, be->gdn_k_heads, be->gdn_v_heads, be->cfg.rms_norm_eps);
@@ -341,7 +346,7 @@ static void q4_launch_forward_chunk(
                 }
             }
             int gdn_preq = 0;
-            if (!use_wy_w10) {
+            if (!use_wy_w10 && !(use_fused_gdn && M <= 16u)) {
                 const uint32_t th = M * be->gdn_v_heads;
                 if (M > 16u && M <= 64u && L.gdn.out_proj.kind == Q4_PROJ_INT8_W32_TILED) {
                     int8_t *oq = (int8_t *)be->d_xh;
@@ -500,10 +505,7 @@ static void q4_launch_forward_chunk(
     }
 
     /* 3. Final HC Mixer (skipped on NO_LOGITS; 1-row fast path on single-slot prefill!) + lm_head */
-    if (!want_logits || !be->has_lm_head) {
-        ep.finish(ph_ns);
-        return;
-    }
+    if (!want_logits || !be->has_lm_head) { ep.finish(ph_ns); return; }
     const bool last_row_only = (!is_verify && !all_row_logits && num_slots == 1u && M > 1u && !have_fused_norm);
     if (last_row_only) {
         const size_t lr = (size_t)(M - 1u);
@@ -579,18 +581,12 @@ static void q4_launch_forward_chunk(
             (scr_k > 0u) ? be->d_part_top_ids : nullptr, (scr_k > 0u) ? be->d_part_top_vals : nullptr,
             be->d_out_tokens, be->d_out_max, (top_k > 0u) ? be->d_out_lse : nullptr,
             (scr_k > 0u) ? be->d_out_top_ids : nullptr, (scr_k > 0u) ? be->d_out_top_vals : nullptr, scr_k);
-        if (i4_screen) {
-            q4_lm_head_rescore_i8_kernel<<<logit_rows, 256, 0, stream>>>(
-                lm_in, (const uint64_t *)be->lm_head.w, (const uint16_t *)be->lm_head.suh,
-                be->d_out_top_ids, be->d_out_tokens, be->d_out_max, D, be->vocab_start, scr_k);
-        }
+        if (i4_screen) q4_lm_head_rescore_i8_kernel<<<logit_rows, 256, 0, stream>>>(
+            lm_in, (const uint64_t *)be->lm_head.w, (const uint16_t *)be->lm_head.suh,
+            be->d_out_top_ids, be->d_out_tokens, be->d_out_max, D, be->vocab_start, scr_k);
     }
-    if (is_tp2) {
-        q4_tp2_merge_logits(
-            &be->comm, be->d_out_tokens, be->d_out_max, (top_k > 0u) ? be->d_out_lse : nullptr,
-            (top_k > 0u) ? be->d_out_top_ids : nullptr, (top_k > 0u) ? be->d_out_top_vals : nullptr,
-            logit_rows, top_k, stream);
-    }
+    if (is_tp2) q4_tp2_merge_logits(&be->comm, be->d_out_tokens, be->d_out_max, (top_k > 0u) ? be->d_out_lse : nullptr,
+        (top_k > 0u) ? be->d_out_top_ids : nullptr, (top_k > 0u) ? be->d_out_top_vals : nullptr, logit_rows, top_k, stream);
     ep.mark(Q4_PH_LM_HEAD, stream);
     ep.finish(ph_ns);
 }

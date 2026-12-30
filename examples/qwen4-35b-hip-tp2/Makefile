@@ -82,7 +82,7 @@ build/q4_tp2_w10_moe.o: src/q4_tp2_w10_moe.hip src/q4_tp2_moe_router.hpp src/q4_
 build/q4_tp2_w10_hc_iu8.o: src/q4_tp2_w10_hc_iu8.hip src/q4_tp2_hc_util.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_slot_meta.h | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
-build/q4_tp2_w10_hc_sp.o: src/q4_tp2_w10_hc_sp.hip src/q4_tp2_hc_planar.hpp src/q4_tp2_ple_sp.hpp src/q4_tp2_prefill_hc_pipe.hpp src/q4_tp2_prefill_router.hpp src/q4_tp2_prefill_moe_sp.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_slot_meta.h | build
+build/q4_tp2_w10_hc_sp.o: src/q4_tp2_w10_hc_sp.hip src/q4_tp2_hc_planar.hpp src/q4_tp2_ple_sp.hpp src/q4_tp2_prefill_hc_pipe.hpp src/q4_tp2_prefill_router.hpp src/q4_tp2_prefill_moe_sp.hpp src/q4_tp2_p5_pf_moe.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_slot_meta.h | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
 build/q4_tp2_w10_gdn_wy.o: src/q4_tp2_w10_gdn_wy.hip src/q4_tp2_gdn_wy_dv32.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_slot_meta.h | build

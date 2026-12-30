@@ -89,7 +89,7 @@ __global__ void __launch_bounds__(256) q4_tp2_quant_x_w128_perrow_k(
 }
 
 static __device__ __forceinline__ int q4_tp2_w128_a_off(int r, int h) {
-    return r * 32 + 16 * (h ^ ((r >> 3) & 1));
+    return r * 32 + 16 * (h ^ ((r >> 2) & 1));
 }
 
 static __device__ __forceinline__ void q4_tp2_w128_wmma_4x4(

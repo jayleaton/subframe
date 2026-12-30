@@ -356,13 +356,13 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_gates_i8_planar_k(
         if (r_off + xr0 < R) {
             const long long lrow = loc_m0 + r_off + xr0;
 #pragma unroll
-            for (int hh = 0; hh < 2; ++hh) {
-                const float4 a4 = *reinterpret_cast<const float4 *>(&sm.epi[xr0][hh * 128 + xc8 * 8]);
-                const float4 b4 = *reinterpret_cast<const float4 *>(&sm.epi[xr0][hh * 128 + xc8 * 8 + 4]);
+            for (int half = 0; half < 2; ++half) {
+                const float4 a4 = *reinterpret_cast<const float4 *>(&sm.epi[xr0][half * 128 + xc8 * 8]);
+                const float4 b4 = *reinterpret_cast<const float4 *>(&sm.epi[xr0][half * 128 + xc8 * 8 + 4]);
                 const float v[8] = { a4.x, a4.y, a4.z, a4.w, b4.x, b4.y, b4.z, b4.w };
                 float sc = 0.f;
-                *reinterpret_cast<uint2 *>(act_q + lrow * LOW + hh * 128 + xc8 * 8) = q4_hcp_quant8_128(v, sc);
-                if (xc8 == 0) act_sc[lrow * 2 + hh] = sc;
+                *reinterpret_cast<uint2 *>(act_q + lrow * LOW + half * 128 + xc8 * 8) = q4_hcp_quant8_128(v, sc);
+                if (xc8 == 0) act_sc[lrow * 2 + half] = sc;
             }
         }
     }
@@ -382,6 +382,7 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_gates_i8_planar_k(
 }
 
 /* Persistent BM=64, BN=128 Planar INT8 WMMA HC mix + coalesced INT8-g16 BF16-scale AG (<=192 VGPRs, 0 spills). */
+template <int NT_LOCAL>
 __global__ void Q4_HCP_LB256_8 q4_tp2_hc_mix_ag_planar_k(
     const int8_t *__restrict__ act_q, const float *__restrict__ act_sc,
     const int8_t *__restrict__ up_q, const float *__restrict__ up_sc,
@@ -402,17 +403,15 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_mix_ag_planar_k(
     const int cg = (lane >> 3) & 1, vj = lane & 7;
 
     __shared__ union {
-        struct { __attribute__((aligned(16))) int8_t act_s[64 * LOW]; float act_sc_s[64][2]; float s_rinv[64][4]; } in;
+        __attribute__((aligned(16))) int8_t act_s[64 * LOW];
         __attribute__((aligned(16))) uint16_t out_s[64][128];
     } sm;
 
     for (int by = (int)blockIdx.y; by < n_by; by += (int)gridDim.y) {
         const int loc_m0 = by * 64, g_m0 = m0 + loc_m0, R = min(64, m_count - loc_m0);
-        sm.in.s_rinv[tid >> 2][tid & 3] = ((tid >> 2) < R) ? rinv[(long long)(g_m0 + (tid >> 2)) * 4 + (tid & 3)] : 0.f;
-        if (tid < 128) sm.in.act_sc_s[tid >> 1][tid & 1] = ((tid >> 1) < R) ? act_sc[(long long)(loc_m0 + (tid >> 1)) * 2 + (tid & 1)] : 0.f;
         for (int r = tid >> 5; r < R; r += 8) {
             const int a_u = tid & 31;
-            *reinterpret_cast<uint2 *>(&sm.in.act_s[q4_hcp_i8_off256(r, a_u)]) =
+            *reinterpret_cast<uint2 *>(&sm.act_s[q4_hcp_i8_off256(r, a_u)]) =
                 *gl(reinterpret_cast<const uint2 *>(act_q + (long long)(loc_m0 + r) * LOW + a_u * 8));
         }
         __syncthreads();
@@ -428,18 +427,21 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_mix_ag_planar_k(
         for (int s_i = 0; s_i < STREAMS; ++s_i) {
             const int s = s_i ^ xmask;
             hc_f32x8 ga[2] = {hc_f32x8{}, hc_f32x8{}}, gb[2] = {hc_f32x8{}, hc_f32x8{}};
+            const long long s_off = ((long long)s * 32 + d_pair) * 512;
 #pragma clang loop unroll(disable)
             for (int kb = 0; kb < N_KB; ++kb) {
                 hc_i32x8 da[2] = {hc_i32x8{}, hc_i32x8{}}, db[2] = {hc_i32x8{}, hc_i32x8{}};
                 const int p0 = kb * 8;
+                u32x4 u_cur = *gl(reinterpret_cast<const u32x4 *>(up_q + (((long long)q * 16 + p0) * 65536) + s_off) + lane);
 #pragma unroll
                 for (int pp = 0; pp < 8; ++pp) {
                     const int p = p0 + pp;
-                    const long long off = (((long long)q * 16 + p) * 65536) + ((long long)s * 32 + d_pair) * 512;
-                    const u32x4 u = *gl(reinterpret_cast<const u32x4 *>(up_q + off) + lane);
+                    const u32x4 u = u_cur;
+                    if (pp + 1 < 8)
+                        u_cur = *gl(reinterpret_cast<const u32x4 *>(up_q + (((long long)q * 16 + p + 1) * 65536) + s_off) + lane);
                     const hc_i32x2 wa = {(int)u[0], (int)u[1]}, wb = {(int)u[2], (int)u[3]};
-                    const hc_i32x2 xa0 = *reinterpret_cast<const hc_i32x2 *>(&sm.in.act_s[q4_hcp_i8_off256(mr0, p * 2 + wm_h)]);
-                    const hc_i32x2 xa1 = *reinterpret_cast<const hc_i32x2 *>(&sm.in.act_s[q4_hcp_i8_off256(mr1, p * 2 + wm_h)]);
+                    const hc_i32x2 xa0 = *reinterpret_cast<const hc_i32x2 *>(&sm.act_s[q4_hcp_i8_off256(mr0, p * 2 + wm_h)]);
+                    const hc_i32x2 xa1 = *reinterpret_cast<const hc_i32x2 *>(&sm.act_s[q4_hcp_i8_off256(mr1, p * 2 + wm_h)]);
                     da[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa0, true, wa, da[0], false);
                     db[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa0, true, wb, db[0], false);
                     da[1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa1, true, wa, da[1], false);
@@ -447,12 +449,13 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_mix_ag_planar_k(
                 }
                 const float sc_a = up_sc[((long long)s * DIMS + d0_w + wm_c) * N_KB + kb];
                 const float sc_b = up_sc[((long long)s * DIMS + d0_w + 16 + wm_c) * N_KB + kb];
+                const float *asc_b = act_sc + (long long)(loc_m0 + r_base) * 2 + kb;
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
                         const int rloc = r_base + mt * 16 + 8 * wm_h + e;
-                        const float asc = (rloc < R) ? sm.in.act_sc_s[rloc][kb] : 0.f;
+                        const float asc = (rloc < R) ? asc_b[(mt * 16 + 8 * wm_h + e) * 2] : 0.f;
                         ga[mt][e] = fmaf(sc_a * asc, (float)da[mt][e], ga[mt][e]);
                         gb[mt][e] = fmaf(sc_b * asc, (float)db[mt][e], gb[mt][e]);
                     }
@@ -460,6 +463,7 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_mix_ag_planar_k(
             }
             const float sc_na = hc_norm[(long long)s * DIMS + d0_w + wm_c];
             const float sc_nb = hc_norm[(long long)s * DIMS + d0_w + 16 + wm_c];
+            const float *rv_b = rinv + (long long)(g_m0 + r_base) * 4 + s;
             const uint16_t *hs = static_cast<const uint16_t *>(h_planar) + (long long)s * h_ss + d0_w + 8 * cg;
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
@@ -471,7 +475,7 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_mix_ag_planar_k(
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int rloc = r_base + mt * 16 + 8 * wm_h + e;
-                    const float rv = (rloc < R) ? sm.in.s_rinv[rloc][s] : 0.f;
+                    const float rv = (rloc < R) ? rv_b[(mt * 16 + 8 * wm_h + e) * 4] : 0.f;
                     const float xa = (hc_fuse_from_u16<2>(static_cast<uint16_t>(xta[e])) * rv) * sc_na;
                     const float xb = (hc_fuse_from_u16<2>(static_cast<uint16_t>(xtb[e])) * rv) * sc_nb;
                     pair_a[mt][e] = fmaf(q4_hcp_fast_sig(ga[mt][e]), xa, pair_a[mt][e]);
@@ -500,12 +504,13 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_mix_ag_planar_k(
                                         + (size_t)bx * (size_t)half_M * 8u;
 #pragma unroll
             for (int rr = st_r0; rr < R; rr += 16) {
-                const uint4 v = *reinterpret_cast<const uint4 *>(&sm.out_s[rr][st_c8]);
-                *reinterpret_cast<uint4 *>(local_mixed + (long long)(g_m0 + rr) * DIMS + bx * 128 + st_c8) = v;
-                const float f0 = __uint_as_float((v.x & 0xFFFFu) << 16u), f1 = __uint_as_float(v.x & 0xFFFF0000u);
-                const float f2 = __uint_as_float((v.y & 0xFFFFu) << 16u), f3 = __uint_as_float(v.y & 0xFFFF0000u);
-                const float f4 = __uint_as_float((v.z & 0xFFFFu) << 16u), f5 = __uint_as_float(v.z & 0xFFFF0000u);
-                const float f6 = __uint_as_float((v.w & 0xFFFFu) << 16u), f7 = __uint_as_float(v.w & 0xFFFF0000u);
+                const u32x4 v = *reinterpret_cast<const u32x4 *>(&sm.out_s[rr][st_c8]);
+                u32x4 *lm_dst = reinterpret_cast<u32x4 *>(local_mixed + (long long)(g_m0 + rr) * DIMS + bx * 128 + st_c8);
+                if constexpr (NT_LOCAL) __builtin_nontemporal_store(v, lm_dst); else *lm_dst = v;
+                const float f0 = __uint_as_float((v[0] & 0xFFFFu) << 16u), f1 = __uint_as_float(v[0] & 0xFFFF0000u);
+                const float f2 = __uint_as_float((v[1] & 0xFFFFu) << 16u), f3 = __uint_as_float(v[1] & 0xFFFF0000u);
+                const float f4 = __uint_as_float((v[2] & 0xFFFFu) << 16u), f5 = __uint_as_float(v[2] & 0xFFFF0000u);
+                const float f6 = __uint_as_float((v[3] & 0xFFFFu) << 16u), f7 = __uint_as_float(v[3] & 0xFFFF0000u);
                 float am = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
                 am = fmaxf(am, fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
                 am = fmaxf(am, __shfl_xor(am, 1, 32));
@@ -524,19 +529,19 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_mix_ag_planar_k(
             }
         } else {
 #pragma unroll
-            for (int rr = st_r0; rr < R; rr += 16)
-                *reinterpret_cast<uint4 *>(local_mixed + (long long)(g_m0 + rr) * DIMS + bx * 128 + st_c8) =
-                    *reinterpret_cast<const uint4 *>(&sm.out_s[rr][st_c8]);
+            for (int rr = st_r0; rr < R; rr += 16) {
+                const u32x4 v = *reinterpret_cast<const u32x4 *>(&sm.out_s[rr][st_c8]);
+                u32x4 *lm = reinterpret_cast<u32x4 *>(local_mixed + (long long)(g_m0 + rr) * DIMS + bx * 128 + st_c8);
+                if constexpr (NT_LOCAL) __builtin_nontemporal_store(v, lm); else *lm = v;
+            }
         }
         if (by + (int)gridDim.y < n_by) __syncthreads();
     }
 
     if (peer_mixed != nullptr && is_last_stripe) {
-        __threadfence_system();
-        __syncthreads();
+        __threadfence_system(); __syncthreads();
         if (tid == 0) {
-            const uint32_t prev = __scoped_atomic_fetch_add(
-                dev_block_done + 3u, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+            const uint32_t prev = __scoped_atomic_fetch_add(dev_block_done + 3u, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
             if (prev == total_wgs - 1u) {
                 __scoped_atomic_store_n(dev_block_done + 3u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                 const uint32_t ep = __scoped_atomic_load_n(dev_epoch + 36u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
@@ -591,5 +596,4 @@ __global__ void __launch_bounds__(256) q4_tp2_ag_unpack_lo_k(
 }
 
 } /* anonymous namespace */
-
 #endif /* Q4_TP2_HC_PLANAR_HPP */

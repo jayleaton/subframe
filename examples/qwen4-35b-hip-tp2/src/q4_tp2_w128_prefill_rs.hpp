@@ -116,7 +116,24 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_k(
     q4_band_tile(bx, by_raw);
     const uint32_t half_M = M >> 1u;
     const uint32_t peer_r0 = (1u - rs.rank) * half_M;
-    const uint32_t by = ((half_M & 255u) == 0u) ? ((by_raw + (peer_r0 >> 8u)) % gridDim.y) : by_raw;
+    uint32_t by = by_raw;
+    if ((half_M & 255u) == 0u) {
+        const uint32_t half_y = gridDim.y >> 1u;
+        const uint32_t p_base = peer_r0 >> 8u;
+        const uint32_t l_base = half_y - p_base;
+        if (half_y >= 2u && (half_y & 1u) == 0u) {
+            /* Interleave 2 peer : 1 local tiles across early waves, finishing with pure local tail for early_sig hide. */
+            const uint32_t mix_end = half_y + (half_y >> 1u);
+            if (by_raw < mix_end) {
+                const uint32_t q3 = by_raw / 3u;
+                by = (by_raw - q3 * 3u == 2u) ? (l_base + q3) : (p_base + (by_raw - q3));
+            } else {
+                by = l_base + (half_y >> 1u) + (by_raw - mix_end);
+            }
+        } else {
+            by = (by_raw + p_base) % gridDim.y;
+        }
+    }
     const uint32_t nb_m = N >> 7u, nb0 = bx * 2u;
     const bool has_nb1 = (nb0 + 1u < nb_m);
     const uint32_t nb1 = has_nb1 ? (nb0 + 1u) : nb0;
@@ -527,10 +544,8 @@ void q4_tp2_w128_shared_expert_prefill(
     dn.w[0] = (const uint4 *)sh_w128[4]; dn.sc[0] = (const uint16_t *)sh_w128[5]; dn.y[0] = y_shared; dn.N[0] = D;
     dn.nb_off[0] = 0u; dn.nb_off[1] = nb_d;
     dn.pair_off[0] = 0u; dn.pair_off[1] = p_d;
-    if (M >= 512u && p_d * my >= 64u)
-        q4_tp2_w128_group_256x256_k<0><<<dim3(p_d, my), 512u, 0, stream>>>(xd_q, xd_sc, dn, M, inter_local);
-    else
-        q4_tp2_w128_group_256x128_k<0><<<dim3(nb_d, my), 256u, 0, stream>>>(xd_q, xd_sc, dn, M, inter_local);
+    /* Use 256x128 (24 KiB LDS) instead of 256x256 (64 KiB LDS) so Q2 sh_down co-schedules with Q1 MoE. */
+    q4_tp2_w128_group_256x128_k<0><<<dim3(nb_d, my), 256u, 0, stream>>>(xd_q, xd_sc, dn, M, inter_local);
 }
 
 #endif /* Q4_TP2_W128_PREFILL_RS_HPP */

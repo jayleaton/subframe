@@ -125,7 +125,7 @@ void q4_tp2_moe_router_f16_wmma(
 );
 
 int q4_tp2_moe_prefill_sp_rs_i8g16(
-    const void *x_bf16, const uint32_t *top_ids, const float *top_w, const float *sh_gate,
+    const void *x_bf16, const void *router257_f16, uint32_t *top_ids, float *top_w, float *sh_gate,
     const void *exp_g_tr, const void *exp_g_suh, const void *exp_g_svh,
     const void *exp_u_tr, const void *exp_u_suh, const void *exp_u_svh,
     const void *exp_d_tr, const void *exp_d_suh, const void *exp_d_svh,
@@ -248,25 +248,23 @@ static inline void q4_tp2_launch_moe_layer(
             }
             return;
         }
-        if (moe.router257.kind == Q4_PROJ_F16 && (D & 31u) == 0u) {
-            q4_tp2_moe_router_f16_wmma(
-                x_bf16, moe.router257.w, top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream
-            );
-        } else if (moe.router257.kind == Q4_PROJ_BF16 || moe.router257.kind == Q4_PROJ_F16) {
-            q4_w10_moe_router_prefill(
-                x_bf16, moe.router257.w, (moe.router257.kind == Q4_PROJ_F16) ? 1 : 0,
-                top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream
-            );
-        } else {
-            q4_project<1>(x_bf16, moe.router257, router_logits, xh_scratch, M, stream);
-            q4_router_topk8_kernel<2><<<M, 32, 0, stream>>>(
-                router_logits, top_ids, top_w, M, num_experts, sh_gate_f32
-            );
+        const int sp_fused_router = (sp_active && is_tp2 && comm != nullptr && comm->enabled
+                                     && moe.router257.kind == Q4_PROJ_F16 && (D & 31u) == 0u && M >= 128u) ? 1 : 0;
+        if (!sp_fused_router) {
+            if (moe.router257.kind == Q4_PROJ_F16 && (D & 31u) == 0u) {
+                q4_tp2_moe_router_f16_wmma(x_bf16, moe.router257.w, top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream);
+            } else if (moe.router257.kind == Q4_PROJ_BF16 || moe.router257.kind == Q4_PROJ_F16) {
+                q4_w10_moe_router_prefill(x_bf16, moe.router257.w, (moe.router257.kind == Q4_PROJ_F16) ? 1 : 0,
+                                          top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream);
+            } else {
+                q4_project<1>(x_bf16, moe.router257, router_logits, xh_scratch, M, stream);
+                q4_router_topk8_kernel<2><<<M, 32, 0, stream>>>(router_logits, top_ids, top_w, M, num_experts, sh_gate_f32);
+            }
         }
         if (sp_active && is_tp2 && comm != nullptr && comm->enabled) {
             const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
             if (q4_tp2_moe_prefill_sp_rs_i8g16(
-                    x_bf16, top_ids, top_w, sh_gate_f32,
+                    x_bf16, sp_fused_router ? moe.router257.w : nullptr, top_ids, top_w, sh_gate_f32,
                     moe.exp_gate_trellis, moe.exp_gate_suh, moe.exp_gate_svh,
                     moe.exp_up_trellis, moe.exp_up_suh, moe.exp_up_svh,
                     moe.exp_dn_trellis, moe.exp_dn_suh, moe.exp_dn_svh,
@@ -281,6 +279,8 @@ static inline void q4_tp2_launch_moe_layer(
                 if (out_rs_pushed != nullptr) *out_rs_pushed = 1;
                 return;
             }
+            if (sp_fused_router)
+                q4_tp2_moe_router_f16_wmma(x_bf16, moe.router257.w, top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream);
         }
         q4_w10_w4a8_moe_prefill(
             x_bf16, top_ids, top_w, sh_gate_f32, 8u,

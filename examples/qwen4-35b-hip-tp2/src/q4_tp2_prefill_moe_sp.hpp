@@ -8,11 +8,18 @@
 #define Q4_TP2_PREFILL_MOE_SP_HPP
 
 #include "exl3/exl3_w4a8_moe_acc.hpp"
+#include "q4_tp2_p5_pf_moe.hpp"
 
 extern void q4_tp2_w128_shared_expert_prefill(
     const void *x_bf16, const void *const sh_w128[6],
     uint16_t *y_shared, uint8_t *scratch, size_t scratch_bytes,
     uint32_t M, uint32_t D, uint32_t inter_local, hipStream_t stream
+);
+extern void q4_tp2_moe_router_f16_wmma(
+    const void *x_bf16, const void *router257_f16,
+    uint32_t *top_ids, float *top_w, float *sh_raw,
+    uint32_t M, uint32_t K, uint32_t experts, uint32_t top_k, uint32_t wts_stride,
+    hipStream_t stream
 );
 
 namespace {
@@ -139,170 +146,10 @@ q4_tp2_sp_moe_down_acc_k10(const tf::exl3::Exl3W4A8MoeDownAccArgs a) {
     tf::exl3::w4a8_moe_down_acc_body<tf::exl3::WmmaI8, 10>(a);
 }
 
-/* Combine helper: reads L3-hot int32 acc + sparse overflow log + NT y_shared, zeroes acc if reused. */
-static __device__ __forceinline__ void q4_tp2_sp_combine4(
-    int                        *__restrict__ acc,
-    const tf::exl3::W8OvfEntry *__restrict__ ovf_log,
-    uint8_t                    *__restrict__ ovf_row,
-    uint32_t n_ovf,
-    const uint16_t             *__restrict__ y_shared,
-    float sg, uint32_t nb_loc, uint32_t nb, uint32_t m, uint32_t M, uint32_t D,
-    uint32_t lane, bool zero_reuse, float (&v)[4]
-) {
-    const long long row_id = (long long)nb_loc * M + m;
-    const long long aoff = row_id * 128 + 4 * (long long)lane;
-    tf::exl3::u32x4 *ap = reinterpret_cast<tf::exl3::u32x4 *>(acc + aoff);
-    const tf::exl3::u32x4 av = *ap;
-    if (zero_reuse) *ap = tf::exl3::u32x4{0, 0, 0, 0};
-    if (__builtin_expect(n_ovf == 0u || ovf_row[row_id] == 0u, 1)) {
-        v[0] = (float)(int)av[0] * tf::exl3::kW8AccInv;
-        v[1] = (float)(int)av[1] * tf::exl3::kW8AccInv;
-        v[2] = (float)(int)av[2] * tf::exl3::kW8AccInv;
-        v[3] = (float)(int)av[3] * tf::exl3::kW8AccInv;
-    } else {
-        if (zero_reuse && lane == 0u) ovf_row[row_id] = 0u;
-        long long s[4] = { (int)av[0], (int)av[1], (int)av[2], (int)av[3] };
-        const uint32_t base_off = (uint32_t)aoff;
-        const uint32_t lim = (n_ovf < tf::exl3::kW8OvfCap) ? n_ovf : tf::exl3::kW8OvfCap;
-        for (uint32_t i = 0u; i < lim; ++i) {
-            const tf::exl3::W8OvfEntry e = ovf_log[i];
-            const uint32_t d = e.off - base_off;
-            if (d < 4u) s[d] += e.val;
-        }
-        v[0] = (float)s[0] * tf::exl3::kW8AccInv;
-        v[1] = (float)s[1] * tf::exl3::kW8AccInv;
-        v[2] = (float)s[2] * tf::exl3::kW8AccInv;
-        v[3] = (float)s[3] * tf::exl3::kW8AccInv;
-    }
-    const uint32_t col = nb * 128u + lane * 4u;
-    const tf::exl3::u32x2 sh_raw = __builtin_nontemporal_load(
-        reinterpret_cast<const tf::exl3::u32x2 *>(y_shared + (size_t)m * D + col));
-    v[0] = fmaf(sg, __uint_as_float((sh_raw[0] & 0xFFFFu) << 16u), v[0]);
-    v[1] = fmaf(sg, __uint_as_float(sh_raw[0] & 0xFFFF0000u), v[1]);
-    v[2] = fmaf(sg, __uint_as_float((sh_raw[1] & 0xFFFFu) << 16u), v[2]);
-    v[3] = fmaf(sg, __uint_as_float(sh_raw[1] & 0xFFFF0000u), v[3]);
-}
-
-/* Fused MoE combine + coalesced INT8-g16 BF16-scale PCIe RS push (early peer_flag before local NT F32 stores). */
-__global__ void __launch_bounds__(256) q4_tp2_moe_combine_rs_i8g16_k(
-    int                           *__restrict__ acc,
-    const tf::exl3::W8OvfEntry    *__restrict__ ovf_log,
-    uint8_t                       *__restrict__ ovf_row,
-    unsigned int                  *__restrict__ ovf_count,
-    const uint16_t                *__restrict__ y_shared,
-    const float                   *__restrict__ sh_gate,
-    float                         *__restrict__ local_out_f32,
-    uint16_t                      *__restrict__ peer_recv_base,
-    uint32_t                      *__restrict__ peer_flag,
-    uint32_t                      *__restrict__ local_flag,
-    uint32_t                      *__restrict__ dev_epoch,
-    uint32_t                      *__restrict__ dev_block_done,
-    uint32_t rank, size_t slot_u16, uint32_t M, uint32_t D,
-    uint32_t nb0, uint32_t cur_nb, uint32_t slice_idx, int zero_reuse, int is_last_slice
-) {
-#if TF_DEVICE_WMMA_GFX12
-    __shared__ uint32_t s_ep;
-    if (threadIdx.x == 0u) {
-        s_ep = __scoped_atomic_load_n(dev_epoch, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
-    }
-    __syncthreads();
-    const uint32_t ep = s_ep;
-    const uint32_t wave = threadIdx.x >> 5u;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t half_M = (M + 1u) >> 1u;
-    const uint32_t my_r0 = rank * half_M;
-    const uint32_t peer_r0 = (1u - rank) * half_M;
-    const uint32_t n_ovf = ovf_count[slice_idx];
-    const bool do_zero = (zero_reuse != 0);
-    const uint32_t r_per_wg = (cur_nb <= 2u) ? 4u : ((cur_nb <= 4u) ? 2u : 1u);
-    const uint32_t nb_step = (r_per_wg == 4u) ? 2u : ((r_per_wg == 2u) ? 4u : 8u);
-    const uint32_t wave_r = (r_per_wg == 4u) ? (wave >> 1u) : ((r_per_wg == 2u) ? (wave >> 2u) : 0u);
-    const uint32_t nb_w0 = (r_per_wg == 4u) ? (wave & 1u) : ((r_per_wg == 2u) ? (wave & 3u) : wave);
-
-    uint8_t *__restrict__ slot_u8 = reinterpret_cast<uint8_t *>(peer_recv_base + (size_t)(ep & 1u) * slot_u16);
-    uint4 *__restrict__ dst_q = reinterpret_cast<uint4 *>(slot_u8);
-    uint4 *__restrict__ dst_sc = reinterpret_cast<uint4 *>(slot_u8 + slot_u16);
-
-    /* 1. Interleave peer INT8-g16 PCIe burst + local NT F32 HBM store per row to overlap PCIe & HBM! */
-    for (uint32_t r = blockIdx.x * r_per_wg + wave_r; r < half_M; r += gridDim.x * r_per_wg) {
-        const uint32_t mp = peer_r0 + r;
-        const bool p_valid = (mp < M);
-        const float p_sg = p_valid ? __builtin_amdgcn_rcpf(1.0f + __expf(-sh_gate[mp])) : 0.0f;
-        const uint32_t ml = my_r0 + r;
-        const bool l_valid = (ml < M);
-        const float l_sg = l_valid ? __builtin_amdgcn_rcpf(1.0f + __expf(-sh_gate[ml])) : 0.0f;
-        for (uint32_t nb_loc = nb_w0; nb_loc < cur_nb; nb_loc += nb_step) {
-            const uint32_t nb = nb0 + nb_loc;
-            const size_t elem_base = (size_t)r * D + (size_t)nb * 128u;
-            if (!p_valid) {
-                if ((lane & 3u) == 0u) dst_q[(elem_base >> 4u) + (lane >> 2u)] = make_uint4(0u, 0u, 0u, 0u);
-                if (lane == 0u) dst_sc[elem_base >> 7u] = make_uint4(0u, 0u, 0u, 0u);
-            } else {
-                float v[4];
-                q4_tp2_sp_combine4(acc, ovf_log, ovf_row, n_ovf, y_shared, p_sg,
-                                   nb_loc, nb, mp, M, D, lane, do_zero, v);
-                float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-                am = fmaxf(am, __shfl_xor(am, 1, 32));
-                am = fmaxf(am, __shfl_xor(am, 2, 32));
-                const uint16_t sc_b = float_to_bf16(am * (1.0f / 127.0f) * 1.004f);
-                const float sc_q = bf16_to_float(sc_b);
-                const float inv = (sc_q > 0.0f) ? __builtin_amdgcn_rcpf(sc_q) : 0.0f;
-                const uint32_t q0 = hc_sp_pack4(v[0], v[1], v[2], v[3], inv);
-                const uint32_t q1 = __shfl_down(q0, 1, 32);
-                const uint32_t q2 = __shfl_down(q0, 2, 32);
-                const uint32_t q3 = __shfl_down(q0, 3, 32);
-                if ((lane & 3u) == 0u) {
-                    dst_q[(elem_base >> 4u) + (lane >> 2u)] = make_uint4(q0, q1, q2, q3);
-                }
-                const uint32_t s32 = (uint32_t)sc_b;
-                const uint32_t p0 = s32 | (__shfl_down(s32, 4, 32) << 16u);
-                const uint32_t p1 = __shfl_down(p0, 8, 32);
-                const uint32_t p2 = __shfl_down(p0, 16, 32);
-                const uint32_t p3 = __shfl_down(p1, 16, 32);
-                if (lane == 0u) dst_sc[elem_base >> 7u] = make_uint4(p0, p1, p2, p3);
-            }
-            if (l_valid) {
-                const uint32_t col = nb * 128u + lane * 4u;
-                float vl[4];
-                q4_tp2_sp_combine4(acc, ovf_log, ovf_row, n_ovf, y_shared, l_sg,
-                                   nb_loc, nb, ml, M, D, lane, do_zero, vl);
-                const tf::exl3::f32x4 out4 = {vl[0], vl[1], vl[2], vl[3]};
-                __builtin_nontemporal_store(
-                    out4, reinterpret_cast<tf::exl3::f32x4 *>(local_out_f32 + (size_t)ml * D + col));
-            }
-        }
-    }
-
-    /* 2. Drain posted PCIe writes; on last slice signal peer_flag and await peer's RS push. */
-    __threadfence_system();
-    if (is_last_slice) {
-        __syncthreads();
-        if (threadIdx.x == 0u) {
-            const uint32_t prev = __scoped_atomic_fetch_add(
-                dev_block_done + 2u, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-            if (prev == gridDim.x - 1u) {
-                __scoped_atomic_store_n(dev_block_done + 2u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                __scoped_atomic_store_n(dev_epoch, ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-                __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
-                while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {
-                    __builtin_amdgcn_s_sleep(1);
-                }
-            }
-        }
-    }
-#else
-    (void)acc; (void)ovf_log; (void)ovf_row; (void)ovf_count; (void)y_shared; (void)sh_gate;
-    (void)local_out_f32; (void)peer_recv_base; (void)peer_flag; (void)local_flag;
-    (void)dev_epoch; (void)dev_block_done; (void)rank; (void)slot_u16; (void)M; (void)D;
-    (void)nb0; (void)cur_nb; (void)slice_idx; (void)zero_reuse; (void)is_last_slice;
-    __builtin_trap();
-#endif
-}
-
 } /* anonymous namespace */
 
 int q4_tp2_moe_prefill_sp_rs_i8g16(
-    const void *x_bf16, const uint32_t *top_ids, const float *top_w, const float *sh_gate,
+    const void *x_bf16, const void *router257_f16, uint32_t *top_ids, float *top_w, float *sh_gate,
     const void *exp_g_tr, const void *exp_g_suh, const void *exp_g_svh,
     const void *exp_u_tr, const void *exp_u_suh, const void *exp_u_svh,
     const void *exp_d_tr, const void *exp_d_suh, const void *exp_d_svh,
@@ -354,11 +201,13 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     const size_t after_p1 = off;
 
     const uint32_t nb_d = D >> 7u; /* 16 */
+    /* MALL-hot 16 MiB int32 acc slabs (nb_slice=8 for M<=2048 -> 2 slices; nb_slice=4 for M>2048 -> 4 slices). */
     const uint32_t nb_slice = (M <= 2048u) ? 8u : 4u;
     const uint32_t num_slices = (nb_d + nb_slice - 1u) / nb_slice;
     const size_t acc_b = q4_tp2_moe_align256((size_t)nb_slice * M * 128u * sizeof(int));
-    const size_t row_b = q4_tp2_moe_align256((size_t)nb_slice * M);
-    const size_t zero_b = acc_b + row_b + 256u;
+    const size_t row_b = q4_tp2_moe_align256((size_t)nb_slice * M * sizeof(uint8_t));
+    const size_t cnt_b = q4_tp2_moe_align256((size_t)num_slices * sizeof(unsigned int));
+    const size_t zero_b = acc_b + row_b + cnt_b;
     const size_t ovf_b = q4_tp2_moe_align256((size_t)tf::exl3::kW8OvfCap * sizeof(tf::exl3::W8OvfEntry));
     const size_t slab_b = zero_b + ovf_b;
 
@@ -435,11 +284,14 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
             M, inter_local, prepack_tail, prepack_rem, sh_s);
     };
 
-    /* 1. Launch Shared Expert early on Q2 (runs concurrently with route + rot_in_tok + gu_split). */
+    /* 1. Launch Shared Expert early on Q2 concurrently with router16 + route + rot_in! */
     if (sh_early) {
         (void)hipEventRecord(ev_ready[0], stream);
         (void)hipStreamWaitEvent(aux_stream, ev_ready[0], 0);
         launch_shared(sh_base, aux_stream);
+    }
+    if (router257_f16 != nullptr) {
+        q4_tp2_moe_router_f16_wmma(x_bf16, router257_f16, top_ids, top_w, sh_gate, M, D, experts, 8u, 8u, stream);
     }
 
     /* 2. Parallel deterministic 3-pass route. */
@@ -451,18 +303,27 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     q4_tp2_sp_route_scatter_k<<<tf::exl3::kW8RouteSegs, 256u, (size_t)(experts + 512u) * sizeof(int), stream>>>(
         pick, (int)pairs, (int)experts, seg_cnt, members, inv_pos);
 
-    /* 3. Token-ordered rot_in_tok. */
-    tf::exl3::Exl3W4A8MoeRotInTokArgs ria{};
-    ria.x = x_bf16;
-    ria.pick = pick; ria.inv_pos = inv_pos;
-    ria.suh_g = (const __half *)exp_g_suh; ria.suh_u = (const __half *)exp_u_suh;
-    ria.xg_q = xg_q; ria.xg_scale = xg_sc; ria.xg_sum = xg_sm;
-    ria.xu_q = xu_q; ria.xu_scale = xu_sc; ria.xu_sum = xu_sm;
-    ria.M = (int)M; ria.K = (int)D; ria.experts = (int)experts;
-    ria.pick_stride = 8; ria.top_k = 8; ria.m0 = 0;
-    q4_tp2_sp_moe_rot_in_tok_k<<<M, 64u, 0, stream>>>(ria);
+    /* 3. Adaptive rot_in: token-ordered for M<=2048 (small cnt/expert), 1w expert-outer for M>2048. */
+    if (M <= 2048u) {
+        tf::exl3::Exl3W4A8MoeRotInTokArgs ria{};
+        ria.x = x_bf16; ria.pick = pick; ria.inv_pos = inv_pos;
+        ria.suh_g = (const __half *)exp_g_suh; ria.suh_u = (const __half *)exp_u_suh;
+        ria.xg_q = xg_q; ria.xg_scale = xg_sc; ria.xg_sum = xg_sm;
+        ria.xu_q = xu_q; ria.xu_scale = xu_sc; ria.xu_sum = xu_sm;
+        ria.M = (int)M; ria.K = (int)D; ria.experts = (int)experts;
+        ria.pick_stride = 8; ria.top_k = 8; ria.m0 = 0;
+        q4_tp2_sp_moe_rot_in_tok_k<<<M, 64u, 0, stream>>>(ria);
+    } else {
+        Q4Tp2P5MoeRotIn1wArgs ria{};
+        ria.x_bf16 = x_bf16; ria.members = members; ria.items = items; ria.item_count = item_count;
+        ria.suh_g = (const __half *)exp_g_suh; ria.suh_u = (const __half *)exp_u_suh;
+        ria.xg_q = xg_q; ria.xg_scale = xg_sc; ria.xg_sum = xg_sm;
+        ria.xu_q = xu_q; ria.xu_scale = xu_sc; ria.xu_sum = xu_sm;
+        ria.K = (int)D; ria.item_start = 0;
+        q4_tp2_p5_moe_rot_in_1w_k<<<dim3(2u, max_items, 1u), 256u, 0, stream>>>(ria);
+    }
 
-    /* 4. Routed W4A8 split Gate+Up + SwiGLU silu_rot_in. */
+    /* 4. Routed W4A8 Gate+Up (256T 2-WG/CU) + SwiGLU silu_rot_in. */
     tf::exl3::Exl3W4A8MoeGateUpSplitArgs gua{};
     gua.xg_q = xg_q; gua.xg_scale = xg_sc; gua.xg_sum = xg_sm;
     gua.xu_q = xu_q; gua.xu_scale = xu_sc; gua.xu_sum = xu_sm;
@@ -478,6 +339,29 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     if (gu_halves == 8u) q4_tp2_sp_moe_gu_split_k8<<<gu_grid, 256u, 0, stream>>>(gua);
     else                 q4_tp2_sp_moe_gu_split_k10<<<gu_grid, 256u, 0, stream>>>(gua);
 
+    /* 5. Rewind after xd_q: zero MALL-hot int32 acc slabs on Q2 concurrently with silu_rot_in!
+     * Safe because acc_p[0..n_slabs-1] + ovf_row + ovf_cnt lies strictly inside dead xg_q+xu_q. */
+    const int use_pipe = (has_aux && n_slabs >= 2u && num_slices >= 2u) ? 1 : 0;
+    const uint32_t active_slabs = use_pipe ? n_slabs : 1u;
+    int *acc_p[2];
+    uint8_t *ovf_row_p[2];
+    unsigned int *ovf_cnt_p[2];
+    tf::exl3::W8OvfEntry *ovf_log_p[2];
+    for (uint32_t b = 0u; b < active_slabs; ++b) {
+        const size_t zbase = after_xd + (size_t)b * zero_b;
+        acc_p[b] = (int *)(sc->arena + zbase);
+        ovf_row_p[b] = (uint8_t *)(sc->arena + zbase + acc_b);
+        ovf_cnt_p[b] = (unsigned int *)(sc->arena + zbase + acc_b + row_b);
+        ovf_log_p[b] = (tf::exl3::W8OvfEntry *)(sc->arena + after_xd + (size_t)active_slabs * zero_b + (size_t)b * ovf_b);
+    }
+    const int overlap_zero = (sh_early && has_aux && (after_xd + (size_t)active_slabs * zero_b <= (size_t)((uint8_t *)g_out - sc->arena))) ? 1 : 0;
+    if (overlap_zero) {
+        (void)hipEventRecord(ev_ready[1], stream);
+        (void)hipStreamWaitEvent(aux_stream, ev_ready[1], 0);
+        (void)hipMemsetAsync(sc->arena + after_xd, 0, (size_t)active_slabs * zero_b, aux_stream);
+        (void)hipEventRecord(ev_free[1], aux_stream);
+    }
+
     tf::exl3::Exl3W4A8MoeSiluRotArgs sra{};
     sra.g_in = g_out; sra.u_in = u_out; sra.items = items; sra.item_count = item_count;
     sra.suh_d = (const __half *)exp_d_suh;
@@ -485,19 +369,10 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     sra.N = (int)inter_local; sra.limit = 0.0f; sra.act_mode = 3; sra.item_start = 0;
     q4_tp2_sp_moe_silu_rot_in_k<<<dim3(32u, max_items, 1u), 256u, 0, stream>>>(sra);
 
-    /* 5. Rewind after xd_q: allocate 2 MALL-hot slabs (2 x 16 MiB = 32 MiB <= 64 MiB MALL) contiguously. */
-    int *acc_p[2];
-    uint8_t *ovf_row_p[2];
-    unsigned int *ovf_cnt_p[2];
-    tf::exl3::W8OvfEntry *ovf_log_p[2];
-    const int use_pipe = (has_aux && n_slabs >= 2u && num_slices >= 2u) ? 1 : 0;
-    const uint32_t active_slabs = use_pipe ? n_slabs : 1u;
-    for (uint32_t b = 0u; b < active_slabs; ++b) {
-        const size_t zbase = after_xd + (size_t)b * zero_b;
-        acc_p[b] = (int *)(sc->arena + zbase);
-        ovf_row_p[b] = (uint8_t *)(sc->arena + zbase + acc_b);
-        ovf_cnt_p[b] = (unsigned int *)(sc->arena + zbase + acc_b + row_b);
-        ovf_log_p[b] = (tf::exl3::W8OvfEntry *)(sc->arena + after_xd + (size_t)active_slabs * zero_b + (size_t)b * ovf_b);
+    if (overlap_zero) {
+        (void)hipStreamWaitEvent(stream, ev_free[1], 0);
+    } else {
+        (void)hipMemsetAsync(sc->arena + after_xd, 0, (size_t)active_slabs * zero_b, stream);
     }
     if (!sh_early) {
         if (has_aux) {
@@ -509,43 +384,60 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
         }
     }
 
-    (void)hipMemsetAsync(sc->arena + after_xd, 0, (size_t)active_slabs * zero_b, stream);
+    tf::exl3::Exl3W4A8MoeDownAccArgs da256{};
+    da256.xd_q = xd_q; da256.xd_scale = xd_sc; da256.xd_sum = xd_sm;
+    da256.td_base = (const uint32_t *)exp_d_tr; da256.td_ptrs = nullptr;
+    da256.stride_e = (long long)(dn_stride_bytes / 4u);
+    da256.stride_k = (long long)((D / 4u) * dn_halves);
+    da256.stride_nb = (long long)(32u * dn_halves);
+    da256.items = items; da256.item_count = item_count; da256.members = members;
+    da256.wts = top_w; da256.svh_d = (const __half *)exp_d_svh;
+    da256.K = (int)inter_local; da256.D = (int)D; da256.M = (int)M;
+    da256.top_k = 8; da256.wts_stride = 8; da256.item_start = 0; da256.slice_idx = 0;
 
-    tf::exl3::Exl3W4A8MoeDownAccArgs da{};
+    Q4Tp2P5MoeDownAccI32Args da{};
     da.xd_q = xd_q; da.xd_scale = xd_sc; da.xd_sum = xd_sm;
-    da.td_base = (const uint32_t *)exp_d_tr; da.td_ptrs = nullptr;
+    da.td_base = (const uint32_t *)exp_d_tr;
     da.stride_e = (long long)(dn_stride_bytes / 4u);
     da.stride_k = (long long)((D / 4u) * dn_halves);
     da.stride_nb = (long long)(32u * dn_halves);
-    da.items = items; da.item_count = item_count; da.members = members;
-    da.wts = top_w; da.svh_d = (const __half *)exp_d_svh;
-    da.K = (int)inter_local; da.D = (int)D; da.M = (int)M;
-    da.top_k = 8; da.wts_stride = 8; da.item_start = 0; da.slice_idx = 0;
+    da.items = items; da.item_count = item_count;
+    da.members = members; da.wts = top_w;
+    da.svh_d = (const __half *)exp_d_svh;
+    da.K = (int)inter_local; da.D = (int)D; da.M = (int)M; da.item_start = 0;
 
     const uint32_t half_M = (M + 1u) >> 1u;
-    const uint32_t rs_wgs_bg = (half_M < 32u) ? half_M : 32u;
-    const uint32_t rs_wgs_last = (half_M < 32u) ? half_M : 32u;
+    const uint32_t rs_wgs = (half_M < 32u) ? half_M : 32u;
 
     for (uint32_t sidx = 0u, nb0 = 0u; sidx < num_slices; ++sidx, nb0 += nb_slice) {
         const uint32_t cur_nb = (nb_d - nb0 < nb_slice) ? (nb_d - nb0) : nb_slice;
         const uint32_t b = use_pipe ? (sidx & 1u) : 0u;
         const int is_last = (sidx + 1u == num_slices) ? 1 : 0;
-        const int zero_reuse = use_pipe ? ((sidx + n_slabs < num_slices) ? 1 : 0) : (!is_last);
+        const int zero_reuse = (sidx + active_slabs < num_slices) ? 1 : 0;
 
         if (use_pipe && sidx >= n_slabs) {
             (void)hipStreamWaitEvent(stream, ev_free[b], 0);
         }
-        da.acc = acc_p[b]; da.ovf_log = ovf_log_p[b];
-        da.ovf_row = ovf_row_p[b]; da.ovf_count = ovf_cnt_p[b];
-        da.nb0 = (int)nb0; da.nb_slice = (int)cur_nb; da.slice_idx = (int)sidx;
-        const dim3 dgrid(cur_nb, max_items, 1u);
-        if (dn_halves == 8u) q4_tp2_sp_moe_down_acc_k8<<<dgrid, 256u, 0, stream>>>(da);
-        else                 q4_tp2_sp_moe_down_acc_k10<<<dgrid, 256u, 0, stream>>>(da);
+        if (M <= 2048u) {
+            da256.acc = acc_p[b]; da256.ovf_log = ovf_log_p[b];
+            da256.ovf_row = ovf_row_p[b]; da256.ovf_count = ovf_cnt_p[b];
+            da256.nb0 = (int)nb0; da256.nb_slice = (int)cur_nb; da256.slice_idx = (int)sidx;
+            const dim3 dgrid(cur_nb, max_items, 1u);
+            if (dn_halves == 8u) q4_tp2_sp_moe_down_acc_k8<<<dgrid, 256u, 0, stream>>>(da256);
+            else                 q4_tp2_sp_moe_down_acc_k10<<<dgrid, 256u, 0, stream>>>(da256);
+        } else {
+            da.acc = acc_p[b]; da.ovf_log = ovf_log_p[b];
+            da.ovf_row = ovf_row_p[b]; da.ovf_count = ovf_cnt_p[b];
+            da.nb0 = (int)nb0; da.slice_idx = (int)sidx;
+            const dim3 dgrid(cur_nb >> 1u, max_items, 1u);
+            if (dn_halves == 8u) q4_tp2_p5_moe_down_acc_i32_256x256_k8<<<dgrid, 512u, 0, stream>>>(da);
+            else                 q4_tp2_p5_moe_down_acc_i32_256x256_k10<<<dgrid, 512u, 0, stream>>>(da);
+        }
 
         if (use_pipe) {
             (void)hipEventRecord(ev_ready[b], stream);
             (void)hipStreamWaitEvent(aux_stream, ev_ready[b], 0);
-            q4_tp2_moe_combine_rs_i8g16_k<<<is_last ? rs_wgs_last : rs_wgs_bg, 256u, 0, aux_stream>>>(
+            q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs, 256u, 0, aux_stream>>>(
                 acc_p[b], ovf_log_p[b], ovf_row_p[b], ovf_cnt_p[b], y_shared, sh_gate,
                 local_out_f32, peer_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
                 rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_reuse, is_last
@@ -558,7 +450,7 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
                 (void)hipEventRecord(ev_free[0], aux_stream);
                 (void)hipStreamWaitEvent(stream, ev_free[0], 0);
             }
-            q4_tp2_moe_combine_rs_i8g16_k<<<rs_wgs_last, 256u, 0, stream>>>(
+            q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs, 256u, 0, stream>>>(
                 acc_p[0], ovf_log_p[0], ovf_row_p[0], ovf_cnt_p[0], y_shared, sh_gate,
                 local_out_f32, peer_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
                 rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_reuse, is_last

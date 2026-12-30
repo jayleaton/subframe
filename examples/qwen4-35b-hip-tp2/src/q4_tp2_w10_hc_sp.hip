@@ -466,76 +466,9 @@ q4_tp2_bcast_bf16_large_k(
 } /* anonymous namespace */
 
 #include "q4_tp2_hc_planar.hpp"
-
-void q4_tp2_sp_hc_planar_init(
-    const uint16_t *h_interleaved, uint16_t *h_planar, float *rinv,
-    uint32_t half_M, float eps, hipStream_t stream
-) {
-    const long long h_ss = (long long)half_M * Q4_TP2_HCP_RS + 256;
-    q4_tp2_interleaved_to_planar_rinv_k<<<dim3(4u, half_M, 1u), 256u, 0, stream>>>(
-        h_interleaved, h_planar, rinv, half_M, h_ss, eps
-    );
-}
-
-void q4_tp2_sp_hc_planar_1row_final(
-    const float *local_last_f32, const uint16_t *local_recv_base, const uint32_t *dev_epoch,
-    size_t slot_u16, uint32_t lr, uint32_t half_M, const uint16_t *h_planar, const uint16_t *inj_sp,
-    const float *scale, uint16_t *x_out, uint32_t rank, float eps, hipStream_t stream
-) {
-    const long long h_ss = (long long)half_M * Q4_TP2_HCP_RS + 256;
-    q4_tp2_rs_inject_planar_1row_to_xnorm_k<<<dim3(4u, 1u, 1u), 256u, 0, stream>>>(
-        local_last_f32, local_recv_base, dev_epoch, slot_u16, lr,
-        h_planar, inj_sp, scale, x_out, rank, h_ss, eps
-    );
-}
-
-void q4_tp2_sp_hc_planar_step(
-    const float *local_my_half, const uint16_t *local_recv_base,
-    uint16_t *h_planar, float *rinv, const float *hc_norm,
-    const Q4W10HcWeights *w, const uint16_t *inj_in, void *inj_out,
-    int8_t *act_q, float *act_sc,
-    uint16_t *local_mixed, uint16_t *peer_mixed, uint8_t *ag_tmp,
-    uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rank, size_t slot_u16, uint32_t half_M, float eps, int do_inject, hipStream_t stream
-) {
-    const long long h_ss = (long long)half_M * Q4_TP2_HCP_RS + 256;
-    constexpr uint32_t kStripe = 2048u;
-    for (uint32_t m0 = 0u; m0 < half_M; m0 += kStripe) {
-        const uint32_t mc = (half_M - m0 < kStripe) ? (half_M - m0) : kStripe;
-        const int is_last = (m0 + mc >= half_M) ? 1 : 0;
-        if (do_inject) {
-            q4_tp2_rs_inject_planar_rinv_k<<<dim3(1u, mc, 1u), 256u, 0, stream>>>(
-                local_my_half, local_recv_base, dev_epoch, slot_u16,
-                h_planar, inj_in, rinv, rank, m0, mc, h_ss, eps
-            );
-        }
-        if (mc <= 1280u) {
-            q4_tp2_hc_gates_i8_planar_k<1><<<dim3(1u, (mc + 15u) >> 4u, 1u), 256u, 0, stream>>>(
-                h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
-                (int)m0, (int)mc, (int)w->n_down, h_ss
-            );
-        } else {
-            q4_tp2_hc_gates_i8_planar_k<2><<<dim3(1u, (mc + 31u) >> 5u, 1u), 256u, 0, stream>>>(
-                h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
-                (int)m0, (int)mc, (int)w->n_down, h_ss
-            );
-        }
-        uint32_t gy = (mc + 63u) >> 6u;
-        if (gy > 4u) gy = 4u;
-        q4_tp2_hc_mix_ag_planar_k<<<dim3(16u, gy, 1u), 256u, 0, stream>>>(
-            act_q, act_sc, w->up_q, w->up_sc, h_planar, rinv, hc_norm,
-            local_mixed, peer_mixed, peer_flag, local_flag, dev_epoch, dev_block_done,
-            (int)m0, (int)mc, half_M, h_ss, 16u * gy, is_last
-        );
-    }
-    if (peer_mixed != nullptr && ag_tmp != nullptr && half_M > 0u && half_M <= 4096u) {
-        const uint32_t r_split = (half_M * 5u + 7u) >> 3u;
-        uint16_t *peer_buf = (rank == 0u) ? (local_mixed + (size_t)half_M * 2048u)
-                                          : (local_mixed - (size_t)half_M * 2048u);
-        q4_tp2_ag_unpack_hi_save_lo_k<<<dim3(1u, half_M, 1u), 256u, 0, stream>>>(peer_buf, ag_tmp, half_M, r_split);
-        q4_tp2_ag_unpack_lo_k<<<dim3(1u, r_split, 1u), 256u, 0, stream>>>(peer_buf, ag_tmp, r_split);
-    }
-}
+#include "q4_tp2_prefill_hc_pipe.hpp"
+#include "q4_tp2_prefill_router.hpp"
+#include "q4_tp2_prefill_moe_sp.hpp"
 
 void q4_tp2_bcast_bf16_large(
     const uint16_t *src_bf16, uint16_t *dst_bf16,

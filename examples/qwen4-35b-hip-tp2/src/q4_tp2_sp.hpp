@@ -134,7 +134,7 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     const void *sh_g_tr, const void *sh_g_suh, const void *sh_g_svh,
     const void *sh_u_tr, const void *sh_u_suh, const void *sh_u_svh,
     const void *sh_d_tr, const void *sh_d_suh, const void *sh_d_svh,
-    uint32_t sh_gu_halves, uint32_t sh_dn_halves,
+    uint32_t sh_gu_halves, uint32_t sh_dn_halves, const void *const *sh_w128,
     float *local_out_f32, uint16_t *peer_recv_base,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
     uint32_t rank, size_t slot_u16,
@@ -227,7 +227,7 @@ static inline void q4_tp2_launch_moe_layer(
     _Float16 *mid_xh, _Float16 *xh_scratch, uint16_t *sh_g_bf16, uint16_t *sh_u_bf16,
     float *sh_gate_f32, float *sh_out_f32, float *down_tmp_f32, void *y_out,
     uint32_t M, uint32_t D, uint32_t inter, uint32_t num_experts,
-    int is_tp2, int sp_active, const Q4Tp2Comm *comm, int *out_rs_pushed, hipStream_t stream
+    int is_tp2, int sp_active, const Q4Tp2Comm *comm, const void *const *sh_w128, int *out_rs_pushed, hipStream_t stream
 ) {
     if (out_rs_pushed != nullptr) *out_rs_pushed = 0;
     if (moe.w10.ready && w10 != nullptr && w10->arena != nullptr && y_out != nullptr
@@ -274,7 +274,7 @@ static inline void q4_tp2_launch_moe_layer(
                     moe.sh_gate_proj.w, moe.sh_gate_proj.suh, moe.sh_gate_proj.svh,
                     moe.sh_up_proj.w, moe.sh_up_proj.suh, moe.sh_up_proj.svh,
                     moe.sh_down_proj.w, moe.sh_down_proj.suh, moe.sh_down_proj.svh,
-                    moe.w10.sh_gu_halves, moe.w10.sh_dn_halves,
+                    moe.w10.sh_gu_halves, moe.w10.sh_dn_halves, sh_w128,
                     static_cast<float *>(y_out), (uint16_t *)comm->peer_recv,
                     comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->dev_block_done,
                     comm->rank, slot_u16, M, D, inter, num_experts, w10, stream)) {

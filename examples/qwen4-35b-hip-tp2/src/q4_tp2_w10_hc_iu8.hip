@@ -96,6 +96,48 @@ __device__ __forceinline__ uint32_t hc_iu8_pack4(float a, float b, float c, floa
     return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
 }
 
+__device__ __forceinline__ void hc_norm_quant_stream(
+    const Tp2HcWaitIu8Args &a, const float *vals, const float *nw, int r, int s, int d0, int wave, int lane
+) {
+    using namespace tf_exl3;
+    using namespace q4_tp2_hc;
+    const long long base = ((long long)r * 4 + s) * 2048 + d0;
+    const float tot = ((nw[0] + nw[1]) + (nw[2] + nw[3])) + ((nw[4] + nw[5]) + (nw[6] + nw[7]))
+                    + ((nw[8] + nw[9]) + (nw[10] + nw[11])) + ((nw[12] + nw[13]) + (nw[14] + nw[15]));
+    const float rinv = rsqrtf(tot * (1.0f / 2048.0f) + a.eps);
+    const float4 sc = *gl(reinterpret_cast<const float4 *>(a.scale + (long long)s * 2048 + d0));
+    const float y0 = round_k<2>((vals[0] * rinv) * sc.x), y1 = round_k<2>((vals[1] * rinv) * sc.y);
+    const float y2 = round_k<2>((vals[2] * rinv) * sc.z), y3 = round_k<2>((vals[3] * rinv) * sc.w);
+    *reinterpret_cast<uint2 *>(a.x_out + base) = make_uint2(
+        (uint32_t)float_to_bf16(y0) | ((uint32_t)float_to_bf16(y1) << 16u),
+        (uint32_t)float_to_bf16(y2) | ((uint32_t)float_to_bf16(y3) << 16u));
+    float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) a.x_sc[(long long)r * 64 + s * 16 + wave] = amax * (1.0f / 127.0f);
+    *reinterpret_cast<uint32_t *>(a.x_q + base) = hc_iu8_pack4(y0, y1, y2, y3, inv);
+}
+
+__device__ __forceinline__ void hc_inject_stream(
+    const Tp2HcWaitIu8Args &a, const float *br, float (&vals)[4], float *nw_out, int r, int s, int d0, int lane
+) {
+    using namespace tf_exl3;
+    using namespace q4_tp2_hc;
+    const long long base = ((long long)r * 4 + s) * 2048 + d0;
+    hc_unpack_bf16x4(*gl(reinterpret_cast<const uint2 *>(a.h + base)), vals);
+    const float inj = bf16_to_float(a.inj_in[(long long)r * 4 + s]);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) vals[j] = round_k<2>(vals[j] + round_k<2>(br[j] * inj));
+    *reinterpret_cast<uint2 *>(a.h + base) = make_uint2(
+        (uint32_t)float_to_bf16(vals[0]) | ((uint32_t)float_to_bf16(vals[1]) << 16u),
+        (uint32_t)float_to_bf16(vals[2]) | ((uint32_t)float_to_bf16(vals[3]) << 16u));
+    float sum = fmaf(vals[0], vals[0], fmaf(vals[1], vals[1], fmaf(vals[2], vals[2], vals[3] * vals[3])));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+    if (lane == 0) *nw_out = sum;
+}
+
 /* Launch 2: 64-WG x 512T overlapped dn_q prefetch + wait + fused norm/quant + iu8 WMMA W_down & W_up. */
 template <int M_CAP>
 __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) {
@@ -173,52 +215,15 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
         __syncthreads();
         const int d0 = tid * 4;
         for (int wi = wg; wi < n_norm; wi += 64) {
-            const int r = wi >> 2;
-            const int s = wi & 3;
-            const long long base = ((long long)r * 4 + s) * DIMS + d0;
-            const uint2 rh = *gl(reinterpret_cast<const uint2 *>(a.h + base));
-            float vals[4], lv[4], pv[4];
-            hc_unpack_bf16x4(rh, vals);
-            const float inj = bf16_to_float(a.inj_in[(long long)r * 4 + s]);
-            const float4 l4 = *reinterpret_cast<const float4 *>(a.local_branch_f32 + (size_t)r * DIMS + (size_t)d0);
-            hc_unpack_f16_u2(hc_pack_f32x4_to_f16_u2(l4), lv);
+            const int r = wi >> 2, s = wi & 3;
+            float vals[4], lv[4], pv[4], br[4];
+            hc_unpack_f16_u2(hc_pack_f32x4_to_f16_u2(*reinterpret_cast<const float4 *>(a.local_branch_f32 + (size_t)r * DIMS + (size_t)d0)), lv);
             hc_unpack_f16_u2(*reinterpret_cast<const uint2 *>(a.local_recv_base + p2p_off + (size_t)r * DIMS + (size_t)d0), pv);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float br = round_k<2>((a.rank == 0u) ? (lv[j] + pv[j]) : (pv[j] + lv[j]));
-                vals[j] = round_k<2>(vals[j] + round_k<2>(br * inj));
-            }
-            const uint2 ho = make_uint2(
-                (uint32_t)float_to_bf16(vals[0]) | ((uint32_t)float_to_bf16(vals[1]) << 16u),
-                (uint32_t)float_to_bf16(vals[2]) | ((uint32_t)float_to_bf16(vals[3]) << 16u)
-            );
-            *reinterpret_cast<uint2 *>(a.h + base) = ho;
-
-            float sum = fmaf(vals[0], vals[0], fmaf(vals[1], vals[1], fmaf(vals[2], vals[2], vals[3] * vals[3])));
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
-            if (lane == 0) sm.norm[wave] = sum;
+            for (int j = 0; j < 4; ++j) br[j] = round_k<2>((a.rank == 0u) ? (lv[j] + pv[j]) : (pv[j] + lv[j]));
+            hc_inject_stream(a, br, vals, &sm.norm[wave], r, s, d0, lane);
             __syncthreads();
-            const float tot = ((sm.norm[0] + sm.norm[1]) + (sm.norm[2] + sm.norm[3]))
-                            + ((sm.norm[4] + sm.norm[5]) + (sm.norm[6] + sm.norm[7]))
-                            + ((sm.norm[8] + sm.norm[9]) + (sm.norm[10] + sm.norm[11]))
-                            + ((sm.norm[12] + sm.norm[13]) + (sm.norm[14] + sm.norm[15]));
-            const float rinv = rsqrtf(tot * (1.0f / 2048.0f) + a.eps);
-            const float4 sc = *gl(reinterpret_cast<const float4 *>(a.scale + (long long)s * DIMS + d0));
-            const float y0 = round_k<2>((vals[0] * rinv) * sc.x);
-            const float y1 = round_k<2>((vals[1] * rinv) * sc.y);
-            const float y2 = round_k<2>((vals[2] * rinv) * sc.z);
-            const float y3 = round_k<2>((vals[3] * rinv) * sc.w);
-            *reinterpret_cast<uint2 *>(a.x_out + base) = make_uint2(
-                (uint32_t)float_to_bf16(y0) | ((uint32_t)float_to_bf16(y1) << 16u),
-                (uint32_t)float_to_bf16(y2) | ((uint32_t)float_to_bf16(y3) << 16u)
-            );
-            float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
-            const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
-            if (lane == 0) a.x_sc[(long long)r * 64 + s * 16 + wave] = amax * (1.0f / 127.0f);
-            *reinterpret_cast<uint32_t *>(a.x_q + base) = hc_iu8_pack4(y0, y1, y2, y3, inv);
+            hc_norm_quant_stream(a, vals, sm.norm, r, s, d0, wave, lane);
             __syncthreads();
         }
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
@@ -498,41 +503,17 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
 
 } /* anonymous namespace */
 
-extern "C" __global__ void __launch_bounds__(512)
-q4_tp2_hc_wait_iu8_m8_k(const Tp2HcWaitIu8Args a) {
 #if TF_DEVICE_WMMA_GFX12
-    tp2_hc_wait_iu8_body<8>(a);
+extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m8_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<8>(a); }
+extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m16_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<16>(a); }
+extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m32_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<32>(a); }
+extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m64_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<64>(a); }
 #else
-    (void)a; __builtin_trap();
+extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m8_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); }
+extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m16_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); }
+extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m32_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); }
+extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m64_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); }
 #endif
-}
-
-extern "C" __global__ void __launch_bounds__(512)
-q4_tp2_hc_wait_iu8_m16_k(const Tp2HcWaitIu8Args a) {
-#if TF_DEVICE_WMMA_GFX12
-    tp2_hc_wait_iu8_body<16>(a);
-#else
-    (void)a; __builtin_trap();
-#endif
-}
-
-extern "C" __global__ void __launch_bounds__(512)
-q4_tp2_hc_wait_iu8_m32_k(const Tp2HcWaitIu8Args a) {
-#if TF_DEVICE_WMMA_GFX12
-    tp2_hc_wait_iu8_body<32>(a);
-#else
-    (void)a; __builtin_trap();
-#endif
-}
-
-extern "C" __global__ void __launch_bounds__(512)
-q4_tp2_hc_wait_iu8_m64_k(const Tp2HcWaitIu8Args a) {
-#if TF_DEVICE_WMMA_GFX12
-    tp2_hc_wait_iu8_body<64>(a);
-#else
-    (void)a; __builtin_trap();
-#endif
-}
 
 static void q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
     void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out,

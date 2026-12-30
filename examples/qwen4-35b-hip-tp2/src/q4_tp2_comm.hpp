@@ -54,6 +54,7 @@ struct Q4Tp2Comm {
     void              *step_host_8k;    /* pinned Q4Tp2StepHostBuf sized for 8192-row prefill */
     void              *tp2_graphs_256;  /* 256-entry TP=2 verify graph cache */
     void              *df_abs_graphs_64;/* 64-entry direct-indexed DFlash2 absorb graph cache */
+    void              *p4_state; void (*p4_cleanup)(void *); /* Pass-4 W128 shared expert & coalesced IO */
 };
 
 static SfStatus q4_sock_write_all(int fd, const void *buf, size_t n) {
@@ -95,11 +96,7 @@ static SfStatus q4_tp2_comm_init(
     size_t err_cap
 ) {
     memset(comm, 0, sizeof(*comm));
-    if (topo == NULL || topo->tp_size <= 1u) {
-        comm->enabled = 0u;
-        comm->world_size = 1u;
-        return SF_OK;
-    }
+    if (topo == NULL || topo->tp_size <= 1u) { comm->enabled = 0u; comm->world_size = 1u; return SF_OK; }
     if (topo->tp_size != 2u) {
         snprintf(err, err_cap, "q4_tp2_comm supports tp_size=2, got %u", topo->tp_size);
         return SF_ERR_UNSUPPORTED;
@@ -245,6 +242,7 @@ static void q4_tp2_comm_destroy(Q4Tp2Comm *comm) {
     }
     if (comm->aux_stream != nullptr) (void)hipStreamDestroy(comm->aux_stream);
     if (comm->step_host_8k != nullptr) (void)hipHostFree(comm->step_host_8k);
+    if (comm->p4_state != nullptr && comm->p4_cleanup != nullptr) comm->p4_cleanup(comm->p4_state);
     memset(comm, 0, sizeof(*comm));
 }
 

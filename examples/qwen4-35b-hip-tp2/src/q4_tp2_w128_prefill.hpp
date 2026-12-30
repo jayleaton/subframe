@@ -508,4 +508,6 @@ static inline void q4_tp2_dense_f16_pair_wmma(
     );
 }
 
+#include "q4_tp2_w128_prefill_rs.hpp"
+
 #endif /* Q4_TP2_W128_PREFILL_HPP */

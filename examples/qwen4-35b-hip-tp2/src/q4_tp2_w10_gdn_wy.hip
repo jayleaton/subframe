@@ -9,6 +9,7 @@
 
 #include "q4_w10_api.hpp"
 #include "recurrence/gdn_wy_kernels.hpp"
+#include "q4_tp2_gdn_wy_dv32.hpp"
 
 static inline size_t q4_wy_align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
@@ -36,21 +37,19 @@ __global__ void __launch_bounds__(256) q4_wy_store_conv_k(
     if (i < n_conv) conv_bf16[i] = tf::rocm::wy_f_to_bf16(conv_f32[i]);
 }
 
-void q4_tp2_w10_gdn_wy_prefill(
+void q4_tp2_w10_gdn_wy_prefill_q(
     const void *qkv_bf16, const float *conv_w, uint16_t *conv_state_bf16,
     const void *a_bf16, const void *b_bf16, const float *a_log, const float *dt_bias,
     float *ssm_state_f32, const float *norm_w, const void *z_bf16, void *out_bf16,
+    int8_t *out_xq, float *out_xsc,
     uint32_t rows, uint32_t key_heads, uint32_t value_heads,
-    int sigmoid_gate, float eps, Q4W10Scratch *sc, hipStream_t stream,
-    hipStream_t aux_stream, hipEvent_t wy_ready[2], hipEvent_t wy_free[2]
+    int sigmoid_gate, float eps, Q4W10Scratch *sc, hipStream_t stream
 ) {
     if (rows == 0u) return;
     constexpr uint32_t kBt = (uint32_t)tf::rocm::kWyBt;
     constexpr uint32_t kD  = (uint32_t)tf::rocm::kWyD;
-    (void)aux_stream; (void)wy_ready; (void)wy_free;
     const uint32_t kSubMax = (value_heads <= 16u) ? 2048u : 768u;
-    const int use_overlap = 0;
-    const uint32_t n_slots = 1u;
+    const int use_dv32 = (value_heads == 16u && key_heads == 8u) ? 1 : 0;
 
     const uint32_t ch = (2u * key_heads + value_heads) * kD;
     const uint32_t n_conv = 3u * ch;
@@ -68,26 +67,24 @@ void q4_tp2_w10_gdn_wy_prefill(
     off += 512u;
     uint16_t *vb_sub = (uint16_t *)(sc->arena + off);
     off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * kD * sizeof(uint16_t));
-
-    uint16_t *q_sub[2] = { nullptr, nullptr };
-    uint16_t *k_kt_sub[2] = { nullptr, nullptr };
-    float    *g2_sub[2] = { nullptr, nullptr };
-    float    *b_sub[2] = { nullptr, nullptr };
-    float    *bg_sub[2] = { nullptr, nullptr };
-    uint16_t *lw_buf[2] = { nullptr, nullptr };
-    for (uint32_t s = 0u; s < n_slots; ++s) {
-        q_sub[s] = (uint16_t *)(sc->arena + off);
-        off += q4_wy_align256((size_t)chunks_cap * key_heads * kBt * kD * sizeof(uint16_t));
-        k_kt_sub[s] = (uint16_t *)(sc->arena + off);
-        off += q4_wy_align256((size_t)chunks_cap * key_heads * kBt * kD * sizeof(uint16_t));
-        g2_sub[s] = (float *)(sc->arena + off);
-        off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
-        b_sub[s] = (float *)(sc->arena + off);
-        off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
-        bg_sub[s] = (float *)(sc->arena + off);
-        off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
-        lw_buf[s] = (uint16_t *)(sc->arena + off);
-        off += q4_wy_align256((size_t)chunks_cap * value_heads * (size_t)tf::rocm::kWyLwStride * sizeof(uint16_t));
+    uint16_t *q_sub = (uint16_t *)(sc->arena + off);
+    off += q4_wy_align256((size_t)chunks_cap * key_heads * kBt * kD * sizeof(uint16_t));
+    uint16_t *k_kt_sub = (uint16_t *)(sc->arena + off);
+    off += q4_wy_align256((size_t)chunks_cap * key_heads * kBt * kD * sizeof(uint16_t));
+    float *g2_sub = (float *)(sc->arena + off);
+    off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
+    float *b_sub = (float *)(sc->arena + off);
+    off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
+    float *bg_sub = (float *)(sc->arena + off);
+    off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
+    uint16_t *lw_buf = (uint16_t *)(sc->arena + off);
+    off += q4_wy_align256((size_t)chunks_cap * value_heads * (size_t)tf::rocm::kWyLwStride * sizeof(uint16_t));
+    float *oo_f32 = nullptr, *part_ss = nullptr;
+    if (use_dv32) {
+        oo_f32 = (float *)(sc->arena + off);
+        off += q4_wy_align256((size_t)sub_cap * value_heads * kD * sizeof(float));
+        part_ss = (float *)(sc->arena + off);
+        off += q4_wy_align256((size_t)sub_cap * value_heads * 8u * sizeof(float));
     }
 
     q4_wy_prep_state_k<<<(n_conv + 255u) / 256u, 256u, 0, stream>>>(
@@ -100,13 +97,10 @@ void q4_tp2_w10_gdn_wy_prefill(
     const uint16_t *z16 = (const uint16_t *)z_bf16;
     uint16_t *out16 = (uint16_t *)out_bf16;
 
-    uint32_t pass = 0u;
-    for (uint32_t sub_off = 0u; sub_off < rows; sub_off += sub_cap, ++pass) {
+    for (uint32_t sub_off = 0u; sub_off < rows; sub_off += sub_cap) {
         const uint32_t sub_len = (rows - sub_off < sub_cap) ? (rows - sub_off) : sub_cap;
         const uint32_t chunks = (sub_len + kBt - 1u) / kBt;
         const int write_nst = (sub_off == 0u) ? 1 : 0;
-        const uint32_t b = use_overlap ? (pass & 1u) : 0u;
-        if (use_overlap && pass >= 2u) (void)hipStreamWaitEvent(stream, wy_free[b], 0);
 
         tf::rocm::WyConvArgs ca{};
         ca.qkv = qkv_bf16; ca.cw = conv_w; ca.cst = cst_f32;
@@ -115,8 +109,8 @@ void q4_tp2_w10_gdn_wy_prefill(
         ca.qk_eps = eps * (1.0f / 128.0f);
         ca.a_in = a_bf16; ca.b_in = b_bf16;
         ca.a_log = a_log; ca.dt_bias = dt_bias;
-        ca.q_sub = q_sub[b]; ca.k_sub = k_kt_sub[b]; ca.vb_sub = vb_sub;
-        ca.g2_sub = g2_sub[b]; ca.b_sub = b_sub[b]; ca.bg_sub = bg_sub[b];
+        ca.q_sub = q_sub; ca.k_sub = k_kt_sub; ca.vb_sub = vb_sub;
+        ca.g2_sub = g2_sub; ca.b_sub = b_sub; ca.bg_sub = bg_sub;
         ca.kind = 2;
         ca.sub_off = (int)sub_off; ca.sub_len = (int)sub_len; ca.total_len = (int)rows;
         ca.key_heads = (int)key_heads; ca.value_heads = (int)value_heads;
@@ -127,32 +121,51 @@ void q4_tp2_w10_gdn_wy_prefill(
         tf_gdn_wy_conv<<<n_main + n_g + n_st, 64u, 0, stream>>>(ca);
 
         tf_gdn_wy_prep<<<dim3(chunks, key_heads, 1u), 256u, 0, stream>>>(
-            q_sub[b], k_kt_sub[b], vb_sub, g2_sub[b], b_sub[b], bg_sub[b], lw_buf[b],
+            q_sub, k_kt_sub, vb_sub, g2_sub, b_sub, bg_sub, lw_buf,
             (int)sub_len, (int)key_heads, (int)value_heads
         );
 
-        hipStream_t rec_s = stream;
-        if (use_overlap) {
-            (void)hipEventRecord(wy_ready[b], stream);
-            (void)hipStreamWaitEvent(aux_stream, wy_ready[b], 0);
-            rec_s = aux_stream;
+        if (use_dv32) {
+            Q4Tp2WyRecDv32Args da{};
+            da.q_sub = q_sub; da.kt_sub = k_kt_sub; da.lw_buf = lw_buf; da.g2_sub = g2_sub;
+            da.state = ssm_state_f32; da.oo_f32 = oo_f32; da.part_ss = part_ss;
+            da.sub_len = (int)sub_len; da.key_heads = (int)key_heads; da.value_heads = (int)value_heads;
+            q4_tp2_gdn_wy_rec_dv32_k<<<dim3(value_heads, 4u, 1u), 256u, 0, stream>>>(da);
+            q4_tp2_gdn_gnorm_quant_w128_k<<<sub_len, 256u, 0, stream>>>(
+                oo_f32, part_ss, norm_w, z16 + (size_t)sub_off * vw,
+                out16 ? (out16 + (size_t)sub_off * vw) : nullptr,
+                out_xq ? (out_xq + (size_t)sub_off * vw) : nullptr,
+                out_xsc ? (out_xsc + sub_off) : nullptr,
+                sigmoid_gate, eps
+            );
+        } else {
+            tf::rocm::WyRecArgs ra{};
+            ra.q_sub = q_sub; ra.kt_sub = k_kt_sub; ra.lw_buf = lw_buf; ra.g2_sub = g2_sub;
+            ra.state = ssm_state_f32; ra.norm_w = norm_w;
+            ra.z = z16 + (size_t)sub_off * vw;
+            ra.out = out16 + (size_t)sub_off * vw;
+            ra.suh = nullptr; ra.norm_eps = eps; ra.kind = 2;
+            ra.sigmoid_gate = sigmoid_gate;
+            ra.sub_len = (int)sub_len; ra.key_heads = (int)key_heads; ra.value_heads = (int)value_heads;
+            tf_gdn_wy_rec<<<value_heads, 512u, 0, stream>>>(ra);
         }
-
-        tf::rocm::WyRecArgs ra{};
-        ra.q_sub = q_sub[b]; ra.kt_sub = k_kt_sub[b]; ra.lw_buf = lw_buf[b]; ra.g2_sub = g2_sub[b];
-        ra.state = ssm_state_f32; ra.norm_w = norm_w;
-        ra.z = z16 + (size_t)sub_off * vw;
-        ra.out = out16 + (size_t)sub_off * vw;
-        ra.suh = nullptr; ra.norm_eps = eps; ra.kind = 2;
-        ra.sigmoid_gate = sigmoid_gate;
-        ra.sub_len = (int)sub_len; ra.key_heads = (int)key_heads; ra.value_heads = (int)value_heads;
-        tf_gdn_wy_rec<<<value_heads, 512u, 0, rec_s>>>(ra);
-
-        if (use_overlap) (void)hipEventRecord(wy_free[b], aux_stream);
     }
 
-    if (use_overlap && pass > 0u) (void)hipStreamWaitEvent(stream, wy_free[(pass - 1u) & 1u], 0);
     q4_wy_store_conv_k<<<(n_conv + 255u) / 256u, 256u, 0, stream>>>(nst_f32, conv_state_bf16, n_conv);
+}
+
+void q4_tp2_w10_gdn_wy_prefill(
+    const void *qkv_bf16, const float *conv_w, uint16_t *conv_state_bf16,
+    const void *a_bf16, const void *b_bf16, const float *a_log, const float *dt_bias,
+    float *ssm_state_f32, const float *norm_w, const void *z_bf16, void *out_bf16,
+    uint32_t rows, uint32_t key_heads, uint32_t value_heads,
+    int sigmoid_gate, float eps, Q4W10Scratch *sc, hipStream_t stream,
+    hipStream_t aux_stream, hipEvent_t wy_ready[2], hipEvent_t wy_free[2]
+) {
+    (void)aux_stream; (void)wy_ready; (void)wy_free;
+    q4_tp2_w10_gdn_wy_prefill_q(qkv_bf16, conv_w, conv_state_bf16, a_bf16, b_bf16, a_log, dt_bias,
+        ssm_state_f32, norm_w, z_bf16, out_bf16, nullptr, nullptr,
+        rows, key_heads, value_heads, sigmoid_gate, eps, sc, stream);
 }
 
 void q4_w10_gdn_wy_prefill(

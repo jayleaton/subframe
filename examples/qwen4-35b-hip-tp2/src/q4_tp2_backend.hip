@@ -111,6 +111,46 @@ extern "C" SfStatus q4_backend_slot_commit_batch(
     return SF_OK;
 }
 
+static SfStatus q4_tp2_convert_tiled_i8_to_w128(
+    Q4DevProj *p, float **d_wtmp_cache, size_t *d_wtmp_cap,
+    size_t *total_bytes, hipStream_t stream, char *err, size_t err_cap
+) {
+    if (p == nullptr || p->kind != Q4_PROJ_INT8_W32_TILED
+        || (p->N & 127u) != 0u || (p->K & 127u) != 0u) return SF_OK;
+    const uint32_t nkb = p->K >> 7u;
+    const uint32_t chunk_n = (p->N < 4096u) ? p->N : 4096u;
+    const size_t need = (size_t)chunk_n * p->K;
+    if (*d_wtmp_cap < need) {
+        if (*d_wtmp_cache != nullptr) (void)hipFree(*d_wtmp_cache);
+        Q4_HIP_CK(hipMalloc((void **)d_wtmp_cache, need * sizeof(float)), err, err_cap);
+        *d_wtmp_cap = need;
+    }
+    void *nw = nullptr, *ns = nullptr;
+    const size_t w_bytes = (size_t)p->N * p->K;
+    const size_t s_bytes = (size_t)p->N * 2u;
+    Q4_HIP_CK(hipMalloc(&nw, w_bytes), err, err_cap);
+    Q4_HIP_CK(hipMalloc(&ns, s_bytes), err, err_cap);
+    for (uint32_t n_base = 0u; n_base < p->N; n_base += chunk_n) {
+        const uint32_t cur_n = ((p->N - n_base) < chunk_n) ? (p->N - n_base) : chunk_n;
+        q4_tp2_tiled_i8_w32_deq_k<<<dim3(cur_n >> 4u, p->K >> 5u), 32, 0, stream>>>(
+            (const uint64_t *)p->w, (const uint16_t *)p->suh, *d_wtmp_cache, n_base, p->K
+        );
+        q4_tp2_row_amax_f32_to_f16_k<<<cur_n, 256, 0, stream>>>(
+            *d_wtmp_cache, (uint16_t *)ns, n_base, p->K
+        );
+        q4_tp2_pack_f32_to_w128_k<<<dim3(cur_n >> 4u, nkb), 128, 0, stream>>>(
+            *d_wtmp_cache, (uint4 *)nw, (const uint16_t *)ns, n_base, p->K
+        );
+    }
+    Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
+    const size_t old_bytes = w_bytes + ((size_t)p->N * (p->K >> 5u) * 2u);
+    if (total_bytes != nullptr) *total_bytes = *total_bytes + w_bytes + s_bytes - old_bytes;
+    (void)hipFree(p->w); (void)hipFree(p->suh);
+    p->w = nw; p->suh = ns; p->svh = nullptr; p->k_bits = 0u;
+    p->kind = Q4_TP2_PROJ_INT8_W128;
+    return SF_OK;
+}
+
 static SfStatus q4_tp2_post_alloc_scratch(
     Q4Backend *be, Q4StIndex *st, const char *model_dir, char *err, size_t err_cap
 ) {
@@ -177,6 +217,38 @@ static SfStatus q4_tp2_post_alloc_scratch(
             else { ps[np++] = &L->qsa.q_proj; ps[np++] = &L->qsa.k_proj; ps[np++] = &L->qsa.v_proj; ps[np++] = &L->qsa.o_proj; ps[np++] = &L->qsa.idx_qkv; }
             for (int j = 0; j < np && s == SF_OK; ++j)
                 s = q4_tp2_convert_proj_to_w128(ps[j], &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+        }
+        if (s == SF_OK && be->ple.enabled)
+            s = q4_tp2_convert_tiled_i8_to_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+        if (s == SF_OK && be->comm.enabled && be->cfg.num_layers <= 64u) {
+            Q4Tp2P4State *p4 = (Q4Tp2P4State *)calloc(1u, sizeof(Q4Tp2P4State));
+            if (p4 != nullptr) {
+                p4->num_layers = be->cfg.num_layers;
+                be->comm.p4_state = p4;
+                be->comm.p4_cleanup = q4_tp2_p4_state_destroy;
+                Q4_HIP_CK(hipMalloc((void **)&p4->d_in64, sizeof(Q4Tp2StepIn64)), err, err_cap);
+                Q4_HIP_CK(hipHostMalloc((void **)&p4->h_in64, sizeof(Q4Tp2StepIn64), 0), err, err_cap);
+                Q4_HIP_CK(hipMalloc((void **)&p4->d_out64, sizeof(Q4Tp2StepOut64)), err, err_cap);
+                Q4_HIP_CK(hipHostMalloc((void **)&p4->h_out64, sizeof(Q4Tp2StepOut64), 0), err, err_cap);
+                Q4_HIP_CK(hipMalloc((void **)&p4->d_df_out, sizeof(Q4Tp2DfOut64)), err, err_cap);
+                Q4_HIP_CK(hipHostMalloc((void **)&p4->h_df_out, sizeof(Q4Tp2DfOut64), 0), err, err_cap);
+                Q4_HIP_CK(hipMemset(p4->d_in64, 0, sizeof(Q4Tp2StepIn64)), err, err_cap);
+                for (uint32_t i = 0u; i < be->cfg.num_layers && s == SF_OK; ++i) {
+                    const Q4DevMoe &m = be->layers[i].moe;
+                    if (m.sh_gate_proj.kind == Q4_PROJ_EXL3 && m.sh_gate_proj.k_bits == 8u
+                        && m.sh_up_proj.kind == Q4_PROJ_EXL3 && m.sh_up_proj.k_bits == 8u
+                        && m.sh_down_proj.kind == Q4_PROJ_EXL3 && m.sh_down_proj.k_bits == 8u) {
+                        s = q4_tp2_clone_exl3_to_w128(&m.sh_gate_proj, &p4->sh_w128[i][0], &p4->sh_w128[i][1],
+                            &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+                        if (s == SF_OK)
+                            s = q4_tp2_clone_exl3_to_w128(&m.sh_up_proj, &p4->sh_w128[i][2], &p4->sh_w128[i][3],
+                                &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+                        if (s == SF_OK)
+                            s = q4_tp2_clone_exl3_to_w128(&m.sh_down_proj, &p4->sh_w128[i][4], &p4->sh_w128[i][5],
+                                &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+                    }
+                }
+            }
         }
         if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
         if (s != SF_OK) return s;
@@ -247,17 +319,24 @@ extern "C" SfStatus q4_backend_step(
                          uint32_t c_nslots, const uint32_t *c_toks, uint32_t M,
                          int c_want_logits, int c_all_logits, uint32_t c_topk,
                          uint32_t *c_out_toks, uint32_t *c_out_tids, float *c_out_tvals, float *c_out_lse) -> SfStatus {
-        memcpy(hb->tokens, c_toks, (size_t)M * 4u);
+        Q4Tp2P4State *p4 = q4_tp2_get_p4(&be->comm);
+        const bool use_in64 = (M <= 64u && c_nslots <= 8u && be->cfg.hidden_size == 2048u
+                               && p4 != nullptr && p4->d_in64 != nullptr);
+        uint32_t *h_tok_dst = use_in64 ? p4->h_in64->tokens : hb->tokens;
+        uint32_t *h_pos_dst = use_in64 ? p4->h_in64->pos : hb->pos;
+        uint16_t **h_rng_dst = use_in64 ? p4->h_in64->rings : hb->rings;
+        memcpy(h_tok_dst, c_toks, (size_t)M * 4u);
         uint32_t max_pos = 0u, ro = 0u;
         const int need_ple_io = (be->ple.enabled && be->st_ref != nullptr && be->st_ref->ple_num_shards > 0u);
-        const int skip_r1_ple = (need_ple_io && be->topo.tp_rank != 0u && M > 64u);
+        const int sp_early_ple = (need_ple_io && q4_tp2_can_sp_early_ple(be, c_nslots, M)) ? 1 : 0;
+        const int skip_r1_ple = (need_ple_io && !sp_early_ple && be->topo.tp_rank != 0u && M > 64u);
         for (uint32_t b = 0u; b < c_nslots; ++b) {
             Q4HipSlot *sl = &be->slots[c_sids[b]];
             uint32_t rc = c_rc[b];
             for (uint32_t r = 0u; r < rc; ++r) {
                 uint32_t p = c_pos0[b] + r;
-                hb->pos[ro + r] = p;
-                hb->rings[ro + r] = sl->tap_ring;
+                h_pos_dst[ro + r] = p;
+                h_rng_dst[ro + r] = sl->tap_ring;
                 if (p > max_pos) max_pos = p;
             }
             if (need_ple_io) {
@@ -280,21 +359,32 @@ extern "C" SfStatus q4_backend_step(
             }
             ro += rc;
         }
-        if (need_ple_io && !skip_r1_ple)
-            q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, M * Q4_NGRAM_HEADS, be->h_ple_pinned);
-
-        Q4_HIP_CK(hipMemcpyAsync(be->d_token_ids, hb->tokens, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
-        Q4_HIP_CK(hipMemcpyAsync(be->d_pos, hb->pos, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
-        Q4_HIP_CK(hipMemcpyAsync(be->d_slot_rings, hb->rings, (size_t)M * sizeof(uint16_t *), hipMemcpyHostToDevice, be->stream), err, err_cap);
-        if (M <= 64u && c_nslots <= 8u) {
+        const uint32_t ple_rows = sp_early_ple ? (M >> 1u) : M;
+        const uint32_t ple_r0 = sp_early_ple ? (be->comm.rank * ple_rows) : 0u;
+        if (use_in64) {
             if (!is_verify) q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
-            q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, is_verify ? 1 : 0, &hb->slot_meta);
-            Q4_HIP_CK(hipMemcpyAsync(be->d_slot_meta, &hb->slot_meta, sizeof(Q4SlotExecMeta), hipMemcpyHostToDevice, be->stream), err, err_cap);
+            q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, is_verify ? 1 : 0, &p4->h_in64->slot_meta);
+            if (need_ple_io)
+                q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, M * Q4_NGRAM_HEADS, p4->h_in64->ple_emb);
+            const size_t h2d_b = offsetof(Q4Tp2StepIn64, ple_emb) + (need_ple_io ? (size_t)M * be->cfg.hidden_size * 2u : 0u);
+            Q4_HIP_CK(hipMemcpyAsync(p4->d_in64, p4->h_in64, h2d_b, hipMemcpyHostToDevice, be->stream), err, err_cap);
         } else {
-            q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
-        }
-        if (need_ple_io && !skip_r1_ple) {
-            Q4_HIP_CK(hipMemcpyAsync(be->d_ple_emb, be->h_ple_pinned, (size_t)M * be->cfg.hidden_size * 2u, hipMemcpyHostToDevice, be->stream), err, err_cap);
+            if (need_ple_io && !skip_r1_ple)
+                q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids + (size_t)ple_r0 * Q4_NGRAM_HEADS,
+                                      ple_rows * Q4_NGRAM_HEADS, be->h_ple_pinned);
+            Q4_HIP_CK(hipMemcpyAsync(be->d_token_ids, hb->tokens, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
+            Q4_HIP_CK(hipMemcpyAsync(be->d_pos, hb->pos, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
+            Q4_HIP_CK(hipMemcpyAsync(be->d_slot_rings, hb->rings, (size_t)M * sizeof(uint16_t *), hipMemcpyHostToDevice, be->stream), err, err_cap);
+            if (M <= 64u && c_nslots <= 8u) {
+                if (!is_verify) q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
+                q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, is_verify ? 1 : 0, &hb->slot_meta);
+                Q4_HIP_CK(hipMemcpyAsync(be->d_slot_meta, &hb->slot_meta, sizeof(Q4SlotExecMeta), hipMemcpyHostToDevice, be->stream), err, err_cap);
+            } else {
+                q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
+            }
+            if (need_ple_io && !skip_r1_ple) {
+                Q4_HIP_CK(hipMemcpyAsync(be->d_ple_emb, be->h_ple_pinned, (size_t)ple_rows * be->cfg.hidden_size * 2u, hipMemcpyHostToDevice, be->stream), err, err_cap);
+            }
         }
 
         const int is_sparse = (max_pos >= be->cfg.indexer_budget) ? 1 : 0;
@@ -339,8 +429,15 @@ extern "C" SfStatus q4_backend_step(
         }
 
         uint32_t copy_out_n = 0u, copy_topk_lr = 0u;
-        if (c_want_logits && be->topo.tp_rank == 0u) {
-            uint32_t lr = (is_verify || c_all_logits) ? M : c_nslots;
+        const uint32_t lr = (is_verify || c_all_logits) ? M : c_nslots;
+        const bool use_out64 = (c_want_logits && be->topo.tp_rank == 0u && use_in64
+                                && p4->d_out64 != nullptr && lr <= 64u && c_topk <= 64u);
+        if (use_out64) {
+            const size_t d2h_b = (c_topk > 0u)
+                ? (offsetof(Q4Tp2StepOut64, out_top_vals) + (size_t)lr * c_topk * 4u)
+                : ((size_t)lr * 4u);
+            Q4_HIP_CK(hipMemcpyAsync(p4->h_out64, p4->d_out64, d2h_b, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+        } else if (c_want_logits && be->topo.tp_rank == 0u) {
             if (c_out_toks != nullptr) {
                 if (is_verify || !c_all_logits) {
                     Q4_HIP_CK(hipMemcpyAsync(hb->out_tokens, be->d_out_tokens, (size_t)lr * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
@@ -369,11 +466,26 @@ extern "C" SfStatus q4_backend_step(
             }
         }
         Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
-        if (copy_out_n > 0u && c_out_toks != nullptr) memcpy(c_out_toks, hb->out_tokens, (size_t)copy_out_n * 4u);
-        if (copy_topk_lr > 0u) {
-            memcpy(c_out_tids, hb->out_top_ids, (size_t)copy_topk_lr * c_topk * 4u);
-            memcpy(c_out_tvals, hb->out_top_vals, (size_t)copy_topk_lr * c_topk * 4u);
-            memcpy(c_out_lse, hb->out_lse, (size_t)copy_topk_lr * 4u);
+        if (use_out64) {
+            if (c_out_toks != nullptr) {
+                if (is_verify || !c_all_logits) memcpy(c_out_toks, p4->h_out64->out_tokens, (size_t)lr * 4u);
+                else {
+                    uint32_t r_off = 0u;
+                    for (uint32_t b = 0u; b < c_nslots; ++b) { c_out_toks[b] = p4->h_out64->out_tokens[r_off + c_rc[b] - 1u]; r_off += c_rc[b]; }
+                }
+            }
+            if (c_topk > 0u) {
+                memcpy(c_out_tids, p4->h_out64->out_top_ids, (size_t)lr * c_topk * 4u);
+                memcpy(c_out_tvals, p4->h_out64->out_top_vals, (size_t)lr * c_topk * 4u);
+                memcpy(c_out_lse, p4->h_out64->out_lse, (size_t)lr * 4u);
+            }
+        } else {
+            if (copy_out_n > 0u && c_out_toks != nullptr) memcpy(c_out_toks, hb->out_tokens, (size_t)copy_out_n * 4u);
+            if (copy_topk_lr > 0u) {
+                memcpy(c_out_tids, hb->out_top_ids, (size_t)copy_topk_lr * c_topk * 4u);
+                memcpy(c_out_tvals, hb->out_top_vals, (size_t)copy_topk_lr * c_topk * 4u);
+                memcpy(c_out_lse, hb->out_lse, (size_t)copy_topk_lr * 4u);
+            }
         }
         return SF_OK;
     };

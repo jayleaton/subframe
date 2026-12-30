@@ -124,6 +124,68 @@ q4_w10_sparse_vreg1_gate_meta_k(Q4W10VregMetaArgs ma) {
 #endif
 }
 
+#include "q4_tp2_qsa_prep_fused.hpp"
+
+void q4_tp2_w10_qsa_prep_and_decode_meta(
+    const void *q_in, const void *k_in, const void *v_in, const void *idx_qkv,
+    const float *q_norm, const float *k_norm, const float *iq_norm, const float *ik_norm,
+    const uint32_t *pos, float *q_f32, float *idx_q_f32,
+    const void *slot_meta_ptr, size_t kv_l, size_t idx_rl, size_t idx_pl,
+    void *out_bf16, uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t idx_heads,
+    uint32_t rotary, uint32_t max_seq, int is_sparse, float scale, float theta, float eps,
+    Q4W10Scratch *sc, hipStream_t stream
+) {
+    const uint32_t kParts = (kv_heads == 1u && M <= 4u) ? 32u : 16u;
+    constexpr long long kIdStride = 2052;
+    const uint32_t max_blk = (max_seq + 3u) >> 2u;
+    const long long score_stride = (long long)((max_blk + 3u) & ~3u);
+
+    size_t off = 0u;
+    int *complete = (int *)(sc->arena + off); off += q4_qsa_align256(M * sizeof(int));
+    int *ends     = (int *)(sc->arena + off); off += q4_qsa_align256(M * sizeof(int));
+    int *count    = (int *)(sc->arena + off); off += q4_qsa_align256(M * sizeof(int));
+    int *sparse   = (int *)(sc->arena + off); off += q4_qsa_align256(M * sizeof(int));
+    float *scores = (float *)(sc->arena + off); off += q4_qsa_align256((size_t)M * score_stride * sizeof(float));
+    int *ids      = (int *)(sc->arena + off); off += q4_qsa_align256((size_t)M * kIdStride * sizeof(int));
+    float *parts_o = (float *)(sc->arena + off);
+    off += q4_qsa_align256((size_t)M * heads * kParts * 256u * sizeof(float));
+    float *parts_ms = (float *)(sc->arena + off);
+
+    const Q4SlotExecMeta *meta = reinterpret_cast<const Q4SlotExecMeta *>(slot_meta_ptr);
+    const uint32_t grid_x = heads + 2u * kv_heads + 1u + (is_sparse ? idx_heads : 0u);
+    q4_tp2_qsa_prep_meta_fused_k<<<dim3(grid_x, M, 1u), 256u, 0, stream>>>(
+        static_cast<const uint16_t *>(q_in), static_cast<const uint16_t *>(k_in),
+        static_cast<const uint16_t *>(v_in), static_cast<const uint16_t *>(idx_qkv),
+        q_norm, k_norm, iq_norm, ik_norm, pos, q_f32, idx_q_f32,
+        meta, kv_l, idx_rl, idx_pl, complete, ends, count, sparse,
+        heads, kv_heads, idx_heads, rotary, max_seq, is_sparse, theta, eps);
+
+    if (is_sparse && idx_q_f32 != nullptr) {
+        const uint32_t n_blk_wg = (max_blk + 7u) / 8u;
+        q4_w10_idx_scores_meta_k<<<dim3(n_blk_wg, M, 1u), 64u, 0, stream>>>(
+            idx_q_f32, meta, idx_pl, complete, scores, (int)M, score_stride, (int)max_blk, 512);
+        if (max_blk <= 8192u) {
+            tf_fn_idx_select_1wg<<<M, 512u, 0, stream>>>(
+                scores, score_stride, complete, ends, ids, kIdStride, count, sparse, 512, 4);
+        } else {
+            const uint32_t nwg = 16u;
+            tf_fn_idx_sel_k1_hist<<<dim3(nwg, M, 1u), 256u, 0, stream>>>(scores, score_stride, complete, sc->sel_work, 512);
+            tf_fn_idx_sel_k2_gather<<<dim3(nwg, M, 1u), 256u, 0, stream>>>(scores, score_stride, complete, sc->sel_work, 512);
+            tf_fn_idx_sel_k3_finish<<<M, 512u, 0, stream>>>(scores, score_stride, complete, ends, sc->sel_work, ids, kIdStride, count, sparse, 512, 4);
+        }
+    }
+
+    Q4W10VregMetaArgs ma{};
+    ma.base.q = q_f32; ma.base.ids = is_sparse ? ids : nullptr; ma.base.id_stride = kIdStride;
+    ma.base.count = count; ma.base.sparse = is_sparse ? sparse : nullptr;
+    ma.base.parts_o = parts_o; ma.base.parts_ms = parts_ms;
+    ma.base.qg = q_in; ma.base.out = out_bf16; ma.base.flags = sc->exl3_flags;
+    ma.base.heads = (int)heads; ma.base.kv_heads = (int)kv_heads;
+    ma.base.cap = (long long)max_seq; ma.base.scale = scale; ma.base.parts = (int)kParts;
+    ma.meta = meta; ma.kv_l = kv_l;
+    q4_w10_sparse_vreg1_gate_meta_k<<<dim3(kv_heads, M, kParts), 256u, 0, stream>>>(ma);
+}
+
 void q4_w10_qsa_decode_meta(
     const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
     const void *slot_meta_ptr, size_t kv_l, size_t idx_pl,
@@ -303,10 +365,10 @@ __global__ void __launch_bounds__(256) q4_w10_qsa_v_idxraw_k(
 __global__ void __launch_bounds__(128) q4_w10_qsa_pool_only_k(
     const uint16_t *__restrict__ idx_qkv, const uint16_t *__restrict__ raw_cache,
     const float *__restrict__ ik_norm, const uint32_t *__restrict__ pos, uint16_t *__restrict__ pool_cache,
-    uint32_t pos_start, uint32_t idx_heads, float theta, float eps
+    uint32_t pos_start, uint32_t first_r, uint32_t idx_heads, float theta, float eps
 ) {
     __shared__ float s_v[128], smem[4];
-    const uint32_t r = blockIdx.x, d = threadIdx.x, p = pos[r];
+    const uint32_t r = first_r + blockIdx.x * 4u, d = threadIdx.x, p = pos[r];
     if ((p & 3u) != 3u) return;
     const uint32_t pb = p >> 2u, width = (idx_heads + 1u) * 128u, k_off = idx_heads * 128u + d;
     float mean = 0.0f;
@@ -350,9 +412,13 @@ void q4_tp2_w10_qsa_prefill_v2(
         k_raw_bf16, (long long)(kv_heads * 256u), 256, k_norm, eps,
         (int)rows, (int)kv_heads, 256, theta, reinterpret_cast<const int *>(pos),
         k_cache_bf16, (long long)max_seq);
-    q4_w10_qsa_pool_only_k<<<rows, 128u, 0, stream>>>(
-        static_cast<const uint16_t *>(idx_qkv_bf16), static_cast<const uint16_t *>(idx_raw_cache_bf16),
-        ik_norm, pos, static_cast<uint16_t *>(idx_pool_cache_bf16), pos_start, idx_heads, theta, eps);
+    const uint32_t first_r = (3u - (pos_start & 3u)) & 3u;
+    const uint32_t n_pool = (rows > first_r) ? ((rows - first_r + 3u) >> 2u) : 0u;
+    if (n_pool > 0u) {
+        q4_w10_qsa_pool_only_k<<<n_pool, 128u, 0, stream>>>(
+            static_cast<const uint16_t *>(idx_qkv_bf16), static_cast<const uint16_t *>(idx_raw_cache_bf16),
+            ik_norm, pos, static_cast<uint16_t *>(idx_pool_cache_bf16), pos_start, first_r, idx_heads, theta, eps);
+    }
     const uint32_t tail_keep = (pos_start + rows) & 3u;
     q4_w10_qsa_v_idxraw_k<<<(rows + 7u) / 8u, 256u, 0, stream>>>(
         static_cast<const uint16_t *>(v_raw_bf16), static_cast<const uint16_t *>(idx_qkv_bf16),

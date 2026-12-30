@@ -9,6 +9,7 @@
 
 #include "q4_tp2_affine4.hpp"
 #include "q4_tp2_sp.hpp"
+#include "q4_tp2_p4_state.hpp"
 
 static constexpr uint32_t Q4_TP2_GRAPH_CACHE_CAP = 256u;
 static constexpr uint32_t Q4_TP2_GRAPH_FLAG_MASK =
@@ -248,11 +249,8 @@ static inline void q4_tp2_df_lm_head_topk(
     Q4Backend *be, Q4DrafterBe *dr, const uint16_t *df_in, uint32_t draft_rows, uint32_t tk, int narrow, hipStream_t stream
 ) {
 #ifdef Q4_ENABLE_TP2
-    if (q4_tp2_head_screen_draft_topk(
-            &be->head_screen, df_in, be->d_logits, be->d_out_max,
-            be->d_out_top_ids, be->d_out_top_vals, draft_rows, tk, be->vocab_start, narrow, stream)) {
-        return;
-    }
+    if (q4_tp2_head_screen_draft_topk(&be->head_screen, df_in, be->d_logits, be->d_out_max,
+            be->d_out_top_ids, be->d_out_top_vals, draft_rows, tk, be->vocab_start, narrow, stream)) return;
 #else
     (void)narrow;
 #endif
@@ -261,22 +259,13 @@ static inline void q4_tp2_df_lm_head_topk(
     if (!q4_w10_try_dense_exl3<1>(df_in, &df_lmp, &lmo, 1u, draft_rows, &be->w10, stream))
         q4_project_exl3_multi<1>(df_in, &df_lmp, &lmo, 1u, be->d_xh, draft_rows, stream);
 #ifdef Q4_ENABLE_TP2
-    q4_tp2_fast_logits_topk(
-        be->d_logits, be->d_part_max, be->d_part_idx, nullptr,
-        nullptr, be->d_out_max, nullptr, be->d_out_top_ids, be->d_out_top_vals,
-        draft_rows, be->vocab_local, be->vocab_start, tk, &be->w10, stream
-    );
+    q4_tp2_fast_logits_topk(be->d_logits, be->d_part_max, be->d_part_idx, nullptr, nullptr,
+        be->d_out_max, nullptr, be->d_out_top_ids, be->d_out_top_vals, draft_rows, be->vocab_local, be->vocab_start, tk, &be->w10, stream);
 #else
-    dim3 s1(Q4_LOGIT_SPLITS, draft_rows);
-    q4_logits_stage1_kernel<<<s1, 256, 0, stream>>>(
-        be->d_logits, be->d_part_max, be->d_part_idx, nullptr,
-        be->d_part_top_ids, be->d_part_top_vals, be->vocab_local, be->vocab_start, tk
-    );
+    q4_logits_stage1_kernel<<<dim3(Q4_LOGIT_SPLITS, draft_rows), 256, 0, stream>>>(
+        be->d_logits, be->d_part_max, be->d_part_idx, nullptr, be->d_part_top_ids, be->d_part_top_vals, be->vocab_local, be->vocab_start, tk);
     q4_logits_stage2_kernel<<<draft_rows, 256, 0, stream>>>(
-        be->d_part_max, be->d_part_idx, nullptr,
-        be->d_part_top_ids, be->d_part_top_vals, nullptr, be->d_out_max, nullptr,
-        be->d_out_top_ids, be->d_out_top_vals, tk
-    );
+        be->d_part_max, be->d_part_idx, nullptr, be->d_part_top_ids, be->d_part_top_vals, nullptr, be->d_out_max, nullptr, be->d_out_top_ids, be->d_out_top_vals, tk);
 #endif
 }
 
@@ -367,11 +356,20 @@ static void q4_df_launch_propose_body(
         q4_tp2_merge_logits(&be->comm, nullptr, be->d_out_max, nullptr, be->d_out_top_ids, be->d_out_top_vals, draft_rows, tk, stream);
     if (is_r0 && dr->sel_proj.kind != Q4_PROJ_NONE)
         q4_project<1>(df_out, dr->sel_proj, dr->d_sel, nullptr, draft_rows, stream);
-    if (is_r0)
+    if (is_r0) {
+        uint32_t *df_tok_dst = dr->d_draft_out;
+        float *df_conf_dst = dr->d_conf_out;
+#ifdef Q4_ENABLE_TP2
+        Q4Tp2P4State *p4 = static_cast<Q4Tp2P4State *>(be->comm.p4_state);
+        if (p4 != nullptr && p4->d_df_out != nullptr && draft_rows <= 64u) {
+            df_tok_dst = p4->d_df_out->tokens; df_conf_dst = p4->d_df_out->confs;
+        }
+#endif
         q4_df_bigram_decode_kernel<<<num_slots, 256, 0, stream>>>(
             dr->d_pred_cb, dr->d_succ_cb, dr->d_prop_args,
             be->d_out_top_ids, be->d_out_top_vals, dr->d_sel,
-            dr->d_draft_out, dr->d_conf_out, batch_w, tk, dr->cfg.vocab_size);
+            df_tok_dst, df_conf_dst, batch_w, tk, dr->cfg.vocab_size);
+    }
 }
 
 static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr) {
@@ -461,14 +459,8 @@ static SfStatus q4_df_run_graphed(
         if (dr->graphs[g].key.valid && memcmp(&dr->graphs[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }
         if (free_idx < 0 && !dr->graphs[g].key.valid) free_idx = (int)g;
     }
-    if (found >= 0) {
-        Q4_HIP_CK(hipGraphLaunch(dr->graphs[found].exec, be->stream), err, err_cap);
-        return SF_OK;
-    }
-    if (free_idx < 0) {
-        free_idx = (int)(s_df_evict_next % Q4_DF_GRAPH_CAP);
-        s_df_evict_next = (s_df_evict_next + 1u) % Q4_DF_GRAPH_CAP;
-    }
+    if (found >= 0) { Q4_HIP_CK(hipGraphLaunch(dr->graphs[found].exec, be->stream), err, err_cap); return SF_OK; }
+    if (free_idx < 0) { free_idx = (int)(s_df_evict_next % Q4_DF_GRAPH_CAP); s_df_evict_next = (s_df_evict_next + 1u) % Q4_DF_GRAPH_CAP; }
     Q4DfGraphEntry *ent = &dr->graphs[free_idx];
     if (ent->exec != nullptr) (void)hipGraphExecDestroy(ent->exec);
     if (ent->graph != nullptr) (void)hipGraphDestroy(ent->graph);
@@ -480,6 +472,18 @@ static SfStatus q4_df_run_graphed(
     ent->key = key;
     Q4_HIP_CK(hipGraphLaunch(ent->exec, be->stream), err, err_cap);
     return SF_OK;
+}
+
+static inline void q4_df_fill_fallback_out(const SfDraftProposeInput *in, uint32_t max_w, SfDraftProposeOutput *out) {
+    uint32_t off = 0u;
+    for (uint32_t b = 0u; b < in->num_slots; ++b) {
+        uint32_t w = (in->target_widths[b] > max_w) ? max_w : in->target_widths[b];
+        out->out_widths[b] = w;
+        for (uint32_t d = 0u; d < w && off < out->out_tokens_cap; ++d) {
+            if (out->out_confidences != nullptr) out->out_confidences[off] = 0.5f;
+            out->out_draft_tokens[off++] = in->anchor_tokens[b];
+        }
+    }
 }
 
 extern "C" SfStatus q4_backend_draft_propose_sampled(
@@ -501,18 +505,7 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
     const uint32_t total_rows = in->num_slots * block_rows;
     const uint32_t draft_rows = in->num_slots * batch_w;
 
-    if (!dr->active) {
-        uint32_t off = 0u;
-        for (uint32_t b = 0u; b < in->num_slots; ++b) {
-            uint32_t w = (in->target_widths[b] > max_w) ? max_w : in->target_widths[b];
-            out->out_widths[b] = w;
-            for (uint32_t d = 0u; d < w && off < out->out_tokens_cap; ++d) {
-                if (out->out_confidences != nullptr) out->out_confidences[off] = 0.5f;
-                out->out_draft_tokens[off++] = in->anchor_tokens[b];
-            }
-        }
-        return SF_OK;
-    }
+    if (!dr->active) { q4_df_fill_fallback_out(in, max_w, out); return SF_OK; }
 
     if (total_rows > dr->max_draft_rows || draft_rows > be->max_logit_rows || in->num_slots > 8u) {
         snprintf(err, err_cap, "draft batch rows %u > %u", total_rows, dr->max_draft_rows);
@@ -535,17 +528,14 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
         if (s != SF_OK) return s;
         q4_df_sl_observe(&dr->slots[sid], in->anchor_tokens[b]);
         if (dr->slots[sid].sl_widened) narrow = 0;
-        pa->anchors[b] = in->anchor_tokens[b];
-        pa->slot_pos0[b] = in->pos_offsets[b];
+        pa->anchors[b] = in->anchor_tokens[b]; pa->slot_pos0[b] = in->pos_offsets[b];
         pa->slot_temp[b] = (slot_sampling != nullptr) ? slot_sampling[b].temperature : 0.0f;
         pa->slot_seed[b] = (slot_sampling != nullptr) ? slot_sampling[b].seed : 0ULL;
     }
     for (uint32_t lb = 0u; lb < my_slots; ++lb) {
-        const uint32_t b = my_start + lb;
-        const uint32_t sid = in->slot_ids[b];
+        const uint32_t b = my_start + lb, sid = in->slot_ids[b];
         pa->kv_lens[lb] = dr->slots[sid].kv_len;
-        pa->k_cache[lb] = dr->slots[sid].k_cache;
-        pa->v_cache[lb] = dr->slots[sid].v_cache;
+        pa->k_cache[lb] = dr->slots[sid].k_cache; pa->v_cache[lb] = dr->slots[sid].v_cache;
         pa->tokens[(size_t)lb * block_rows] = in->anchor_tokens[b];
         pa->pos[(size_t)lb * block_rows] = in->pos_offsets[b];
         for (uint32_t d = 1u; d < block_rows; ++d) {
@@ -561,22 +551,24 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
 
     if (!is_r0) {
         Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
-        uint32_t off = 0u;
-        for (uint32_t b = 0u; b < in->num_slots; ++b) {
-            uint32_t w = (in->target_widths[b] > max_w) ? max_w : in->target_widths[b];
-            out->out_widths[b] = w;
-            for (uint32_t d = 0u; d < w && off < out->out_tokens_cap; ++d) {
-                if (out->out_confidences != nullptr) out->out_confidences[off] = 0.5f;
-                out->out_draft_tokens[off++] = in->anchor_tokens[b];
-            }
-        }
+        q4_df_fill_fallback_out(in, max_w, out);
         return SF_OK;
     }
 
-    Q4_HIP_CK(hipMemcpyAsync(dr->h_draft_out, dr->d_draft_out, (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
-    Q4_HIP_CK(hipMemcpyAsync(dr->h_conf_out, dr->d_conf_out, (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+    const uint32_t *hd_tok = dr->h_draft_out;
+    const float *hd_conf = dr->h_conf_out;
+#ifdef Q4_ENABLE_TP2
+    Q4Tp2P4State *p4 = static_cast<Q4Tp2P4State *>(be->comm.p4_state);
+    if (p4 != nullptr && p4->d_df_out != nullptr && draft_rows <= 64u) {
+        Q4_HIP_CK(hipMemcpyAsync(p4->h_df_out, p4->d_df_out, offsetof(Q4Tp2DfOut64, confs) + (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+        hd_tok = p4->h_df_out->tokens; hd_conf = p4->h_df_out->confs;
+    } else
+#endif
+    {
+        Q4_HIP_CK(hipMemcpyAsync(dr->h_draft_out, dr->d_draft_out, (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(dr->h_conf_out, dr->d_conf_out, (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+    }
     Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
-
     uint32_t out_off = 0u;
     for (uint32_t b = 0u; b < in->num_slots; ++b) {
         uint32_t w = (in->target_widths[b] > max_w) ? max_w : in->target_widths[b];
@@ -584,8 +576,8 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
         if (out_off + w > out->out_tokens_cap) return SF_ERR_BUFFER_TOO_SMALL;
         const size_t base = (size_t)b * batch_w;
         for (uint32_t d = 0u; d < w; ++d) {
-            out->out_draft_tokens[out_off + d] = dr->h_draft_out[base + d];
-            if (out->out_confidences != nullptr) out->out_confidences[out_off + d] = dr->h_conf_out[base + d];
+            out->out_draft_tokens[out_off + d] = hd_tok[base + d];
+            if (out->out_confidences != nullptr) out->out_confidences[out_off + d] = hd_conf[base + d];
         }
         out_off += w;
     }

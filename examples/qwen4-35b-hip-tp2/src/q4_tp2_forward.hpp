@@ -15,10 +15,11 @@
 #include "q4_hip_qsa_prefill.hpp"
 #include "q4_tp2_gdn_fused.hpp"
 #include "q4_tp2_sp.hpp"
+#include "q4_tp2_p4_helpers.hpp"
 
+extern void q4_tp2_w10_qsa_prep_and_decode_meta(const void *q_in, const void *k_in, const void *v_in, const void *idx_qkv, const float *q_norm, const float *k_norm, const float *iq_norm, const float *ik_norm, const uint32_t *pos, float *q_f32, float *idx_q_f32, const void *slot_meta_ptr, size_t kv_l, size_t idx_rl, size_t idx_pl, void *out_bf16, uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t idx_heads, uint32_t rotary, uint32_t max_seq, int is_sparse, float scale, float theta, float eps, Q4W10Scratch *sc, hipStream_t stream);
 #ifdef Q4_ENABLE_TP2
-extern void q4_tp2_moe_router257_f16(const uint16_t *x_bf16, const uint16_t *w_f16, float *y_f32, uint32_t M, uint32_t K, uint32_t N, hipStream_t stream);
-extern void q4_tp2_w10_moe_decode_verify_p2p(const float *logits257, const void *x_bf16, const Q4W10MoeTable *tbl, void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k, Q4W10Scratch *sc, uint16_t *p2p_peer_recv, uint32_t *p2p_peer_flag, uint32_t *p2p_dev_epoch, uint32_t *p2p_block_done, size_t p2p_slot_u16, hipStream_t stream);
+extern void q4_tp2_w10_moe_router_verify(const uint16_t *w_router_f16, float *router_out_f32, const void *x_bf16, const Q4W10MoeTable *tbl, void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k, Q4W10Scratch *sc, uint16_t *p2p_peer_recv, uint32_t *p2p_peer_flag, uint32_t *p2p_dev_epoch, uint32_t *p2p_block_done, size_t p2p_slot_u16, hipStream_t stream);
 extern void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out, int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed, void *hc_work, float eps, uint16_t *peer_recv_base, const uint16_t *local_recv_base, uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done, uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, hipStream_t stream);
 #endif
 
@@ -177,30 +178,6 @@ static inline void q4_tp2_ar_and_hc(
     ep.mark(Q4_PH_HC, stream);
 }
 
-static inline int q4_tp2_launch_attn_out(
-    Q4Backend *be, const Q4DevProj *op, const Q4DevHc &next_hc, uint32_t M, int is_tp2, int sp_active, hipStream_t stream
-) {
-    (void)sp_active;
-    void *oo = is_tp2 ? (void *)be->d_branch_f32 : (void *)be->d_branch_bf16;
-    if (is_tp2) {
-#ifdef Q4_ENABLE_TP2
-        if (M >= 2u && M <= 64u && op->kind == Q4_TP2_PROJ_INT8_W128 && be->comm.hc_x_q != nullptr
-            && next_hc.w10.dn_q != nullptr && be->w10.hc_work != nullptr
-            && be->cfg.hc_count == 4u && be->cfg.hidden_size == 2048u) {
-            const Q4Tp2W128P2p p2p{ (uint16_t *)be->comm.peer_recv, be->comm.peer_flag, be->comm.dev_epoch, be->comm.dev_block_done, be->comm.slot_bytes / sizeof(uint16_t) };
-            if (q4_tp2_w128_dispatch<1>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream, &p2p)) return 1;
-        }
-#else
-        (void)next_hc;
-#endif
-        if (!q4_tp2_try_dense_exl3<1>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream))
-            q4_project_exl3_multi<1>(be->d_attn_out, &op, &oo, 1u, be->d_xh, M, stream, be->d_moe_down_tmp);
-    } else if (!q4_tp2_try_dense_exl3<0>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream)) {
-        q4_project_exl3_multi<0>(be->d_attn_out, &op, &oo, 1u, be->d_xh, M, stream, be->d_moe_down_tmp);
-    }
-    return 0;
-}
-
 static void q4_launch_forward_chunk(
     Q4Backend *be, const uint32_t *slot_ids, const uint32_t *pos_offsets,
     const uint32_t *row_counts, uint32_t num_slots, uint32_t M,
@@ -220,18 +197,31 @@ static void q4_launch_forward_chunk(
                               && ((size_t)half_M * D * sizeof(uint16_t)) <= (be->comm.slot_bytes - (1024u * 1024u)));
 #ifdef Q4_ENABLE_TP2
     const uint32_t r0_sp = be->comm.rank * half_M;
+    const Q4Tp2P4State *p4 = q4_tp2_get_p4(&be->comm);
+    const bool use_in64 = (use_meta && is_tp2 && D == 2048u && p4 != nullptr && p4->d_in64 != nullptr);
+    const uint32_t *d_tok_p = use_in64 ? p4->d_in64->tokens : be->d_token_ids;
+    const uint32_t *d_pos_p = use_in64 ? p4->d_in64->pos : be->d_pos;
+    uint16_t *const *d_rng_p = use_in64 ? p4->d_in64->rings : be->d_slot_rings;
+    const Q4SlotExecMeta *d_meta_p = use_in64 ? &p4->d_in64->slot_meta : be->d_slot_meta;
+    uint16_t *d_ple_p = use_in64 ? p4->d_in64->ple_emb : be->d_ple_emb;
 #else
     const uint32_t r0_sp = 0u;
+    const bool use_in64 = false;
+    const uint32_t *d_tok_p = be->d_token_ids;
+    const uint32_t *d_pos_p = be->d_pos;
+    uint16_t *const *d_rng_p = be->d_slot_rings;
+    const Q4SlotExecMeta *d_meta_p = be->d_slot_meta;
+    uint16_t *d_ple_p = be->d_ple_emb;
 #endif
 
     /* 1. Token Embedding -> [M, 4, D] BF16 */
     if (be->embed_kind == Q4_PROJ_INT8_W32)
         q4_embed_int8_w32_kernel<<<M, 256u, 0, stream>>>(
             (const int8_t *)be->embed_w, (const uint16_t *)be->embed_scales,
-            be->d_token_ids, be->d_h, M, be->cfg.hc_count, D);
+            d_tok_p, be->d_h, M, be->cfg.hc_count, D);
     else
         q4_embed_bf16_kernel<<<M, 256u, 0, stream>>>(
-            (const uint16_t *)be->embed_w, be->d_token_ids, be->d_h, M, be->cfg.hc_count, D);
+            (const uint16_t *)be->embed_w, d_tok_p, be->d_h, M, be->cfg.hc_count, D);
 
     uint16_t *h_cur = be->d_h, *h_alt = be->d_h_alt;
     uint16_t *inj_cur = be->d_hc_inj, *inj_alt = be->d_hc_inj + (size_t)M * 4u;
@@ -257,7 +247,12 @@ static void q4_launch_forward_chunk(
         (void)hipMemsetAsync(be->d_hc_inj + (size_t)M * 4u, 0, 8u, stream);
         (void)hipMemsetAsync(be->d_branch_f32 + (size_t)M * D, 0, (size_t)D * 4u, stream);
     }
-    if (sp_eligible && !be->ple.enabled) activate_sp();
+#ifdef Q4_ENABLE_TP2
+    const bool sp_early_ple = (sp_eligible && q4_tp2_can_sp_early_ple(be, num_slots, M));
+#else
+    const bool sp_early_ple = false;
+#endif
+    if (sp_eligible && (!be->ple.enabled || sp_early_ple)) activate_sp();
     ep.mark(Q4_PH_EMBED_PLE, stream);
 
     /* 2. All 40 Hybrid Layers */
@@ -265,41 +260,17 @@ static void q4_launch_forward_chunk(
         const Q4DevLayer &L = be->layers[li];
 
         if (be->ple.enabled && li == be->ple.layer_id) {
-            if (have_pending_branch) {
-                q4_hc_norm_inject_kernel<0><<<dim3(be->cfg.hc_count, M), 256u, 0, stream>>>(
-                    h_cur, be->d_branch_bf16, inj_cur, be->d_x_norm,
-                    L.ahc.hc_norm, be->cfg.hc_count, D, be->cfg.rms_norm_eps);
-                have_pending_branch = 0;
-            }
 #ifdef Q4_ENABLE_TP2
-            if (is_tp2 && M > 64u)
-                q4_tp2_bcast_bf16_large(be->d_ple_emb, be->d_ple_emb,
-                    (uint16_t *)be->comm.peer_recv, (const uint16_t *)be->comm.local_recv,
-                    be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.dev_block_done,
-                    be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t), (size_t)M * D, stream);
+            if (sp_active && sp_planar && sp_early_ple) {
+                q4_tp2_run_sp_ple_layer(be, slot_ids[0], half_M, r0_sp, have_pending_tp2_ar, have_rs_pushed, inj_cur, stream);
+                have_pending_tp2_ar = 0; have_rs_pushed = 0; have_pending_branch = 0;
+            } else
 #endif
-            q4_project<0>(be->d_ple_emb, be->ple.kv_proj, be->d_ple_kv, be->d_xh, M, stream);
-            q4_ple_gate_kernel<<<dim3(be->cfg.hc_count, M), 256u, 0, stream>>>(
-                be->d_ple_kv, h_cur, be->ple.key_norm, be->ple.query_norm, be->ple.conv_norm,
-                be->d_ple_gated, be->d_ple_normed, be->cfg.hc_count, D, be->cfg.rms_norm_eps);
-            const uint32_t wide = be->cfg.hc_count * D;
-            if (use_meta) {
-                dim3 pg(wide / 256u, meta_ns);
-                if (is_verify) q4_ple_conv_meta_kernel<1><<<pg, 256u, 0, stream>>>(be->d_ple_normed, be->ple.conv_w, be->d_ple_gated, h_cur, be->d_slot_meta, wide, Q4_MAX_VERIFY_ROWS);
-                else q4_ple_conv_meta_kernel<0><<<pg, 256u, 0, stream>>>(be->d_ple_normed, be->ple.conv_w, be->d_ple_gated, h_cur, be->d_slot_meta, wide, Q4_MAX_VERIFY_ROWS);
-            } else {
-                uint32_t ro = 0u;
-                for (uint32_t b = 0u; b < num_slots; ++b) {
-                    Q4HipSlot *sl = &be->slots[slot_ids[b]]; uint32_t rc = row_counts[b];
-                    (void)hipMemcpyAsync(be->d_ple_conv_in, sl->ple_tail, (size_t)9u * wide * 2u, hipMemcpyDeviceToDevice, stream);
-                    (void)hipMemcpyAsync(be->d_ple_conv_in + (size_t)9u * wide, be->d_ple_normed + (size_t)ro * wide, (size_t)rc * wide * 2u, hipMemcpyDeviceToDevice, stream);
-                    q4_ple_conv_kernel<<<(uint32_t)(((size_t)rc * wide + 255u) / 256u), 256u, 0, stream>>>(
-                        be->d_ple_conv_in, be->ple.conv_w, be->d_ple_gated + (size_t)ro * wide, h_cur + (size_t)ro * wide, rc, wide, 4u, 3u);
-                    (void)hipMemcpyAsync(sl->ple_tail, be->d_ple_conv_in + (size_t)rc * wide, (size_t)9u * wide * 2u, hipMemcpyDeviceToDevice, stream);
-                    ro += rc;
-                }
+            {
+                q4_tp2_run_fallback_ple_layer(be, L.ahc, slot_ids, row_counts, num_slots, M, meta_ns,
+                    is_tp2, use_meta ? 1 : 0, is_verify, &have_pending_branch, h_cur, inj_cur, d_ple_p, d_meta_p, stream);
+                if (sp_eligible && !sp_active) activate_sp();
             }
-            if (sp_eligible && !sp_active) activate_sp();
             ep.mark(Q4_PH_EMBED_PLE, stream);
         }
 
@@ -312,24 +283,36 @@ static void q4_launch_forward_chunk(
             const uint32_t tap_off = (num_slots == 1u && M > Q4_TAP_RING_ROWS) ? (M - Q4_TAP_RING_ROWS) : 0u;
             const uint32_t tap_m = M - tap_off;
             q4_capture_tap_kernel<<<tap_m, 256u, 0, stream>>>(
-                mixed_cur + (size_t)tap_off * D, be->d_slot_rings + tap_off, be->d_pos + tap_off, tap_m, D,
+                mixed_cur + (size_t)tap_off * D, d_rng_p + tap_off, d_pos_p + tap_off, tap_m, D,
                 be->tap_layer_map[li] - 1u, Q4_DFLASH_TAPS, Q4_TAP_RING_ROWS);
         }
 
         /* 2b. Attention (GDN or QSA) */
         int have_attn_rs = 0;
         if (!L.is_full_attn) {
-            const Q4DevProj *gdn_ps[2] = { &L.gdn.in_qkv, &L.gdn.in_z };
-            void *gdn_os[2] = { be->d_qkv, be->d_z };
-            if (!q4_tp2_try_dense_exl3<0>(mixed_cur, gdn_ps, gdn_os, 2u, M, &be->w10, stream))
-                q4_project_exl3_multi<0>(mixed_cur, gdn_ps, gdn_os, 2u, be->d_xh, M, stream);
             const bool use_wy_w10 = (!use_meta && !is_verify && be->w10.arena != nullptr);
             const bool use_gdn_fused = (use_meta && (is_verify || M <= 8u)
                 && be->comm.gdn_qk_flags != nullptr && be->comm.gdn_part_ss != nullptr
                 && (L.gdn.in_a.kind == Q4_PROJ_F16 || L.gdn.in_a.kind == Q4_PROJ_BF16)
                 && L.gdn.in_b.kind == L.gdn.in_a.kind);
+            const bool ab_async = (use_wy_w10 && be->w10.aux_stream != nullptr && M >= 128u && (D & 127u) == 0u
+                && L.gdn.in_a.N <= 32u && L.gdn.in_a.N == L.gdn.in_b.N
+                && L.gdn.in_a.kind == Q4_PROJ_F16 && L.gdn.in_b.kind == Q4_PROJ_F16);
+            if (ab_async) {
+                (void)hipEventRecord(be->w10.wy_ready[0], stream);
+                (void)hipStreamWaitEvent(be->w10.aux_stream, be->w10.wy_ready[0], 0);
+                q4_tp2_dense_f16_pair_wmma(mixed_cur, (const uint16_t *)L.gdn.in_a.w,
+                    (const uint16_t *)L.gdn.in_b.w, be->d_a, be->d_b, M, D, L.gdn.in_a.N, be->w10.aux_stream);
+                (void)hipEventRecord(be->w10.wy_free[0], be->w10.aux_stream);
+            }
+            const Q4DevProj *gdn_ps[2] = { &L.gdn.in_qkv, &L.gdn.in_z };
+            void *gdn_os[2] = { be->d_qkv, be->d_z };
+            if (!q4_tp2_try_dense_exl3<0>(mixed_cur, gdn_ps, gdn_os, 2u, M, &be->w10, stream))
+                q4_project_exl3_multi<0>(mixed_cur, gdn_ps, gdn_os, 2u, be->d_xh, M, stream);
             if (use_wy_w10) {
-                if (M >= 128u && (D & 127u) == 0u && L.gdn.in_a.N <= 32u && L.gdn.in_a.N == L.gdn.in_b.N
+                if (ab_async) {
+                    (void)hipStreamWaitEvent(stream, be->w10.wy_free[0], 0);
+                } else if (M >= 128u && (D & 127u) == 0u && L.gdn.in_a.N <= 32u && L.gdn.in_a.N == L.gdn.in_b.N
                     && L.gdn.in_a.kind == Q4_PROJ_F16 && L.gdn.in_b.kind == Q4_PROJ_F16) {
                     q4_tp2_dense_f16_pair_wmma(mixed_cur, (const uint16_t *)L.gdn.in_a.w,
                         (const uint16_t *)L.gdn.in_b.w, be->d_a, be->d_b, M, D, L.gdn.in_a.N, stream);
@@ -355,17 +338,36 @@ static void q4_launch_forward_chunk(
             const size_t ssm_l = (size_t)L.type_index * be->gdn_v_heads * 128u * 128u;
             const size_t conv_l = (size_t)L.type_index * 3u * be->gdn_conv_ch;
             const size_t qkv_rep_step = (size_t)(be->gdn_kw + be->gdn_vw + 2u * be->gdn_v_heads);
+            int8_t *gdn_pre_xq = nullptr; float *gdn_pre_xsc = nullptr;
             if (use_wy_w10) {
+#ifdef Q4_ENABLE_TP2
+                if (is_tp2 && sp_active && sp_planar && M >= 256u && (M & 1u) == 0u
+                    && L.gdn.out_proj.kind == Q4_TP2_PROJ_INT8_W128 && be->gdn_v_heads == 16u && be->gdn_k_heads == 8u) {
+                    gdn_pre_xq = reinterpret_cast<int8_t *>(be->d_attn_out);
+                    gdn_pre_xsc = reinterpret_cast<float *>(
+                        reinterpret_cast<uint8_t *>(be->d_attn_out) + (((size_t)M * be->gdn_vw + 255u) & ~size_t(255u)));
+                }
+#endif
                 uint32_t ro = 0u;
                 for (uint32_t b = 0u; b < num_slots; ++b) {
                     Q4HipSlot *sl = &be->slots[slot_ids[b]];
                     uint32_t rc = row_counts[b];
-                    q4_tp2_w10_gdn_wy_prefill(be->d_qkv + (size_t)ro * be->gdn_conv_ch, L.gdn.conv_w, sl->gdn_conv + conv_l,
+#ifdef Q4_ENABLE_TP2
+                    q4_tp2_w10_gdn_wy_prefill_q(be->d_qkv + (size_t)ro * be->gdn_conv_ch, L.gdn.conv_w, sl->gdn_conv + conv_l,
+                        be->d_a + (size_t)ro * be->gdn_v_heads, be->d_b + (size_t)ro * be->gdn_v_heads, L.gdn.a_log,
+                        L.gdn.dt_bias, sl->gdn_ssm + ssm_l, L.gdn.norm_w, be->d_z + (size_t)ro * be->gdn_vw,
+                        be->d_attn_out + (size_t)ro * be->gdn_vw,
+                        gdn_pre_xq ? (gdn_pre_xq + (size_t)ro * be->gdn_vw) : nullptr,
+                        gdn_pre_xsc ? (gdn_pre_xsc + ro) : nullptr,
+                        rc, be->gdn_k_heads, be->gdn_v_heads,
+                        be->cfg.gdn_gate_silu ? 0 : 1, be->cfg.rms_norm_eps, &be->w10, stream);
+#else
+                    q4_w10_gdn_wy_prefill(be->d_qkv + (size_t)ro * be->gdn_conv_ch, L.gdn.conv_w, sl->gdn_conv + conv_l,
                         be->d_a + (size_t)ro * be->gdn_v_heads, be->d_b + (size_t)ro * be->gdn_v_heads, L.gdn.a_log,
                         L.gdn.dt_bias, sl->gdn_ssm + ssm_l, L.gdn.norm_w, be->d_z + (size_t)ro * be->gdn_vw,
                         be->d_attn_out + (size_t)ro * be->gdn_vw, rc, be->gdn_k_heads, be->gdn_v_heads,
-                        be->cfg.gdn_gate_silu ? 0 : 1, be->cfg.rms_norm_eps, &be->w10, stream,
-                        be->comm.aux_stream, be->comm.wy_ready, be->comm.wy_free);
+                        be->cfg.gdn_gate_silu ? 0 : 1, be->cfg.rms_norm_eps, &be->w10, stream);
+#endif
                     ro += rc;
                 }
             } else if (use_gdn_fused) {
@@ -373,7 +375,7 @@ static void q4_launch_forward_chunk(
                     be->d_qkv, L.gdn.conv_w, mixed_cur,
                     (const uint16_t *)L.gdn.in_a.w, (const uint16_t *)L.gdn.in_b.w,
                     (L.gdn.in_a.kind == Q4_PROJ_F16) ? 1 : 0, L.gdn.a_log, L.gdn.dt_bias,
-                    be->d_slot_meta, conv_l, ssm_l,
+                    d_meta_p, conv_l, ssm_l,
                     (size_t)L.type_index * Q4_MAX_VERIFY_ROWS * qkv_rep_step, Q4_MAX_VERIFY_ROWS,
                     be->d_gdn_y, be->comm.gdn_qk_flags, meta_ns, D, be->gdn_k_heads, be->gdn_v_heads,
                     be->cfg.rms_norm_eps, L.gdn.norm_w, be->d_z, be->d_attn_out, be->comm.gdn_part_ss,
@@ -381,11 +383,11 @@ static void q4_launch_forward_chunk(
             } else if (use_meta) {
                 dim3 cg(2u * be->gdn_k_heads + be->gdn_v_heads, meta_ns), rg(16u, be->gdn_v_heads, meta_ns);
                 if (is_verify) {
-                    q4_gdn_conv_qknorm_meta_kernel<1><<<cg, 128u, 0, stream>>>(be->d_qkv, L.gdn.conv_w, be->d_slot_meta, conv_l, Q4_MAX_VERIFY_ROWS, be->d_q_f32, be->d_k_f32, be->d_v_f32, be->gdn_k_heads, be->gdn_v_heads, be->cfg.rms_norm_eps);
-                    q4_gdn_recur_meta_verify_kernel<<<rg, 128u, 0, stream>>>(be->d_q_f32, be->d_k_f32, be->d_v_f32, be->d_gate_f32, be->d_beta_f32, be->d_slot_meta, ssm_l, (size_t)L.type_index * Q4_MAX_VERIFY_ROWS * qkv_rep_step, be->d_gdn_y, be->gdn_k_heads, be->gdn_v_heads);
+                    q4_gdn_conv_qknorm_meta_kernel<1><<<cg, 128u, 0, stream>>>(be->d_qkv, L.gdn.conv_w, d_meta_p, conv_l, Q4_MAX_VERIFY_ROWS, be->d_q_f32, be->d_k_f32, be->d_v_f32, be->gdn_k_heads, be->gdn_v_heads, be->cfg.rms_norm_eps);
+                    q4_gdn_recur_meta_verify_kernel<<<rg, 128u, 0, stream>>>(be->d_q_f32, be->d_k_f32, be->d_v_f32, be->d_gate_f32, be->d_beta_f32, d_meta_p, ssm_l, (size_t)L.type_index * Q4_MAX_VERIFY_ROWS * qkv_rep_step, be->d_gdn_y, be->gdn_k_heads, be->gdn_v_heads);
                 } else {
-                    q4_gdn_conv_qknorm_meta_kernel<0><<<cg, 128u, 0, stream>>>(be->d_qkv, L.gdn.conv_w, be->d_slot_meta, conv_l, Q4_MAX_VERIFY_ROWS, be->d_q_f32, be->d_k_f32, be->d_v_f32, be->gdn_k_heads, be->gdn_v_heads, be->cfg.rms_norm_eps);
-                    q4_gdn_recur_meta_decode_kernel<<<rg, 128u, 0, stream>>>(be->d_q_f32, be->d_k_f32, be->d_v_f32, be->d_gate_f32, be->d_beta_f32, be->d_slot_meta, ssm_l, be->d_gdn_y, be->gdn_k_heads, be->gdn_v_heads);
+                    q4_gdn_conv_qknorm_meta_kernel<0><<<cg, 128u, 0, stream>>>(be->d_qkv, L.gdn.conv_w, d_meta_p, conv_l, Q4_MAX_VERIFY_ROWS, be->d_q_f32, be->d_k_f32, be->d_v_f32, be->gdn_k_heads, be->gdn_v_heads, be->cfg.rms_norm_eps);
+                    q4_gdn_recur_meta_decode_kernel<<<rg, 128u, 0, stream>>>(be->d_q_f32, be->d_k_f32, be->d_v_f32, be->d_gate_f32, be->d_beta_f32, d_meta_p, ssm_l, be->d_gdn_y, be->gdn_k_heads, be->gdn_v_heads);
                 }
             } else {
                 uint32_t ro = 0u;
@@ -414,7 +416,7 @@ static void q4_launch_forward_chunk(
 #endif
             }
             ep.mark(Q4_PH_GDN_RECUR, stream);
-            have_attn_rs = q4_tp2_launch_attn_out(be, &L.gdn.out_proj, L.mhc, M, is_tp2, sp_active, stream);
+            have_attn_rs = q4_tp2_launch_attn_out(be, &L.gdn.out_proj, L.mhc, M, is_tp2, sp_active, sp_planar, gdn_pre_xq, gdn_pre_xsc, stream);
             ep.mark(Q4_PH_GDN_PROJ, stream);
         } else {
             const Q4DevProj *qps[4] = { &L.qsa.q_proj, &L.qsa.k_proj, &L.qsa.v_proj, &L.qsa.idx_qkv };
@@ -430,26 +432,11 @@ static void q4_launch_forward_chunk(
             const size_t idx_pl = (size_t)L.type_index * ((be->max_seq_len + 3u) / 4u) * 128u;
             const float attn_scale = 0.0625f;
             if (use_meta) {
-                dim3 pg(be->qsa_q_heads + 2u * be->qsa_kv_heads + 1u, M);
-                if (M == num_slots && !collapse_ns)
-                    q4_qsa_prep_meta_kernel<1><<<pg, 256u, 0, stream>>>(be->d_qkv, be->d_z, be->d_attn_out, be->d_idx_qkv,
-                        L.qsa.q_norm, L.qsa.k_norm, L.qsa.ik_norm, be->d_pos, be->d_q_f32, be->d_slot_meta,
-                        kv_l, idx_rl, idx_pl, be->qsa_q_heads, be->qsa_kv_heads, be->cfg.indexer_n_heads,
-                        be->cfg.rotary_dim, be->max_seq_len, be->cfg.rope_theta, be->cfg.rms_norm_eps);
-                else {
-                    q4_qsa_prep_meta_kernel<0><<<pg, 256u, 0, stream>>>(be->d_qkv, be->d_z, be->d_attn_out, be->d_idx_qkv,
-                        L.qsa.q_norm, L.qsa.k_norm, L.qsa.ik_norm, be->d_pos, be->d_q_f32, be->d_slot_meta,
-                        kv_l, idx_rl, idx_pl, be->qsa_q_heads, be->qsa_kv_heads, be->cfg.indexer_n_heads,
-                        be->cfg.rotary_dim, be->max_seq_len, be->cfg.rope_theta, be->cfg.rms_norm_eps);
-                    q4_qsa_idx_pool_meta_kernel<<<M, 128u, 0, stream>>>(be->d_slot_meta, idx_rl, idx_pl, L.qsa.ik_norm,
-                        be->d_pos, be->cfg.rotary_dim, be->cfg.rope_theta, be->cfg.rms_norm_eps);
-                }
-                if (is_sparse)
-                    q4_qsa_idx_q_kernel<<<M * be->cfg.indexer_n_heads, 128u, 0, stream>>>(be->d_idx_qkv, L.qsa.iq_norm,
-                        be->d_pos, be->d_idx_q_f32, M, be->cfg.indexer_n_heads, be->cfg.rotary_dim, be->cfg.rope_theta, be->cfg.rms_norm_eps);
-                q4_w10_qsa_decode_meta(be->d_q_f32, be->d_qkv, is_sparse ? be->d_idx_q_f32 : nullptr, be->d_slot_meta,
-                    kv_l, idx_pl, be->d_pos, be->d_attn_out, M, be->qsa_q_heads, be->qsa_kv_heads, be->max_seq_len,
-                    is_sparse, attn_scale, &be->w10, stream);
+                q4_tp2_w10_qsa_prep_and_decode_meta(be->d_qkv, be->d_z, be->d_attn_out, be->d_idx_qkv,
+                    L.qsa.q_norm, L.qsa.k_norm, L.qsa.iq_norm, L.qsa.ik_norm, d_pos_p, be->d_q_f32,
+                    is_sparse ? be->d_idx_q_f32 : nullptr, d_meta_p, kv_l, idx_rl, idx_pl, be->d_attn_out,
+                    M, be->qsa_q_heads, be->qsa_kv_heads, be->cfg.indexer_n_heads, be->cfg.rotary_dim,
+                    be->max_seq_len, is_sparse, attn_scale, be->cfg.rope_theta, be->cfg.rms_norm_eps, &be->w10, stream);
             } else {
                 uint32_t ro = 0u;
                 for (uint32_t b = 0u; b < num_slots; ++b) {
@@ -466,7 +453,7 @@ static void q4_launch_forward_chunk(
                 }
             }
             ep.mark(Q4_PH_QSA_ATTN, stream);
-            have_attn_rs = q4_tp2_launch_attn_out(be, &L.qsa.o_proj, L.mhc, M, is_tp2, sp_active, stream);
+            have_attn_rs = q4_tp2_launch_attn_out(be, &L.qsa.o_proj, L.mhc, M, is_tp2, sp_active, sp_planar, nullptr, nullptr, stream);
             ep.mark(Q4_PH_QSA_PROJ, stream);
         }
 
@@ -480,23 +467,25 @@ static void q4_launch_forward_chunk(
             const bool next_is_ple = (be->ple.enabled && (li + 1u) == be->ple.layer_id);
             const bool next_hc_ok = (li + 1u < be->cfg.num_layers) ? (be->layers[li + 1u].ahc.w10.dn_q != nullptr) : (want_logits && be->has_lm_head && be->final_hc.w10.dn_q != nullptr);
             const bool fuse_p2p = (!next_is_ple && next_hc_ok && be->comm.hc_x_q != nullptr && be->w10.hc_work != nullptr && be->cfg.hc_count == 4u && D == 2048u);
-            q4_tp2_moe_router257_f16(mixed_cur, (const uint16_t *)L.moe.router257.w, be->d_router_logits, M, D, L.moe.router257.N, stream);
-            if (fuse_p2p) {
-                q4_tp2_w10_moe_decode_verify_p2p(be->d_router_logits, mixed_cur, &L.moe.w10, be->d_branch_f32, 1, M, D, be->cfg.num_experts, 8u, &be->w10, (uint16_t *)be->comm.peer_recv, be->comm.peer_flag, be->comm.dev_epoch, be->comm.dev_block_done, be->comm.slot_bytes / sizeof(uint16_t), stream);
-                have_rs_pushed = 1;
-            } else {
-                q4_w10_moe_decode_verify(be->d_router_logits, mixed_cur, &L.moe.w10, be->d_branch_f32, 1, M, D, be->cfg.num_experts, 8u, &be->w10, stream);
-                have_rs_pushed = 0;
-            }
+            q4_tp2_w10_moe_router_verify(
+                (const uint16_t *)L.moe.router257.w, be->d_router_logits, mixed_cur, &L.moe.w10,
+                be->d_branch_f32, 1, M, D, be->cfg.num_experts, 8u, &be->w10,
+                fuse_p2p ? (uint16_t *)be->comm.peer_recv : nullptr,
+                fuse_p2p ? be->comm.peer_flag : nullptr,
+                fuse_p2p ? be->comm.dev_epoch : nullptr,
+                fuse_p2p ? be->comm.dev_block_done : nullptr,
+                fuse_p2p ? (be->comm.slot_bytes / sizeof(uint16_t)) : 0u, stream);
+            have_rs_pushed = fuse_p2p ? 1 : 0;
         } else
 #endif
         q4_tp2_launch_moe_layer(L.moe, be->moe_pb, &be->w10, mixed_cur, be->d_router_logits,
             be->d_top_ids, be->d_top_w, be->d_moe_mid_xh, be->d_xh, be->d_sh_g, be->d_sh_u, be->d_sh_gate,
             be->d_sh_out, be->d_moe_down_tmp, is_tp2 ? (void *)be->d_branch_f32 : (void *)be->d_branch_bf16,
-            M, D, be->sh_inter_local, be->cfg.num_experts, is_tp2, sp_active, &be->comm, &have_rs_pushed, stream);
+            M, D, be->sh_inter_local, be->cfg.num_experts, is_tp2, sp_active, &be->comm,
+            q4_tp2_get_sh_w128(&be->comm, li), &have_rs_pushed, stream);
         ep.mark(Q4_PH_MOE_EXP, stream);
         if (is_tp2) {
-            if (be->ple.enabled && (li + 1u) == be->ple.layer_id) {
+            if (be->ple.enabled && (li + 1u) == be->ple.layer_id && !(sp_active && sp_planar && sp_early_ple)) {
                 q4_tp2_allreduce_f32_to_bf16(&be->comm, be->d_branch_f32, be->d_branch_bf16, M, D, stream);
                 have_pending_branch = 1; have_pending_tp2_ar = 0; have_rs_pushed = 0;
                 ep.mark(Q4_PH_TP2_AR, stream);
@@ -548,7 +537,7 @@ static void q4_launch_forward_chunk(
         logit_rows = num_slots;
         if (M == num_slots) { lm_in = mixed_cur; }
         else if (use_meta) {
-            q4_logit_gather_last_meta_kernel<<<num_slots, 256u, 0, stream>>>(mixed_cur, be->d_logit_in, be->d_slot_meta, D);
+            q4_logit_gather_last_meta_kernel<<<num_slots, 256u, 0, stream>>>(mixed_cur, be->d_logit_in, d_meta_p, D);
             lm_in = be->d_logit_in;
         } else {
             uint32_t ro = 0u;
@@ -560,12 +549,22 @@ static void q4_launch_forward_chunk(
             lm_in = be->d_logit_in;
         }
     }
+#ifdef Q4_ENABLE_TP2
+    const bool use_out64 = (use_in64 && p4->d_out64 != nullptr && logit_rows <= 64u && top_k <= 64u);
+    uint32_t *d_otok_p = use_out64 ? p4->d_out64->out_tokens : be->d_out_tokens;
+    float    *d_olse_p = use_out64 ? p4->d_out64->out_lse : be->d_out_lse;
+    uint32_t *d_oids_p = use_out64 ? p4->d_out64->out_top_ids : be->d_out_top_ids;
+    float    *d_ovals_p = use_out64 ? p4->d_out64->out_top_vals : be->d_out_top_vals;
+#else
+    uint32_t *d_otok_p = be->d_out_tokens; float *d_olse_p = be->d_out_lse;
+    uint32_t *d_oids_p = be->d_out_top_ids; float *d_ovals_p = be->d_out_top_vals;
+#endif
     const Q4W10HeadTp2Peer tp2_h = is_tp2 ? Q4W10HeadTp2Peer{
         (float *)be->comm.peer_recv, (const float *)be->comm.local_recv,
         be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.slot_bytes / sizeof(float)
     } : Q4W10HeadTp2Peer{};
     const bool used_hs = (!all_row_logits && be->head_screen.ready && top_k == 0u && logit_rows <= 16u
-        && q4_w10_head_screen_step(&be->head_screen, lm_in, be->d_logits, be->d_out_tokens, be->d_out_max,
+        && q4_w10_head_screen_step(&be->head_screen, lm_in, be->d_logits, d_otok_p, be->d_out_max,
             nullptr, nullptr, nullptr, logit_rows, 0u, be->vocab_start, is_tp2 ? &tp2_h : nullptr, stream) != 0);
     if (!used_hs) {
         const bool i4_screen = (top_k == 0u && logit_rows <= 16u && be->lm_head_i4_ref != nullptr
@@ -576,17 +575,17 @@ static void q4_launch_forward_chunk(
         if (!q4_tp2_try_dense_exl3<1>(lm_in, &lmp, &lmo, 1u, logit_rows, &be->w10, stream))
             q4_project_exl3_multi<1>(lm_in, &lmp, &lmo, 1u, be->d_xh, logit_rows, stream);
         q4_tp2_fast_logits_topk(be->d_logits, be->d_part_max, be->d_part_idx, (top_k > 0u) ? be->d_part_sum : nullptr,
-            be->d_out_tokens, be->d_out_max, (top_k > 0u) ? be->d_out_lse : nullptr,
-            (scr_k > 0u) ? be->d_out_top_ids : nullptr, (scr_k > 0u) ? be->d_out_top_vals : nullptr,
+            d_otok_p, be->d_out_max, (top_k > 0u) ? d_olse_p : nullptr,
+            (scr_k > 0u) ? d_oids_p : nullptr, (scr_k > 0u) ? d_ovals_p : nullptr,
             logit_rows, be->vocab_local, be->vocab_start, scr_k, &be->w10, stream);
         if (i4_screen)
             q4_lm_head_rescore_i8_kernel<<<logit_rows, 256u, 0, stream>>>(
                 lm_in, (const uint64_t *)be->lm_head.w, (const uint16_t *)be->lm_head.suh,
-                be->d_out_top_ids, be->d_out_tokens, be->d_out_max, D, be->vocab_start, scr_k);
+                d_oids_p, d_otok_p, be->d_out_max, D, be->vocab_start, scr_k);
     }
     if (is_tp2)
-        q4_tp2_merge_logits(&be->comm, be->d_out_tokens, be->d_out_max, (top_k > 0u) ? be->d_out_lse : nullptr,
-            (top_k > 0u) ? be->d_out_top_ids : nullptr, (top_k > 0u) ? be->d_out_top_vals : nullptr,
+        q4_tp2_merge_logits(&be->comm, d_otok_p, be->d_out_max, (top_k > 0u) ? d_olse_p : nullptr,
+            (top_k > 0u) ? d_oids_p : nullptr, (top_k > 0u) ? d_ovals_p : nullptr,
             logit_rows, top_k, stream);
     ep.mark(Q4_PH_LM_HEAD, stream);
     ep.finish(ph_ns);

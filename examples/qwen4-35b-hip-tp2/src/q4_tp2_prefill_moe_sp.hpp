@@ -9,6 +9,12 @@
 
 #include "exl3/exl3_w4a8_moe_acc.hpp"
 
+extern void q4_tp2_w128_shared_expert_prefill(
+    const void *x_bf16, const void *const sh_w128[6],
+    uint16_t *y_shared, uint8_t *scratch, size_t scratch_bytes,
+    uint32_t M, uint32_t D, uint32_t inter_local, hipStream_t stream
+);
+
 namespace {
 
 static inline size_t q4_tp2_moe_align256(size_t n) { return (n + 255u) & ~size_t(255u); }
@@ -305,7 +311,7 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     const void *sh_g_tr, const void *sh_g_suh, const void *sh_g_svh,
     const void *sh_u_tr, const void *sh_u_suh, const void *sh_u_svh,
     const void *sh_d_tr, const void *sh_d_suh, const void *sh_d_svh,
-    uint32_t sh_gu_halves, uint32_t sh_dn_halves,
+    uint32_t sh_gu_halves, uint32_t sh_dn_halves, const void *const *sh_w128,
     float *local_out_f32, uint16_t *peer_recv_base,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
     uint32_t rank, size_t slot_u16,
@@ -372,6 +378,12 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     uint16_t *y_shared = nullptr;
     auto launch_shared = [&](size_t sh_off, hipStream_t sh_s) {
         y_shared = (uint16_t *)(sc->arena + sh_off); sh_off += q4_tp2_moe_align256((size_t)M * D * sizeof(uint16_t));
+        if (sh_w128 != nullptr && sh_w128[0] != nullptr && sh_w128[4] != nullptr) {
+            q4_tp2_w128_shared_expert_prefill(
+                x_bf16, sh_w128, y_shared, sc->arena + sh_off, sc->arena_bytes - sh_off,
+                M, D, inter_local, sh_s);
+            return;
+        }
         int8_t *sh_xg_q = (int8_t *)(sc->arena + sh_off); sh_off += q4_tp2_moe_align256((size_t)M * D);
         int8_t *sh_xu_q = (int8_t *)(sc->arena + sh_off); sh_off += q4_tp2_moe_align256((size_t)M * D);
         float *sh_xg_sc = (float *)(sc->arena + sh_off); sh_off += q4_tp2_moe_align256((size_t)M * sizeof(float));

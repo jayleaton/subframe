@@ -19,6 +19,7 @@ using namespace tf_exl3;
 template <int NWORDS>
 struct RouterCompactSm {
     __attribute__((aligned(8))) uint32_t mask[256][NWORDS];
+    uint32_t wmask[256];
     uint32_t active_bits[8];
     uint32_t sh_items[8];
     uint32_t heavy_items[320];
@@ -66,6 +67,7 @@ __device__ __forceinline__ void router_select_group_compact(
         if constexpr (NWORDS == 2) {
             *reinterpret_cast<uint64_t *>(&sm.mask[e][0]) = 0ull;
         } else {
+            sm.wmask[e] = 0u;
 #pragma unroll
             for (int w = 0; w < NWORDS; ++w) sm.mask[e][w] = 0u;
         }
@@ -85,7 +87,7 @@ __device__ __forceinline__ void router_select_group_compact(
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int id = lane + j * 32;
-            lv[j] = (id < E) ? row_l[id] : -INFINITY;
+            lv[j] = (id < E) ? *gl(row_l + id) : -INFINITY;
         }
         float my_top = 0.f;
         int my_idx = 0;
@@ -130,12 +132,14 @@ __device__ __forceinline__ void router_select_group_compact(
         }
         if (lane < top_k) {
             const int q = row * slots + lane;
+            const int qw = q >> 5;
             wts[q] = round_bf16(my_ev / total);
-            atomicOr(&sm.mask[my_idx][q >> 5], 1u << (q & 31));
+            atomicOr(&sm.mask[my_idx][qw], 1u << (q & 31));
+            if constexpr (NWORDS > 2) atomicOr(&sm.wmask[my_idx], 1u << qw);
             atomicOr(&sm.active_bits[my_idx >> 5], 1u << (my_idx & 31));
         }
         if (lane == top_k && include_shared) {
-            const float gate = round_bf16(row_l[E]);
+            const float gate = round_bf16(*gl(row_l + E));
             const int q = row * slots + top_k;
             wts[q] = round_bf16(1.f / (1.f + expf(-gate)));
         }
@@ -149,9 +153,20 @@ __device__ __forceinline__ void router_select_group_compact(
         if (abw & (1u << (e & 31))) {
             int cnt = 0;
             int first_p = 0;
-            for (int w = 0; w < w_hi && w < NWORDS; ++w) {
-                const uint32_t m = sm.mask[e][w];
-                if (m) {
+            if constexpr (NWORDS == 2) {
+                for (int w = 0; w < w_hi && w < 2; ++w) {
+                    const uint32_t m = sm.mask[e][w];
+                    if (m) {
+                        if (cnt == 0) first_p = (w << 5) + (__ffs(m) - 1);
+                        cnt += __popc(m);
+                    }
+                }
+            } else {
+                uint32_t wm = sm.wmask[e];
+                while (wm) {
+                    const int w = __ffs(wm) - 1;
+                    wm &= wm - 1u;
+                    const uint32_t m = sm.mask[e][w];
                     if (cnt == 0) first_p = (w << 5) + (__ffs(m) - 1);
                     cnt += __popc(m);
                 }
@@ -162,12 +177,26 @@ __device__ __forceinline__ void router_select_group_compact(
             } else if (cnt > 1) {
                 const int off = atomicAdd(&sm.mem_tot, cnt);
                 int j = 0;
-                for (int w = 0; w < w_hi && w < NWORDS; ++w) {
-                    uint32_t m = sm.mask[e][w];
-                    while (m) {
-                        const int b = __ffs(m) - 1;
-                        members[off + j++] = (w << 5) + b;
-                        m &= m - 1u;
+                if constexpr (NWORDS == 2) {
+                    for (int w = 0; w < w_hi && w < 2; ++w) {
+                        uint32_t m = sm.mask[e][w];
+                        while (m) {
+                            const int b = __ffs(m) - 1;
+                            members[off + j++] = (w << 5) + b;
+                            m &= m - 1u;
+                        }
+                    }
+                } else {
+                    uint32_t wm = sm.wmask[e];
+                    while (wm) {
+                        const int w = __ffs(wm) - 1;
+                        wm &= wm - 1u;
+                        uint32_t m = sm.mask[e][w];
+                        while (m) {
+                            const int b = __ffs(m) - 1;
+                            members[off + j++] = (w << 5) + b;
+                            m &= m - 1u;
+                        }
                     }
                 }
                 const int ch = (chunk > 0) ? chunk : cnt;
@@ -181,7 +210,8 @@ __device__ __forceinline__ void router_select_group_compact(
                 }
             }
         }
-    } else if (tid == E && include_shared && M > 0) {
+    }
+    if (tid == 0 && include_shared && M > 0) {
         const int ch = (chunk > 0) ? chunk : M;
         const int nch = (M + ch - 1) / ch;
         const int per = (M + nch - 1) / nch;

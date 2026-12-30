@@ -466,6 +466,7 @@ q4_tp2_bcast_bf16_large_k(
 } /* anonymous namespace */
 
 #include "q4_tp2_hc_planar.hpp"
+#include "q4_tp2_ple_sp.hpp"
 #include "q4_tp2_prefill_hc_pipe.hpp"
 #include "q4_tp2_prefill_router.hpp"
 #include "q4_tp2_prefill_moe_sp.hpp"

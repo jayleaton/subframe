@@ -10,6 +10,8 @@
 
 #ifdef Q4_ENABLE_TP2
 
+void q4_tp2_sp_bind_aux(const Q4W10Scratch *sc);
+
 void q4_tp2_sp_hc_planar_init(
     const uint16_t *h_interleaved, uint16_t *h_planar, float *rinv,
     uint32_t half_M, float eps, hipStream_t stream
@@ -115,7 +117,14 @@ void q4_tp2_gdn_gnorm_out(
     uint32_t total_heads, uint32_t use_silu, float eps, hipStream_t stream
 );
 
-int q4_tp2_w10_w4a8_moe_prefill_sp_rs(
+void q4_tp2_moe_router_f16_wmma(
+    const void *x_bf16, const void *router257_f16,
+    uint32_t *top_ids, float *top_w, float *sh_raw,
+    uint32_t M, uint32_t K, uint32_t experts, uint32_t top_k, uint32_t wts_stride,
+    hipStream_t stream
+);
+
+int q4_tp2_moe_prefill_sp_rs_i8g16(
     const void *x_bf16, const uint32_t *top_ids, const float *top_w, const float *sh_gate,
     const void *exp_g_tr, const void *exp_g_suh, const void *exp_g_svh,
     const void *exp_u_tr, const void *exp_u_suh, const void *exp_u_svh,
@@ -130,8 +139,7 @@ int q4_tp2_w10_w4a8_moe_prefill_sp_rs(
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
     uint32_t rank, size_t slot_u16,
     uint32_t M, uint32_t D, uint32_t inter_local, uint32_t experts,
-    Q4W10Scratch *sc, hipStream_t stream,
-    hipStream_t aux_stream, hipEvent_t wy_ready0, hipEvent_t wy_free0
+    Q4W10Scratch *sc, hipStream_t stream
 );
 
 /* TP=2 dense dispatch: W128 INT8 + EXL3 (mm16/mm_pr M<=64, Split-K W4A8 M=65..255, W4A8 M>255). */
@@ -165,6 +173,7 @@ static inline int q4_tp2_try_dense_exl3(
     uint32_t count, uint32_t M, Q4W10Scratch *sc, hipStream_t stream
 ) {
     if (M == 0u || count == 0u || count > 4u || sc == nullptr || sc->arena == nullptr) return 0;
+    if (M >= 256u) q4_tp2_sp_bind_aux(sc);
     const Q4DevProj *wp[4], *ep[4];
     void *wo[4], *eo[4];
     uint32_t nw = 0u, ne = 0u;
@@ -204,6 +213,13 @@ __global__ void __launch_bounds__(256) q4_tp2_push_sync_f16_kernel(
     size_t slot_u16, size_t n_elems
 );
 
+static inline bool q4_tp2_moe_verify_pair_ok(uint32_t kr, uint32_t ks) {
+    return (kr == 8u && (ks == 16u || ks == 12u || ks == 8u)) || (kr == 10u && (ks == 16u || ks == 12u));
+}
+static inline bool q4_tp2_moe_verify_ok(const Q4W10MoeTable &w10, uint32_t inter) {
+    return inter == 256u && q4_tp2_moe_verify_pair_ok(w10.gu_halves, w10.sh_gu_halves) && q4_tp2_moe_verify_pair_ok(w10.dn_halves, w10.sh_dn_halves);
+}
+
 /* TP=2 MoE dispatch: fast LDS F16 router257 (M<=64), TP1-parity router + INT8-g16 RS (M>64). */
 static inline void q4_tp2_launch_moe_layer(
     const Q4DevMoe &moe, const Q4MoePrefillBufs &pb, Q4W10Scratch *w10,
@@ -216,7 +232,7 @@ static inline void q4_tp2_launch_moe_layer(
     if (out_rs_pushed != nullptr) *out_rs_pushed = 0;
     if (moe.w10.ready && w10 != nullptr && w10->arena != nullptr && y_out != nullptr
         && (inter & 255u) == 0u && num_experts == 256u && moe.router257.w != nullptr) {
-        if (M <= 64u) {
+        if (M == 1u || (M <= 64u && q4_tp2_moe_verify_ok(moe.w10, inter))) {
             if (moe.router257.kind == Q4_PROJ_F16 && M >= 2u && (D & 127u) == 0u) {
                 q4_tp2_dense_f16_wmma(
                     x_bf16, (const uint16_t *)moe.router257.w, router_logits, 1,
@@ -232,7 +248,11 @@ static inline void q4_tp2_launch_moe_layer(
             }
             return;
         }
-        if (moe.router257.kind == Q4_PROJ_BF16 || moe.router257.kind == Q4_PROJ_F16) {
+        if (moe.router257.kind == Q4_PROJ_F16 && (D & 31u) == 0u) {
+            q4_tp2_moe_router_f16_wmma(
+                x_bf16, moe.router257.w, top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream
+            );
+        } else if (moe.router257.kind == Q4_PROJ_BF16 || moe.router257.kind == Q4_PROJ_F16) {
             q4_w10_moe_router_prefill(
                 x_bf16, moe.router257.w, (moe.router257.kind == Q4_PROJ_F16) ? 1 : 0,
                 top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream
@@ -242,6 +262,25 @@ static inline void q4_tp2_launch_moe_layer(
             q4_router_topk8_kernel<2><<<M, 32, 0, stream>>>(
                 router_logits, top_ids, top_w, M, num_experts, sh_gate_f32
             );
+        }
+        if (sp_active && is_tp2 && comm != nullptr && comm->enabled) {
+            const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
+            if (q4_tp2_moe_prefill_sp_rs_i8g16(
+                    x_bf16, top_ids, top_w, sh_gate_f32,
+                    moe.exp_gate_trellis, moe.exp_gate_suh, moe.exp_gate_svh,
+                    moe.exp_up_trellis, moe.exp_up_suh, moe.exp_up_svh,
+                    moe.exp_dn_trellis, moe.exp_dn_suh, moe.exp_dn_svh,
+                    moe.gu_trellis_stride, moe.dn_trellis_stride, moe.w10.gu_halves, moe.w10.dn_halves,
+                    moe.sh_gate_proj.w, moe.sh_gate_proj.suh, moe.sh_gate_proj.svh,
+                    moe.sh_up_proj.w, moe.sh_up_proj.suh, moe.sh_up_proj.svh,
+                    moe.sh_down_proj.w, moe.sh_down_proj.suh, moe.sh_down_proj.svh,
+                    moe.w10.sh_gu_halves, moe.w10.sh_dn_halves,
+                    static_cast<float *>(y_out), (uint16_t *)comm->peer_recv,
+                    comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->dev_block_done,
+                    comm->rank, slot_u16, M, D, inter, num_experts, w10, stream)) {
+                if (out_rs_pushed != nullptr) *out_rs_pushed = 1;
+                return;
+            }
         }
         q4_w10_w4a8_moe_prefill(
             x_bf16, top_ids, top_w, sh_gate_f32, 8u,
@@ -298,17 +337,20 @@ __global__ void __launch_bounds__(256) q4_tp2_push_sync_f16_kernel(
     const size_t n16 = n_elems >> 4u, tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x, stride = (size_t)gridDim.x * blockDim.x;
     const uint32_t lane = threadIdx.x & 31u;
     for (size_t i = tid; i < n16; i += stride) {
-        const float4 a = src[4u * i + 0u], b = src[4u * i + 1u], c = src[4u * i + 2u], d = src[4u * i + 3u];
-        float am = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
-        am = fmaxf(am, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
-        am = fmaxf(am, fmaxf(fmaxf(fabsf(c.x), fabsf(c.y)), fmaxf(fabsf(c.z), fabsf(c.w))));
-        am = fmaxf(am, fmaxf(fmaxf(fabsf(d.x), fabsf(d.y)), fmaxf(fabsf(d.z), fabsf(d.w))));
+        typedef float f32x4_nt __attribute__((ext_vector_type(4)));
+        const f32x4_nt *sp = reinterpret_cast<const f32x4_nt *>(src + 4u * i);
+        const f32x4_nt a = __builtin_nontemporal_load(sp + 0u), b = __builtin_nontemporal_load(sp + 1u);
+        const f32x4_nt c = __builtin_nontemporal_load(sp + 2u), d = __builtin_nontemporal_load(sp + 3u);
+        float am = fmaxf(fmaxf(fabsf(a[0]), fabsf(a[1])), fmaxf(fabsf(a[2]), fabsf(a[3])));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(b[0]), fabsf(b[1])), fmaxf(fabsf(b[2]), fabsf(b[3]))));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(c[0]), fabsf(c[1])), fmaxf(fabsf(c[2]), fabsf(c[3]))));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(d[0]), fabsf(d[1])), fmaxf(fabsf(d[2]), fabsf(d[3]))));
         const uint16_t sc_b = q4_f32_to_bf16(am * (1.0f / 127.0f) * 1.004f);
         const float sc_q = q4_bf16_to_f32(sc_b);
-        const float inv = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+        const float inv = (sc_q > 0.0f) ? __builtin_amdgcn_rcpf(sc_q) : 0.0f;
         dst_q[i] = make_uint4(
-            q4_tp2_sp_pack4(a.x, a.y, a.z, a.w, inv), q4_tp2_sp_pack4(b.x, b.y, b.z, b.w, inv),
-            q4_tp2_sp_pack4(c.x, c.y, c.z, c.w, inv), q4_tp2_sp_pack4(d.x, d.y, d.z, d.w, inv));
+            q4_tp2_sp_pack4(a[0], a[1], a[2], a[3], inv), q4_tp2_sp_pack4(b[0], b[1], b[2], b[3], inv),
+            q4_tp2_sp_pack4(c[0], c[1], c[2], c[3], inv), q4_tp2_sp_pack4(d[0], d[1], d[2], d[3], inv));
         const uint32_t s32 = (uint32_t)sc_b;
         const uint32_t p = s32 | (__shfl_down(s32, 1, 32) << 16u);
         const uint32_t p2 = __shfl_down(p, 2, 32);

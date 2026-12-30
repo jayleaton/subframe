@@ -1,15 +1,15 @@
 /*
- * q4_tp2_moe_verify.hpp — TP=2 chunked verify MoE router + EXL3 verify kernels (M=2..64).
- * Splits heavy experts (especially shared expert with 32/64 rows at c=4/c=8) into 8-row xitems
- * chunks across gridDim.y so all 64 CUs stay busy instead of stranding 1 WG on 64 rows.
+ * q4_tp2_moe_verify.hpp — TP=2 compact-worklist MoE router + low-VGPR GFX12 WMMA tile engine (M=2..64).
+ * Packs active experts into a 3-bucket worklist (shared first, heavy routed next, single-row routed last)
+ * with chunk=16 (halving shared & hot expert reads vs chunk=8) and WN=8, WK=1, NT=1 zero-spill tile runner.
  */
 #ifndef Q4_TP2_MOE_VERIFY_HPP
 #define Q4_TP2_MOE_VERIFY_HPP
 
 #include "exl3/decode.hpp"
 #include "exl3/dense.hpp"
+#include "exl3/exl3_common.hpp"
 #include "exl3/experts.hpp"
-#include "exl3/experts_verify_tiles.hpp"
 #include "exl3/router_select.hpp"
 
 namespace q4_tp2_moe {
@@ -17,31 +17,52 @@ namespace q4_tp2_moe {
 using namespace tf_exl3;
 
 template <int NWORDS>
-struct RouterChunkSm {
-    __attribute__((aligned(8))) uint32_t mask[257][NWORDS];
-    uint32_t active_bits[9];
-    int xcnt;
+struct RouterCompactSm {
+    __attribute__((aligned(8))) uint32_t mask[256][NWORDS];
+    uint32_t active_bits[8];
+    uint32_t sh_items[8];
+    uint32_t heavy_items[320];
+    uint32_t single_items[256];
+    int n_sh;
+    int n_heavy;
+    int n_single;
+    int mem_tot;
 };
 
-__device__ __forceinline__ void append_chunks(int *xitems, int *sh_count, int chunk, int place, int n) {
-    if (xitems == nullptr || chunk <= 0 || n <= chunk) return;
-    const int extra = (n - 1) / chunk;
-    const int at = atomicAdd(sh_count, extra);
-    for (int c = 1; c <= extra; ++c) xitems[at + c] = place | (c << 16);
+__device__ __forceinline__ uint32_t pack_work_item(int e, int off_or_p, int sub, int is_shared) {
+    return (static_cast<uint32_t>(e) & 0x1ffu)
+         | ((static_cast<uint32_t>(off_or_p) & 0x3ffu) << 9)
+         | ((static_cast<uint32_t>(sub) & 0x7fu) << 19)
+         | ((static_cast<uint32_t>(is_shared) & 1u) << 26);
+}
+
+struct WorkItem {
+    int e;
+    int off_or_p;
+    int sub;
+    int is_shared;
+};
+
+__device__ __forceinline__ WorkItem unpack_work_item(uint32_t w) {
+    WorkItem it;
+    it.e = __builtin_amdgcn_readfirstlane(static_cast<int>(w & 0x1ffu));
+    it.off_or_p = __builtin_amdgcn_readfirstlane(static_cast<int>((w >> 9) & 0x3ffu));
+    it.sub = __builtin_amdgcn_readfirstlane(static_cast<int>((w >> 19) & 0x7fu));
+    it.is_shared = __builtin_amdgcn_readfirstlane(static_cast<int>((w >> 26) & 1u));
+    return it;
 }
 
 template <int THREADS, int NWORDS>
-__device__ __forceinline__ void router_select_group_chunked(
-    RouterChunkSm<NWORDS> &sm, const float *__restrict__ logits, int *__restrict__ pick, float *__restrict__ wts,
-    int *__restrict__ uids, int *__restrict__ ucount, int *__restrict__ members,
-    int M, int E, int top_k, int include_shared, int maxm, int *__restrict__ xitems, int chunk
+__device__ __forceinline__ void router_select_group_compact(
+    RouterCompactSm<NWORDS> &sm, const float *__restrict__ logits, float *__restrict__ wts,
+    int *__restrict__ members, uint32_t *__restrict__ work_items, int *__restrict__ work_meta,
+    int M, int E, int top_k, int include_shared, int chunk
 ) {
     constexpr int kWaves = THREADS / 32;
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, wave = tid >> 5;
     const int slots = top_k + include_shared;
-    const int E_tot = E + include_shared;
 
-    for (int e = tid; e < E_tot; e += THREADS) {
+    for (int e = tid; e < E; e += THREADS) {
         if constexpr (NWORDS == 2) {
             *reinterpret_cast<uint64_t *>(&sm.mask[e][0]) = 0ull;
         } else {
@@ -49,8 +70,13 @@ __device__ __forceinline__ void router_select_group_chunked(
             for (int w = 0; w < NWORDS; ++w) sm.mask[e][w] = 0u;
         }
     }
-    if (tid < 9) sm.active_bits[tid] = 0u;
-    if (tid == 0) sm.xcnt = 0;
+    if (tid < 8) sm.active_bits[tid] = 0u;
+    if (tid == 0) {
+        sm.n_sh = 0;
+        sm.n_heavy = 0;
+        sm.n_single = 0;
+        sm.mem_tot = 0;
+    }
     __syncthreads();
 
     for (int row = wave; row < M; row += kWaves) {
@@ -63,17 +89,33 @@ __device__ __forceinline__ void router_select_group_chunked(
         }
         float my_top = 0.f;
         int my_idx = 0;
-        for (int k = 0; k < top_k; ++k) {
-            float best = lv[0];
-            int idx = lane;
+        if (top_k == 8) {
 #pragma unroll
-            for (int j = 1; j < 8; ++j) {
-                if (lv[j] > best) { best = lv[j]; idx = lane + j * 32; }
+            for (int k = 0; k < 8; ++k) {
+                float best = lv[0];
+                int idx = lane;
+#pragma unroll
+                for (int j = 1; j < 8; ++j) {
+                    if (lv[j] > best) { best = lv[j]; idx = lane + j * 32; }
+                }
+                rt_wave_argmax(best, idx);
+                if (lane == k) { my_top = best; my_idx = idx; }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { if (lane + j * 32 == idx) lv[j] = -INFINITY; }
             }
-            rt_wave_argmax(best, idx);
-            if (lane == k) { my_top = best; my_idx = idx; }
+        } else {
+            for (int k = 0; k < top_k; ++k) {
+                float best = lv[0];
+                int idx = lane;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) { if (lane + j * 32 == idx) lv[j] = -INFINITY; }
+                for (int j = 1; j < 8; ++j) {
+                    if (lv[j] > best) { best = lv[j]; idx = lane + j * 32; }
+                }
+                rt_wave_argmax(best, idx);
+                if (lane == k) { my_top = best; my_idx = idx; }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { if (lane + j * 32 == idx) lv[j] = -INFINITY; }
+            }
         }
         const float top0 = rt_readlane(my_top, 0);
         const float my_ev = (lane < top_k) ? expf(my_top - top0) : 0.f;
@@ -88,7 +130,6 @@ __device__ __forceinline__ void router_select_group_chunked(
         }
         if (lane < top_k) {
             const int q = row * slots + lane;
-            pick[q] = my_idx;
             wts[q] = round_bf16(my_ev / total);
             atomicOr(&sm.mask[my_idx][q >> 5], 1u << (q & 31));
             atomicOr(&sm.active_bits[my_idx >> 5], 1u << (my_idx & 31));
@@ -96,80 +137,75 @@ __device__ __forceinline__ void router_select_group_chunked(
         if (lane == top_k && include_shared) {
             const float gate = round_bf16(row_l[E]);
             const int q = row * slots + top_k;
-            pick[q] = E;
             wts[q] = round_bf16(1.f / (1.f + expf(-gate)));
         }
     }
     __syncthreads();
 
-    if (tid == 0) {
-        if (include_shared && M > 0) sm.active_bits[E >> 5] |= (1u << (E & 31));
-        int tot = 0;
-#pragma unroll
-        for (int w = 0; w < 9; ++w) tot += __popc(sm.active_bits[w]);
-        ucount[0] = tot;
-    }
-    __syncthreads();
-
     const int w_hi = (M * slots + 31) >> 5;
-    for (int e = tid; e < E_tot; e += THREADS) {
-        const int bw = e >> 5;
-        const uint32_t abw = sm.active_bits[bw];
-        const uint32_t bit = 1u << (e & 31);
-        if (abw & bit) {
-            int place = __popc(abw & (bit - 1u));
-            for (int w = 0; w < bw; ++w) place += __popc(sm.active_bits[w]);
-            uids[place] = e;
-            int j = 0;
-            if (include_shared && e == E) {
-                for (int r = 0; r < M && j < maxm; ++r) members[place * maxm + j++] = r * slots + top_k;
-            } else {
+    if (tid < E) {
+        const int e = tid;
+        const uint32_t abw = sm.active_bits[e >> 5];
+        if (abw & (1u << (e & 31))) {
+            int cnt = 0;
+            int first_p = 0;
+            for (int w = 0; w < w_hi && w < NWORDS; ++w) {
+                const uint32_t m = sm.mask[e][w];
+                if (m) {
+                    if (cnt == 0) first_p = (w << 5) + (__ffs(m) - 1);
+                    cnt += __popc(m);
+                }
+            }
+            if (cnt == 1) {
+                const int at = atomicAdd(&sm.n_single, 1);
+                sm.single_items[at] = pack_work_item(e, first_p, 1, 0);
+            } else if (cnt > 1) {
+                const int off = atomicAdd(&sm.mem_tot, cnt);
+                int j = 0;
                 for (int w = 0; w < w_hi && w < NWORDS; ++w) {
                     uint32_t m = sm.mask[e][w];
-                    while (m && j < maxm) {
+                    while (m) {
                         const int b = __ffs(m) - 1;
-                        members[place * maxm + j++] = (w << 5) + b;
+                        members[off + j++] = (w << 5) + b;
                         m &= m - 1u;
                     }
                 }
+                const int ch = (chunk > 0) ? chunk : cnt;
+                const int nch = (cnt + ch - 1) / ch;
+                const int per = (cnt + nch - 1) / nch;
+                const int at = atomicAdd(&sm.n_heavy, nch);
+                for (int c = 0; c < nch; ++c) {
+                    const int lo = c * per;
+                    const int sub = (cnt - lo < per) ? (cnt - lo) : per;
+                    sm.heavy_items[at + c] = pack_work_item(e, off + lo, sub, 0);
+                }
             }
-            append_chunks(xitems, &sm.xcnt, chunk, place, j);
-            for (; j < maxm; ++j) members[place * maxm + j] = -1;
+        }
+    } else if (tid == E && include_shared && M > 0) {
+        const int ch = (chunk > 0) ? chunk : M;
+        const int nch = (M + ch - 1) / ch;
+        const int per = (M + nch - 1) / nch;
+        sm.n_sh = nch;
+        for (int c = 0; c < nch; ++c) {
+            const int lo = c * per;
+            const int sub = (M - lo < per) ? (M - lo) : per;
+            sm.sh_items[c] = pack_work_item(E, lo, sub, 1);
         }
     }
-    if (xitems != nullptr) {
-        __syncthreads();
-        if (tid == 0) xitems[0] = sm.xcnt;
-    }
-}
+    __syncthreads();
 
-struct VerifyItem { int u, m_lo, m_hi; };
-
-template <class A>
-__device__ __forceinline__ bool verify_item(const A &a, int uc, VerifyItem &it) {
-    int y = static_cast<int>(blockIdx.y);
-    it.m_lo = 0;
-    if (a.chunk > 0) {
-        if (y < a.xcap) {
-            if (y >= a.xitems[0]) return false;
-            const int w = a.xitems[1 + y];
-            it.u = w & 0xffff;
-            it.m_lo = (w >> 16) * a.chunk;
-        } else {
-            y -= a.xcap;
-            if (y >= uc) return false;
-            it.u = (uc - 1) - y;
-        }
-        it.m_hi = min(it.m_lo + a.chunk, a.maxm);
-    } else {
-        if (y >= uc) return false;
-        it.u = (uc - 1) - y;
-        it.m_hi = a.maxm;
+    const int n_sh = sm.n_sh;
+    const int n_hv = sm.n_heavy;
+    const int n_sg = sm.n_single;
+    const int n_tot = n_sh + n_hv + n_sg;
+    if (tid == 0) work_meta[0] = n_tot;
+    for (int i = tid; i < n_tot; i += THREADS) {
+        uint32_t v;
+        if (i < n_sh) v = sm.sh_items[i];
+        else if (i < n_sh + n_hv) v = sm.heavy_items[i - n_sh];
+        else v = sm.single_items[i - n_sh - n_hv];
+        work_items[i] = v;
     }
-    it.u = __builtin_amdgcn_readfirstlane(it.u);
-    it.m_lo = __builtin_amdgcn_readfirstlane(it.m_lo);
-    it.m_hi = __builtin_amdgcn_readfirstlane(it.m_hi);
-    return true;
 }
 
 struct GateUpVerifyArgs {
@@ -177,421 +213,159 @@ struct GateUpVerifyArgs {
     const __half *suh_g, *suh_u;
     const uint64_t *tp_g, *tp_u;
     const int *k2_g, *k2_u;
-    const int *uids, *ucount, *members;
+    const int *members;
+    const uint32_t *work_items;
+    const int *work_meta;
     float *z_gu;
-    int x_kind, K, N, P, SK, maxm, slots, strips;
+    int x_kind, K, N, P, SK, slots, top_k;
     const __half *svh_g, *svh_u, *suh_d;
     __half *xd;
     unsigned int *flags;
     float limit;
-    const int *xitems;
-    int xcap, chunk;
 };
 
 struct DownVerifyArgs {
-    const float *z_gu;
-    const __half *svh_g, *svh_u, *suh_d;
     const uint64_t *tp_d;
     const int *k2_d;
     const __half *svh_d;
-    const float *wts;
-    const int *uids, *ucount, *members;
+    const int *members;
+    const uint32_t *work_items;
+    const int *work_meta;
     float *y_out;
-    int I, D, P, SK_gu, maxm, strips;
-    float limit;
+    int I, D, P, slots, top_k;
     const __half *xd;
     void *out;
     unsigned int *flags;
     const float *comb_wts;
-    int out_kind, slots;
-    const int *xitems;
-    int xcap, chunk;
+    int out_kind;
+    /* Optional fused FP16 P2P push into peer_recv (eliminates 40 hc_push_f16_k launches/step). */
+    uint16_t *p2p_peer_recv;
+    uint32_t *p2p_peer_flag;
+    uint32_t *p2p_dev_epoch;
+    uint32_t *p2p_block_done;
+    size_t    p2p_slot_u16;
+    int       p2p_rows;
 };
 
-template <int NT, int RM, int MAX_RED, int NWAVES>
-__device__ __forceinline__ void gateup_epi(
-    const GateUpVerifyArgs &a, int mat, int split, int col, int t0, int wk, int wave, int lane,
-    int my_p, int sub, int red_rows, float *red, const float (&acc0)[NT][RM], const float (&acc1)[NT][RM]
+/* Load lane's pair index `p` for work item `it` (0 DRAM reads for shared & sub==1!). */
+__device__ __forceinline__ int item_load_p(
+    const WorkItem &it, const int *__restrict__ members, int slots, int top_k, int lane
 ) {
-    lds_barrier();
-    const int c0 = lane >> 2;
-    const bool wlane = (lane & 3) == 0;
-#pragma unroll
-    for (int r0 = 0; r0 < RM; r0 += MAX_RED) {
-        if (r0 >= sub) break;
-        if (wlane) {
-            constexpr int span = (RM < MAX_RED) ? RM : MAX_RED;
-#pragma unroll
-            for (int t = 0; t < NT; ++t)
-#pragma unroll
-                for (int m = 0; m < span; ++m) {
-                    if (r0 + m < sub) {
-                        const int base = (wk * red_rows + m) * 128 + (t0 + t) * 16 + c0;
-                        red[base] = acc0[t][r0 + m];
-                        red[base + 8] = acc1[t][r0 + m];
-                    }
-                }
-        }
-        lds_barrier();
-        const int batch = (sub - r0 < MAX_RED) ? (sub - r0) : MAX_RED;
-        for (int m = wave; m < batch; m += NWAVES) {
-            const float4 u0 = *reinterpret_cast<const float4 *>(red + m * 128 + 4 * lane);
-            const float4 u1 = *reinterpret_cast<const float4 *>(red + (red_rows + m) * 128 + 4 * lane);
-            const float4 u2 = *reinterpret_cast<const float4 *>(red + (2 * red_rows + m) * 128 + 4 * lane);
-            const float4 u3 = *reinterpret_cast<const float4 *>(red + (3 * red_rows + m) * 128 + 4 * lane);
-            const int pm = __shfl(my_p, r0 + m, 32);
-            const long long dst = ((long long)(mat * a.SK + split) * a.P + pm) * a.N + col;
-            *reinterpret_cast<float4 *>(a.z_gu + dst) =
-                make_float4((u0.x + u1.x) + (u2.x + u3.x), (u0.y + u1.y) + (u2.y + u3.y),
-                            (u0.z + u1.z) + (u2.z + u3.z), (u0.w + u1.w) + (u2.w + u3.w));
-        }
-        if (r0 + MAX_RED < sub) lds_barrier();
-    }
+    if (lane >= it.sub) return -1;
+    if (it.is_shared) return (it.off_or_p + lane) * slots + top_k;
+    if (it.sub == 1) return it.off_or_p;
+    return members[it.off_or_p + lane];
 }
 
-template <int NT, int RM, int MAX_RED, int NWAVES>
-__device__ __forceinline__ void down_epi(
-    const DownVerifyArgs &a, int e, int nb, int col, int t0, int wk, int wave, int lane,
-    int my_p, int sub, int red_rows, float *red, const float (&acc0)[NT][RM], const float (&acc1)[NT][RM]
+/* Stage [0..sub) rows of x[row, k0..k0+kc) * suh -> fwht128 * kHadScale -> xs[m * ldx + off] as FP16. */
+__device__ __forceinline__ void stage_x_rot_f16(
+    const void *x, int x_kind, const __half *suh_base, _Float16 *xs,
+    int my_p, int sub, int slots, int K, int k0, int kc, int ldx, int wave, int lane
 ) {
-    lds_barrier();
-    const int c0 = lane >> 2;
-    const bool wlane = (lane & 3) == 0;
-    const __half *svh = a.svh_d + (long long)e * a.D + col;
+    const int blks = kc >> 7;
+    for (int idx = wave; idx < sub * blks; idx += 8) {
+        const int m = idx / blks;
+        const int off = (idx % blks) * 128 + 4 * lane;
+        const int row = __shfl(my_p, m, 32) / slots;
+        float vx[4], vs[4], v[4], out[4];
+        load4_x(x, x_kind, (long long)row * K + k0 + off, vx);
+        load4_h(suh_base, k0 + off, vs);
 #pragma unroll
-    for (int r0 = 0; r0 < RM; r0 += MAX_RED) {
-        if (r0 >= sub) break;
-        if (wlane) {
-            constexpr int span = (RM < MAX_RED) ? RM : MAX_RED;
-#pragma unroll
-            for (int t = 0; t < NT; ++t)
-#pragma unroll
-                for (int m = 0; m < span; ++m) {
-                    if (r0 + m < sub) {
-                        const int base = (wk * red_rows + m) * 128 + (t0 + t) * 16 + c0;
-                        red[base] = acc0[t][r0 + m];
-                        red[base + 8] = acc1[t][r0 + m];
-                    }
-                }
-        }
-        lds_barrier();
-        const int batch = (sub - r0 < MAX_RED) ? (sub - r0) : MAX_RED;
-        float sv[4];
-        if (wave < batch) load4_h(svh, 0, sv);
-        for (int m = wave; m < batch; m += NWAVES) {
-            const float4 u0 = *reinterpret_cast<const float4 *>(red + m * 128 + 4 * lane);
-            const float4 u1 = *reinterpret_cast<const float4 *>(red + (red_rows + m) * 128 + 4 * lane);
-            const float4 u2 = *reinterpret_cast<const float4 *>(red + (2 * red_rows + m) * 128 + 4 * lane);
-            const float4 u3 = *reinterpret_cast<const float4 *>(red + (3 * red_rows + m) * 128 + 4 * lane);
-            float v[4] = { (u0.x + u1.x) + (u2.x + u3.x), (u0.y + u1.y) + (u2.y + u3.y),
-                           (u0.z + u1.z) + (u2.z + u3.z), (u0.w + u1.w) + (u2.w + u3.w) };
-            fwht128(v, lane);
-            const int pm = __shfl(my_p, r0 + m, 32);
-            const float wt = a.wts ? a.wts[pm] : 1.f;
-            const long long out_off = (long long)pm * a.D + col;
-            *reinterpret_cast<float4 *>(a.y_out + out_off) =
-                make_float4((v[0] * kHadScale * sv[0]) * wt, (v[1] * kHadScale * sv[1]) * wt,
-                            (v[2] * kHadScale * sv[2]) * wt, (v[3] * kHadScale * sv[3]) * wt);
-        }
-        if (r0 + MAX_RED < sub) lds_barrier();
-    }
-    if (a.out != nullptr && a.flags != nullptr) {
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-        lds_barrier();
-        int *sh_done_rows = reinterpret_cast<int *>(red);
-        int &sh_done_n = sh_done_rows[16];
-        if (wave == 0) {
-            int done_row = -1;
-            if (lane < sub) {
-                const int row = my_p / a.slots;
-                const int fidx = row * (a.D >> 7) + nb;
-                const unsigned int prev =
-                    __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-                if (static_cast<int>(prev) == a.slots - 1) {
-                    __scoped_atomic_store_n(&a.flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                    done_row = row;
-                }
-            }
-            const uint64_t mask = __ballot(done_row >= 0);
-            if (done_row >= 0) {
-                const int pos = __popcll(mask & ((1ULL << lane) - 1ULL));
-                sh_done_rows[pos] = done_row;
-            }
-            if (lane == 0) sh_done_n = __popcll(mask);
-        }
-        lds_barrier();
-        const int n_done = sh_done_n;
-        if (n_done > 0) {
-            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
-            for (int di = wave; di < n_done; di += NWAVES) {
-                const int row = sh_done_rows[di];
-                float acc[4] = { 0.f, 0.f, 0.f, 0.f };
-                for (int sl = 0; sl < a.slots; ++sl) {
-                    const float w = a.comb_wts[(long long)row * a.slots + sl];
-                    const float4 q =
-                        *gl(reinterpret_cast<const float4 *>(a.y_out + ((long long)row * a.slots + sl) * a.D + col));
-                    acc[0] += q.x * w; acc[1] += q.y * w; acc[2] += q.z * w; acc[3] += q.w * w;
-                }
-                store4_y(a.out, a.out_kind, (long long)row * a.D + col, acc);
-            }
-        }
-    }
-}
-
-template <int MODE, int NT, int MAX_GRP, typename EpiFn>
-__device__ __forceinline__ void run_verify_ring_epi(
-    const uint32_t *T, int k2, int K, int N, int strips, int nb, int t0, int kt0, int kt_lds,
-    int per_wave, const uint32_t *sh_x32, int stride_u32, int sub, int lane, EpiFn &&epi
-) {
-    auto dispatch_rm = [&](auto &&fn) {
-        if (sub == 1) fn(std::integral_constant<int, 1>{});
-        else if (MAX_GRP == 8 && sub == 2) fn(std::integral_constant<int, 2>{});
-        else if (sub <= 4) fn(std::integral_constant<int, 4>{});
-        else if (sub <= 8) fn(std::integral_constant<int, 8>{});
-        else if constexpr (MAX_GRP >= 16) fn(std::integral_constant<int, 16>{});
-    };
-    if constexpr (MODE == 8 || MODE == 10 || MODE == 16) {
-        VerifyRingN<MODE, NT> ring;
-        ring.start(T, K, N, strips, nb, t0, kt0, per_wave, lane);
-        lds_barrier();
-        dispatch_rm([&](auto rm_c) {
-            constexpr int RM = decltype(rm_c)::value;
-            float acc0[NT][RM], acc1[NT][RM];
-            ring.template finish<RM>(kt0, kt_lds, per_wave, sh_x32, stride_u32, sub, lane, acc0, acc1);
-            epi(rm_c, acc0, acc1);
-        });
-    } else if constexpr (MODE == 12) {
-        VerifyRing12<NT> ring(lane);
-        ring.start(T, K, N, strips, nb, t0, kt0, per_wave);
-        lds_barrier();
-        dispatch_rm([&](auto rm_c) {
-            constexpr int RM = decltype(rm_c)::value;
-            float acc0[NT][RM], acc1[NT][RM];
-            ring.template finish<RM>(kt0, kt_lds, per_wave, sh_x32, stride_u32, sub, lane, acc0, acc1);
-            epi(rm_c, acc0, acc1);
-        });
-    } else {
-        lds_barrier();
-        dispatch_rm([&](auto rm_c) {
-            constexpr int RM = decltype(rm_c)::value;
-            float acc0[NT][RM], acc1[NT][RM];
-            if (!verify_roll_dispatch<NT, RM>(k2, T, K, N, strips, nb, t0, kt0, kt_lds, per_wave, sh_x32,
-                                              stride_u32, sub, lane, acc0, acc1))
-                return;
-            epi(rm_c, acc0, acc1);
-        });
-    }
-}
-
-template <int MODE, int WN, int MAX_GRP, int MAX_RED>
-__device__ __forceinline__ void gateup_kloop(
-    const GateUpVerifyArgs &a, const uint32_t *T, int k2, const __half *suh_base,
-    int u, int m_lo, int m_hi, int nb, int mat, int split,
-    int k_slice, int k_start, int n_blks, int t0, int wk, int wave, int lane,
-    int kt0, int per_wave, int col, int grp, int red_rows, __half *sh_xh, uint32_t *sh_x32, float *red
-) {
-    constexpr int NT = 8 / WN;
-    constexpr int NWAVES = WN * 4;
-    const int k_u32 = k_slice >> 1;
-    const int kt_lds = k_start >> 4;
-    for (int m0 = m_lo; m0 < m_hi; m0 += grp) {
-        if (m0 != m_lo) lds_barrier();
-        const int rem = m_hi - m0;
-        const int lim = (rem < grp) ? rem : grp;
-        const int my_p = (lane < lim) ? a.members[(long long)u * a.maxm + m0 + lane] : -1;
-        const int sub = __builtin_amdgcn_readfirstlane(__popcll(__ballot(my_p >= 0)));
-        if (sub == 0) break;
-        for (int idx = wave; idx < sub * n_blks; idx += NWAVES) {
-            const int m = idx / n_blks, blk = idx % n_blks;
-            const int row = __shfl(my_p, m, 32) / a.slots;
-            const int off = blk * 128 + 4 * lane;
-            float vx[4], vs[4], v[4];
-            load4_x(a.x, a.x_kind, (long long)row * a.K + k_start + off, vx);
-            load4_h(suh_base, off, vs);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) v[j] = vx[j] * vs[j];
-            fwht128(v, lane);
-            float out[4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) out[j] = v[j] * kHadScale;
-            store4_h(sh_xh, (long long)m * k_slice + off, out);
-        }
-        run_verify_ring_epi<MODE, NT, MAX_GRP>(
-            T, k2, a.K, a.N, a.strips, nb, t0, kt0, kt_lds, per_wave, sh_x32, k_u32, sub, lane,
-            [&](auto rm_c, float (&acc0)[NT][decltype(rm_c)::value], float (&acc1)[NT][decltype(rm_c)::value]) {
-                constexpr int RM = decltype(rm_c)::value;
-                gateup_epi<NT, RM, MAX_RED, NWAVES>(a, mat, split, col, t0, wk, wave, lane, my_p, sub, red_rows, red,
-                                                    acc0, acc1);
-            });
-        if (sub < lim) break;
-    }
-}
-
-template <int MODE, int WN, int MAX_GRP, int MAX_RED>
-__device__ __forceinline__ void down_kloop(
-    const DownVerifyArgs &a, const uint32_t *T, int k2, int u, int m_lo, int m_hi, int e,
-    int nb, int n_blks, int t0, int wk, int wave, int lane, int kt0, int per_wave,
-    int col, int grp, int red_rows, __half *sh_xd, uint32_t *sh_x32, float *red
-) {
-    constexpr int NT = 8 / WN;
-    constexpr int NWAVES = WN * 4;
-    const int k_u32 = a.I >> 1;
-    for (int m0 = m_lo; m0 < m_hi; m0 += grp) {
-        if (m0 != m_lo) lds_barrier();
-        const int rem = m_hi - m0;
-        const int lim = (rem < grp) ? rem : grp;
-        const int my_p = (lane < lim) ? a.members[(long long)u * a.maxm + m0 + lane] : -1;
-        const int sub = __builtin_amdgcn_readfirstlane(__popcll(__ballot(my_p >= 0)));
-        if (sub == 0) break;
-        for (int idx = wave; idx < sub * n_blks; idx += NWAVES) {
-            const int m = idx / n_blks, blk = idx % n_blks;
-            const int p = __shfl(my_p, m, 32);
-            const int off = blk * 128 + 4 * lane;
-            *reinterpret_cast<uint2 *>(sh_xd + (long long)m * a.I + off) =
-                *gl(reinterpret_cast<const uint2 *>(a.xd + (long long)p * a.I + off));
-        }
-        run_verify_ring_epi<MODE, NT, MAX_GRP>(
-            T, k2, a.I, a.D, a.strips, nb, t0, kt0, 0, per_wave, sh_x32, k_u32, sub, lane,
-            [&](auto rm_c, float (&acc0)[NT][decltype(rm_c)::value], float (&acc1)[NT][decltype(rm_c)::value]) {
-                constexpr int RM = decltype(rm_c)::value;
-                down_epi<NT, RM, MAX_RED, NWAVES>(a, e, nb, col, t0, wk, wave, lane, my_p, sub, red_rows, red,
-                                                  acc0, acc1);
-            });
-        if (sub < lim) break;
-    }
-}
-
-template <int WN, int MAX_GRP, int MAX_RED>
-__device__ __forceinline__ void gateup_verify_body(const GateUpVerifyArgs &a) {
-    VerifyItem it;
-    if (!verify_item(a, a.ucount[0], it)) return;
-    const int nb = blockIdx.x, u = it.u;
-    const int bz = blockIdx.z;
-    const int mat = (bz >= a.SK) ? 1 : 0;
-    const int split = mat ? (bz - a.SK) : bz;
-    const int e = __builtin_amdgcn_readfirstlane(a.uids[u]);
-    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
-    const int wn = wave >> 2, wk = wave & 3;
-    const int t0 = wn * (8 / WN);
-
-    const uint32_t *T = reinterpret_cast<const uint32_t *>((mat ? a.tp_u : a.tp_g)[e]);
-    const int k2 = __builtin_amdgcn_readfirstlane((mat ? a.k2_u : a.k2_g)[e]);
-    const __half *suh = mat ? a.suh_u : a.suh_g;
-    int kt0, per_wave;
-    split_wave_k(a.K >> 4, a.SK, split, 4, wk, kt0, per_wave);
-    const int k_slice = a.K / a.SK;
-    const int k_start = split * k_slice;
-    const int n_blks = k_slice >> 7;
-    const int col = nb * 128 + 4 * lane;
-    const __half *suh_base = suh + (long long)e * a.K + k_start;
-
-    const int grp_fit = 8192 / k_slice;
-    const int grp = (grp_fit < MAX_GRP) ? grp_fit : MAX_GRP;
-    const int red_rows = (a.maxm < MAX_RED) ? a.maxm : MAX_RED;
-
-    extern __shared__ __attribute__((aligned(16))) uint32_t dyn_sm[];
-    __half *sh_xh = reinterpret_cast<__half *>(dyn_sm);
-    uint32_t *sh_x32 = dyn_sm;
-    float *red = reinterpret_cast<float *>(dyn_sm);
-
-    auto gu = [&](auto mode) {
-        gateup_kloop<decltype(mode)::value, WN, MAX_GRP, MAX_RED>(
-            a, T, k2, suh_base, u, it.m_lo, it.m_hi, nb, mat, split, k_slice, k_start, n_blks,
-            t0, wk, wave, lane, kt0, per_wave, col, grp, red_rows, sh_xh, sh_x32, red);
-    };
-    constexpr int R10 = WN == 4 ? 10 : 0, R16 = WN == 4 ? 16 : 0;
-    if (k2 == 8) gu(std::integral_constant<int, 8>{});
-    else if (k2 == 10) gu(std::integral_constant<int, R10>{});
-    else if (k2 == 12) gu(std::integral_constant<int, 12>{});
-    else if (k2 == 16) gu(std::integral_constant<int, R16>{});
-    else gu(std::integral_constant<int, 0>{});
-
-    if (a.xd == nullptr || a.flags == nullptr) return;
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-    lds_barrier();
-    int &is_last = *reinterpret_cast<int *>(dyn_sm);
-    const int fidx = static_cast<int>(blockIdx.y) * (a.N >> 7) + nb;
-    if (threadIdx.x == 0) {
-        const unsigned int prev =
-            __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-        is_last = (static_cast<int>(prev) == 2 * a.SK - 1) ? 1 : 0;
-        if (is_last) __scoped_atomic_store_n(&a.flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-    }
-    lds_barrier();
-    if (!is_last) return;
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
-    constexpr int NWAVES = WN * 4;
-    const long long eo = (long long)e * a.N + col;
-    float sg[4], su[4], sd[4];
-    load4_h(a.svh_g, eo, sg); load4_h(a.svh_u, eo, su); load4_h(a.suh_d, eo, sd);
-    for (int m = it.m_lo + wave; m < it.m_hi; m += NWAVES) {
-        const int p = a.members[(long long)u * a.maxm + m];
-        if (p < 0) break;
-        float gv[4] = { 0.f, 0.f, 0.f, 0.f }, uv[4] = { 0.f, 0.f, 0.f, 0.f };
-        for (int s = 0; s < a.SK; ++s) {
-            const float4 g4 = *gl(reinterpret_cast<const float4 *>(a.z_gu + ((long long)s * a.P + p) * a.N + col));
-            const float4 u4 = *gl(reinterpret_cast<const float4 *>(a.z_gu + ((long long)(a.SK + s) * a.P + p) * a.N + col));
-            gv[0] += g4.x; gv[1] += g4.y; gv[2] += g4.z; gv[3] += g4.w;
-            uv[0] += u4.x; uv[1] += u4.y; uv[2] += u4.z; uv[3] += u4.w;
-        }
-        fwht128(gv, lane); fwht128(uv, lane);
-        float v[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float g = gv[j] * kHadScale * sg[j], uu = uv[j] * kHadScale * su[j];
-            if (a.limit > 0.f) {
-                g = (g < a.limit || g != g) ? g : a.limit;
-                if (uu == uu) uu = fminf(fmaxf(uu, -a.limit), a.limit);
-            }
-            const float act = __half2float(__float2half_rn((g / (1.f + expf(-g))) * uu));
-            v[j] = act * sd[j];
-        }
+        for (int j = 0; j < 4; ++j) v[j] = vx[j] * vs[j];
         fwht128(v, lane);
-        float out[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) out[j] = v[j] * kHadScale;
-        store4_h(a.xd, (long long)p * a.N + col, out);
+        store4_h(reinterpret_cast<__half *>(xs), (long long)m * ldx + off, out);
     }
 }
 
-template <int WN, int MAX_GRP, int MAX_RED>
-__device__ __forceinline__ void down_verify_body(const DownVerifyArgs &a) {
-    VerifyItem it;
-    if (!verify_item(a, a.ucount[0], it)) return;
-    const int nb = blockIdx.x, u = it.u;
-    const int e = __builtin_amdgcn_readfirstlane(a.uids[u]);
-    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
-    const int wn = wave >> 2, wk = wave & 3;
-    const int t0 = wn * (8 / WN);
+/* Coalesced nontemporal weight-tile prefetch into per-wave LDS ws[wave][0..4*K2-1] (WN=8, NT=1). */
+template <int K2>
+struct WmmaTileFetch {
+    static constexpr int TW = 4 * K2;
+    using RegT = typename std::conditional<K2 == 8, uint32_t, u32x2>::type;
 
-    const uint32_t *T = reinterpret_cast<const uint32_t *>(a.tp_d[e]);
-    const int k2 = __builtin_amdgcn_readfirstlane(a.k2_d[e]);
-    int kt0, per_wave;
-    split_wave_k(a.I >> 4, 1, 0, 4, wk, kt0, per_wave);
-    const int n_blks = a.I >> 7;
-    const int col = nb * 128 + 4 * lane;
+    __device__ __forceinline__ static RegT load(const uint32_t *ptr, int lane) {
+        if constexpr (K2 == 8) {
+            return __builtin_nontemporal_load(gl(ptr) + lane);
+        } else if constexpr (K2 == 16) {
+            return __builtin_nontemporal_load(gl(reinterpret_cast<const u32x2 *>(ptr)) + lane);
+        } else {
+            constexpr int NL = TW / 2;
+            return (lane < NL) ? __builtin_nontemporal_load(gl(reinterpret_cast<const u32x2 *>(ptr)) + lane)
+                               : u32x2{ 0u, 0u };
+        }
+    }
 
-    const int grp_fit = 8192 / a.I;
-    const int grp = (grp_fit < MAX_GRP) ? grp_fit : MAX_GRP;
-    const int red_rows = (a.maxm < MAX_RED) ? a.maxm : MAX_RED;
+    __device__ __forceinline__ static void store(uint32_t *ws_w, RegT v, int lane) {
+        if constexpr (K2 == 8) {
+            ws_w[lane] = v;
+        } else if constexpr (K2 == 16) {
+            *reinterpret_cast<u32x2 *>(ws_w + 2 * lane) = v;
+        } else {
+            constexpr int NL = TW / 2;
+            if (lane < NL) *reinterpret_cast<u32x2 *>(ws_w + 2 * lane) = v;
+        }
+    }
+};
 
-    extern __shared__ __attribute__((aligned(16))) uint32_t dyn_sm[];
-    __half *sh_xd = reinterpret_cast<__half *>(dyn_sm);
-    uint32_t *sh_x32 = dyn_sm;
-    float *red = reinterpret_cast<float *>(dyn_sm);
+/* WN=8, WK=1, NT=1 GFX12 WMMA 16x16x16_f16 K-loop over 1..16 rows with chunked activation staging. */
+#if TF_DEVICE_WMMA_GFX12
+template <int K2, typename StageFn>
+__device__ __forceinline__ tf::exl3::f32x8 run_wmma_chunked(
+    const uint32_t *T, int N, int nb, int wave, int lane, int kt0, int n_kt, int chunk_kt,
+    _Float16 *xs, int ldx, uint32_t *ws_w, int sub, StageFn &&stage_chunk
+) {
+    constexpr int TW = 4 * K2;
+    using Fetch = WmmaTileFetch<K2>;
+    const long long stride_k = (long long)(N >> 4) * TW;
+    const uint32_t *strip = T + (long long)nb * (8LL * TW) + (long long)kt0 * stride_k + (long long)wave * TW;
+    const tf::exl3::CompactWin<K2> win(lane);
+    const int m = lane & 15, h = lane >> 4;
+    const int mr = (m < sub) ? m : 0;
+    const int last = n_kt - 1;
 
-    auto dn = [&](auto mode) {
-        down_kloop<decltype(mode)::value, WN, MAX_GRP, MAX_RED>(
-            a, T, k2, u, it.m_lo, it.m_hi, e, nb, n_blks, t0, wk, wave, lane,
-            kt0, per_wave, col, grp, red_rows, sh_xd, sh_x32, red);
+    tf::exl3::f32x8 acc = tf::exl3::f32x8{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    if (n_kt <= 0) return acc;
+
+    auto pf_load = [&](int jj) -> typename Fetch::RegT {
+        const int cl = (jj < n_kt) ? jj : last;
+        return Fetch::load(strip + (long long)cl * stride_k, lane);
     };
-    constexpr int R10 = WN == 4 ? 10 : 0, R16 = WN == 4 ? 16 : 0;
-    if (k2 == 8) dn(std::integral_constant<int, 8>{});
-    else if (k2 == 10) dn(std::integral_constant<int, R10>{});
-    else if (k2 == 12) dn(std::integral_constant<int, 12>{});
-    else if (k2 == 16) dn(std::integral_constant<int, R16>{});
-    else dn(std::integral_constant<int, 0>{});
+    typename Fetch::RegT pf0 = pf_load(0);
+    typename Fetch::RegT pf1 = pf_load(1);
+
+    for (int c0 = 0; c0 < n_kt; c0 += chunk_kt) {
+        if (c0 > 0) lds_barrier();
+        stage_chunk(c0);
+        lds_barrier();
+        const int c_end = (c0 + chunk_kt < n_kt) ? (c0 + chunk_kt) : n_kt;
+        for (int j = c0; j < c_end; j += 2) {
+            __builtin_amdgcn_wave_barrier();
+            Fetch::store(ws_w, pf0, lane);
+            pf0 = pf_load(j + 2);
+            __builtin_amdgcn_wave_barrier();
+            {
+                const int kx = ((j - c0) << 4) + 8 * h;
+                const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8 *>(xs + mr * ldx + kx);
+                const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws_w, win);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc);
+            }
+            if (j + 1 < c_end) {
+                __builtin_amdgcn_wave_barrier();
+                Fetch::store(ws_w, pf1, lane);
+                pf1 = pf_load(j + 3);
+                __builtin_amdgcn_wave_barrier();
+                const int kx = (((j + 1) - c0) << 4) + 8 * h;
+                const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8 *>(xs + mr * ldx + kx);
+                const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws_w, win);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc);
+            }
+        }
+    }
+    return acc;
 }
+#endif
 
 } /* namespace q4_tp2_moe */
 

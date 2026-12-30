@@ -270,7 +270,7 @@ void q4_st_gather_ple_bf16(
         return;
     }
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
-    if (p == NULL || total_heads < 16u) {
+    if (p == NULL || total_heads < 16u || (p->ple_mmap != NULL && total_heads <= 1024u)) {
         for (uint32_t i = 0u; i < total_heads; ++i) {
             q4_ple_read_one(idx, p, (uint64_t)row_ids[i], dim, dst_bf16 + (size_t)i * dim);
         }

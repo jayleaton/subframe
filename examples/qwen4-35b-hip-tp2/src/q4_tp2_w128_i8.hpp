@@ -11,6 +11,9 @@
 #include "q4_tp2_w128_prefill.hpp"
 
 static constexpr uint32_t Q4_TP2_PROJ_INT8_W128 = 100u;
+struct Q4Tp2W128P2p {
+    uint16_t *peer_recv; uint32_t *peer_flag; uint32_t *dev_epoch; uint32_t *dev_block_done; size_t slot_u16;
+};
 typedef uint32_t q4_tp2_w128_u32x4 __attribute__((ext_vector_type(4)));
 typedef int      q4_tp2_w128_i32x2 __attribute__((ext_vector_type(2)));
 typedef int      q4_tp2_w128_i32x8 __attribute__((ext_vector_type(8)));
@@ -27,7 +30,13 @@ static __device__ __forceinline__ uint32_t q4_tp2_pack_i8x4(float a, float b, fl
     return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
 }
 
-/* 1. Load-Time Converter: EXL3 k_bits=8 -> per-channel Q4_TP2_PROJ_INT8_W128 */
+static __device__ __forceinline__ void q4_tp2_w128_p2p_signal(const Q4Tp2W128P2p &p2p, uint32_t ep) {
+    const uint32_t prev = __scoped_atomic_fetch_add(p2p.dev_block_done + 4u, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+    if (prev == gridDim.x - 1u) {
+        __scoped_atomic_store_n(p2p.dev_block_done + 4u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+        __atomic_store_n(p2p.peer_flag + 64u, ep, __ATOMIC_RELEASE);
+    }
+}
 __global__ void __launch_bounds__(128) q4_tp2_fwht_n_inplace_k(
     float *__restrict__ w_tmp, const uint16_t *__restrict__ svh, uint32_t n_base, uint32_t K
 ) {
@@ -147,7 +156,7 @@ static inline SfStatus q4_tp2_convert_proj_to_w128(
 /* 2. M = 1..32 Zero-Prequant 128-bit Coalesced FP16 WMMA Kernels (1x scale load/tile!) */
 template <int OUT_F32, int NW_K, int MT, int M_MODE>
 __global__ void __launch_bounds__(NW_K * 32) q4_tp2_w128_fp16_k(
-    const uint16_t *__restrict__ x_bf16, Q4TiledI8MultiArgs args, uint32_t M, uint32_t K
+    const uint16_t *__restrict__ x_bf16, Q4TiledI8MultiArgs args, uint32_t M, uint32_t K, Q4Tp2W128P2p p2p = {}
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     constexpr int M1 = (M_MODE == 1), M8 = (M_MODE == 8);
@@ -214,6 +223,13 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_w128_fp16_k(
     }
     const int r0 = khalf * 8;
     __shared__ float s_red[NW_K][M8 ? 8 : 16][16];
+    uint32_t p2p_ep = 0u; size_t p2p_off = 0u;
+    if constexpr (OUT_F32) {
+        if (p2p.peer_recv != nullptr && wave == 0) {
+            p2p_ep = __scoped_atomic_load_n(p2p.dev_epoch + 40u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
+            p2p_off = (size_t)(p2p_ep & 1u) * p2p.slot_u16 + (p2p.slot_u16 - 262144u);
+        }
+    }
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
         if (mt > 0) __syncthreads();
@@ -231,14 +247,23 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_w128_fp16_k(
 #pragma unroll
                     for (int w = 1; w < NW_K; ++w) tot += s_red[w][lr][lane16];
                     const size_t idx = (size_t)r * N + col;
-                    if constexpr (OUT_F32) static_cast<float *>(y_out)[idx] = tot;
-                    else static_cast<uint16_t *>(y_out)[idx] = q4_f32_to_bf16(tot);
+                    if constexpr (OUT_F32) {
+                        static_cast<float *>(y_out)[idx] = tot;
+                        if (p2p.peer_recv != nullptr)
+                            p2p.peer_recv[p2p_off + idx] = __builtin_bit_cast(uint16_t, __float2half_rn(tot));
+                    } else static_cast<uint16_t *>(y_out)[idx] = q4_f32_to_bf16(tot);
                 }
             }
         }
     }
+    if constexpr (OUT_F32) {
+        if (p2p.peer_recv != nullptr && wave == 0) {
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            if (lane == 0) q4_tp2_w128_p2p_signal(p2p, p2p_ep);
+        }
+    }
 #else
-    (void)x_bf16; (void)args; (void)M; (void)K;
+    (void)x_bf16; (void)args; (void)M; (void)K; (void)p2p;
 #endif
 }
 
@@ -390,7 +415,7 @@ __global__ void __launch_bounds__(256) q4_tp2_quant_x_w128_k(
 template <int OUT_F32, int NW_K>
 __global__ void __launch_bounds__(2 * NW_K * 32) q4_tp2_w128_m64_k(
     const uint4 *__restrict__ x_q, const float *__restrict__ x_sc,
-    Q4TiledI8MultiArgs args, uint32_t M, uint32_t K
+    Q4TiledI8MultiArgs args, uint32_t M, uint32_t K, Q4Tp2W128P2p p2p = {}
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -471,6 +496,13 @@ __global__ void __launch_bounds__(2 * NW_K * 32) q4_tp2_w128_m64_k(
     }
     void *y_out = args.y[pi];
     const int r0 = khalf * 8;
+    uint32_t p2p_ep = 0u; size_t p2p_off = 0u;
+    if constexpr (OUT_F32) {
+        if (p2p.peer_recv != nullptr && kw == 0) {
+            p2p_ep = __scoped_atomic_load_n(p2p.dev_epoch + 40u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
+            p2p_off = (size_t)(p2p_ep & 1u) * p2p.slot_u16 + (p2p.slot_u16 - 262144u);
+        }
+    }
     auto emit_tile = [&](const q4_f32x8 &acc, uint32_t row_off) {
         __syncthreads();
 #pragma unroll
@@ -485,28 +517,40 @@ __global__ void __launch_bounds__(2 * NW_K * 32) q4_tp2_w128_m64_k(
 #pragma unroll
                     for (int w = 1; w < NW_K; ++w) tot += sm.red[mw][w][lr][lane16];
                     const size_t idx = (size_t)r * N + col;
-                    if constexpr (OUT_F32) static_cast<float *>(y_out)[idx] = tot;
-                    else static_cast<uint16_t *>(y_out)[idx] = q4_f32_to_bf16(tot);
+                    if constexpr (OUT_F32) {
+                        static_cast<float *>(y_out)[idx] = tot;
+                        if (p2p.peer_recv != nullptr)
+                            p2p.peer_recv[p2p_off + idx] = __builtin_bit_cast(uint16_t, __float2half_rn(tot));
+                    } else static_cast<uint16_t *>(y_out)[idx] = q4_f32_to_bf16(tot);
                 }
             }
         }
     };
     emit_tile(acc0, 0u);
     emit_tile(acc1, 16u);
+    if constexpr (OUT_F32) {
+        if (p2p.peer_recv != nullptr) {
+            if (kw == 0) __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            __syncthreads();
+            if (threadIdx.x == 0u) q4_tp2_w128_p2p_signal(p2p, p2p_ep);
+        }
+    }
 #else
-    (void)x_q; (void)x_sc; (void)args; (void)M; (void)K;
+    (void)x_q; (void)x_sc; (void)args; (void)M; (void)K; (void)p2p;
 #endif
 }
 
 template <int OUT_F32>
 static inline int q4_tp2_w128_dispatch(
     const uint16_t *x_bf16, const Q4DevProj *const *ps, void *const *ys,
-    uint32_t count, uint32_t M, Q4W10Scratch *sc, hipStream_t stream
+    uint32_t count, uint32_t M, Q4W10Scratch *sc, hipStream_t stream,
+    const Q4Tp2W128P2p *opt_p2p = nullptr
 ) {
     if (M == 0u || count == 0u || count > 4u || sc == nullptr || sc->arena == nullptr) return 0;
     const uint32_t K = ps[0]->K, nkb = K >> 7u;
     if ((K & 127u) != 0u) return 0;
     if (M > 64u) return q4_tp2_w128_prefill_group<OUT_F32>(x_bf16, ps, ys, count, M, sc, stream);
+    const Q4Tp2W128P2p p2p = (opt_p2p != nullptr) ? *opt_p2p : Q4Tp2W128P2p{};
 
     Q4TiledI8MultiArgs args{};
     args.count = count;
@@ -520,7 +564,7 @@ static inline int q4_tp2_w128_dispatch(
     args.nt_off[count] = tot_nt;
 
     const bool use_8w = (tot_nt <= 128u && nkb >= 16u);
-    bool all_n32 = (tot_nt >= 256u);
+    bool all_n32 = (tot_nt >= 256u && p2p.peer_recv == nullptr);
     for (uint32_t i = 0u; i < count && all_n32; ++i) if ((args.N[i] & 31u) != 0u) all_n32 = false;
 
     if (M == 1u) {
@@ -529,22 +573,22 @@ static inline int q4_tp2_w128_dispatch(
         else              q4_tp2_w128_fp16_k<OUT_F32, 4, 1, 1><<<tot_nt, 128, 0, stream>>>(x_bf16, args, 1u, K);
     } else if (M <= 8u) {
         if (all_n32)      q4_tp2_w128_fp16_nt2_k<OUT_F32, 4, 8><<<tot_nt >> 1u, 128, 0, stream>>>(x_bf16, args, M, K);
-        else if (use_8w)  q4_tp2_w128_fp16_k<OUT_F32, 8, 1, 8><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K);
-        else              q4_tp2_w128_fp16_k<OUT_F32, 4, 1, 8><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K);
+        else if (use_8w)  q4_tp2_w128_fp16_k<OUT_F32, 8, 1, 8><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        else              q4_tp2_w128_fp16_k<OUT_F32, 4, 1, 8><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     } else if (M <= 16u) {
         if (all_n32)      q4_tp2_w128_fp16_nt2_k<OUT_F32, 4, 0><<<tot_nt >> 1u, 128, 0, stream>>>(x_bf16, args, M, K);
-        else if (use_8w)  q4_tp2_w128_fp16_k<OUT_F32, 8, 1, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K);
-        else              q4_tp2_w128_fp16_k<OUT_F32, 4, 1, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K);
+        else if (use_8w)  q4_tp2_w128_fp16_k<OUT_F32, 8, 1, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        else              q4_tp2_w128_fp16_k<OUT_F32, 4, 1, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     } else if (M <= 32u) {
-        if (use_8w) q4_tp2_w128_fp16_k<OUT_F32, 8, 2, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K);
-        else        q4_tp2_w128_fp16_k<OUT_F32, 4, 2, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K);
+        if (use_8w) q4_tp2_w128_fp16_k<OUT_F32, 8, 2, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        else        q4_tp2_w128_fp16_k<OUT_F32, 4, 2, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     } else {
         const size_t q_bytes = ((size_t)M * K + 255u) & ~size_t(255u);
         uint4 *x_q = reinterpret_cast<uint4 *>(sc->arena);
         float *x_sc = reinterpret_cast<float *>(sc->arena + q_bytes);
         q4_tp2_quant_x_w128_k<<<M, 256, 0, stream>>>(x_bf16, reinterpret_cast<uint2 *>(x_q), x_sc, K);
-        if (use_8w) q4_tp2_w128_m64_k<OUT_F32, 4><<<tot_nt, 256, 0, stream>>>(x_q, x_sc, args, M, K);
-        else        q4_tp2_w128_m64_k<OUT_F32, 2><<<tot_nt, 128, 0, stream>>>(x_q, x_sc, args, M, K);
+        if (use_8w) q4_tp2_w128_m64_k<OUT_F32, 4><<<tot_nt, 256, 0, stream>>>(x_q, x_sc, args, M, K, p2p);
+        else        q4_tp2_w128_m64_k<OUT_F32, 2><<<tot_nt, 128, 0, stream>>>(x_q, x_sc, args, M, K, p2p);
     }
     return 1;
 }

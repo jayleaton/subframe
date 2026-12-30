@@ -39,6 +39,7 @@ struct Q4Tp2Comm {
     void              *peer_recv;
     uint16_t          *local_mixed;     /* 2 ping-pong finegrained d_mixed slots for zero-copy SP AG */
     uint16_t          *peer_mixed;      /* peer-mapped finegrained d_mixed slots */
+    uint8_t           *ag_tmp;          /* fixed SP planar AG unpack scratch (7 MiB, half_M <= 4096) */
     uint32_t          *local_flag;      /* uncached cache-line-strided arrival flags (8 KiB) */
     uint32_t          *peer_flag;       /* peer's uncached arrival flags written by this rank */
     uint32_t          *dev_epoch;       /* device-side per-channel epoch counters (4 KiB) */
@@ -116,6 +117,7 @@ static SfStatus q4_tp2_comm_init(
                                     hipDeviceMallocFinegrained), err, err_cap);
     Q4_HIP_CK(hipExtMallocWithFlags((void **)&comm->local_mixed, 2u * comm->mixed_slot_u16 * sizeof(uint16_t),
                                     hipDeviceMallocFinegrained), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->ag_tmp, 7u * 1024u * 1024u), err, err_cap);
     Q4_HIP_CK(hipExtMallocWithFlags((void **)&comm->local_flag, 8192u,
                                     hipDeviceMallocUncached), err, err_cap);
     Q4_HIP_CK(hipMemset(comm->local_flag, 0, 8192u), err, err_cap);
@@ -228,6 +230,7 @@ static void q4_tp2_comm_destroy(Q4Tp2Comm *comm) {
     if (comm->peer_recv != nullptr) (void)hipIpcCloseMemHandle(comm->peer_recv);
     if (comm->peer_flag != nullptr) (void)hipIpcCloseMemHandle(comm->peer_flag);
     if (comm->local_mixed != nullptr) (void)hipFree(comm->local_mixed);
+    if (comm->ag_tmp != nullptr) (void)hipFree(comm->ag_tmp);
     if (comm->local_recv != nullptr) (void)hipFree(comm->local_recv);
     if (comm->local_flag != nullptr) (void)hipFree(comm->local_flag);
     if (comm->dev_epoch != nullptr) (void)hipFree(comm->dev_epoch);

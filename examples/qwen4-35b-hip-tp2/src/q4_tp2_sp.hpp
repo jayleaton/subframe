@@ -26,7 +26,7 @@ void q4_tp2_sp_hc_planar_step(
     uint16_t *h_planar, float *rinv, const float *hc_norm,
     const Q4W10HcWeights *w, const uint16_t *inj_in, void *inj_out,
     int8_t *act_q, float *act_sc,
-    uint16_t *local_mixed, uint16_t *peer_mixed,
+    uint16_t *local_mixed, uint16_t *peer_mixed, uint8_t *ag_tmp,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
     uint32_t rank, size_t slot_u16, uint32_t half_M, float eps, int do_inject, hipStream_t stream
 );

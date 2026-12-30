@@ -9,7 +9,6 @@
 
 #include "q4_w10_api.hpp"
 #include "exl3/plain.hpp"
-#include <mutex>
 
 namespace {
 
@@ -490,30 +489,12 @@ void q4_tp2_sp_hc_planar_1row_final(
     );
 }
 
-static uint8_t *q4_tp2_get_ag_tmp(size_t need_bytes) {
-    static uint8_t *buf[8] = {};
-    static size_t cap[8] = {};
-    static std::mutex mu;
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) return nullptr;
-    if (cap[dev] < need_bytes) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (cap[dev] < need_bytes) {
-            if (buf[dev] != nullptr) (void)hipFree(buf[dev]);
-            buf[dev] = nullptr; cap[dev] = 0u;
-            size_t alloc = (need_bytes < (6u * 1024u * 1024u)) ? (6u * 1024u * 1024u) : need_bytes;
-            if (hipMalloc((void **)&buf[dev], alloc) == hipSuccess) cap[dev] = alloc;
-        }
-    }
-    return buf[dev];
-}
-
 void q4_tp2_sp_hc_planar_step(
     const float *local_my_half, const uint16_t *local_recv_base,
     uint16_t *h_planar, float *rinv, const float *hc_norm,
     const Q4W10HcWeights *w, const uint16_t *inj_in, void *inj_out,
     int8_t *act_q, float *act_sc,
-    uint16_t *local_mixed, uint16_t *peer_mixed,
+    uint16_t *local_mixed, uint16_t *peer_mixed, uint8_t *ag_tmp,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
     uint32_t rank, size_t slot_u16, uint32_t half_M, float eps, int do_inject, hipStream_t stream
 ) {
@@ -547,9 +528,8 @@ void q4_tp2_sp_hc_planar_step(
             (int)m0, (int)mc, half_M, h_ss, 16u * gy, is_last
         );
     }
-    if (peer_mixed != nullptr && half_M > 0u) {
+    if (peer_mixed != nullptr && ag_tmp != nullptr && half_M > 0u && half_M <= 4096u) {
         const uint32_t r_split = (half_M * 5u + 7u) >> 3u;
-        uint8_t *ag_tmp = q4_tp2_get_ag_tmp((size_t)r_split * 2560u + 4096u);
         uint16_t *peer_buf = (rank == 0u) ? (local_mixed + (size_t)half_M * 2048u)
                                           : (local_mixed - (size_t)half_M * 2048u);
         q4_tp2_ag_unpack_hi_save_lo_k<<<dim3(1u, half_M, 1u), 256u, 0, stream>>>(peer_buf, ag_tmp, half_M, r_split);

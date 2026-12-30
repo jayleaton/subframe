@@ -90,7 +90,7 @@ static inline void q4_tp2_ar_and_hc(
             be->d_branch_f32 + (size_t)r0_sp * D, (const uint16_t *)be->comm.local_recv,
             be->d_x_norm, be->d_hc_down, hc.hc_norm, &hc.w10, *inj_cur, inj_out,
             reinterpret_cast<int8_t *>(be->d_hc_act), be->d_hc_inj_f32,
-            lm + (size_t)r0_sp * D, do_ag ? (pm + (size_t)r0_sp * D) : nullptr,
+            lm + (size_t)r0_sp * D, do_ag ? (pm + (size_t)r0_sp * D) : nullptr, be->comm.ag_tmp,
             be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.dev_block_done,
             be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t), half_M, be->cfg.rms_norm_eps,
             has_pending_ar, stream);
@@ -225,7 +225,8 @@ static void q4_launch_forward_chunk(
         h_cur += (size_t)r0_sp * 4u * D; h_alt += (size_t)r0_sp * 4u * D;
         inj_cur += (size_t)r0_sp * 4u; inj_alt += (size_t)r0_sp * 4u;
 #ifdef Q4_ENABLE_TP2
-        if (half_M >= 128u && be->comm.local_mixed != nullptr && be->comm.peer_mixed != nullptr
+        if (half_M >= 128u && half_M <= 4096u && be->comm.local_mixed != nullptr
+            && be->comm.peer_mixed != nullptr && be->comm.ag_tmp != nullptr
             && ((size_t)(half_M * 2u) * D) <= be->comm.mixed_slot_u16
             && be->layers[0].ahc.w10.dn_q != nullptr && be->final_hc.w10.dn_q != nullptr) {
             sp_planar = 1;

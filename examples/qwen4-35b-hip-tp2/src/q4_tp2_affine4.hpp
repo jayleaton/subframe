@@ -263,7 +263,7 @@ static inline void q4_tp2_df_project_multi(
     args.nt_off[count] = tot_nt;
     const uint32_t K = ps[0]->K;
     const bool use_8w = (tot_nt <= 128u && (K >> 5u) >= 32u);
-    if (M > 64u) {
+    if (M > 32u) {
         bool all_n64 = true;
         for (uint32_t i = 0u; i < count && all_n64; ++i) if ((args.N[i] & 63u) != 0u) all_n64 = false;
         if (all_n64) {
@@ -380,6 +380,15 @@ static SfStatus q4_df_ensure_slot(Q4DrafterBe *dr, uint32_t sid, char *err, size
 extern "C" void q4_backend_draft_destroy(Q4Backend *be, Q4DrafterBe *dr) {
     if (dr == nullptr) return;
     if (be != nullptr && be->lm_head_i4_ref == &dr->lm_head_i4) be->lm_head_i4_ref = nullptr;
+    if (be != nullptr && be->comm.df_abs_graphs_64 != nullptr) {
+        Q4DfAbsorbGraphEntry *tbl = static_cast<Q4DfAbsorbGraphEntry *>(be->comm.df_abs_graphs_64);
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            if (tbl[i].exec != nullptr) (void)hipGraphExecDestroy(tbl[i].exec);
+            if (tbl[i].graph != nullptr) (void)hipGraphDestroy(tbl[i].graph);
+        }
+        free(tbl);
+        be->comm.df_abs_graphs_64 = nullptr;
+    }
     q4_df_clear_graphs(dr);
     q4_free_proj(&dr->lm_head_i4); q4_free_proj(&dr->fc); q4_free_proj(&dr->sel_proj);
     uint32_t nl = (dr->cfg.num_layers < Q4_DFLASH_MAX_LAYERS) ? dr->cfg.num_layers : Q4_DFLASH_MAX_LAYERS;
@@ -406,6 +415,9 @@ extern "C" void q4_backend_draft_destroy(Q4Backend *be, Q4DrafterBe *dr) {
 extern "C" SfStatus q4_backend_draft_reset_slot(Q4Backend *be, Q4DrafterBe *dr, uint32_t slot_id) {
     if (slot_id >= be->max_slots) return SF_ERR_INVALID_SLOT;
     dr->slots[slot_id].kv_len = 0u;
+    dr->slots[slot_id].sl_out_bits = 0u;
+    dr->slots[slot_id].sl_total = 0u;
+    dr->slots[slot_id].sl_widened = 0u;
     return SF_OK;
 }
 
@@ -421,6 +433,9 @@ extern "C" SfStatus q4_backend_draft_clone_slot(
     (void)hipMemcpyAsync(dr->slots[dst_slot].k_cache, dr->slots[src_slot].k_cache, kv_bytes, hipMemcpyDeviceToDevice, be->stream);
     (void)hipMemcpyAsync(dr->slots[dst_slot].v_cache, dr->slots[src_slot].v_cache, kv_bytes, hipMemcpyDeviceToDevice, be->stream);
     dr->slots[dst_slot].kv_len = (prefix_tokens < dr->slots[src_slot].kv_len) ? prefix_tokens : dr->slots[src_slot].kv_len;
+    dr->slots[dst_slot].sl_out_bits = dr->slots[src_slot].sl_out_bits;
+    dr->slots[dst_slot].sl_total = dr->slots[src_slot].sl_total;
+    dr->slots[dst_slot].sl_widened = dr->slots[src_slot].sl_widened;
     return SF_OK;
 }
 
@@ -501,18 +516,14 @@ extern "C" SfStatus q4_backend_draft_absorb(
         }
         Q4_HIP_CK(hipMemcpyAsync(dr->d_abs_args, aa, sizeof(Q4DfAbsorbArgs), hipMemcpyHostToDevice, be->stream), err, err_cap);
         Q4DfAbsorbGraphKey key{}; key.total_want = total_want; key.valid = 1u;
-        int found = -1, free_idx = 0;
-        for (uint32_t g = 0u; g < Q4_DF_ABSORB_GRAPH_CAP; ++g) {
-            if (dr->absorb_graphs[g].key.valid && memcmp(&dr->absorb_graphs[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }
-            if (!dr->absorb_graphs[g].key.valid) free_idx = (int)g;
+        if (be->comm.df_abs_graphs_64 == nullptr) {
+            be->comm.df_abs_graphs_64 = calloc(64u, sizeof(Q4DfAbsorbGraphEntry));
+            if (be->comm.df_abs_graphs_64 == nullptr) return SF_ERR_OUT_OF_MEMORY;
         }
-        if (found >= 0) {
-            Q4_HIP_CK(hipGraphLaunch(dr->absorb_graphs[found].exec, be->stream), err, err_cap);
+        Q4DfAbsorbGraphEntry *ent = &static_cast<Q4DfAbsorbGraphEntry *>(be->comm.df_abs_graphs_64)[total_want - 1u];
+        if (ent->key.valid) {
+            Q4_HIP_CK(hipGraphLaunch(ent->exec, be->stream), err, err_cap);
         } else {
-            Q4DfAbsorbGraphEntry *ent = &dr->absorb_graphs[free_idx];
-            if (ent->exec != nullptr) (void)hipGraphExecDestroy(ent->exec);
-            if (ent->graph != nullptr) (void)hipGraphDestroy(ent->graph);
-            memset(ent, 0, sizeof(*ent));
             Q4_HIP_CK(hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal), err, err_cap);
             q4_tp2_df_launch_absorb_batch(dr, total_want, be->stream);
             Q4_HIP_CK(hipStreamEndCapture(be->stream, &ent->graph), err, err_cap);

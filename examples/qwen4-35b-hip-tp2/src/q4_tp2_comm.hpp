@@ -51,6 +51,8 @@ struct Q4Tp2Comm {
     hipEvent_t         wy_ready[2];     /* GDN WY conv+prep -> rec handoff events */
     hipEvent_t         wy_free[2];      /* GDN WY rec -> conv+prep reuse events */
     void              *step_host_8k;    /* pinned Q4Tp2StepHostBuf sized for 8192-row prefill */
+    void              *tp2_graphs_256;  /* 256-entry TP=2 verify graph cache */
+    void              *df_abs_graphs_64;/* 64-entry direct-indexed DFlash2 absorb graph cache */
 };
 
 static SfStatus q4_sock_write_all(int fd, const void *buf, size_t n) {
@@ -456,15 +458,16 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
         ? ((top_k > 64u) ? 64u : top_k) : 0u;
     const uint32_t stride = 4u + 2u * K;
 
-    for (uint32_t r = threadIdx.x; r < rows; r += blockDim.x) {
-        uint32_t *dst = p_dst + (size_t)r * stride;
-        dst[0] = (out_tok != nullptr) ? out_tok[r] : 0u;
-        dst[1] = __float_as_uint(local_max[r]);
-        dst[2] = (out_lse != nullptr) ? __float_as_uint(out_lse[r]) : 0u;
-        dst[3] = 0u;
-        for (uint32_t k = 0u; k < K; ++k) {
-            dst[4u + 2u * k + 0u] = out_ids[(size_t)r * top_k + k];
-            dst[4u + 2u * k + 1u] = __float_as_uint(out_vals[(size_t)r * top_k + k]);
+    __shared__ uint32_t s_ids[32][64];
+    __shared__ float s_vals[32][64];
+    for (uint32_t idx = threadIdx.x; idx < rows * (2u + K); idx += blockDim.x) {
+        const uint32_t r = idx / (2u + K), w = idx % (2u + K);
+        uint2 *dst2 = reinterpret_cast<uint2 *>(p_dst + (size_t)r * stride);
+        if (w == 0u) dst2[0] = make_uint2((out_tok != nullptr) ? out_tok[r] : 0u, __float_as_uint(local_max[r]));
+        else if (w == 1u) dst2[1] = make_uint2((out_lse != nullptr) ? __float_as_uint(out_lse[r]) : 0u, 0u);
+        else {
+            const uint32_t k = w - 2u;
+            dst2[w] = make_uint2(out_ids[(size_t)r * top_k + k], __float_as_uint(out_vals[(size_t)r * top_k + k]));
         }
     }
     __threadfence_system();
@@ -475,46 +478,41 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
     }
     __syncthreads();
 
-    for (uint32_t r = threadIdx.x; r < rows; r += blockDim.x) {
-        const uint32_t *rcv = l_rcv + (size_t)r * stride;
-        const uint32_t p_tok = rcv[0];
-        const float p_max = __uint_as_float(rcv[1]);
-        if (out_tok != nullptr) {
-            const uint32_t l_tok = out_tok[r];
-            const float l_max = local_max[r];
-            const bool pn = !(p_max == p_max), ln = !(l_max == l_max);
-            const bool p_wins = (pn || ln) ? (pn && (!ln || p_tok < l_tok))
-                                           : (p_max > l_max || (p_max == l_max && p_tok < l_tok));
-            if (p_wins) out_tok[r] = p_tok;
-        }
-        if (out_lse != nullptr) {
-            const double a = (double)out_lse[r];
-            const double b = (double)__uint_as_float(rcv[2]);
-            const double hi = (a >= b) ? a : b;
-            const double lo = (a >= b) ? b : a;
-            out_lse[r] = (float)(hi + log1p(exp(lo - hi)));
-        }
-        if (K > 0u) {
-            uint32_t m_ids[64];
-            float m_vals[64];
-            uint32_t i = 0u, j = 0u;
-            const size_t base = (size_t)r * top_k;
-            for (uint32_t o = 0u; o < K; ++o) {
-                const uint32_t li = out_ids[base + i];
-                const float lv = out_vals[base + i];
-                const uint32_t pi = rcv[4u + 2u * j + 0u];
-                const float pv = __uint_as_float(rcv[4u + 2u * j + 1u]);
-                if (lv > pv || (lv == pv && li < pi)) {
-                    m_ids[o] = li; m_vals[o] = lv; ++i;
-                } else {
-                    m_ids[o] = pi; m_vals[o] = pv; ++j;
+    for (uint32_t r0 = 0u; r0 < rows; r0 += 32u) {
+        const uint32_t r = r0 + threadIdx.x;
+        if (threadIdx.x < 32u && r < rows) {
+            const uint32_t *rcv = l_rcv + (size_t)r * stride;
+            const uint32_t p_tok = rcv[0];
+            const float p_max = __uint_as_float(rcv[1]);
+            if (out_tok != nullptr) {
+                const uint32_t l_tok = out_tok[r];
+                const float l_max = local_max[r];
+                const bool pn = !(p_max == p_max), ln = !(l_max == l_max);
+                const bool p_wins = (pn || ln) ? (pn && (!ln || p_tok < l_tok))
+                                               : (p_max > l_max || (p_max == l_max && p_tok < l_tok));
+                if (p_wins) out_tok[r] = p_tok;
+            }
+            if (out_lse != nullptr) {
+                const double a = (double)out_lse[r], b = (double)__uint_as_float(rcv[2]);
+                const double hi = (a >= b) ? a : b, lo = (a >= b) ? b : a;
+                out_lse[r] = (float)(hi + log1p(exp(lo - hi)));
+            }
+            if (K > 0u) {
+                uint32_t i = 0u, j = 0u;
+                const size_t base = (size_t)r * top_k;
+                for (uint32_t o = 0u; o < K; ++o) {
+                    const uint32_t li = out_ids[base + i]; const float lv = out_vals[base + i];
+                    const uint32_t pi = rcv[4u + 2u * j + 0u]; const float pv = __uint_as_float(rcv[4u + 2u * j + 1u]);
+                    if (lv > pv || (lv == pv && li < pi)) { s_ids[threadIdx.x][o] = li; s_vals[threadIdx.x][o] = lv; ++i; }
+                    else { s_ids[threadIdx.x][o] = pi; s_vals[threadIdx.x][o] = pv; ++j; }
+                }
+                for (uint32_t o = 0u; o < K; ++o) {
+                    out_ids[base + o] = s_ids[threadIdx.x][o];
+                    out_vals[base + o] = s_vals[threadIdx.x][o];
                 }
             }
-            for (uint32_t o = 0u; o < K; ++o) {
-                out_ids[base + o] = m_ids[o];
-                out_vals[base + o] = m_vals[o];
-            }
         }
+        if (r0 + 32u < rows) __syncthreads();
     }
 }
 

@@ -231,8 +231,8 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
         float ab[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         using q4_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
         for (uint32_t k = ltid * 8u; k < D; k += 1024u) {
-            const q4_u32x4 ra = __builtin_nontemporal_load(reinterpret_cast<const q4_u32x4 *>(wra + k));
-            const q4_u32x4 rb = __builtin_nontemporal_load(reinterpret_cast<const q4_u32x4 *>(wrb + k));
+            const q4_u32x4 ra = *reinterpret_cast<const q4_u32x4 *>(wra + k);
+            const q4_u32x4 rb = *reinterpret_cast<const q4_u32x4 *>(wrb + k);
             q4_dense_f16x8 wa8, wb8;
             if constexpr (IS_F16) {
                 wa8 = __builtin_bit_cast(q4_dense_f16x8, ra);
@@ -351,9 +351,9 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
             const float ps = q4_wave_sum(yv * yv);
             if (lane == 0) part_ss[((size_t)(b * v_heads + vh) * 8u + (uint32_t)wave) * 4u + bx] = ps;
         }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         __syncthreads();
         if (tid == 0u) {
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             const uint32_t gidx = 256u + b * v_heads + vh;
             const uint32_t prev = __scoped_atomic_fetch_add(qk_flags + gidx, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
             s_gn_last = (prev == 3u) ? 1 : 0;

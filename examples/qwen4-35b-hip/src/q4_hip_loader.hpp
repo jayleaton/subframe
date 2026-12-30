@@ -25,7 +25,7 @@ static constexpr uint32_t Q4_H_ROW_STRIDE    = 2176u;
 static constexpr uint32_t Q4_H_STREAM_PAD    = 256u;
 static constexpr uint32_t Q4_MAX_VERIFY_ROWS = 8u;
 static constexpr uint32_t Q4_TAP_RING_ROWS   = 2048u;
-static constexpr uint32_t Q4_GRAPH_CACHE_CAP = 128u;
+static constexpr uint32_t Q4_GRAPH_CACHE_CAP = 256u;
 static constexpr uint32_t Q4_QSA_SPLITS      = 16u;
 
 struct Q4PleNextPrefetch {

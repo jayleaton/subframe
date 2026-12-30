@@ -51,7 +51,7 @@ extern "C" SfStatus q4_backend_create(
     be->max_slots = (max_slots > 0u && max_slots <= 8u) ? max_slots : 8u;
     be->max_seq_len = (max_seq_len > 0u) ? max_seq_len : 32768u;
     if (topo != nullptr) be->topo = *topo; else { be->topo.tp_size = 1u; be->topo.pp_size = 1u; be->topo.world_size = 1u; }
-    if (be->topo.tp_size <= 1u && be->topo.pp_size <= 1u && be->max_seq_len > 36864u) be->max_seq_len = 36864u;
+    if (be->topo.tp_size <= 1u && be->topo.pp_size <= 1u && be->max_seq_len > (be->max_slots <= 4u ? 65536u : 36864u)) be->max_seq_len = (be->max_slots <= 4u ? 65536u : 36864u);
     q4_config_init_defaults(&be->cfg);
     q4_pp_stage_range_init(&be->cfg, &be->topo, &be->layer_start, &be->layer_end, &be->local_gdn_layers, &be->local_qsa_layers, &be->has_lm_head);
     Q4_HIP_CK(hipSetDevice((int)device_index), err, err_cap);
@@ -445,7 +445,7 @@ extern "C" SfStatus q4_backend_step(
         }
         const int is_sparse = (max_pos >= be->cfg.indexer_budget) ? 1 : 0;
         if (can_graph) {
-            Q4GraphKey key{ in->mode, c_nslots, M, in->flags, c_topk, (uint8_t)is_sparse, 1u, 0u };
+            Q4GraphKey key{ in->mode, c_nslots, M, in->flags & (SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_ALL_ROW_LOGITS | SF_STEP_FLAG_PREFILL_NO_LOGITS), c_topk, (uint8_t)is_sparse, 1u, 0u };
             int found = -1, free_idx = -1;
             for (uint32_t g = 0u; g < Q4_GRAPH_CACHE_CAP; ++g) {
                 if (be->graphs[g].key.valid && memcmp(&be->graphs[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }

@@ -367,7 +367,12 @@ static void q4_df_launch_propose_body(
                     dr->d_conv_out, total_rows, I, D);
         } else {
             size_t sn = (size_t)total_rows * I;
-            q4_swiglu_bf16_kernel<<<(uint32_t)((sn + 255u) / 256u), 256, 0, stream>>>(dr->d_g, dr->d_u, dr->d_g, sn);
+            if ((sn & 7u) == 0u) {
+                size_t n8 = sn >> 3u;
+                q4_swiglu_bf16_vec_kernel<<<(uint32_t)((n8 + 255u) / 256u), 256, 0, stream>>>(dr->d_g, dr->d_u, dr->d_g, n8);
+            } else {
+                q4_swiglu_bf16_kernel<<<(uint32_t)((sn + 255u) / 256u), 256, 0, stream>>>(dr->d_g, dr->d_u, dr->d_g, sn);
+            }
             q4_project<0>(dr->d_g, L.down_proj, dr->d_conv_out, be->d_xh, total_rows, stream);
         }
         const bool is_last = (l + 1u == dr->cfg.num_layers);

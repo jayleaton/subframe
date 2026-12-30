@@ -19,7 +19,7 @@
 #include <vector>
 
 static constexpr uint32_t Q4_DF_GRAPH_CAP = 32u;
-static constexpr uint32_t Q4_DF_ABSORB_GRAPH_CAP = 8u;
+static constexpr uint32_t Q4_DF_ABSORB_GRAPH_CAP = 64u;
 
 struct Q4DfGraphKey {
     uint32_t num_slots;

@@ -233,7 +233,10 @@ __device__ __forceinline__ void mm_pr_body(const Exl3MmArgs& a, int gnb) {
     const int total_steps = n_kb * 8;
 
     __shared__ union {
-        __attribute__((aligned(16))) uint32_t ws[kMmWaves][64];
+        struct {
+            __attribute__((aligned(16))) uint32_t ws[kMmWaves][64];
+            __attribute__((aligned(16))) _Float16 xs[MT >= 2 ? (MT * 16 * 128) : 1];
+        } k;
         __attribute__((aligned(16))) float red[8][128];
     } sm;
 
@@ -259,10 +262,27 @@ __device__ __forceinline__ void mm_pr_body(const Exl3MmArgs& a, int gnb) {
         return __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(at)));
     };
 
+    const int xr0 = static_cast<int>(threadIdx.x >> 4);
+    const int xu = static_cast<int>(threadIdx.x & 15);
+    const int xsw = xu ^ (xr0 & 7);
+
     u32x4 pf0 = fetch(0);
     u32x4 pf1 = fetch(1);
     for (int kb = 0; kb < n_kb; ++kb) {
-        const _Float16* xh_kb = xh_base + (long long)(kb_start + kb) * M * 128 + 8 * h;
+        const _Float16* xh_kb_raw = xh_base + (long long)(kb_start + kb) * M * 128;
+        if constexpr (MT >= 2) {
+            if (kb > 0) lds_barrier();
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                const int r = t * 16 + xr0;
+                const u32x4 xv = (r < M)
+                    ? *gl(reinterpret_cast<const u32x4*>(xh_kb_raw + (long long)r * 128 + (xu << 3)))
+                    : u32x4{0u, 0u, 0u, 0u};
+                *reinterpret_cast<u32x4*>(&sm.k.xs[r * 128 + (xsw << 3)]) = xv;
+            }
+            lds_barrier();
+        }
+        const _Float16* xh_kb = xh_kb_raw + 8 * h;
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const int jj = (kb << 3) + s;
@@ -270,14 +290,24 @@ __device__ __forceinline__ void mm_pr_body(const Exl3MmArgs& a, int gnb) {
             if (s & 1) pf1 = fetch(jj + 2);
             else       pf0 = fetch(jj + 2);
             __builtin_amdgcn_wave_barrier();
-            if (do_fetch) *reinterpret_cast<u32x4*>(&sm.ws[wave][4 * lane]) = cur;
+            if (do_fetch) *reinterpret_cast<u32x4*>(&sm.k.ws[wave][4 * lane]) = cur;
             __builtin_amdgcn_wave_barrier();
-            const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(&sm.ws[wave][0], win);
-            const _Float16* xh_s = xh_kb + (s << 4);
+            const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(&sm.k.ws[wave][0], win);
+            if constexpr (MT >= 2) {
+                const int sw = ((s << 1) | h) ^ (m & 7);
+                const _Float16* xs_s = &sm.k.xs[m * 128 + (sw << 3)];
 #pragma unroll
-            for (int t = 0; t < MT; ++t) {
-                const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8*>(xh_s + mr[t] * 128);
-                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc[t]);
+                for (int t = 0; t < MT; ++t) {
+                    const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8*>(xs_s + t * (16 * 128));
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc[t]);
+                }
+            } else {
+                const _Float16* xh_s = xh_kb + (s << 4);
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8*>(xh_s + mr[t] * 128);
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc[t]);
+                }
             }
         }
     }

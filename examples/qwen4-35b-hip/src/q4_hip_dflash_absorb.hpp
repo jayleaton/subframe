@@ -207,26 +207,16 @@ extern "C" SfStatus q4_backend_draft_absorb(
             ++bi;
         }
         Q4_HIP_CK(hipMemcpyAsync(dr->d_abs_args, aa, sizeof(Q4DfAbsorbArgs), hipMemcpyHostToDevice, be->stream), err, err_cap);
-        uint32_t cap_want = 2u;
-        while (cap_want < total_want && cap_want < 64u) cap_want <<= 1u;
-        Q4DfAbsorbGraphKey key{}; key.total_want = cap_want; key.valid = 1u;
-        int found = -1, free_idx = 0;
-        for (uint32_t g = 0u; g < Q4_DF_ABSORB_GRAPH_CAP; ++g) {
-            if (dr->absorb_graphs[g].key.valid && memcmp(&dr->absorb_graphs[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }
-            if (!dr->absorb_graphs[g].key.valid) free_idx = (int)g;
-        }
-        if (found >= 0) {
-            Q4_HIP_CK(hipGraphLaunch(dr->absorb_graphs[found].exec, be->stream), err, err_cap);
+        Q4DfAbsorbGraphEntry *ent = &dr->absorb_graphs[total_want - 1u];
+        if (ent->key.valid) {
+            Q4_HIP_CK(hipGraphLaunch(ent->exec, be->stream), err, err_cap);
         } else {
-            Q4DfAbsorbGraphEntry *ent = &dr->absorb_graphs[free_idx];
-            if (ent->exec != nullptr) (void)hipGraphExecDestroy(ent->exec);
-            if (ent->graph != nullptr) (void)hipGraphDestroy(ent->graph);
-            memset(ent, 0, sizeof(*ent));
             Q4_HIP_CK(hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal), err, err_cap);
-            q4_df_launch_absorb_batch_body(dr, cap_want, be->stream);
+            q4_df_launch_absorb_batch_body(dr, total_want, be->stream);
             Q4_HIP_CK(hipStreamEndCapture(be->stream, &ent->graph), err, err_cap);
             Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
-            ent->key = key;
+            ent->key.total_want = total_want;
+            ent->key.valid = 1u;
             Q4_HIP_CK(hipGraphLaunch(ent->exec, be->stream), err, err_cap);
         }
         return SF_OK;

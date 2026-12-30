@@ -259,12 +259,16 @@ __device__ __forceinline__ void w4a8_moe_combine_hc_i32_body(const Exl3W4A8MoeCo
 
     if (a.kind == 2 && a.streams == 4 && a.inject != nullptr) {
         uint16_t* hp = static_cast<uint16_t*>(a.h) + static_cast<long long>(row) * h_rs + col;
+        const u32x2 ir = *gl(reinterpret_cast<const u32x2*>(static_cast<const uint16_t*>(a.inject) + static_cast<long long>(row) * 4));
+        const float inj[4] = {
+            __uint_as_float((ir[0] & 0xffffu) << 16), __uint_as_float(ir[0] & 0xffff0000u),
+            __uint_as_float((ir[1] & 0xffffu) << 16), __uint_as_float(ir[1] & 0xffff0000u),
+        };
         u32x2 hr[4];
-        float inj[4], sqs[4];
+        float sqs[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             hr[s] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x2*>(hp + static_cast<long long>(s) * h_ss)));
-            inj[s] = load(a.inject, 2, static_cast<long long>(row) * 4 + s);
         }
 #pragma unroll
         for (int s = 0; s < 4; ++s) {

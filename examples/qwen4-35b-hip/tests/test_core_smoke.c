@@ -168,6 +168,26 @@ int main(void) {
     assert(vt->slot_free(core, s0) == SF_OK);
     vt->core_destroy(core);
 
+    /* Verify PP=2 stage topology acceptance (stages 0 & 1) */
+    for (uint32_t ppr = 0u; ppr < 2u; ++ppr) {
+        SfTopologyConfig topo;
+        memset(&topo, 0, sizeof(topo));
+        topo.struct_size = (uint32_t)sizeof(topo);
+        topo.abi_version = SF_ABI_VERSION;
+        topo.tp_size = 1u; topo.pp_size = 2u; topo.ep_size = 1u;
+        topo.pp_rank = ppr; topo.world_size = 2u; topo.global_rank = ppr;
+        topo.comm_transport = SF_COMM_PCIE_P2P;
+        SfCoreCreateParams pcp = cp;
+        pcp.topology = &topo;
+        SfCore *pcore = NULL;
+        assert(vt->core_create(&pcp, &pcore) == SF_OK);
+        assert(vt->core_load_weights(pcore, &lp) == SF_OK);
+        char cbuf[512]; size_t clen = 0u;
+        assert(vt->core_capabilities_json(pcore, cbuf, sizeof(cbuf), &clen) == SF_OK);
+        assert(strstr(cbuf, "\"pp_size\":2") != NULL);
+        vt->core_destroy(pcore);
+    }
+
     printf("qwen4-35b-hip CPU smoke test PASS\n");
     return 0;
 }

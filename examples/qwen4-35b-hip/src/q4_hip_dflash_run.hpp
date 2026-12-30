@@ -124,8 +124,8 @@ extern "C" SfStatus q4_backend_draft_load(
         be->lm_head_i4_ref = &dr->lm_head_i4;
     }
 
-    /* On TP=2 Rank 1 or synthetic smoke mode without weights, keep drafter layers Rank-0 only! */
-    if (!be->has_real_weights || be->topo.tp_rank != 0u || !found) {
+    /* Keep drafter active only on terminal PP stage with tp_rank == 0 and real weights. */
+    if (!be->has_real_weights || be->topo.tp_rank != 0u || !be->has_lm_head || !found) {
         dr->active = 0u;
         *out_dr = dr;
         return SF_OK;

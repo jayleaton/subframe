@@ -32,6 +32,7 @@ struct Q4Backend {
     Q4Config  cfg;
     Q4CpuSlot slots[Q4_MAX_SLOTS];
     SfHipPeerSlotsDesc peer_desc;
+    SfHipPpStageRingDesc pp_desc;
 };
 
 struct Q4DrafterBe {
@@ -129,9 +130,16 @@ SfStatus q4_backend_create(
     be->max_seq_len = max_seq_len;
     be->vocab_size = 248320u;
     if (topo != NULL) be->topo = *topo;
+    else { be->topo.tp_size = 1u; be->topo.pp_size = 1u; be->topo.world_size = 1u; }
     q4_config_init_defaults(&be->cfg);
     (void)sf_hip_peer_slots_init(&be->peer_desc, be->topo.tp_size, be->topo.tp_rank,
                                  be->topo.comm_transport, 32768ull);
+    if (be->topo.pp_size > 1u) {
+        uint32_t prev_r = (be->topo.pp_rank > 0u) ? (be->topo.pp_rank - 1u) : SF_HIP_PP_NO_PEER;
+        uint32_t next_r = (be->topo.pp_rank + 1u < be->topo.pp_size) ? (be->topo.pp_rank + 1u) : SF_HIP_PP_NO_PEER;
+        (void)sf_hip_pp_stage_ring_init(&be->pp_desc, be->topo.pp_size, be->topo.pp_rank,
+                                        prev_r, next_r, be->topo.comm_transport, 2u, 36ull * 1024ull * 1024ull);
+    }
     *out_be = be;
     return SF_OK;
 }
@@ -163,7 +171,7 @@ SfStatus q4_backend_load_weights(
 
 void q4_backend_describe(const Q4Backend *be, SfModelDesc *desc) {
     desc->vocab_size = be->vocab_size;
-    desc->weights_bytes = (be->topo.tp_size == 2u)
+    desc->weights_bytes = (be->topo.tp_size == 2u || be->topo.pp_size == 2u)
         ? (10ull * 1024ull * 1024ull * 1024ull)
         : (19ull * 1024ull * 1024ull * 1024ull);
     desc->kv_pool_bytes = 256ull * 1024ull * 1024ull;
@@ -174,9 +182,9 @@ void q4_backend_describe(const Q4Backend *be, SfModelDesc *desc) {
 size_t q4_backend_caps_json(const Q4Backend *be, char *buf, size_t cap) {
     int n = snprintf(
         buf, cap,
-        "{\"backend\":\"cpu_smoke\",\"tp_size\":%u,\"tp_rank\":%u,\"drafter\":\"dflash2\","
-        "\"quant\":\"exl3\",\"arch\":\"gfx1201\"}",
-        be->topo.tp_size, be->topo.tp_rank
+        "{\"backend\":\"cpu_smoke\",\"tp_size\":%u,\"tp_rank\":%u,\"pp_size\":%u,\"pp_rank\":%u,"
+        "\"drafter\":\"dflash2\",\"quant\":\"exl3\",\"arch\":\"gfx1201\"}",
+        be->topo.tp_size, be->topo.tp_rank, be->topo.pp_size, be->topo.pp_rank
     );
     return (n > 0) ? (size_t)n : 0u;
 }

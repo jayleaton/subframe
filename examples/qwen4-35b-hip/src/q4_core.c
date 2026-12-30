@@ -87,18 +87,18 @@ static SfStatus init_topo(const SfTopologyConfig *in_topo, Q4Topo *out, char *er
         copy_str(err, err_cap, "invalid SfTopologyConfig");
         return st;
     }
-    if (in_topo->pp_size != 1u || in_topo->ep_size != 1u) {
-        copy_str(err, err_cap, "this core supports pp_size=1, ep_size=1 (TP-only)");
+    if (in_topo->ep_size != 1u) {
+        copy_str(err, err_cap, "this core supports ep_size=1");
         return SF_ERR_UNSUPPORTED;
     }
 #ifdef Q4_ENABLE_TP2
-    if (in_topo->tp_size != 1u && in_topo->tp_size != 2u) {
-        copy_str(err, err_cap, "qwen4-35b-hip-tp2 supports tp_size=1 or tp_size=2");
+    if (in_topo->pp_size != 1u || (in_topo->tp_size != 1u && in_topo->tp_size != 2u)) {
+        copy_str(err, err_cap, "qwen4-35b-hip-tp2 supports pp_size=1 and tp_size=1 or 2");
         return SF_ERR_UNSUPPORTED;
     }
 #else
-    if (in_topo->tp_size != 1u) {
-        copy_str(err, err_cap, "qwen4-35b-hip is TP=1 only; use qwen4-35b-hip-tp2 for TP=2");
+    if (in_topo->tp_size != 1u || (in_topo->pp_size != 1u && in_topo->pp_size != 2u)) {
+        copy_str(err, err_cap, "qwen4-35b-hip supports tp_size=1 with pp_size=1 or pp_size=2");
         return SF_ERR_UNSUPPORTED;
     }
 #endif
@@ -200,8 +200,10 @@ static SfStatus core_load_weights(SfCore *core, const SfWeightLoadParams *params
     if (cfg_found != 0 && !is_mock) {
         st = q4_st_open(params->model_dir, &core->st, core->last_error, sizeof(core->last_error));
         if (st != SF_OK) return st;
-        st = q4_st_open_ple(core->st, params->model_dir, core->last_error, sizeof(core->last_error));
-        if (st != SF_OK) { q4_st_close(core->st); core->st = NULL; return st; }
+        if (core->topo.pp_rank == 0u) {
+            st = q4_st_open_ple(core->st, params->model_dir, core->last_error, sizeof(core->last_error));
+            if (st != SF_OK) { q4_st_close(core->st); core->st = NULL; return st; }
+        }
         has_real = 1;
     }
 
@@ -214,7 +216,7 @@ static SfStatus core_load_weights(SfCore *core, const SfWeightLoadParams *params
 #ifndef Q4_ENABLE_TP2
     if (core->st != NULL) {
         q4_st_release_weight_shards(core->st, params->model_dir);
-        q4_ple_prefetch_start(core->st);
+        if (core->topo.pp_rank == 0u) q4_ple_prefetch_start(core->st);
     }
 #endif
     core->weights_loaded = 1u;

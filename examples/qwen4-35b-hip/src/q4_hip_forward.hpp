@@ -178,18 +178,24 @@ static void q4_launch_forward_chunk(
     const bool use_meta = (M <= 64u && num_slots <= 8u);
     const bool use_planar = (!use_meta && !is_tp2 && !is_verify && M >= 128u
         && be->cfg.hc_count == 4u && D == 2048u && be->w10.arena != nullptr
-        && be->layers[0].ahc.w10.dn_q != nullptr && be->layers[0].moe.w10.ready != 0u);
+        && be->layers[be->layer_start].ahc.w10.dn_q != nullptr
+        && be->layers[be->layer_start].moe.w10.ready != 0u);
     const uint32_t h_rs = Q4_H_ROW_STRIDE;
     const uint32_t h_ss = M * h_rs + Q4_H_STREAM_PAD;
 
-    /* 1. Token Embedding -> planar [4, M, 2176] + part_sq OR interleaved [M, 4, D] BF16 */
-    q4_launch_embed_step(be, M, use_planar, h_rs, h_ss, stream);
+    /* 1. Token Embedding (Stage 0) OR PP=2 Stage 1 P2P Activation Receive */
     uint16_t *h_cur = be->d_h, *h_alt = be->d_h_alt, *inj_cur = be->d_hc_inj, *inj_alt = be->d_hc_inj + (size_t)M * 4u;
     int have_pending_branch = 0, have_pending_tp2_ar = 0, have_fused_norm = 0;
+    if (be->pp2.enabled && be->topo.pp_rank > 0u) {
+        if (use_planar) q4_pp2_recv_planar(&be->pp2, h_cur, be->d_part_sq, M, D, h_rs, h_ss, stream);
+        else { q4_pp2_recv_decode(&be->pp2, h_cur, be->d_branch_bf16, inj_cur, M, D, stream); have_pending_branch = 1; }
+    } else {
+        q4_launch_embed_step(be, M, use_planar, h_rs, h_ss, stream);
+    }
     ep.mark(Q4_PH_EMBED_PLE, stream);
 
-    /* 2. All 40 Hybrid Layers */
-    for (uint32_t li = 0u; li < be->cfg.num_layers; ++li) {
+    /* 2. Stage-Local Hybrid Layers */
+    for (uint32_t li = be->layer_start; li < be->layer_end; ++li) {
         const Q4DevLayer &L = be->layers[li];
 
         /* PLE runs at start of layer `ple.layer_id` after folding previous layer's MoE branch */
@@ -439,8 +445,9 @@ static void q4_launch_forward_chunk(
             q4_launch_hc_step(be, L.mhc, be->d_branch_bf16, &h_cur, &h_alt, &inj_cur, &inj_alt,
                               M, mhc_skip, mhc_peer, stream);
             ep.mark(Q4_PH_HC, stream);
-            const Q4DevHc *next_hc = (li + 1u < be->cfg.num_layers) ? &be->layers[li + 1u].ahc : &be->final_hc;
+            const Q4DevHc *next_hc = (li + 1u < be->layer_end) ? &be->layers[li + 1u].ahc : &be->final_hc;
             const bool can_fuse_tp1_hc = (!is_tp2 && !L.moe.w10.ready && M <= 64u && be->cfg.hc_count == 4u
+                && (li + 1u < be->layer_end || be->has_lm_head)
                 && !(be->ple.enabled && (li + 1u) == be->ple.layer_id)
                 && next_hc->down.kind == Q4_PROJ_INT8_W32_TILED && next_hc->up.kind == Q4_PROJ_INT8_W32_TILED
                 && next_hc->up.K == 256u
@@ -468,6 +475,12 @@ static void q4_launch_forward_chunk(
                 } else { have_pending_tp2_ar = 1; have_pending_branch = 0; }
             }
         }
+    }
+
+    /* 2d. PP=2 Stage 0 -> Stage 1 P2P Activation Handoff */
+    if (be->pp2.enabled && !be->has_lm_head) {
+        if (use_planar) q4_pp2_send_planar(&be->pp2, h_cur, be->d_part_sq, M, D, h_rs, h_ss, stream);
+        else q4_pp2_send_decode(&be->pp2, h_cur, be->d_branch_bf16, inj_cur, M, D, stream);
     }
 
     /* 3. Final HC Mixer (skipped on NO_LOGITS; 1-row fast path on single-slot prefill!) + lm_head */

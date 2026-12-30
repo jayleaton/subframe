@@ -371,19 +371,20 @@ __global__ void __launch_bounds__(128) q4_gdn_recur_meta_decode_kernel(
     __builtin_nontemporal_store(sv1, sp0 + 32u + lane);
 }
 
-/* 5. Single-launch batched GDN SSM verify commit across ALL slots x 30 layers. */
+/* 5. Single-launch batched GDN SSM verify commit across ALL slots x local GDN layers. */
 __global__ void __launch_bounds__(128) q4_gdn_commit_batch_kernel(
     const Q4SlotCommitMeta *__restrict__ cm,
     uint32_t                k_heads,
     uint32_t                v_heads,
-    uint32_t                max_verify
+    uint32_t                max_verify,
+    uint32_t                num_gdn_layers = 30u
 ) {
     const int lane = threadIdx.x & 31;
     const int wave = threadIdx.x >> 5;
     const uint32_t dv0 = blockIdx.x * 8u + (uint32_t)(wave * 2);
     const uint32_t vh = blockIdx.y;
-    const uint32_t b = blockIdx.z / 30u;
-    const uint32_t gl = blockIdx.z % 30u;
+    const uint32_t b = blockIdx.z / num_gdn_layers;
+    const uint32_t gl = blockIdx.z % num_gdn_layers;
     if (dv0 >= 128u || vh >= v_heads || b >= cm->num_slots) return;
 
     const uint32_t acc_steps = cm->acc[b];
@@ -438,9 +439,10 @@ __global__ void __launch_bounds__(256) q4_gdn_conv_ple_commit_batch_kernel(
     uint32_t                conv_le_u4,
     uint32_t                ple_tail_u4,
     uint32_t                ple_row_u4,
-    uint32_t                max_verify
+    uint32_t                max_verify,
+    uint32_t                num_gdn_layers = 30u
 ) {
-    const uint32_t seg = blockIdx.x; /* 0..29 = GDN conv layers, 30 = PLE tail */
+    const uint32_t seg = blockIdx.x; /* 0..num_gdn_layers-1 = GDN conv, num_gdn_layers = PLE tail */
     const uint32_t b = blockIdx.z;
     if (b >= cm->num_slots) return;
 
@@ -448,7 +450,7 @@ __global__ void __launch_bounds__(256) q4_gdn_conv_ple_commit_batch_kernel(
     const uint32_t rc = cm->replay_cnt[b];
     const uint32_t idx = blockIdx.y * 256u + threadIdx.x;
 
-    if (seg < 30u) {
+    if (seg < num_gdn_layers) {
         if (idx >= conv_le_u4 || cm->gdn_conv[b] == nullptr) return;
         uint4 *dst = reinterpret_cast<uint4 *>(cm->gdn_conv[b]) + (size_t)seg * conv_le_u4;
         if (acc == 0u) {

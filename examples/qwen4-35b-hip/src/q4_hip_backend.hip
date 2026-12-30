@@ -50,9 +50,10 @@ extern "C" SfStatus q4_backend_create(
     be->device_index = device_index;
     be->max_slots = (max_slots > 0u && max_slots <= 8u) ? max_slots : 8u;
     be->max_seq_len = (max_seq_len > 0u) ? max_seq_len : 32768u;
-    if (topo != nullptr) be->topo = *topo; else { be->topo.tp_size = 1u; be->topo.world_size = 1u; }
-    if (be->topo.tp_size <= 1u && be->max_seq_len > 36864u) be->max_seq_len = 36864u;
+    if (topo != nullptr) be->topo = *topo; else { be->topo.tp_size = 1u; be->topo.pp_size = 1u; be->topo.world_size = 1u; }
+    if (be->topo.tp_size <= 1u && be->topo.pp_size <= 1u && be->max_seq_len > 36864u) be->max_seq_len = 36864u;
     q4_config_init_defaults(&be->cfg);
+    q4_pp_stage_range_init(&be->cfg, &be->topo, &be->layer_start, &be->layer_end, &be->local_gdn_layers, &be->local_qsa_layers, &be->has_lm_head);
     Q4_HIP_CK(hipSetDevice((int)device_index), err, err_cap);
     Q4_HIP_CK(hipStreamCreateWithFlags(&be->stream, hipStreamNonBlocking), err, err_cap);
     Q4_HIP_CK(hipStreamCreateWithFlags(&be->ple_stream, hipStreamNonBlocking), err, err_cap);
@@ -68,8 +69,8 @@ extern "C" SfStatus q4_backend_create(
     be->qsa_q_heads = be->cfg.num_attention_heads / tp; be->qsa_kv_heads = be->cfg.num_key_value_heads / tp;
     be->sh_inter_local = be->cfg.shared_intermediate_size / tp;
     be->vocab_local = be->cfg.vocab_size / tp; be->vocab_start = be->topo.tp_rank * be->vocab_local;
-    be->has_lm_head = 1;
     SfStatus s = q4_tp2_comm_init(&be->comm, be->device_index, &be->topo, (size_t)Q4_PREFILL_CHUNK * 2048u * 2u + 512u * 1024u, err, err_cap);
+    if (s == SF_OK) s = q4_pp2_comm_init(&be->pp2, be->device_index, &be->topo, 36u * 1024u * 1024u, err, err_cap);
     if (s != SF_OK) { q4_backend_destroy(be); return s; }
     *out_be = be;
     return SF_OK;
@@ -80,7 +81,7 @@ extern "C" void q4_backend_destroy(Q4Backend *be) {
     (void)hipSetDevice((int)be->device_index);
     if (be->stream) (void)hipStreamSynchronize(be->stream);
     if (be->ple_stream) (void)hipStreamSynchronize(be->ple_stream);
-    q4_hip_clear_graphs(be); q4_tp2_comm_destroy(&be->comm); q4_hip_free_slots_and_weights(be);
+    q4_hip_clear_graphs(be); q4_tp2_comm_destroy(&be->comm); q4_pp2_comm_destroy(&be->pp2); q4_hip_free_slots_and_weights(be);
     if (be->h_step_pinned) (void)hipHostFree(be->h_step_pinned);
     for (int bi = 0; bi < 2; ++bi) {
         if (be->h_ple_pinned_buf[bi]) (void)hipHostFree(be->h_ple_pinned_buf[bi]);
@@ -99,6 +100,7 @@ extern "C" SfStatus q4_backend_load_weights(
 ) {
     be->cfg = *cfg;
     be->has_real_weights = has_real_weights;
+    q4_pp_stage_range_init(&be->cfg, &be->topo, &be->layer_start, &be->layer_end, &be->local_gdn_layers, &be->local_qsa_layers, &be->has_lm_head);
     const uint32_t tp = (be->topo.tp_size > 1u) ? be->topo.tp_size : 1u;
     be->vocab_local = be->cfg.vocab_size / tp;
     be->vocab_start = be->topo.tp_rank * be->vocab_local;
@@ -125,12 +127,12 @@ extern "C" size_t q4_backend_caps_json(const Q4Backend *be, char *buf, size_t ca
     return (size_t)snprintf(
         buf, cap,
         "{\"backend\":\"hip\",\"arch\":\"gfx1201\",\"tp_size\":%u,\"tp_rank\":%u,"
-        "\"has_real_weights\":%s,\"weight_vram_mib\":%.1f,\"p2p_ipc\":%s,"
-        "\"hip_graph\":true,\"dflash2\":true,\"qsa_sparse_indexer\":true}",
-        be->topo.tp_size, be->topo.tp_rank,
+        "\"pp_size\":%u,\"pp_rank\":%u,\"has_real_weights\":%s,\"weight_vram_mib\":%.1f,"
+        "\"p2p_ipc\":%s,\"hip_graph\":true,\"dflash2\":true,\"qsa_sparse_indexer\":true}",
+        be->topo.tp_size, be->topo.tp_rank, be->topo.pp_size, be->topo.pp_rank,
         be->has_real_weights ? "true" : "false",
         (double)be->weight_vram_bytes / (1024.0 * 1024.0),
-        be->comm.enabled ? "true" : "false"
+        (be->comm.enabled || be->pp2.enabled) ? "true" : "false"
     );
 }
 
@@ -180,9 +182,9 @@ extern "C" SfStatus q4_backend_slot_clone_cow(
     memcpy(d->ngram_hist, src->ngram_hist, sizeof(d->ngram_hist));
     if (be->has_real_weights && src->gdn_ssm != nullptr) {
         q4_flush_pending_gdn_commits(be, &src_slot, 1u);
-        const size_t ssm_b = (size_t)30u * be->gdn_v_heads * 128u * 128u * sizeof(float);
-        const size_t conv_b = (size_t)30u * 3u * be->gdn_conv_ch * sizeof(uint16_t);
-        const size_t idx_r = (size_t)10u * Q4_IDX_RAW_RING * 128u * sizeof(uint16_t);
+        const size_t ssm_b = (size_t)be->local_gdn_layers * be->gdn_v_heads * 128u * 128u * sizeof(float);
+        const size_t conv_b = (size_t)be->local_gdn_layers * 3u * be->gdn_conv_ch * sizeof(uint16_t);
+        const size_t idx_r = (size_t)be->local_qsa_layers * Q4_IDX_RAW_RING * 128u * sizeof(uint16_t);
         const uint32_t slen = src->seq_len;
         const uint32_t tap_rows = (slen < Q4_TAP_RING_ROWS) ? slen : Q4_TAP_RING_ROWS;
         const size_t tap_b = (size_t)tap_rows * Q4_DFLASH_TAPS * be->cfg.hidden_size * sizeof(uint16_t);
@@ -191,16 +193,16 @@ extern "C" SfStatus q4_backend_slot_clone_cow(
         if (slen > 0u) {
             const size_t kv_pitch = (size_t)be->max_seq_len * 256u * sizeof(uint16_t);
             const size_t kv_w = (size_t)slen * 256u * sizeof(uint16_t);
-            const size_t kv_h = (size_t)10u * be->qsa_kv_heads;
+            const size_t kv_h = (size_t)be->local_qsa_layers * be->qsa_kv_heads;
             Q4_HIP_CK(hipMemcpy2DAsync(d->qsa_k, kv_pitch, src->qsa_k, kv_pitch, kv_w, kv_h, hipMemcpyDeviceToDevice, be->stream), err, err_cap);
             Q4_HIP_CK(hipMemcpy2DAsync(d->qsa_v, kv_pitch, src->qsa_v, kv_pitch, kv_w, kv_h, hipMemcpyDeviceToDevice, be->stream), err, err_cap);
             const size_t ip_pitch = (size_t)((be->max_seq_len + 3u) / 4u) * 128u * sizeof(uint16_t);
             const size_t ip_w = (size_t)((slen + 3u) / 4u) * 128u * sizeof(uint16_t);
-            Q4_HIP_CK(hipMemcpy2DAsync(d->qsa_idx_pooled, ip_pitch, src->qsa_idx_pooled, ip_pitch, ip_w, 10u, hipMemcpyDeviceToDevice, be->stream), err, err_cap);
+            Q4_HIP_CK(hipMemcpy2DAsync(d->qsa_idx_pooled, ip_pitch, src->qsa_idx_pooled, ip_pitch, ip_w, be->local_qsa_layers, hipMemcpyDeviceToDevice, be->stream), err, err_cap);
         }
         Q4_HIP_CK(hipMemcpyAsync(d->qsa_idx_raw, src->qsa_idx_raw, idx_r, hipMemcpyDeviceToDevice, be->stream), err, err_cap);
-        Q4_HIP_CK(hipMemcpyAsync(d->ple_tail, src->ple_tail, (size_t)9u * 8192u * 2u, hipMemcpyDeviceToDevice, be->stream), err, err_cap);
-        if (tap_b > 0u) Q4_HIP_CK(hipMemcpyAsync(d->tap_ring, src->tap_ring, tap_b, hipMemcpyDeviceToDevice, be->stream), err, err_cap);
+        if (src->ple_tail != nullptr) Q4_HIP_CK(hipMemcpyAsync(d->ple_tail, src->ple_tail, (size_t)9u * 8192u * 2u, hipMemcpyDeviceToDevice, be->stream), err, err_cap);
+        if (tap_b > 0u && src->tap_ring != nullptr) Q4_HIP_CK(hipMemcpyAsync(d->tap_ring, src->tap_ring, tap_b, hipMemcpyDeviceToDevice, be->stream), err, err_cap);
     }
     *out_dst_slot = dst;
     return SF_OK;
@@ -209,13 +211,12 @@ extern "C" SfStatus q4_backend_slot_clone_cow(
 extern "C" SfStatus q4_backend_slot_snapshot(Q4Backend *be, uint32_t slot_id) {
     if (slot_id >= be->max_slots || !be->slots[slot_id].in_use) return SF_ERR_INVALID_SLOT;
     Q4HipSlot *s = &be->slots[slot_id];
-    s->has_snap = 1u;
-    s->snap_len = s->seq_len;
+    s->has_snap = 1u; s->snap_len = s->seq_len;
     memcpy(s->snap_ngram_hist, s->ngram_hist, sizeof(s->ngram_hist));
     if (be->has_real_weights && s->gdn_ssm != nullptr) {
-        const size_t conv_b = (size_t)30u * 3u * be->gdn_conv_ch * sizeof(uint16_t);
+        const size_t conv_b = (size_t)be->local_gdn_layers * 3u * be->gdn_conv_ch * sizeof(uint16_t);
         (void)hipMemcpyAsync(s->gdn_conv_snap, s->gdn_conv, conv_b, hipMemcpyDeviceToDevice, be->stream);
-        (void)hipMemcpyAsync(s->ple_tail_snap, s->ple_tail, (size_t)9u * 8192u * 2u, hipMemcpyDeviceToDevice, be->stream);
+        if (s->ple_tail != nullptr) (void)hipMemcpyAsync(s->ple_tail_snap, s->ple_tail, (size_t)9u * 8192u * 2u, hipMemcpyDeviceToDevice, be->stream);
     }
     return SF_OK;
 }
@@ -274,8 +275,9 @@ extern "C" SfStatus q4_backend_slot_commit_batch(
         const uint32_t ple_row_u4 = 8192u >> 3u;
         const uint32_t ple_tail_u4 = 9u * ple_row_u4;
         const uint32_t max_u4 = (conv_le_u4 > ple_tail_u4) ? conv_le_u4 : ple_tail_u4;
-        q4_gdn_conv_ple_commit_batch_kernel<<<dim3(31u, (max_u4 + 255u) / 256u, num_slots), 256, 0, be->stream>>>(
-            be->d_commit_meta, conv_le_u4, ple_tail_u4, ple_row_u4, Q4_MAX_VERIFY_ROWS);
+        const uint32_t n_seg = be->local_gdn_layers + (be->ple.enabled ? 1u : 0u);
+        q4_gdn_conv_ple_commit_batch_kernel<<<dim3(n_seg, (max_u4 + 255u) / 256u, num_slots), 256, 0, be->stream>>>(
+            be->d_commit_meta, conv_le_u4, ple_tail_u4, ple_row_u4, Q4_MAX_VERIFY_ROWS, be->local_gdn_layers);
     }
 #ifdef Q4_ENABLE_TP2
     q4_flush_pending_gdn_commits(be, slot_ids, num_slots);
@@ -377,7 +379,8 @@ extern "C" SfStatus q4_backend_step(
 #else
     const bool can_planar_be = (be->comm.enabled == 0u && !is_verify && be->cfg.hc_count == 4u
         && be->cfg.hidden_size == 2048u && be->w10.arena != nullptr
-        && be->layers[0].ahc.w10.dn_q != nullptr && be->layers[0].moe.w10.ready != 0u), allow_split_ple = true;
+        && be->layers[be->layer_start].ahc.w10.dn_q != nullptr
+        && be->layers[be->layer_start].moe.w10.ready != 0u), allow_split_ple = true;
 #endif
     be->ple_async_inflight = 0; be->ple_next.active = 0;
 
@@ -483,7 +486,7 @@ extern "C" SfStatus q4_backend_step(
         }
 
         uint32_t copy_out_n = 0u, copy_topk_rows = 0u;
-        if (c_want_logits && be->topo.tp_rank == 0u) {
+        if (c_want_logits && be->topo.tp_rank == 0u && be->has_lm_head) {
             uint32_t lr = (is_verify || c_all_logits) ? M : c_nslots;
             if (c_out_toks != nullptr) {
                 if (is_verify || !c_all_logits) {
@@ -503,7 +506,7 @@ extern "C" SfStatus q4_backend_step(
                 if (pin_tk) copy_topk_rows = lr;
             }
         }
-        if (do_sync || c_want_logits) {
+        if (do_sync || (c_want_logits && be->has_lm_head)) {
             Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
             be->ple_use_armed[0] = be->ple_use_armed[1] = be->ple_h2d_armed[0] = be->ple_h2d_armed[1] = 0u;
             be->chunk_h2d_armed[0] = be->chunk_h2d_armed[1] = 0u;
@@ -517,8 +520,10 @@ extern "C" SfStatus q4_backend_step(
         return SF_OK;
     };
 
-    if (in->total_tokens <= Q4_PREFILL_CHUNK && ((!all_rows && !is_verify) || in->total_tokens <= be->max_logit_rows)) {
-        const int async_chunk = (no_logits && !all_rows && !is_verify && !capture_phase
+    const uint32_t single_cap = (be->pp2.enabled && !is_verify && !all_rows && in->total_tokens >= 1024u)
+        ? q4_pp2_microbatch_cap(in->total_tokens) : Q4_PREFILL_CHUNK;
+    if (in->total_tokens <= single_cap && ((!all_rows && !is_verify) || in->total_tokens <= be->max_logit_rows)) {
+        const int async_chunk = (!be->pp2.enabled && no_logits && !all_rows && !is_verify && !capture_phase
                                  && can_planar_be && in->total_tokens >= 1024u) ? 1 : 0;
         const uint32_t c_bi = (can_planar_be && !all_rows && !is_verify) ? ((be->ple_cur_buf ^ 1u) & 1u) : 0u;
         SfStatus s = run_chunk(
@@ -533,22 +538,18 @@ extern "C" SfStatus q4_backend_step(
         uint32_t tok_off = 0u, tk_off = 0u, chunk_idx = 0u;
         for (uint32_t b = 0u; b < in->num_slots; ++b) {
             uint32_t sid = in->slot_ids[b], rem = in->row_counts[b], pos = in->pos_offsets[b];
-            uint32_t step_max = all_rows ? be->max_logit_rows : Q4_PREFILL_CHUNK;
+            uint32_t step_max = all_rows ? be->max_logit_rows : (be->pp2.enabled ? q4_pp2_microbatch_cap(rem) : Q4_PREFILL_CHUNK);
             while (rem > 0u) {
-                uint32_t take = (!all_rows && can_planar_be && chunk_idx == 0u)
+                uint32_t take = (!all_rows && !be->pp2.enabled && can_planar_be && chunk_idx == 0u)
                     ? q4_prefill_first_chunk(rem, step_max) : ((rem > step_max) ? step_max : rem);
                 uint32_t next_rem = rem - take;
                 uint32_t next_take = (next_rem > step_max) ? step_max : next_rem;
-                int is_last = (next_rem == 0u);
-                int is_final_all = (is_last && (b + 1u == in->num_slots));
+                int is_last = (next_rem == 0u), is_final_all = (is_last && (b + 1u == in->num_slots));
                 int c_wl = all_rows ? 1 : (is_last && !no_logits);
                 Q4PleNextPrefetch npf{};
                 if (can_planar_be && !all_rows && next_take >= 128u) {
-                    npf.toks = in->token_ids + tok_off + take;
-                    npf.slot_id = sid;
-                    npf.count = next_take;
-                    npf.buf_idx = (chunk_idx + 1u) & 1u;
-                    npf.active = 1;
+                    npf.toks = in->token_ids + tok_off + take; npf.slot_id = sid;
+                    npf.count = next_take; npf.buf_idx = (chunk_idx + 1u) & 1u; npf.active = 1;
                 }
                 SfStatus s = run_chunk(
                     &sid, &pos, &take, 1u, in->token_ids + tok_off, take,
@@ -557,7 +558,7 @@ extern "C" SfStatus q4_backend_step(
                     (want_topk && c_wl) ? (out->out_top_ids + (size_t)tk_off * in->top_k) : nullptr,
                     (want_topk && c_wl) ? (out->out_top_logits + (size_t)tk_off * in->top_k) : nullptr,
                     (want_topk && c_wl) ? (out->out_row_lse + tk_off) : nullptr,
-                    chunk_idx & 1u, (is_final_all || c_wl || !can_planar_be) ? 1 : 0,
+                    chunk_idx & 1u, (is_final_all || (c_wl && be->has_lm_head) || !can_planar_be || all_rows || take < 128u) ? 1 : 0,
                     npf.active ? &npf : nullptr
                 );
                 if (s != SF_OK) { q4_st_gather_ple_wait(be->st_ref); return s; }

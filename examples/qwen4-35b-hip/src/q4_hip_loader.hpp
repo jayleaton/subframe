@@ -14,6 +14,7 @@
 #include "q4_hip_moe.hpp"
 #include "q4_hip_dflash.hpp"
 #include "q4_w10_setup.hpp"
+#include "q4_hip_pp2.hpp"
 #include "../../qwen4-35b-hip-tp2/src/q4_tp2_comm.hpp"
 #include "../../qwen4-35b-hip-tp2/src/q4_tp2_shard.hpp"
 
@@ -76,18 +77,12 @@ struct Q4Backend {
     size_t         weight_vram_bytes;
     hipStream_t    stream;
     Q4Tp2Comm      comm;
+    Q4Pp2Comm      pp2;
 
-    /* Local (possibly TP=2 sharded) dimensions */
-    uint32_t       gdn_k_heads;
-    uint32_t       gdn_v_heads;
-    uint32_t       gdn_kw;
-    uint32_t       gdn_vw;
-    uint32_t       gdn_conv_ch;
-    uint32_t       qsa_q_heads;
-    uint32_t       qsa_kv_heads;
-    uint32_t       sh_inter_local;
-    uint32_t       vocab_start;
-    uint32_t       vocab_local;
+    /* Local (possibly TP=2 sharded or PP=2 stage-sliced) dimensions */
+    uint32_t       layer_start, layer_end, local_gdn_layers, local_qsa_layers;
+    uint32_t       gdn_k_heads, gdn_v_heads, gdn_kw, gdn_vw, gdn_conv_ch;
+    uint32_t       qsa_q_heads, qsa_kv_heads, sh_inter_local, vocab_start, vocab_local;
 
     /* Embeddings (BF16 or INT8_W32) + PLE + 40 layers + final HC + lm_head */
     uint32_t       embed_kind;
@@ -326,7 +321,8 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     const uint32_t M_dec = M, M_f32 = M;
 #else
     const bool has_planar = (be->topo.tp_size <= 1u && be->w10.arena != nullptr
-        && be->layers[0].ahc.w10.dn_q != nullptr && be->layers[0].moe.w10.ready != 0u);
+        && be->layers[be->layer_start].ahc.w10.dn_q != nullptr
+        && be->layers[be->layer_start].moe.w10.ready != 0u);
     const uint32_t M_dec = has_planar ? 128u : M;
     const uint32_t M_f32 = (be->topo.tp_size > 1u) ? M : 64u;
 #endif
@@ -440,7 +436,7 @@ static SfStatus q4_hip_load_all_weights(
         snprintf(k1, sizeof(k1), "layers.%u.ple.key_proj.weight", ple_lid - 1u);
         if (q4_st_find_lm(st, k1, &probe)) ple_lid = ple_lid - 1u;
     }
-    if (st->ple_num_shards > 0u && q4_st_find_lm(st, k1, &probe)) {
+    if (be->topo.pp_rank == 0u && st->ple_num_shards > 0u && q4_st_find_lm(st, k1, &probe)) {
         be->ple.enabled = 1u;
         be->ple.layer_id = ple_lid;
         snprintf(k2, sizeof(k2), "layers.%u.ple.value_proj.weight", ple_lid);
@@ -457,9 +453,9 @@ static SfStatus q4_hip_load_all_weights(
         be->st_ref = st;
     }
 
-    /* 3. All 40 Hybrid Layers (TP=1 full OR TP=2 sharded) */
+    /* 3. Stage-local Hybrid Layers (TP=1 full, TP=2 sharded, or PP=2 stage slice) */
     uint32_t gdn_idx = 0u, qsa_idx = 0u;
-    for (uint32_t i = 0u; i < be->cfg.num_layers; ++i) {
+    for (uint32_t i = be->layer_start; i < be->layer_end; ++i) {
         Q4DevLayer *L = &be->layers[i];
         L->is_full_attn = (be->cfg.layer_types[i] == Q4_LAYER_FULL_QSA) ? 1u : 0u;
         L->type_index = L->is_full_attn ? qsa_idx++ : gdn_idx++;
@@ -557,10 +553,10 @@ static SfStatus q4_hip_load_all_weights(
         if ((s = q4_w10_build_moe_table(st, i, be->sh_inter_local, &L->moe, vb, err, err_cap)) != SF_OK) return s;
     }
 
-    /* 4. Final HC mixer + lm_head (50/50 column-sharded on TP=2: 124160 = 970*128 per rank!) */
-    SfStatus s = q4_load_hc(st, "hyper_connection_mixer", 0, &be->final_hc, vb, err, err_cap);
-    if (s != SF_OK) return s;
+    /* 4. Final HC mixer + lm_head (terminal PP stage only; 50/50 column-sharded on TP=2) */
+    SfStatus s = SF_OK;
     if (be->has_lm_head) {
+        if ((s = q4_load_hc(st, "hyper_connection_mixer", 0, &be->final_hc, vb, err, err_cap)) != SF_OK) return s;
         Q4SliceSpan lm_sp = { be->vocab_start, be->vocab_local };
         s = q4_upload_proj(st, "lm_head", 0, (tp > 1u) ? &lm_sp : nullptr, (tp > 1u) ? 1u : 0u,
                            0u, 0u, &be->lm_head, vb, err, err_cap);
@@ -570,7 +566,7 @@ static SfStatus q4_hip_load_all_weights(
     /* 5. Convert 8-bit EXL3 GDN/QSA/PLE dense projections to W128 uint4 tiled INT8; fallbacks to W32. */
     float *d_wtmp = nullptr;
     size_t d_wtmp_cap = 0u;
-    for (uint32_t i = 0u; i < be->cfg.num_layers; ++i) {
+    for (uint32_t i = be->layer_start; i < be->layer_end; ++i) {
         Q4DevLayer *L = &be->layers[i];
         Q4DevProj *ps[8];
         int np = 0;
@@ -590,7 +586,7 @@ static SfStatus q4_hip_load_all_weights(
 #else
     if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
 #endif
-    if (!be->final_hc.w10.dn_q && ((s = q4_convert_proj_to_tiled_i8(&be->final_hc.down, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
+    if (be->has_lm_head && !be->final_hc.w10.dn_q && ((s = q4_convert_proj_to_tiled_i8(&be->final_hc.down, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
         || (s = q4_convert_proj_to_tiled_i8(&be->final_hc.up, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK)) goto cvt_done;
 cvt_done:
     if (d_wtmp != nullptr) (void)hipFree(d_wtmp);

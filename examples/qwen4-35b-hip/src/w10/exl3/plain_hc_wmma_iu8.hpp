@@ -517,7 +517,7 @@ void q4_w10_hc_norm_gates_mix_iu8(
     void *act, void *inj_out, void *mixed, void *hc_work,
     uint32_t rows, float eps, hipStream_t stream
 ) {
-    if (rows <= 32u && q4_hc_device_cu_count() >= 32) {
+    if (rows <= 64u && q4_hc_device_cu_count() >= 32) {
         tf_exl3::Hc1LaunchIu8Args a{};
         a.h = static_cast<uint16_t *>(h_cur);
         a.branch = static_cast<const uint16_t *>(branch);
@@ -533,7 +533,8 @@ void q4_w10_hc_norm_gates_mix_iu8(
         a.rows = (int)rows; a.n_down = (int)w->n_down;
         if (rows <= 8u)       tf_exl3_hc_1launch_iu8_wmma_m8_b<<<64u, 512u, 0, stream>>>(a);
         else if (rows <= 16u) tf_exl3_hc_1launch_iu8_wmma_mt1_b<<<64u, 512u, 0, stream>>>(a);
-        else                  tf_exl3_hc_1launch_iu8_wmma_mt2_b<<<64u, 512u, 0, stream>>>(a);
+        else if (rows <= 32u) tf_exl3_hc_1launch_iu8_wmma_mt2_b<<<64u, 512u, 0, stream>>>(a);
+        else                  tf_exl3_hc_1launch_iu8_wmma_m64_b<<<64u, 512u, 0, stream>>>(a);
         return;
     }
     tf_exl3::q4_hc_norm_inject_q8_b<<<dim3(4u, rows, 1u), 256u, 0, stream>>>(

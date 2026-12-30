@@ -1,0 +1,229 @@
+/*
+ * exl3_moe_router_f16.hpp — Native 1-term FP16 WMMA MoE Router + DPP top-8 + softmax
+ * for RDNA4 (gfx1201). Exact FP16 weights with 20 KiB LDS (2 WGs/CU) and half the K-loop
+ * barriers vs 2-term split BF16 WMMA.
+ */
+#pragma once
+
+#include "exl3/exl3_moe_router_bf16.hpp"
+
+namespace tf {
+namespace exl3 {
+
+static __device__ __forceinline__ int rt16_swiz32_c8(int r, int c8) { return r * 32 + ((c8 ^ (r & 3)) * 8); }
+
+static __device__ __forceinline__ void rt16_wave_argmax_f32(float &bv, int &bi) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    auto step = [&](auto xchg) {
+        const float ov = __uint_as_float(xchg(__float_as_uint(bv)));
+        const int oi = static_cast<int>(xchg(static_cast<uint32_t>(bi)));
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    };
+    step([](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true)); });
+    step([](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(u, 0x4e, 0xf, 0xf, true)); });
+    step([](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, false)); });
+    step([](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, false)); });
+    step([](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false)); });
+#else
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor(bv, m, 32);
+        const int oi = __shfl_xor(bi, m, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+#endif
+}
+
+#if TF_DEVICE_WMMA_GFX12
+using rt16_f16x8 = _Float16 __attribute__((ext_vector_type(8)));
+using rt16_f32x8 = float __attribute__((ext_vector_type(8)));
+
+static __device__ __forceinline__ u32x4 rt16_bf16x8_to_f16x8(u32x4 b) {
+    _Float16 h[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float f0 = __uint_as_float((b[i] & 0xFFFFu) << 16u);
+        const float f1 = __uint_as_float(b[i] & 0xFFFF0000u);
+        h[2 * i]     = static_cast<_Float16>(__float2half_rn(fminf(fmaxf(f0, -65504.f), 65504.f)));
+        h[2 * i + 1] = static_cast<_Float16>(__float2half_rn(fminf(fmaxf(f1, -65504.f), 65504.f)));
+    }
+    return __builtin_bit_cast(u32x4, h);
+}
+
+static __device__ __forceinline__ void rt16_select_epilogue(
+    const Exl3Router16Args &a,
+    float (&slog)[16][260], const float (&sh_log)[kRtBM],
+    const rt16_f32x8 (&acc)[2][4], int m0, int cnt, int wr, int wc,
+    int wave, int lane, int h, int c
+) {
+    auto select_16 = [&](int rp) {
+#pragma clang loop unroll(disable)
+        for (int p = 0; p < 2; ++p) {
+            const int rloc = wave + 8 * p;
+            if (rp + rloc >= cnt) continue;
+            const long long grow = m0 + rp + rloc;
+            float v0 = (lane < a.experts) ? slog[rloc][lane] : -__builtin_inff();
+            float v1 = (lane + 32 < a.experts) ? slog[rloc][lane + 32] : -__builtin_inff();
+            float v2 = (lane + 64 < a.experts) ? slog[rloc][lane + 64] : -__builtin_inff();
+            float v3 = (lane + 96 < a.experts) ? slog[rloc][lane + 96] : -__builtin_inff();
+            float v4 = (lane + 128 < a.experts) ? slog[rloc][lane + 128] : -__builtin_inff();
+            float v5 = (lane + 160 < a.experts) ? slog[rloc][lane + 160] : -__builtin_inff();
+            float v6 = (lane + 192 < a.experts) ? slog[rloc][lane + 192] : -__builtin_inff();
+            float v7 = (lane + 224 < a.experts) ? slog[rloc][lane + 224] : -__builtin_inff();
+            float my_v = -__builtin_inff();
+            int my_i = 0;
+            for (int k = 0; k < a.top_k; ++k) {
+                float bv = v0;
+                int bi = lane;
+                auto upd = [&](float val, int idx) {
+                    if (val > bv || (val == bv && idx < bi)) { bv = val; bi = idx; }
+                };
+                upd(v1, lane + 32); upd(v2, lane + 64); upd(v3, lane + 96);
+                upd(v4, lane + 128); upd(v5, lane + 160); upd(v6, lane + 192); upd(v7, lane + 224);
+                rt16_wave_argmax_f32(bv, bi);
+                if (lane == k) { my_v = bv; my_i = bi; }
+                if (lane == bi) v0 = -__builtin_inff(); if (lane + 32 == bi) v1 = -__builtin_inff();
+                if (lane + 64 == bi) v2 = -__builtin_inff(); if (lane + 96 == bi) v3 = -__builtin_inff();
+                if (lane + 128 == bi) v4 = -__builtin_inff(); if (lane + 160 == bi) v5 = -__builtin_inff();
+                if (lane + 192 == bi) v6 = -__builtin_inff(); if (lane + 224 == bi) v7 = -__builtin_inff();
+            }
+            const float top0 = __uint_as_float(static_cast<uint32_t>(
+                __builtin_amdgcn_readlane(static_cast<int>(__float_as_uint(my_v)), 0)));
+            const float my_ex = (lane < a.top_k) ? expf(my_v - top0) : 0.f;
+            const float total = wave_sum_f32(my_ex);
+            if (lane < a.top_k) {
+                a.pick[grow * a.top_k + lane] = static_cast<uint32_t>(my_i);
+                a.wts[grow * a.wts_stride + lane] = bf16r(my_ex / total);
+            }
+            if (lane == 0) {
+                const float raw = sh_log[rp + rloc];
+                if (a.sh_raw != nullptr) a.sh_raw[grow] = raw;
+                if (a.wts_stride > a.top_k) {
+                    const float g = bf16r(raw);
+                    a.wts[grow * a.wts_stride + a.top_k] = bf16r(1.f / (1.f + expf(-g)));
+                }
+            }
+        }
+    };
+    auto run_pass = [&](int tw, int rp, const rt16_f32x8 (&row_acc)[4]) {
+        if (rp >= cnt) return;
+        lds_barrier();
+        if (wr == tw) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = wc * 64 + 16 * j + c;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) slog[8 * h + e][col] = row_acc[j][e];
+            }
+        }
+        lds_barrier();
+        select_16(rp);
+    };
+    run_pass(0, 0, acc[0]);
+    run_pass(0, 16, acc[1]);
+    run_pass(1, 32, acc[0]);
+    run_pass(1, 48, acc[1]);
+}
+
+static __device__ __forceinline__ void router16_f16_wmma_body(const Exl3Router16Args &a) {
+    const int m0 = static_cast<int>(blockIdx.y) * kRtBM;
+    const int cnt = min(kRtBM, a.M - m0);
+    if (cnt <= 0) return;
+
+    union StageMem {
+        struct { uint16_t xs[kRtBM * 32]; uint16_t ws[256 * 32]; } k;
+        struct { float slog[16][260]; float sh_log[kRtBM]; } e;
+    };
+    __shared__ __attribute__((aligned(16))) StageMem sm;
+
+    const int tid = threadIdx.x, wave = uniform_i32(tid >> 5), lane = tid & 31;
+    const int wr = wave >> 2, wc = wave & 3, h = lane >> 4, c = lane & 15;
+    const int r0 = tid >> 2, c8 = tid & 3, steps = a.K / 32;
+    const u32x4 *xsrc = reinterpret_cast<const u32x4 *>(
+                            static_cast<const uint16_t *>(a.x) + static_cast<long long>(m0 + min(r0, cnt - 1)) * a.K) + c8;
+    const uint16_t *w_sh = a.rows16 + static_cast<long long>(a.experts) * a.K;
+    const bool load_sh = (wc == 0) && (c == 0);
+
+    rt16_f32x8 acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = rt16_f32x8{};
+    rt16_f32x8 sh_acc[2] = {rt16_f32x8{}, rt16_f32x8{}};
+
+    u32x4 rx{}, rw[4];
+    rt16_f16x8 sh0{}, sh1{};
+    auto fetch = [&](int step) {
+        const int koff = step * 32 + c8 * 8;
+        rx = *gl(xsrc + step * 4);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint16_t *p = a.rows16 + static_cast<long long>(min(r0 + 64 * q, a.experts - 1)) * a.K + koff;
+            rw[q] = *gl(reinterpret_cast<const u32x4 *>(p));
+        }
+        if (load_sh) {
+            const uint16_t *sp = w_sh + step * 32 + h * 8;
+            sh0 = __builtin_bit_cast(rt16_f16x8, *gl(reinterpret_cast<const u32x4 *>(sp)));
+            sh1 = __builtin_bit_cast(rt16_f16x8, *gl(reinterpret_cast<const u32x4 *>(sp + 16)));
+        }
+    };
+    auto stash = [&]() {
+        *reinterpret_cast<u32x4 *>(sm.k.xs + rt16_swiz32_c8(r0, c8)) = rt16_bf16x8_to_f16x8(rx);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int r = r0 + 64 * q, off = rt16_swiz32_c8(r, c8);
+            *reinterpret_cast<u32x4 *>(sm.k.ws + off) = (r < a.experts) ? rw[q] : u32x4{0, 0, 0, 0};
+        }
+    };
+
+    const int arow = wr * 32 + c, bcol = wc * 64 + c;
+    fetch(0);
+    stash();
+    lds_barrier();
+    for (int step = 0; step < steps; ++step) {
+        const rt16_f16x8 cur_sh0 = sh0, cur_sh1 = sh1;
+        if (step + 1 < steps) fetch(step + 1);
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int kc = ks * 2 + h;
+            const rt16_f16x8 a0 = *reinterpret_cast<const rt16_f16x8 *>(sm.k.xs + rt16_swiz32_c8(arow, kc));
+            const rt16_f16x8 a1 = *reinterpret_cast<const rt16_f16x8 *>(sm.k.xs + rt16_swiz32_c8(arow + 16, kc));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const rt16_f16x8 b0 = *reinterpret_cast<const rt16_f16x8 *>(sm.k.ws + rt16_swiz32_c8(bcol + 16 * j, kc));
+                acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, acc[0][j]);
+                acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][j]);
+            }
+            if (wc == 0) {
+                const rt16_f16x8 sb = ks ? cur_sh1 : cur_sh0;
+                sh_acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, sb, sh_acc[0]);
+                sh_acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, sb, sh_acc[1]);
+            }
+        }
+        if (step + 1 < steps) { lds_barrier(); stash(); lds_barrier(); }
+    }
+    lds_barrier();
+
+    if (load_sh) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            sm.e.sh_log[wr * 32 + 8 * h + e] = sh_acc[0][e];
+            sm.e.sh_log[wr * 32 + 16 + 8 * h + e] = sh_acc[1][e];
+        }
+    }
+    rt16_select_epilogue(a, sm.e.slog, sm.e.sh_log, acc, m0, cnt, wr, wc, wave, lane, h, c);
+}
+#endif
+
+}  // namespace exl3
+}  // namespace tf
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_router16_f16_1term(const tf::exl3::Exl3Router16Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf::exl3::router16_f16_wmma_body(a);
+#else
+    (void)a;
+    __builtin_trap();
+#endif
+}

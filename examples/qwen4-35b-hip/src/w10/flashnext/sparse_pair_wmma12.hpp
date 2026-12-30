@@ -286,7 +286,7 @@ __device__ void qsa_sparse_pair_wmma12_d256(const uint16_t* __restrict__ q16, co
 
 #endif  // TF_DEVICE_WMMA_GFX12
 
-extern "C" __global__ void __launch_bounds__(128, 5)
+extern "C" __global__ void __launch_bounds__(128, 6)
 tf_fn_sparse_pair_wmma12_bf16(const uint16_t* __restrict__ q16, const void* __restrict__ k,
                               const void* __restrict__ v, const int* __restrict__ ids, long long id_stride,
                               const int* __restrict__ count, const int* __restrict__ sparse,
@@ -295,7 +295,7 @@ tf_fn_sparse_pair_wmma12_bf16(const uint16_t* __restrict__ q16, const void* __re
                               int compact, const float* __restrict__ q_norm, float eps, float theta,
                               const int* __restrict__ qpos) {
 #if TF_DEVICE_WMMA_GFX12
-    qsa_sparse_pair_wmma12_d256<2, 4>(q16, k, v, ids, id_stride, count, sparse, qg, suh, out, rows, heads, kv_heads,
+    qsa_sparse_pair_wmma12_d256<2, 2>(q16, k, v, ids, id_stride, count, sparse, qg, suh, out, rows, heads, kv_heads,
                                       cap, scale, top, row_phase, compact, q_norm, eps, theta, qpos);
 #else
     (void)q16; (void)k; (void)v; (void)ids; (void)id_stride; (void)count; (void)sparse; (void)qg; (void)suh; (void)out;

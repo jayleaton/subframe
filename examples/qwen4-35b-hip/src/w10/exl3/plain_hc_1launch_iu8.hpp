@@ -1,4 +1,4 @@
-// GFX12 1-Launch 64-WG x 16-Wave (512-thread) Fused INT8 WMMA HC kernel (M = 2..32):
+// GFX12 1-Launch 64-WG x 16-Wave (512-thread) Fused INT8 WMMA HC kernel (M = 2..64):
 //   - 1 WG/CU (100% deadlock-free) with 4 waves/SIMD (2x HBM latency hiding vs 8-wave).
 //   - Phase 0: fused residual inject + RMSNorm + 1-wave-per-128 INT8 quantize.
 //   - Phase 1 (16 nt x 4 ks x 16 waves = 1024 waves): 1 kb/wave, all 4 dn_q + inj loads up-front.
@@ -44,8 +44,11 @@ template <int M_CAP>
 __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args& a) {
     constexpr int DIMS = 2048, STREAMS = 4, LOW = 256, K = DIMS * STREAMS;
     constexpr int N_KB = 64, KS = 4, NW = 16, kTileStride = 272;
-    constexpr int MT = (M_CAP == 32) ? 2 : 1;
+    constexpr int MT = (M_CAP == 64) ? 4 : ((M_CAP == 32) ? 2 : 1);
+    constexpr int N_MH = (M_CAP == 64) ? 2 : 1;
+    constexpr int MT_STEP = (M_CAP == 64) ? 2 : MT;
     constexpr int M_G = (M_CAP == 8) ? 8 : 16;
+    constexpr int HALF_ROWS = (M_CAP == 64) ? 32 : M_CAP;
     constexpr int s_stride = MT * kTileStride;
 
     const int wg = static_cast<int>(blockIdx.x);
@@ -56,14 +59,12 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
 
     __shared__ union {
         float norm[NW];
-        __attribute__((aligned(16))) int8_t xs_q[NW][M_CAP * 64];
+        __attribute__((aligned(16))) int8_t xs_q[NW][HALF_ROWS * 64];
         __attribute__((aligned(16))) float red[NW][M_G][17];
-        struct {
-            __attribute__((aligned(16))) int8_t act_q[M_CAP][LOW];
-            float act_sc[M_CAP][2];
-        } q;
+        __attribute__((aligned(16))) int8_t act_q[HALF_ROWS][LOW];
         __attribute__((aligned(16))) float g[STREAMS][4][M_G][32];
     } sm;
+    __shared__ float sh_act_sc[HALF_ROWS][2];
     __shared__ int sh_last;
 
     unsigned int* flags = static_cast<unsigned int*>(a.work);
@@ -168,86 +169,93 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
     }
     __syncthreads();
 
-    // ===== Phase 1: 1 kb/wave zero-dequant iu8 WMMA W_down + gates (16 nt x 4 ks x 16 waves) =====
+    // ===== Phase 1: 1 kb/wave zero-dequant iu8 WMMA W_down + gates (2-half loop at M=64 -> ZERO spill!) =====
     u32x4 uw[4];
     {
         const int x_r0 = lane >> 2;
         const int x_u4 = lane & 3;
-        const float xs_lane = (lane < R) ? a.x_sc[(long long)lane * N_KB + kb_g] : 0.0f;
-
-        hc_iu8_i32x8 d_blk[MT], d_inj[MT];
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) { d_blk[mt] = hc_iu8_i32x8{}; d_inj[mt] = hc_iu8_i32x8{}; }
-
-        auto run_c64 = [&](int hh, const u32x4& c0, const u32x4& c1) __attribute__((always_inline)) {
-            const int koff = k_wave + hh * 64;
-            for (int r = x_r0; r < R; r += 8) {
-                const u32x4 xv = *gl(reinterpret_cast<const u32x4*>(
-                    a.x_q + (long long)r * K + koff + x_u4 * 16));
-                *reinterpret_cast<uint2*>(&sm.xs_q[wave][r * 64 + (((x_u4 * 2 + 0) ^ (r & 7)) * 8)]) = make_uint2(xv[0], xv[1]);
-                *reinterpret_cast<uint2*>(&sm.xs_q[wave][r * 64 + (((x_u4 * 2 + 1) ^ (r & 7)) * 8)]) = make_uint2(xv[2], xv[3]);
-            }
-            __builtin_amdgcn_wave_barrier();
-            const hc_iu8_i32x2 wb[4] = {
-                {(int)c0[0], (int)c0[1]}, {(int)c0[2], (int)c0[3]},
-                {(int)c1[0], (int)c1[1]}, {(int)c1[2], (int)c1[3]},
-            };
-#pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
-                const int u = 2 * kk + wm_h;
-                const hc_iu8_i32x2 bi = bi_all[hh * 4 + kk];
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
-                    const int rr = mt * 16 + wm_m;
-                    const int mr = (rr < R) ? rr : 0;
-                    const hc_iu8_i32x2 xa = *reinterpret_cast<const hc_iu8_i32x2*>(
-                        &sm.xs_q[wave][mr * 64 + ((u ^ (mr & 7)) * 8)]);
-                    d_blk[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb[kk], d_blk[mt], false);
-                    if (do_inj) d_inj[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, bi, d_inj[mt], false);
-                }
-            }
-            __builtin_amdgcn_wave_barrier();
-        };
-
-        run_c64(0, w0, w1);
-        run_c64(1, w2, w3);
-
         float* dst_p = part + ((long long)nt * KS + ks) * s_stride;
         const int rr = tid >> 4;
         const int cc = tid & 15;
+
+        for (int mh = 0; mh < N_MH; ++mh) {
+            const int r_lo = mh * 32;
+            const int r_hi = ((r_lo + 32) < R) ? (r_lo + 32) : R;
+            const float xs_lane = (r_lo + lane < R) ? a.x_sc[(long long)(r_lo + lane) * N_KB + kb_g] : 0.0f;
+
+            hc_iu8_i32x8 d_blk[MT_STEP], d_inj[MT_STEP];
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int r_base = mt * 16;
-            __syncthreads();
-            if (!(M_CAP == 8 && wm_h != 0)) {
+            for (int tl = 0; tl < MT_STEP; ++tl) { d_blk[tl] = hc_iu8_i32x8{}; d_inj[tl] = hc_iu8_i32x8{}; }
+
+            auto run_c64 = [&](int hh, const u32x4& c0, const u32x4& c1) __attribute__((always_inline)) {
+                const int koff = k_wave + hh * 64;
+                for (int r = r_lo + x_r0; r < r_hi; r += 8) {
+                    const int rl = r - r_lo;
+                    const u32x4 xv = *gl(reinterpret_cast<const u32x4*>(
+                        a.x_q + (long long)r * K + koff + x_u4 * 16));
+                    *reinterpret_cast<uint2*>(&sm.xs_q[wave][rl * 64 + (((x_u4 * 2 + 0) ^ (rl & 7)) * 8)]) = make_uint2(xv[0], xv[1]);
+                    *reinterpret_cast<uint2*>(&sm.xs_q[wave][rl * 64 + (((x_u4 * 2 + 1) ^ (rl & 7)) * 8)]) = make_uint2(xv[2], xv[3]);
+                }
+                __builtin_amdgcn_wave_barrier();
+                const hc_iu8_i32x2 wb[4] = {
+                    {(int)c0[0], (int)c0[1]}, {(int)c0[2], (int)c0[3]},
+                    {(int)c1[0], (int)c1[1]}, {(int)c1[2], (int)c1[3]},
+                };
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int r = 8 * wm_h + e;
-                    const int rg = r_base + r;
-                    const float xs_r = __shfl(xs_lane, (rg < R) ? rg : 0, 32);
-                    if (rg < R) {
-                        sm.red[wave][r][wm_c] = ((float)d_blk[mt][e] * xs_r) * wsc;
-                        if (do_inj && wm_c == 0) sm.red[wave][r][16] = ((float)d_inj[mt][e] * xs_r) * isc;
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int u = 2 * kk + wm_h;
+                    const hc_iu8_i32x2 bi = bi_all[hh * 4 + kk];
+#pragma unroll
+                    for (int tl = 0; tl < MT_STEP; ++tl) {
+                        const int rr_l = tl * 16 + wm_m;
+                        const int mr = (r_lo + rr_l < r_hi) ? rr_l : 0;
+                        const hc_iu8_i32x2 xa = *reinterpret_cast<const hc_iu8_i32x2*>(
+                            &sm.xs_q[wave][mr * 64 + ((u ^ (mr & 7)) * 8)]);
+                        d_blk[tl] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb[kk], d_blk[tl], false);
+                        if (do_inj) d_inj[tl] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, bi, d_inj[tl], false);
                     }
+                }
+                __builtin_amdgcn_wave_barrier();
+            };
+
+            run_c64(0, w0, w1);
+            run_c64(1, w2, w3);
+
+#pragma unroll
+            for (int tl = 0; tl < MT_STEP; ++tl) {
+                const int mt = mh * 2 + tl;
+                const int r_base = mt * 16;
+                __syncthreads();
+                if (!(M_CAP == 8 && wm_h != 0)) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int r = 8 * wm_h + e;
+                        const int rg = r_base + r;
+                        const float xs_r = __shfl(xs_lane, (rg < R) ? (rg & 31) : 0, 32);
+                        if (rg < R) {
+                            sm.red[wave][r][wm_c] = ((float)d_blk[tl][e] * xs_r) * wsc;
+                            if (do_inj && wm_c == 0) sm.red[wave][r][16] = ((float)d_inj[tl][e] * xs_r) * isc;
+                        }
+                    }
+                }
+                __syncthreads();
+                if (rr < M_G && r_base + rr < R) {
+                    const float s0 = (sm.red[0][rr][cc] + sm.red[1][rr][cc]) + (sm.red[2][rr][cc] + sm.red[3][rr][cc]);
+                    const float s1 = (sm.red[4][rr][cc] + sm.red[5][rr][cc]) + (sm.red[6][rr][cc] + sm.red[7][rr][cc]);
+                    const float s2 = (sm.red[8][rr][cc] + sm.red[9][rr][cc]) + (sm.red[10][rr][cc] + sm.red[11][rr][cc]);
+                    const float s3 = (sm.red[12][rr][cc] + sm.red[13][rr][cc]) + (sm.red[14][rr][cc] + sm.red[15][rr][cc]);
+                    dst_p[mt * kTileStride + rr * 16 + cc] = (s0 + s1) + (s2 + s3);
+                }
+                if (do_inj && tid < M_G && r_base + tid < R) {
+                    const float s0 = (sm.red[0][tid][16] + sm.red[1][tid][16]) + (sm.red[2][tid][16] + sm.red[3][tid][16]);
+                    const float s1 = (sm.red[4][tid][16] + sm.red[5][tid][16]) + (sm.red[6][tid][16] + sm.red[7][tid][16]);
+                    const float s2 = (sm.red[8][tid][16] + sm.red[9][tid][16]) + (sm.red[10][tid][16] + sm.red[11][tid][16]);
+                    const float s3 = (sm.red[12][tid][16] + sm.red[13][tid][16]) + (sm.red[14][tid][16] + sm.red[15][tid][16]);
+                    dst_p[mt * kTileStride + 256 + tid] = (s0 + s1) + (s2 + s3);
                 }
             }
             __syncthreads();
-            if (rr < M_G && r_base + rr < R) {
-                const float s0 = (sm.red[0][rr][cc] + sm.red[1][rr][cc]) + (sm.red[2][rr][cc] + sm.red[3][rr][cc]);
-                const float s1 = (sm.red[4][rr][cc] + sm.red[5][rr][cc]) + (sm.red[6][rr][cc] + sm.red[7][rr][cc]);
-                const float s2 = (sm.red[8][rr][cc] + sm.red[9][rr][cc]) + (sm.red[10][rr][cc] + sm.red[11][rr][cc]);
-                const float s3 = (sm.red[12][rr][cc] + sm.red[13][rr][cc]) + (sm.red[14][rr][cc] + sm.red[15][rr][cc]);
-                dst_p[mt * kTileStride + rr * 16 + cc] = (s0 + s1) + (s2 + s3);
-            }
-            if (do_inj && tid < M_G && r_base + tid < R) {
-                const float s0 = (sm.red[0][tid][16] + sm.red[1][tid][16]) + (sm.red[2][tid][16] + sm.red[3][tid][16]);
-                const float s1 = (sm.red[4][tid][16] + sm.red[5][tid][16]) + (sm.red[6][tid][16] + sm.red[7][tid][16]);
-                const float s2 = (sm.red[8][tid][16] + sm.red[9][tid][16]) + (sm.red[10][tid][16] + sm.red[11][tid][16]);
-                const float s3 = (sm.red[12][tid][16] + sm.red[13][tid][16]) + (sm.red[14][tid][16] + sm.red[15][tid][16]);
-                dst_p[mt * kTileStride + 256 + tid] = (s0 + s1) + (s2 + s3);
-            }
         }
-        __syncthreads();
 
         if (tid == 0) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -310,102 +318,95 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
         __syncthreads();
     }
 
-    // ===== Phase 2: 4-pp/wave zero-dequant iu8 WMMA W_up + sigmoid mix (64 WGs x 16 waves) =====
+    // ===== Phase 2: 4-pp/wave zero-dequant iu8 WMMA W_up + sigmoid mix (2-half loop at M=64 -> ZERO spill!) =====
     {
         const int d0 = wg * 32;
         const int kb_q = lane >> 4;
         const int u16 = lane & 15;
-        for (int r = wave; r < R; r += NW) {
-            const u32x4 v = *gl(reinterpret_cast<const u32x4*>(
-                a.act + (long long)r * LOW + kb_q * 128 + u16 * 8));
-            float af[8];
-            unpack_bf16x8(v, af);
-            float amax = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(af[j]));
-            amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
-            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
-            const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
-            if (u16 == 0) sm.q.act_sc[r][kb_q] = amax * (1.0f / 127.0f);
-            const uint2 qv = make_uint2(
-                hc_iu8_pack4(af[0], af[1], af[2], af[3], inv),
-                hc_iu8_pack4(af[4], af[5], af[6], af[7], inv)
-            );
-            *reinterpret_cast<uint2*>(&sm.q.act_q[r][kb_q * 128 + ((u16 ^ (r & 15)) * 8)]) = qv;
-        }
-        __syncthreads();
-
         const int s = wave >> 2;
         const int sub = wave & 3;
         const int kb = sub >> 1;
         const int half = sub & 1;
-        const int wm_m = lane & 15;
-        const int wm_c = lane & 15;
-        const int wm_h = lane >> 4;
-
-        hc_iu8_i32x8 da[MT], db[MT];
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) { da[mt] = hc_iu8_i32x8{}; db[mt] = hc_iu8_i32x8{}; }
-#pragma unroll
-        for (int pp = 0; pp < 4; ++pp) {
-            const hc_iu8_i32x2 wa = {(int)uw[pp][0], (int)uw[pp][1]};
-            const hc_iu8_i32x2 wb = {(int)uw[pp][2], (int)uw[pp][3]};
-            const int p_in_kb = half * 4 + pp;
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                const int rr = mt * 16 + wm_m;
-                const int mr = (rr < R) ? rr : 0;
-                const int u_sw = (p_in_kb * 2 + wm_h) ^ (mr & 15);
-                const hc_iu8_i32x2 xa = *reinterpret_cast<const hc_iu8_i32x2*>(&sm.q.act_q[mr][kb * 128 + u_sw * 8]);
-                da[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wa, da[mt], false);
-                db[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb, db[mt], false);
-            }
-        }
-
         const float sc_a = a.up_sc[((long long)s * DIMS + d0 + wm_c) * 2 + kb];
         const float sc_b = a.up_sc[((long long)s * DIMS + d0 + 16 + wm_c) * 2 + kb];
-        float asc[MT][8];
+        const int d = lane;
+
+        for (int mh = 0; mh < N_MH; ++mh) {
+            const int r_lo = mh * 32;
+            const int r_hi = ((r_lo + 32) < R) ? (r_lo + 32) : R;
+            for (int r = r_lo + wave; r < r_hi; r += NW) {
+                const int rl = r - r_lo;
+                const u32x4 v = *gl(reinterpret_cast<const u32x4*>(
+                    a.act + (long long)r * LOW + kb_q * 128 + u16 * 8));
+                float af[8];
+                unpack_bf16x8(v, af);
+                float amax = 0.0f;
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            if (!(M_CAP == 8 && wm_h != 0)) {
+                for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(af[j]));
+                amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+                amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+                amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+                amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+                if (u16 == 0) sh_act_sc[rl][kb_q] = amax * (1.0f / 127.0f);
+                const uint2 qv = make_uint2(
+                    hc_iu8_pack4(af[0], af[1], af[2], af[3], inv),
+                    hc_iu8_pack4(af[4], af[5], af[6], af[7], inv)
+                );
+                *reinterpret_cast<uint2*>(&sm.act_q[rl][kb_q * 128 + ((u16 ^ (rl & 15)) * 8)]) = qv;
+            }
+            __syncthreads();
+
+            hc_iu8_i32x8 da[MT_STEP], db[MT_STEP];
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int r = mt * 16 + 8 * wm_h + e;
-                    asc[mt][e] = (r < R) ? sm.q.act_sc[r][kb] : 0.0f;
+            for (int tl = 0; tl < MT_STEP; ++tl) { da[tl] = hc_iu8_i32x8{}; db[tl] = hc_iu8_i32x8{}; }
+#pragma unroll
+            for (int pp = 0; pp < 4; ++pp) {
+                const hc_iu8_i32x2 wa = {(int)uw[pp][0], (int)uw[pp][1]};
+                const hc_iu8_i32x2 wb = {(int)uw[pp][2], (int)uw[pp][3]};
+                const int p_in_kb = half * 4 + pp;
+#pragma unroll
+                for (int tl = 0; tl < MT_STEP; ++tl) {
+                    const int rr_l = tl * 16 + wm_m;
+                    const int mr = (r_lo + rr_l < r_hi) ? rr_l : 0;
+                    const int u_sw = (p_in_kb * 2 + wm_h) ^ (mr & 15);
+                    const hc_iu8_i32x2 xa = *reinterpret_cast<const hc_iu8_i32x2*>(&sm.act_q[mr][kb * 128 + u_sw * 8]);
+                    da[tl] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wa, da[tl], false);
+                    db[tl] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb, db[tl], false);
                 }
             }
-        }
-        const int d = lane;
+
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int r_base = mt * 16;
-            __syncthreads();
-            if (!(M_CAP == 8 && wm_h != 0) && r_base + 8 * wm_h < R) {
+            for (int tl = 0; tl < MT_STEP; ++tl) {
+                const int mt = mh * 2 + tl;
+                const int r_base = mt * 16;
+                __syncthreads();
+                if (!(M_CAP == 8 && wm_h != 0) && r_base + 8 * wm_h < R) {
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int r = 8 * wm_h + e;
-                    if (r_base + r < R) {
-                        const float sf = asc[mt][e];
-                        sm.g[s][sub][r][wm_c] = (float)da[mt][e] * (sf * sc_a);
-                        sm.g[s][sub][r][16 + wm_c] = (float)db[mt][e] * (sf * sc_b);
+                    for (int e = 0; e < 8; ++e) {
+                        const int r = 8 * wm_h + e;
+                        if (r_base + r < R) {
+                            const float sf = sh_act_sc[tl * 16 + r][kb];
+                            sm.g[s][sub][r][wm_c] = (float)da[tl][e] * (sf * sc_a);
+                            sm.g[s][sub][r][16 + wm_c] = (float)db[tl][e] * (sf * sc_b);
+                        }
+                    }
+                }
+                __syncthreads();
+                if (wave < M_G) {
+                    const int r = r_base + wave;
+                    if (r < R) {
+                        const uint16_t* xr = a.x_out + (long long)r * K + d0 + d;
+                        const float g0 = (sm.g[0][0][wave][d] + sm.g[0][1][wave][d]) + (sm.g[0][2][wave][d] + sm.g[0][3][wave][d]);
+                        const float g1 = (sm.g[1][0][wave][d] + sm.g[1][1][wave][d]) + (sm.g[1][2][wave][d] + sm.g[1][3][wave][d]);
+                        const float g2 = (sm.g[2][0][wave][d] + sm.g[2][1][wave][d]) + (sm.g[2][2][wave][d] + sm.g[2][3][wave][d]);
+                        const float g3 = (sm.g[3][0][wave][d] + sm.g[3][1][wave][d]) + (sm.g[3][2][wave][d] + sm.g[3][3][wave][d]);
+                        a.mixed[(long long)r * DIMS + d0 + d] =
+                            hc_fuse_mix_one<2>(g0, g1, g2, g3, xr[0 * DIMS], xr[1 * DIMS], xr[2 * DIMS], xr[3 * DIMS]);
                     }
                 }
             }
-            __syncthreads();
-            if (wave < M_G) {
-                const int r = r_base + wave;
-                if (r < R) {
-                    const uint16_t* xr = a.x_out + (long long)r * K + d0 + d;
-                    const float g0 = (sm.g[0][0][wave][d] + sm.g[0][1][wave][d]) + (sm.g[0][2][wave][d] + sm.g[0][3][wave][d]);
-                    const float g1 = (sm.g[1][0][wave][d] + sm.g[1][1][wave][d]) + (sm.g[1][2][wave][d] + sm.g[1][3][wave][d]);
-                    const float g2 = (sm.g[2][0][wave][d] + sm.g[2][1][wave][d]) + (sm.g[2][2][wave][d] + sm.g[2][3][wave][d]);
-                    const float g3 = (sm.g[3][0][wave][d] + sm.g[3][1][wave][d]) + (sm.g[3][2][wave][d] + sm.g[3][3][wave][d]);
-                    a.mixed[(long long)r * DIMS + d0 + d] =
-                        hc_fuse_mix_one<2>(g0, g1, g2, g3, xr[0 * DIMS], xr[1 * DIMS], xr[2 * DIMS], xr[3 * DIMS]);
-                }
-            }
+            if (N_MH > 1) __syncthreads();
         }
     }
 }
@@ -436,6 +437,15 @@ extern "C" __global__ void __launch_bounds__(512)
 tf_exl3_hc_1launch_iu8_wmma_mt2_b(const tf_exl3::Hc1LaunchIu8Args a) {
 #if TF_DEVICE_WMMA_GFX12
     tf_exl3::hc_1launch_iu8_wmma_body<32>(a);
+#else
+    (void)a; __builtin_trap();
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+tf_exl3_hc_1launch_iu8_wmma_m64_b(const tf_exl3::Hc1LaunchIu8Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf_exl3::hc_1launch_iu8_wmma_body<64>(a);
 #else
     (void)a; __builtin_trap();
 #endif

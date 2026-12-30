@@ -31,17 +31,29 @@ static __device__ __forceinline__ float q4_p128_u4_amax(uint4 u, float amax) {
     return fmaxf(amax, fmaxf(fabsf(__uint_as_float(u.w << 16u)), fabsf(__uint_as_float(u.w & 0xFFFF0000u))));
 }
 
-/* Single-pass BF16 -> row-major INT8 quantizer with per-row x_sc[M] (register-cached for K <= 4096). */
+static __device__ __forceinline__ uint32_t q4_p128_pack4(float a, float b, float c, float d, float inv) {
+    const uint32_t b0 = (uint32_t)(__float2int_rn(fminf(fmaxf(a * inv, -127.0f), 127.0f)) & 0xFF);
+    const uint32_t b1 = (uint32_t)(__float2int_rn(fminf(fmaxf(b * inv, -127.0f), 127.0f)) & 0xFF);
+    const uint32_t b2 = (uint32_t)(__float2int_rn(fminf(fmaxf(c * inv, -127.0f), 127.0f)) & 0xFF);
+    const uint32_t b3 = (uint32_t)(__float2int_rn(fminf(fmaxf(d * inv, -127.0f), 127.0f)) & 0xFF);
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+static __device__ __forceinline__ uint2 q4_p128_pack8(uint4 u, float inv) {
+    return make_uint2(
+        q4_p128_pack4(__uint_as_float(u.x << 16u), __uint_as_float(u.x & 0xFFFF0000u),
+                      __uint_as_float(u.y << 16u), __uint_as_float(u.y & 0xFFFF0000u), inv),
+        q4_p128_pack4(__uint_as_float(u.z << 16u), __uint_as_float(u.z & 0xFFFF0000u),
+                      __uint_as_float(u.w << 16u), __uint_as_float(u.w & 0xFFFF0000u), inv));
+}
+
+/* Single-pass BF16 -> row-major INT8 quantizer (register-cached for K <= 4096). */
 __global__ void __launch_bounds__(256) q4_quant_x_i8_perrow_kernel(
-    const uint16_t *__restrict__ x_bf16,
-    int8_t         *__restrict__ x_q,
-    float          *__restrict__ x_sc,
-    uint32_t        K
+    const uint16_t *__restrict__ x_bf16, int8_t *__restrict__ x_q, float *__restrict__ x_sc, uint32_t K
 ) {
     const uint32_t r = blockIdx.x, tid = threadIdx.x, n8 = K >> 3u;
     const uint16_t *row = x_bf16 + (size_t)r * K;
     int8_t *qrow = x_q + (size_t)r * K;
-
     uint4 c0{}, c1{};
     const bool cached = (n8 <= 512u);
     float amax = 0.0f;
@@ -59,33 +71,50 @@ __global__ void __launch_bounds__(256) q4_quant_x_i8_perrow_kernel(
         float m = 0.0f;
 #pragma unroll
         for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
-        sm[0] = m;
-        x_sc[r] = m * (1.0f / 127.0f);
+        sm[0] = m; x_sc[r] = m * (1.0f / 127.0f);
     }
     __syncthreads();
     const float inv = (sm[0] > 1e-12f) ? (127.0f / sm[0]) : 0.0f;
-
-    auto pack4 = [&](float a, float b, float c, float d) -> uint32_t {
-        const uint32_t b0 = (uint32_t)(__float2int_rn(fminf(fmaxf(a * inv, -127.0f), 127.0f)) & 0xFF);
-        const uint32_t b1 = (uint32_t)(__float2int_rn(fminf(fmaxf(b * inv, -127.0f), 127.0f)) & 0xFF);
-        const uint32_t b2 = (uint32_t)(__float2int_rn(fminf(fmaxf(c * inv, -127.0f), 127.0f)) & 0xFF);
-        const uint32_t b3 = (uint32_t)(__float2int_rn(fminf(fmaxf(d * inv, -127.0f), 127.0f)) & 0xFF);
-        return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
-    };
-    auto emit8 = [&](uint32_t i, uint4 u) {
-        *reinterpret_cast<uint2 *>(qrow + (size_t)i * 8u) = make_uint2(
-            pack4(__uint_as_float(u.x << 16u), __uint_as_float(u.x & 0xFFFF0000u),
-                  __uint_as_float(u.y << 16u), __uint_as_float(u.y & 0xFFFF0000u)),
-            pack4(__uint_as_float(u.z << 16u), __uint_as_float(u.z & 0xFFFF0000u),
-                  __uint_as_float(u.w << 16u), __uint_as_float(u.w & 0xFFFF0000u))
-        );
-    };
     if (cached) {
-        if (tid < n8) emit8(tid, c0);
-        if (tid + 256u < n8) emit8(tid + 256u, c1);
+        if (tid < n8) *reinterpret_cast<uint2 *>(qrow + (size_t)tid * 8u) = q4_p128_pack8(c0, inv);
+        if (tid + 256u < n8) *reinterpret_cast<uint2 *>(qrow + (size_t)(tid + 256u) * 8u) = q4_p128_pack8(c1, inv);
     } else {
-        for (uint32_t i = tid; i < n8; i += 256u) emit8(i, *reinterpret_cast<const uint4 *>(row + (size_t)i * 8u));
+        for (uint32_t i = tid; i < n8; i += 256u)
+            *reinterpret_cast<uint2 *>(qrow + (size_t)i * 8u) = q4_p128_pack8(*reinterpret_cast<const uint4 *>(row + (size_t)i * 8u), inv);
     }
+}
+
+/* Barrier-free wave-per-row BF16 -> INT8 quantizer for K = 256*ITERS (0 LDS, 0 barriers, 1-pass). */
+template <int ITERS>
+__global__ void __launch_bounds__(128) q4_quant_x_i8_perrow_w32_kernel(
+    const uint16_t *__restrict__ x_bf16, int8_t *__restrict__ x_q, float *__restrict__ x_sc, uint32_t M
+) {
+    const uint32_t wave = threadIdx.x >> 5u, lane = threadIdx.x & 31u, r = blockIdx.x * 4u + wave;
+    if (r >= M) return;
+    constexpr uint32_t K = (uint32_t)ITERS * 256u;
+    const uint16_t *row = x_bf16 + (size_t)r * K;
+    int8_t *qrow = x_q + (size_t)r * K;
+    uint4 c[ITERS];
+    float amax = 0.0f;
+#pragma unroll
+    for (int g = 0; g < ITERS; ++g) {
+        c[g] = *reinterpret_cast<const uint4 *>(row + (size_t)((uint32_t)g * 32u + lane) * 8u);
+        amax = q4_p128_u4_amax(c[g], amax);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    if (lane == 0u) x_sc[r] = amax * (1.0f / 127.0f);
+    const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+#pragma unroll
+    for (int g = 0; g < ITERS; ++g)
+        *reinterpret_cast<uint2 *>(qrow + (size_t)((uint32_t)g * 32u + lane) * 8u) = q4_p128_pack8(c[g], inv);
+}
+
+static inline void q4_launch_quant_x_i8_perrow(
+    const uint16_t *x_bf16, int8_t *x_q, float *x_sc, uint32_t M, uint32_t K, hipStream_t stream
+) {
+    if (K == 2048u) q4_quant_x_i8_perrow_w32_kernel<8><<<(M + 3u) >> 2u, 128, 0, stream>>>(x_bf16, x_q, x_sc, M);
+    else            q4_quant_x_i8_perrow_kernel<<<M, 256, 0, stream>>>(x_bf16, x_q, x_sc, K);
 }
 
 static __device__ __forceinline__ int q4_w128_a_off(int r, int h) {
@@ -517,7 +546,7 @@ static inline int q4_project_tiled_i8_w128_prefill(
 
     int8_t *x_q = reinterpret_cast<int8_t *>(sc->arena);
     float *x_sc = reinterpret_cast<float *>(sc->arena + q_bytes);
-    q4_quant_x_i8_perrow_kernel<<<M, 256, 0, stream>>>(x_bf16, x_q, x_sc, K);
+    q4_launch_quant_x_i8_perrow(x_bf16, x_q, x_sc, M, K, stream);
     const uint32_t my = (M + 255u) >> 8u;
     if (M >= 512u && tot_pairs * my >= 64u)
         q4_w128_group_256x256_kernel<OUT_F32><<<dim3(tot_pairs, my), 512, 0, stream>>>(x_q, x_sc, args, M, K);
@@ -540,7 +569,7 @@ static inline int q4_project_tiled_i8_w128_hc(
 
     int8_t *x_q = reinterpret_cast<int8_t *>(sc->arena);
     float *x_sc = reinterpret_cast<float *>(sc->arena + q_bytes);
-    q4_quant_x_i8_perrow_kernel<<<M, 256, 0, stream>>>(x_bf16, x_q, x_sc, K);
+    q4_launch_quant_x_i8_perrow(x_bf16, x_q, x_sc, M, K, stream);
     const uint32_t nb_n = N >> 7u, pairs = (nb_n + 1u) >> 1u, my = (M + 255u) >> 8u;
     if (M >= 512u && pairs * my >= 64u) {
         q4_w128_hc_256x256_kernel<<<dim3(pairs, my), 512, 0, stream>>>(

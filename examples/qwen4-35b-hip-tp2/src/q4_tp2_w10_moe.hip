@@ -9,6 +9,8 @@
 #define TF_MATRIX 1
 #define TF_DOT2_BF16 1
 
+#include <cstdio>
+#include <cstdlib>
 #include "q4_w10_api.hpp"
 #include "exl3/experts_m1.hpp"
 #include "exl3/experts_fused_m5.hpp"
@@ -260,13 +262,16 @@ static void q4_tp2_moe_decode_verify_impl(
     else if (kr_gu == 10u && ks_gu == 16u) Q4_LAUNCH_GU(10, 16);
     else if (kr_gu == 8u && ks_gu == 12u)  Q4_LAUNCH_GU(8, 12);
     else if (kr_gu == 10u && ks_gu == 12u) Q4_LAUNCH_GU(10, 12);
-    else                                   Q4_LAUNCH_GU(8, 8);
+    else if (kr_gu == 8u && ks_gu == 8u)   Q4_LAUNCH_GU(8, 8);
+    else { std::fprintf(stderr, "q4_tp2_moe_verify: unsupported gu halves (%u, %u)\n", kr_gu, ks_gu); std::abort(); }
 
+    if (inter != 256u) { std::fprintf(stderr, "q4_tp2_moe_verify: unsupported inter=%u (expected 256)\n", inter); std::abort(); }
     if (kr_dn == 8u && ks_dn == 16u)       Q4_LAUNCH_DN(8, 16);
     else if (kr_dn == 10u && ks_dn == 16u) Q4_LAUNCH_DN(10, 16);
     else if (kr_dn == 8u && ks_dn == 12u)  Q4_LAUNCH_DN(8, 12);
     else if (kr_dn == 10u && ks_dn == 12u) Q4_LAUNCH_DN(10, 12);
-    else                                   Q4_LAUNCH_DN(8, 8);
+    else if (kr_dn == 8u && ks_dn == 8u)   Q4_LAUNCH_DN(8, 8);
+    else { std::fprintf(stderr, "q4_tp2_moe_verify: unsupported dn halves (%u, %u)\n", kr_dn, ks_dn); std::abort(); }
 
 #undef Q4_LAUNCH_GU
 #undef Q4_LAUNCH_DN

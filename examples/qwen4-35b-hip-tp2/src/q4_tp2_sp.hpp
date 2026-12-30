@@ -213,6 +213,13 @@ __global__ void __launch_bounds__(256) q4_tp2_push_sync_f16_kernel(
     size_t slot_u16, size_t n_elems
 );
 
+static inline bool q4_tp2_moe_verify_pair_ok(uint32_t kr, uint32_t ks) {
+    return (kr == 8u && (ks == 16u || ks == 12u || ks == 8u)) || (kr == 10u && (ks == 16u || ks == 12u));
+}
+static inline bool q4_tp2_moe_verify_ok(const Q4W10MoeTable &w10, uint32_t inter) {
+    return inter == 256u && q4_tp2_moe_verify_pair_ok(w10.gu_halves, w10.sh_gu_halves) && q4_tp2_moe_verify_pair_ok(w10.dn_halves, w10.sh_dn_halves);
+}
+
 /* TP=2 MoE dispatch: fast LDS F16 router257 (M<=64), TP1-parity router + INT8-g16 RS (M>64). */
 static inline void q4_tp2_launch_moe_layer(
     const Q4DevMoe &moe, const Q4MoePrefillBufs &pb, Q4W10Scratch *w10,
@@ -225,7 +232,7 @@ static inline void q4_tp2_launch_moe_layer(
     if (out_rs_pushed != nullptr) *out_rs_pushed = 0;
     if (moe.w10.ready && w10 != nullptr && w10->arena != nullptr && y_out != nullptr
         && (inter & 255u) == 0u && num_experts == 256u && moe.router257.w != nullptr) {
-        if (M <= 64u) {
+        if (M == 1u || (M <= 64u && q4_tp2_moe_verify_ok(moe.w10, inter))) {
             if (moe.router257.kind == Q4_PROJ_F16 && M >= 2u && (D & 127u) == 0u) {
                 q4_tp2_dense_f16_wmma(
                     x_bf16, (const uint16_t *)moe.router257.w, router_logits, 1,

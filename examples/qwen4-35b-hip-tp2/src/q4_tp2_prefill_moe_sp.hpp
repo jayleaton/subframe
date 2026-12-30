@@ -255,16 +255,15 @@ __global__ void __launch_bounds__(256) q4_tp2_moe_combine_rs_i8g16_k(
                 const uint32_t p3 = __shfl_down(p1, 16, 32);
                 if (lane == 0u) dst_sc[elem_base >> 7u] = make_uint4(p0, p1, p2, p3);
             }
-            const uint32_t col = nb * 128u + lane * 4u;
-            tf::exl3::f32x4 out4 = {0.f, 0.f, 0.f, 0.f};
             if (l_valid) {
+                const uint32_t col = nb * 128u + lane * 4u;
                 float vl[4];
                 q4_tp2_sp_combine4(acc, ovf_log, ovf_row, n_ovf, y_shared, l_sg,
                                    nb_loc, nb, ml, M, D, lane, do_zero, vl);
-                out4 = {vl[0], vl[1], vl[2], vl[3]};
+                const tf::exl3::f32x4 out4 = {vl[0], vl[1], vl[2], vl[3]};
+                __builtin_nontemporal_store(
+                    out4, reinterpret_cast<tf::exl3::f32x4 *>(local_out_f32 + (size_t)ml * D + col));
             }
-            __builtin_nontemporal_store(
-                out4, reinterpret_cast<tf::exl3::f32x4 *>(local_out_f32 + (size_t)ml * D + col));
         }
     }
 

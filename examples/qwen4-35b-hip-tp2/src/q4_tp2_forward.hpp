@@ -475,7 +475,7 @@ static void q4_launch_forward_chunk(
             &mixed_cur, &sp_mixed_slot, M, sp_active, sp_planar, half_M, r0_sp, 1, ep, stream);
 #ifdef Q4_ENABLE_TP2
         if (M >= 2u && M <= 64u && is_tp2 && L.moe.w10.ready && be->w10.arena != nullptr
-            && (be->sh_inter_local & 255u) == 0u && be->cfg.num_experts == 256u
+            && q4_tp2_moe_verify_ok(L.moe.w10, be->sh_inter_local) && be->cfg.num_experts == 256u
             && L.moe.router257.w != nullptr && L.moe.router257.kind == Q4_PROJ_F16 && (D & 127u) == 0u) {
             const bool next_is_ple = (be->ple.enabled && (li + 1u) == be->ple.layer_id);
             const bool next_hc_ok = (li + 1u < be->cfg.num_layers) ? (be->layers[li + 1u].ahc.w10.dn_q != nullptr) : (want_logits && be->has_lm_head && be->final_hc.w10.dn_q != nullptr);

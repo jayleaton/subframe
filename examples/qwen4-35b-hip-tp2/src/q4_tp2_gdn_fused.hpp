@@ -103,6 +103,60 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
         }
     }
 
+    /* Phase 0b: Fused lazy GDN SSM commit from previous verify step (0 extra DRAM reads!). */
+    if constexpr (IS_VERIFY) {
+        const uint32_t prev_acc = meta->prev_gdn_acc[b];
+        if (prev_acc > 0u) {
+            const float *prev_rp_layer = meta->prev_gdn_qkv_rep[b] + qkv_rep_l;
+            for (uint32_t t = 0u; t < prev_acc; ++t) {
+                const float *rp = prev_rp_layer + (size_t)t * step_f;
+                if (tid < 128u) sk[t][tid] = rp[(size_t)kh * 128u + tid];
+                else if (tid < 160u) sv[t][tid - 128u] = rp[kw + (size_t)vh * 128u + row_base + (tid - 128u)];
+                if (tid == 0u) {
+                    sg[t] = rp[kw + vw + vh];
+                    sb[t] = rp[kw + vw + v_heads + vh];
+                }
+            }
+            __syncthreads();
+            for (uint32_t t = 0u; t < prev_acc; ++t) {
+                const float g = sg[t], bt = sb[t];
+                float held[4], rem[RPW];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) held[i] = sk[t][lane + i * 32];
+#pragma unroll
+                for (int p = 0; p < RPW; ++p) rem[p] = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float hi = held[i];
+#pragma unroll
+                    for (int p = 0; p < RPW; ++p) {
+                        s[p][i] *= g;
+                        rem[p] = fmaf(s[p][i], hi, rem[p]);
+                    }
+                }
+                q4_tp2_wave_sum4(rem[0], rem[1], rem[2], rem[3]);
+                float dlt[RPW];
+#pragma unroll
+                for (int p = 0; p < RPW; ++p) dlt[p] = (sv[t][p * WAVES + wave] - rem[p]) * bt;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float hi = held[i];
+#pragma unroll
+                    for (int p = 0; p < RPW; ++p) s[p][i] = fmaf(hi, dlt[p], s[p][i]);
+                }
+            }
+#pragma unroll
+            for (int p = 0; p < RPW; ++p) {
+                const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __builtin_nontemporal_store(s[p][i], state + sr + (uint32_t)(lane + i * 32));
+                }
+            }
+            __syncthreads();
+        }
+    }
+
     /* Phase 1: W0=Q conv+L2, W1=K conv+L2, W2=V conv+commit, W4..7=in_a+in_b dot. */
     if (wave < 2) {
         const bool is_q = (wave == 0);

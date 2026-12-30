@@ -77,8 +77,15 @@ __device__ __forceinline__ void router_select_group_chunked(
         }
         const float top0 = rt_readlane(my_top, 0);
         const float my_ev = (lane < top_k) ? expf(my_top - top0) : 0.f;
-        float total = 0.f;
-        for (int k = 0; k < top_k; ++k) total += rt_readlane(my_ev, k);
+        float total = my_ev;
+        if (top_k <= 8) {
+            total += __shfl_xor(total, 4, 32);
+            total += __shfl_xor(total, 2, 32);
+            total += __shfl_xor(total, 1, 32);
+        } else {
+            total = 0.f;
+            for (int k = 0; k < top_k; ++k) total += rt_readlane(my_ev, k);
+        }
         if (lane < top_k) {
             const int q = row * slots + lane;
             pick[q] = my_idx;
@@ -91,19 +98,20 @@ __device__ __forceinline__ void router_select_group_chunked(
             const int q = row * slots + top_k;
             pick[q] = E;
             wts[q] = round_bf16(1.f / (1.f + expf(-gate)));
-            atomicOr(&sm.mask[E][q >> 5], 1u << (q & 31));
-            atomicOr(&sm.active_bits[E >> 5], 1u << (E & 31));
         }
     }
     __syncthreads();
 
     if (tid == 0) {
+        if (include_shared && M > 0) sm.active_bits[E >> 5] |= (1u << (E & 31));
         int tot = 0;
 #pragma unroll
         for (int w = 0; w < 9; ++w) tot += __popc(sm.active_bits[w]);
         ucount[0] = tot;
     }
+    __syncthreads();
 
+    const int w_hi = (M * slots + 31) >> 5;
     for (int e = tid; e < E_tot; e += THREADS) {
         const int bw = e >> 5;
         const uint32_t abw = sm.active_bits[bw];
@@ -113,13 +121,16 @@ __device__ __forceinline__ void router_select_group_chunked(
             for (int w = 0; w < bw; ++w) place += __popc(sm.active_bits[w]);
             uids[place] = e;
             int j = 0;
-#pragma unroll
-            for (int w = 0; w < NWORDS; ++w) {
-                uint32_t m = sm.mask[e][w];
-                while (m && j < maxm) {
-                    const int b = __ffs(m) - 1;
-                    members[place * maxm + j++] = (w << 5) + b;
-                    m &= m - 1u;
+            if (include_shared && e == E) {
+                for (int r = 0; r < M && j < maxm; ++r) members[place * maxm + j++] = r * slots + top_k;
+            } else {
+                for (int w = 0; w < w_hi && w < NWORDS; ++w) {
+                    uint32_t m = sm.mask[e][w];
+                    while (m && j < maxm) {
+                        const int b = __ffs(m) - 1;
+                        members[place * maxm + j++] = (w << 5) + b;
+                        m &= m - 1u;
+                    }
                 }
             }
             append_chunks(xitems, &sm.xcnt, chunk, place, j);

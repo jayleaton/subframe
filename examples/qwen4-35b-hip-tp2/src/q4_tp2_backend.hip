@@ -32,15 +32,81 @@ extern "C" void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_d
 static SfStatus q4_tp2_post_alloc_scratch(
     Q4Backend *be, Q4StIndex *st, const char *model_dir, char *err, size_t err_cap
 );
+static inline void q4_tp2_clear_all_graphs(Q4Backend *be) {
+    q4_hip_clear_graphs(be);
+    q4_tp2_clear_graph_cache(be);
+}
+#define q4_hip_clear_graphs(be_) q4_tp2_clear_all_graphs(be_)
 #define q4_hip_alloc_scratch(be_, err_, cap_) q4_tp2_post_alloc_scratch((be_), st, model_dir, (err_), (cap_))
+#define q4_backend_slot_commit_batch q4_hip_backend_slot_commit_batch_orig
 #define q4_backend_step q4_hip_backend_step_orig
 #endif
 
 #include "../../qwen4-35b-hip/src/q4_hip_backend.hip"
 
 #ifdef Q4_ENABLE_TP2
+#undef q4_hip_clear_graphs
 #undef q4_hip_alloc_scratch
+#undef q4_backend_slot_commit_batch
 #undef q4_backend_step
+
+extern "C" SfStatus q4_backend_slot_commit_batch(
+    Q4Backend *be, const uint32_t *slot_ids, const uint32_t *accepted_tokens, uint32_t num_slots
+) {
+    if (num_slots > 8u) return SF_ERR_INVALID_ARG;
+    for (uint32_t i = 0u; i < num_slots; ++i) {
+        uint32_t sid = slot_ids[i];
+        if (sid >= be->max_slots || !be->slots[sid].in_use) return SF_ERR_INVALID_SLOT;
+    }
+    for (uint32_t i = 0u; i < num_slots; ++i) {
+        uint32_t sid = slot_ids[i];
+        for (uint32_t j = 0u; j < i; ++j) if (slot_ids[j] == sid) return SF_ERR_INVALID_ARG;
+        if (accepted_tokens[i] > be->slots[sid].replay_count) return SF_ERR_INVALID_ARG;
+    }
+    q4_flush_pending_gdn_commits(be, slot_ids, num_slots);
+    int any_conv_ple = 0;
+    Q4SlotCommitMeta *cm = (be->h_step_pinned != nullptr) ? &be->h_step_pinned->commit_meta : nullptr;
+    if (cm != nullptr) cm->num_slots = num_slots;
+    for (uint32_t i = 0u; i < num_slots; ++i) {
+        Q4HipSlot *s = &be->slots[slot_ids[i]];
+        uint32_t acc = accepted_tokens[i];
+        if (cm != nullptr && i < 8u) {
+            cm->acc[i] = acc; cm->replay_cnt[i] = s->replay_count; cm->has_snap[i] = s->has_snap;
+            cm->gdn_ssm[i] = s->gdn_ssm; cm->gdn_qkv_rep[i] = q4_slot_qkv_rep_ptr(s, s->gdn_rep_cur);
+            cm->gdn_conv[i] = s->gdn_conv; cm->gdn_conv_snap[i] = s->gdn_conv_snap;
+            cm->gdn_conv_rep[i] = s->gdn_conv_replay; cm->ple_tail[i] = s->ple_tail;
+            cm->ple_tail_snap[i] = s->ple_tail_snap; cm->ple_tail_rep[i] = s->ple_tail_replay;
+        }
+        if (acc == 0u) {
+            if (s->has_snap) {
+                s->seq_len = s->snap_len;
+                memcpy(s->ngram_hist, s->snap_ngram_hist, sizeof(s->ngram_hist));
+                any_conv_ple = 1;
+            }
+        } else {
+            uint32_t step_idx = (acc <= s->replay_count) ? (acc - 1u) : (s->replay_count - 1u);
+            s->seq_len = s->snap_len + acc;
+            if (s->replay_count > 0u) memcpy(s->ngram_hist, s->replay_ngram_hist[step_idx], sizeof(s->ngram_hist));
+            /* Defer GDN SSM commit into next verify step (fused into q4_tp2_gdn_fused_meta_kernel!). */
+            s->pending_gdn_acc = acc;
+            s->pending_gdn_buf = s->gdn_rep_cur;
+            s->gdn_rep_cur ^= 1u;
+            if (acc < s->replay_count) any_conv_ple = 1;
+        }
+        s->has_snap = 0u;
+        s->replay_count = 0u;
+    }
+    if (be->has_real_weights && num_slots > 0u && num_slots <= 8u && cm != nullptr && any_conv_ple) {
+        (void)hipMemcpyAsync(be->d_commit_meta, cm, sizeof(Q4SlotCommitMeta), hipMemcpyHostToDevice, be->stream);
+        const uint32_t conv_le_u4 = (3u * be->gdn_conv_ch) >> 3u;
+        const uint32_t ple_row_u4 = 8192u >> 3u;
+        const uint32_t ple_tail_u4 = 9u * ple_row_u4;
+        const uint32_t max_u4 = (conv_le_u4 > ple_tail_u4) ? conv_le_u4 : ple_tail_u4;
+        q4_gdn_conv_ple_commit_batch_kernel<<<dim3(31u, (max_u4 + 255u) / 256u, num_slots), 256, 0, be->stream>>>(
+            be->d_commit_meta, conv_le_u4, ple_tail_u4, ple_row_u4, Q4_MAX_VERIFY_ROWS);
+    }
+    return SF_OK;
+}
 
 static SfStatus q4_tp2_post_alloc_scratch(
     Q4Backend *be, Q4StIndex *st, const char *model_dir, char *err, size_t err_cap
@@ -218,8 +284,11 @@ extern "C" SfStatus q4_backend_step(
         Q4_HIP_CK(hipMemcpyAsync(be->d_pos, hb->pos, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
         Q4_HIP_CK(hipMemcpyAsync(be->d_slot_rings, hb->rings, (size_t)M * sizeof(uint16_t *), hipMemcpyHostToDevice, be->stream), err, err_cap);
         if (M <= 64u && c_nslots <= 8u) {
-            q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, 0, &hb->slot_meta);
+            if (!is_verify) q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
+            q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, is_verify ? 1 : 0, &hb->slot_meta);
             Q4_HIP_CK(hipMemcpyAsync(be->d_slot_meta, &hb->slot_meta, sizeof(Q4SlotExecMeta), hipMemcpyHostToDevice, be->stream), err, err_cap);
+        } else {
+            q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
         }
         if (need_ple_io && !skip_r1_ple) {
             Q4_HIP_CK(hipMemcpyAsync(be->d_ple_emb, be->h_ple_pinned, (size_t)M * be->cfg.hidden_size * 2u, hipMemcpyHostToDevice, be->stream), err, err_cap);
@@ -227,25 +296,27 @@ extern "C" SfStatus q4_backend_step(
 
         const int is_sparse = (max_pos >= be->cfg.indexer_budget) ? 1 : 0;
         const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 8u && (!c_want_logits || M <= be->max_logit_rows));
-        if (can_graph) {
+        Q4Tp2GraphCache *gc = can_graph ? q4_tp2_get_graph_cache(be) : nullptr;
+        if (can_graph && gc != nullptr) {
             Q4GraphKey key{};
             key.mode = in->mode; key.num_slots = c_nslots; key.total_tokens = M;
-            key.flags = in->flags; key.top_k = c_topk; key.is_sparse = (uint8_t)is_sparse; key.valid = 1u;
+            key.flags = in->flags & Q4_TP2_GRAPH_FLAG_MASK; key.top_k = c_topk;
+            key.is_sparse = (uint8_t)is_sparse; key.valid = 1u;
             int found = -1, free_idx = -1;
-            for (uint32_t g = 0u; g < Q4_GRAPH_CACHE_CAP; ++g) {
-                if (be->graphs[g].key.valid && memcmp(&be->graphs[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }
-                if (free_idx < 0 && !be->graphs[g].key.valid) free_idx = (int)g;
+            for (uint32_t g = 0u; g < Q4_TP2_GRAPH_CACHE_CAP; ++g) {
+                if (gc->entries[g].key.valid && memcmp(&gc->entries[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }
+                if (free_idx < 0 && !gc->entries[g].key.valid) free_idx = (int)g;
             }
             if (found < 0 && free_idx < 0) {
-                free_idx = (int)(be->graph_evict_next % Q4_GRAPH_CACHE_CAP);
-                be->graph_evict_next = (be->graph_evict_next + 1u) % Q4_GRAPH_CACHE_CAP;
+                free_idx = (int)(gc->evict_next % Q4_TP2_GRAPH_CACHE_CAP);
+                gc->evict_next = (gc->evict_next + 1u) % Q4_TP2_GRAPH_CACHE_CAP;
             }
             if (found >= 0) {
-                Q4_HIP_CK(hipGraphLaunch(be->graphs[found].exec, be->stream), err, err_cap);
+                Q4_HIP_CK(hipGraphLaunch(gc->entries[found].exec, be->stream), err, err_cap);
                 graphs_replayed = 1u;
                 be->total_graphs_replayed += 1u;
             } else {
-                Q4GraphEntry *ent = &be->graphs[free_idx];
+                Q4GraphEntry *ent = &gc->entries[free_idx];
                 if (ent->exec != nullptr) (void)hipGraphExecDestroy(ent->exec);
                 if (ent->graph != nullptr) (void)hipGraphDestroy(ent->graph);
                 memset(ent, 0, sizeof(*ent));

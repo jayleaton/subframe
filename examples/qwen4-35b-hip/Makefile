@@ -58,7 +58,7 @@ build/q4_ple_io.o: src/q4_ple_io.c src/q4_safetensors.h src/q4_types.h | build
 build/q4_cpu_smoke.o: src/q4_cpu_smoke.c src/q4_types.h | build
 	$(CC) $(CFLAGS) $(BACKEND_DEFS) $(INCLUDES) -c $< -o $@
 
-HIP_HDRS := $(wildcard src/*.h src/*.hpp src/w10/*.hpp src/w10/exl3/*.hpp)
+HIP_HDRS := $(wildcard src/*.h src/*.hpp src/w10/*.hpp src/w10/exl3/*.hpp src/w10/flashnext/*.hpp)
 
 build/q4_hip_backend.o: src/q4_hip_backend.hip $(HIP_HDRS) | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@

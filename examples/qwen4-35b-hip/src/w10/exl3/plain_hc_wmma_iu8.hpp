@@ -517,7 +517,7 @@ void q4_w10_hc_norm_gates_mix_iu8(
     void *act, void *inj_out, void *mixed, void *hc_work,
     uint32_t rows, float eps, hipStream_t stream
 ) {
-    if (rows <= 64u && q4_hc_device_cu_count() >= 32) {
+    if (rows <= 64u && q4_hc_device_cu_count() >= 64) {
         tf_exl3::Hc1LaunchIu8Args a{};
         a.h = static_cast<uint16_t *>(h_cur);
         a.branch = static_cast<const uint16_t *>(branch);

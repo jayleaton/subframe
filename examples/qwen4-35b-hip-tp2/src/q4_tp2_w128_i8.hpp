@@ -286,7 +286,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_w128_fp16_k(
     }
     if constexpr (OUT_F32) {
         if (p2p.peer_recv != nullptr && wave == 0) {
-            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            __threadfence_system();
             if (lane == 0) q4_tp2_w128_p2p_signal(p2p, p2p_ep);
         }
     }

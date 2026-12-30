@@ -152,15 +152,16 @@ void q4_tp2_w10_qsa_prep_and_decode_meta(
     float *parts_ms = (float *)(sc->arena + off);
 
     const Q4SlotExecMeta *meta = reinterpret_cast<const Q4SlotExecMeta *>(slot_meta_ptr);
-    const uint32_t grid_x = heads + 2u * kv_heads + 1u + (is_sparse ? idx_heads : 0u);
+    const bool do_idx_q = (is_sparse != 0 && idx_q_f32 != nullptr && iq_norm != nullptr);
+    const uint32_t grid_x = heads + 2u * kv_heads + 1u + (do_idx_q ? idx_heads : 0u);
     q4_tp2_qsa_prep_meta_fused_k<<<dim3(grid_x, M, 1u), 256u, 0, stream>>>(
         static_cast<const uint16_t *>(q_in), static_cast<const uint16_t *>(k_in),
         static_cast<const uint16_t *>(v_in), static_cast<const uint16_t *>(idx_qkv),
         q_norm, k_norm, iq_norm, ik_norm, pos, q_f32, idx_q_f32,
         meta, kv_l, idx_rl, idx_pl, complete, ends, count, sparse,
-        heads, kv_heads, idx_heads, rotary, max_seq, is_sparse, theta, eps);
+        heads, kv_heads, idx_heads, rotary, max_seq, do_idx_q ? 1 : 0, theta, eps);
 
-    if (is_sparse && idx_q_f32 != nullptr) {
+    if (do_idx_q) {
         const uint32_t n_blk_wg = (max_blk + 7u) / 8u;
         q4_w10_idx_scores_meta_k<<<dim3(n_blk_wg, M, 1u), 64u, 0, stream>>>(
             idx_q_f32, meta, idx_pl, complete, scores, (int)M, score_stride, (int)max_blk, 512);

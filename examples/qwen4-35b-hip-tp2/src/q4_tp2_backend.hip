@@ -226,13 +226,20 @@ static SfStatus q4_tp2_post_alloc_scratch(
                 p4->num_layers = be->cfg.num_layers;
                 be->comm.p4_state = p4;
                 be->comm.p4_cleanup = q4_tp2_p4_state_destroy;
-                Q4_HIP_CK(hipMalloc((void **)&p4->d_in64, sizeof(Q4Tp2StepIn64)), err, err_cap);
-                Q4_HIP_CK(hipHostMalloc((void **)&p4->h_in64, sizeof(Q4Tp2StepIn64), 0), err, err_cap);
-                Q4_HIP_CK(hipMalloc((void **)&p4->d_out64, sizeof(Q4Tp2StepOut64)), err, err_cap);
-                Q4_HIP_CK(hipHostMalloc((void **)&p4->h_out64, sizeof(Q4Tp2StepOut64), 0), err, err_cap);
-                Q4_HIP_CK(hipMalloc((void **)&p4->d_df_out, sizeof(Q4Tp2DfOut64)), err, err_cap);
-                Q4_HIP_CK(hipHostMalloc((void **)&p4->h_df_out, sizeof(Q4Tp2DfOut64), 0), err, err_cap);
-                Q4_HIP_CK(hipMemset(p4->d_in64, 0, sizeof(Q4Tp2StepIn64)), err, err_cap);
+                auto p4_ck = [&](hipError_t e) {
+                    if (s == SF_OK && e != hipSuccess) {
+                        if (err != nullptr && err_cap > 0u)
+                            snprintf(err, err_cap, "HIP error %d (%s) at %s:%d", (int)e, hipGetErrorString(e), __FILE__, __LINE__);
+                        s = SF_ERR_BACKEND;
+                    }
+                };
+                p4_ck(hipMalloc((void **)&p4->d_in64, sizeof(Q4Tp2StepIn64)));
+                if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_in64, sizeof(Q4Tp2StepIn64), 0));
+                if (s == SF_OK) p4_ck(hipMalloc((void **)&p4->d_out64, sizeof(Q4Tp2StepOut64)));
+                if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_out64, sizeof(Q4Tp2StepOut64), 0));
+                if (s == SF_OK) p4_ck(hipMalloc((void **)&p4->d_df_out, sizeof(Q4Tp2DfOut64)));
+                if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_df_out, sizeof(Q4Tp2DfOut64), 0));
+                if (s == SF_OK) p4_ck(hipMemset(p4->d_in64, 0, sizeof(Q4Tp2StepIn64)));
                 for (uint32_t i = 0u; i < be->cfg.num_layers && s == SF_OK; ++i) {
                     const Q4DevMoe &m = be->layers[i].moe;
                     if (m.sh_gate_proj.kind == Q4_PROJ_EXL3 && m.sh_gate_proj.k_bits == 8u

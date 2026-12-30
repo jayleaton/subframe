@@ -403,9 +403,9 @@ __global__ void __launch_bounds__(256) q4_logits_stage1_kernel(
         float fsum = 0.0f;
 #pragma unroll
         for (uint32_t j = 0u; j < 16u; ++j) {
-            if (alive & (1u << j)) fsum += expf(vals[j] - bmax);
+            if (alive & (1u << j)) fsum += __expf(vals[j] - bmax);
         }
-        for (uint32_t i = start + 4096u + threadIdx.x; i < end; i += 256u) fsum += expf(L[i] - bmax);
+        for (uint32_t i = start + 4096u + threadIdx.x; i < end; i += 256u) fsum += __expf(L[i] - bmax);
         double lsum = (double)fsum;
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) lsum += __shfl_xor(lsum, mask, 32);

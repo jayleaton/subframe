@@ -2,7 +2,7 @@
  * q4_w10_hc.hip — Wave 10 GFX12 WMMA INT8 Hyper-Connection kernels:
  *   - M=1: 1-launch fused norm+gates+mix (`tf_exl3_hc_norm_gates_mix_i8_wmma_m1_b`)
  *   - M=2..64: fused iu8/wmma decode & verify (`plain_hc_wmma_iu8.hpp`, `plain_hc_norm_wmma_i8.hpp`)
- *   - Planar prefill: 3072-row MALL-striped planar-H (`plain_hc_planar_prefill.hpp`)
+ *   - Planar prefill: 2048-row MALL-striped planar-H (`plain_hc_planar_prefill.hpp`)
  *   - Interleaved prefill (TP=2): `plain_hc_interleaved_prefill.hpp`
  */
 #define TF_WAVE 32
@@ -150,19 +150,28 @@ void q4_w10_hc_gates_mix_planar(
     q4_w10_part_sq_to_rinv_k<<<(total + 255u) / 256u, 256u, 0, stream>>>(
         part_sq + (size_t)row_start * 64u, rinv + (size_t)row_start * 4u, total, eps
     );
-    /* Stripe in 3072-row slices (~51 MiB h_planar + 4 MiB weights < 64 MiB MALL). */
-    constexpr uint32_t kStripe = 3072u;
+    /* Stripe in 2048-row slices (~35.6 MiB h_planar + 4 MiB weights < 64 MiB MALL) with 2 WGs/CU on mix. */
+    constexpr uint32_t kStripe = 2048u;
     int8_t *act_q = static_cast<int8_t *>(act);
     const uint32_t row_end = row_start + rows;
     for (uint32_t m0 = row_start; m0 < row_end; m0 += kStripe) {
         const uint32_t cur = (row_end - m0 < kStripe) ? (row_end - m0) : kStripe;
         const size_t sc_off = ((size_t)cur * 256u + 255u) & ~size_t(255u);
         float *act_sc = reinterpret_cast<float *>(static_cast<uint8_t *>(act) + sc_off);
-        q4_w10_hc_gates_i8_planar_b<<<dim3(1u, (cur + 31u) >> 5u, 1u), 256u, 0, stream>>>(
-            h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
-            (int)m0, (int)cur, (int)w->n_down, (int)h_row_stride, (long long)h_stream_stride
-        );
-        q4_w10_hc_mix_i8_planar_b<<<dim3(16u, (cur + 63u) >> 6u, 1u), 256u, 0, stream>>>(
+        if (cur <= 1024u) {
+            q4_w10_hc_gates_i8_planar_b<1><<<dim3(1u, (cur + 15u) >> 4u, 1u), 256u, 0, stream>>>(
+                h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
+                (int)m0, (int)cur, (int)w->n_down, (int)h_row_stride, (long long)h_stream_stride
+            );
+        } else {
+            q4_w10_hc_gates_i8_planar_b<2><<<dim3(1u, (cur + 31u) >> 5u, 1u), 256u, 0, stream>>>(
+                h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
+                (int)m0, (int)cur, (int)w->n_down, (int)h_row_stride, (long long)h_stream_stride
+            );
+        }
+        const uint32_t n_by = (cur + 63u) >> 6u;
+        const uint32_t gy = (n_by < 8u) ? n_by : 8u;
+        q4_w10_hc_mix_i8_planar_b<<<dim3(16u, gy, 1u), 256u, 0, stream>>>(
             act_q, act_sc, w->up_q, w->up_sc, h_planar, rinv, hc_norm, mixed,
             (int)m0, (int)cur, (int)h_row_stride, (long long)h_stream_stride
         );

@@ -94,72 +94,7 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
     __shared__ int s_qk_last;
     __shared__ int s_gn_last;
 
-    /* Phase 0: Load 4 state rows/wave (coalesced lane + i*32, nontemporal). */
-    float s[RPW][4];
-#pragma unroll
-    for (int p = 0; p < RPW; ++p) {
-        const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            s[p][i] = __builtin_nontemporal_load(state + sr + (uint32_t)(lane + i * 32));
-        }
-    }
-
-    /* Phase 1: Fused lazy SSM commit from previous verify step (0 extra DRAM reads!). */
-    if constexpr (IS_VERIFY) {
-        const uint32_t prev_acc = meta->prev_gdn_acc[b];
-        if (prev_acc > 0u) {
-            const float *prev_rp_layer = meta->prev_gdn_qkv_rep[b] + qkv_rep_l;
-            for (uint32_t t = 0u; t < prev_acc; ++t) {
-                const float *rp = prev_rp_layer + (size_t)t * step_f;
-                if (tid < 128u) sk[t][tid] = rp[(size_t)kh * 128u + tid];
-                else if (tid < 160u) sv[t][tid - 128u] = rp[kw + (size_t)vh * 128u + row_base + (tid - 128u)];
-                if (tid == 0u) {
-                    sg[t] = rp[kw + vw + vh];
-                    sb[t] = rp[kw + vw + v_heads + vh];
-                }
-            }
-            q4_lds_barrier();
-            for (uint32_t t = 0u; t < prev_acc; ++t) {
-                const float g = sg[t], bt = sb[t];
-                float held[4], rem[RPW];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) held[i] = sk[t][lane + i * 32];
-#pragma unroll
-                for (int p = 0; p < RPW; ++p) rem[p] = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float hi = held[i];
-#pragma unroll
-                    for (int p = 0; p < RPW; ++p) {
-                        s[p][i] *= g;
-                        rem[p] = fmaf(s[p][i], hi, rem[p]);
-                    }
-                }
-                q4_wave_sum4(rem[0], rem[1], rem[2], rem[3]);
-                float dlt[RPW];
-#pragma unroll
-                for (int p = 0; p < RPW; ++p) dlt[p] = (sv[t][p * WAVES + wave] - rem[p]) * bt;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float hi = held[i];
-#pragma unroll
-                    for (int p = 0; p < RPW; ++p) s[p][i] = fmaf(hi, dlt[p], s[p][i]);
-                }
-            }
-#pragma unroll
-            for (int p = 0; p < RPW; ++p) {
-                const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    __builtin_nontemporal_store(s[p][i], state + sr + (uint32_t)(lane + i * 32));
-                }
-            }
-            q4_lds_barrier();
-        }
-    }
-
-    /* Phase 2AB: All 8 waves concurrent: W0=Q conv+L2, W1=K conv+L2, W2=V conv+commit, W4..7=in_a+in_b dot! */
+    /* Phase 1 FIRST (zero state VGPRs live -> <=64 VGPRs / 2x occupancy!): W0=Q, W1=K, W2=V, W4..7=in_a+in_b! */
     if (wave < 2) {
         const bool is_q = (wave == 0);
         const uint32_t base_ch = (is_q ? 0u : kw) + kh * 128u;
@@ -283,6 +218,64 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
         if (s_qk_last) __scoped_atomic_store_n(qk_flags + fidx, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
     q4_lds_barrier();
+
+    /* Phase 0 + 0b: Load 4 state rows/wave + fused lazy SSM commit directly from L1-cached prev_rp (0 extra barriers!). */
+    float s[RPW][4];
+#pragma unroll
+    for (int p = 0; p < RPW; ++p) {
+        const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s[p][i] = __builtin_nontemporal_load(state + sr + (uint32_t)(lane + i * 32));
+        }
+    }
+
+    if constexpr (IS_VERIFY) {
+        const uint32_t prev_acc = meta->prev_gdn_acc[b];
+        if (prev_acc > 0u) {
+            const float *prev_rp_layer = meta->prev_gdn_qkv_rep[b] + qkv_rep_l;
+            for (uint32_t t = 0u; t < prev_acc; ++t) {
+                const float *rp = prev_rp_layer + (size_t)t * step_f;
+                const float g = rp[kw + vw + vh];
+                const float bt = rp[kw + vw + v_heads + vh];
+                float held[4], rem[RPW], pv[RPW];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) held[i] = rp[(size_t)kh * 128u + (uint32_t)(lane + i * 32)];
+#pragma unroll
+                for (int p = 0; p < RPW; ++p) {
+                    pv[p] = rp[kw + (size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)];
+                    rem[p] = 0.0f;
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float hi = held[i];
+#pragma unroll
+                    for (int p = 0; p < RPW; ++p) {
+                        s[p][i] *= g;
+                        rem[p] = fmaf(s[p][i], hi, rem[p]);
+                    }
+                }
+                q4_wave_sum4(rem[0], rem[1], rem[2], rem[3]);
+                float dlt[RPW];
+#pragma unroll
+                for (int p = 0; p < RPW; ++p) dlt[p] = (pv[p] - rem[p]) * bt;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float hi = held[i];
+#pragma unroll
+                    for (int p = 0; p < RPW; ++p) s[p][i] = fmaf(hi, dlt[p], s[p][i]);
+                }
+            }
+#pragma unroll
+            for (int p = 0; p < RPW; ++p) {
+                const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __builtin_nontemporal_store(s[p][i], state + sr + (uint32_t)(lane + i * 32));
+                }
+            }
+        }
+    }
 
     /* Phase 2C: 4-row/wave interleaved recurrence; stash outputs into sv[] for coalesced store! */
     for (uint32_t t = 0u; t < rc; ++t) {

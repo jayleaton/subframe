@@ -83,12 +83,6 @@ void q4_tp2_w10_qsa_prefill_v2(
     Q4W10Scratch *sc, hipStream_t stream
 );
 
-int q4_tp2_head2b_exact_greedy(
-    const Q4W10Head2b *h2b, const void *trellis, const void *svh, uint32_t halves,
-    const void *x_bf16, uint32_t rows, uint32_t vocab_start,
-    uint32_t *d_out_tokens, float *d_out_max, Q4W10Scratch *sc, hipStream_t stream
-);
-
 void q4_tp2_fast_logits_topk(
     const float *logits, float *part_max, uint32_t *part_idx, double *part_sum,
     uint32_t *out_tok, float *out_max, float *out_lse,
@@ -98,7 +92,7 @@ void q4_tp2_fast_logits_topk(
 );
 
 int q4_tp2_head2b_topk16(
-    const Q4W10Head2b *h2b, const void *x_bf16, uint32_t rows, uint32_t vocab_start,
+    const Q4W10HeadScreen *hs, const void *x_bf16, uint32_t rows, uint32_t vocab_start,
     uint32_t top_k, float *d_out_max, uint32_t *d_out_top_ids, float *d_out_top_vals,
     Q4W10Scratch *sc, hipStream_t stream
 );

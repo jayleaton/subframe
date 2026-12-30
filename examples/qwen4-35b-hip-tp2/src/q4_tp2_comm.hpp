@@ -51,7 +51,6 @@ struct Q4Tp2Comm {
     hipEvent_t         wy_ready[2];     /* GDN WY conv+prep -> rec handoff events */
     hipEvent_t         wy_free[2];      /* GDN WY rec -> conv+prep reuse events */
     void              *step_host_8k;    /* pinned Q4Tp2StepHostBuf sized for 8192-row prefill */
-    Q4W10Head2b        target_head2b;   /* 2-bit screen for target greedy lm_head + exact EXL3 rescore */
 };
 
 static SfStatus q4_sock_write_all(int fd, const void *buf, size_t n) {
@@ -223,7 +222,6 @@ static SfStatus q4_tp2_comm_init(
 
 static void q4_tp2_comm_destroy(Q4Tp2Comm *comm) {
     if (comm == nullptr || !comm->enabled) return;
-    q4_w10_head2b_free(&comm->target_head2b);
     if (comm->peer_mixed != nullptr) (void)hipIpcCloseMemHandle(comm->peer_mixed);
     if (comm->peer_recv != nullptr) (void)hipIpcCloseMemHandle(comm->peer_recv);
     if (comm->peer_flag != nullptr) (void)hipIpcCloseMemHandle(comm->peer_flag);
@@ -484,7 +482,10 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
         if (out_tok != nullptr) {
             const uint32_t l_tok = out_tok[r];
             const float l_max = local_max[r];
-            if (p_max > l_max || (p_max == l_max && p_tok < l_tok)) out_tok[r] = p_tok;
+            const bool pn = !(p_max == p_max), ln = !(l_max == l_max);
+            const bool p_wins = (pn || ln) ? (pn && (!ln || p_tok < l_tok))
+                                           : (p_max > l_max || (p_max == l_max && p_tok < l_tok));
+            if (p_wins) out_tok[r] = p_tok;
         }
         if (out_lse != nullptr) {
             const double a = (double)out_lse[r];

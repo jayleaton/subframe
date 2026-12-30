@@ -1,5 +1,5 @@
 /*
- * q4_tp2_dflash_run.hpp — TP=2 DFlash2 runtime override: reuses target_head2b (saves 63.5 MiB
+ * q4_tp2_dflash_run.hpp — TP=2 DFlash2 runtime override: reuses be->head_screen 2-bit tables (saves 63.5 MiB
  * VRAM) and uses fused 2-bit top-4/strip -> top-K (eliminates 28 MiB logit write/read + stage1/2).
  */
 #ifndef Q4_TP2_DFLASH_RUN_HPP
@@ -55,25 +55,12 @@ extern "C" SfStatus q4_backend_draft_load(
     out_desc->drafter_flags = SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
                             | SF_DRAFTER_FLAG_EMITS_CONFIDENCES;
 
-    /* Reuse target_head2b on TP=2 EXL3 to avoid duplicating 63.5 MiB VRAM + load build time. */
-    if (be->has_real_weights && be->has_lm_head) {
+    /* Reuse be->head_screen 2-bit tables on EXL3; build INT4 clone only for INT8 lm_head. */
+    if (be->has_real_weights && be->has_lm_head && be->lm_head.kind == Q4_PROJ_INT8_W32_TILED) {
         if ((s = hip_ck(hipSetDevice((int)be->device_index))) != SF_OK) goto fail;
-        if (be->lm_head.kind == Q4_PROJ_INT8_W32_TILED) {
-            s = q4_clone_tiled_i8_to_i4(&be->lm_head, &dr->lm_head_i4, &dr->vram_bytes, be->stream, err, err_cap);
-            if (s != SF_OK) goto fail;
-            be->lm_head_i4_ref = &dr->lm_head_i4;
-        } else if (be->lm_head.kind == Q4_PROJ_EXL3) {
-#ifdef Q4_ENABLE_TP2
-            if (!be->comm.target_head2b.ready)
-#endif
-            {
-                (void)q4_w10_head2b_build(
-                    be->lm_head.w, be->lm_head.suh, be->lm_head.svh,
-                    be->lm_head.k_bits * 2u, be->lm_head.K, be->lm_head.N,
-                    be->max_logit_rows, &dr->head2b, &dr->vram_bytes, be->stream
-                );
-            }
-        }
+        s = q4_clone_tiled_i8_to_i4(&be->lm_head, &dr->lm_head_i4, &dr->vram_bytes, be->stream, err, err_cap);
+        if (s != SF_OK) goto fail;
+        be->lm_head_i4_ref = &dr->lm_head_i4;
     }
 
     if (!be->has_real_weights || be->topo.tp_rank != 0u || !found) {
@@ -223,19 +210,15 @@ static inline void q4_tp2_df_lm_head_topk(
     Q4Backend *be, Q4DrafterBe *dr, const uint16_t *df_in, uint32_t draft_rows, uint32_t tk, hipStream_t stream
 ) {
 #ifdef Q4_ENABLE_TP2
-    const Q4W10Head2b *h2b = be->comm.target_head2b.ready ? &be->comm.target_head2b : &dr->head2b;
     if (q4_tp2_head2b_topk16(
-            h2b, df_in, draft_rows, be->vocab_start, tk,
+            &be->head_screen, df_in, draft_rows, be->vocab_start, tk,
             be->d_out_max, be->d_out_top_ids, be->d_out_top_vals, &be->w10, stream)) {
         return;
     }
-#else
-    const Q4W10Head2b *h2b = &dr->head2b;
 #endif
     const Q4DevProj *df_lmp = (dr->lm_head_i4.kind != Q4_PROJ_NONE) ? &dr->lm_head_i4 : &be->lm_head;
     void *lmo = be->d_logits;
-    if (!q4_w10_head2b_run(h2b, df_in, be->d_logits, draft_rows, stream)
-        && !q4_w10_try_dense_exl3<1>(df_in, &df_lmp, &lmo, 1u, draft_rows, &be->w10, stream))
+    if (!q4_w10_try_dense_exl3<1>(df_in, &df_lmp, &lmo, 1u, draft_rows, &be->w10, stream))
         q4_project_exl3_multi<1>(df_in, &df_lmp, &lmo, 1u, be->d_xh, draft_rows, stream);
 #ifdef Q4_ENABLE_TP2
     q4_tp2_fast_logits_topk(

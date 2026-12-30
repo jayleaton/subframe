@@ -35,7 +35,7 @@ BACKEND_OBJ := \
 	build/q4_tp2_w10_w4a8.o \
 	build/q4_tp2_w10_w4a8_sk.o \
 	build/q4_w10_ptw1.o \
-	build/q4_tp2_w10_head2b.o \
+	build/q4_w10_head2b.o \
 	build/q4_tp2_w10_df_head2b.o \
 	build/q4_tp2_w10_topk.o \
 	build/q4_tp2_w10_qsa.o \

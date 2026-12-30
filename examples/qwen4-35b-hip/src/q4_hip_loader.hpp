@@ -387,22 +387,23 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     if (be->has_lm_head) {
         const size_t lr = be->max_logit_rows;
         if ((s = am(&be->d_logit_in, lr * D)) != SF_OK || (s = am(&be->d_logits, lr * be->vocab_local)) != SF_OK
-            || (s = am(&be->d_part_max, lr * Q4_LOGIT_SPLITS)) != SF_OK
-            || (s = am(&be->d_part_idx, lr * Q4_LOGIT_SPLITS)) != SF_OK
-            || (s = am(&be->d_part_sum, lr * Q4_LOGIT_SPLITS)) != SF_OK
-            || (s = am(&be->d_part_top_ids, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK
-            || (s = am(&be->d_part_top_vals, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK
-            || (s = am(&be->d_out_tokens, lr)) != SF_OK || (s = am(&be->d_out_max, lr)) != SF_OK
-            || (s = am(&be->d_out_lse, lr)) != SF_OK
-            || (s = am(&be->d_out_top_ids, lr * 64u)) != SF_OK
-            || (s = am(&be->d_out_top_vals, lr * 64u)) != SF_OK) return s;
-#ifndef Q4_ENABLE_TP2
+            || (s = am(&be->d_part_max, lr * Q4_LOGIT_SPLITS)) != SF_OK || (s = am(&be->d_part_idx, lr * Q4_LOGIT_SPLITS)) != SF_OK
+            || (s = am(&be->d_part_sum, lr * Q4_LOGIT_SPLITS)) != SF_OK || (s = am(&be->d_part_top_ids, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK
+            || (s = am(&be->d_part_top_vals, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK || (s = am(&be->d_out_tokens, lr)) != SF_OK
+            || (s = am(&be->d_out_max, lr)) != SF_OK || (s = am(&be->d_out_lse, lr)) != SF_OK
+            || (s = am(&be->d_out_top_ids, lr * 64u)) != SF_OK || (s = am(&be->d_out_top_vals, lr * 64u)) != SF_OK) return s;
         if (be->lm_head.kind == Q4_PROJ_EXL3) {
-            (void)q4_w10_head_screen_build(
-                be->lm_head.w, be->lm_head.suh, be->lm_head.svh, be->lm_head.k_bits * 2u,
-                be->lm_head.K, be->lm_head.N, be->max_logit_rows, &be->head_screen, &be->weight_vram_bytes, be->stream);
+            const uint32_t hl = be->lm_head.k_bits * 2u;
+            const bool sup = (be->lm_head.K > 0u && be->lm_head.K <= 4096u && (be->lm_head.K & 127u) == 0u
+                && be->lm_head.N > 0u && (be->lm_head.N & 127u) == 0u && (be->lm_head.N >> 7u) <= 2048u
+                && (hl == 8u || hl == 10u || hl == 12u || hl == 16u));
+            if (!q4_w10_head_screen_build(be->lm_head.w, be->lm_head.suh, be->lm_head.svh, hl, be->lm_head.K,
+                    be->lm_head.N, be->max_logit_rows, &be->head_screen, &be->weight_vram_bytes, be->stream)
+                && sup && be->topo.tp_size > 1u) {
+                snprintf(err, err_cap, "head_screen build failed on rank %u", be->topo.tp_rank);
+                return SF_ERR_OUT_OF_MEMORY;
+            }
         }
-#endif
     }
     return SF_OK;
 }

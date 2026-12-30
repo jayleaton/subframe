@@ -120,9 +120,6 @@ struct Q4DrafterBe {
     float         *final_norm; /* [2048] F32 (direct) */
     Q4DevProj      sel_proj;   /* [256, 2048] INT8_W32_TILED */
     Q4DevProj      lm_head_i4; /* Drafter-only INT4_W32_TILED lm_head (target verify keeps exact INT8!) */
-#ifdef Q4_ENABLE_TP2
-    Q4W10Head2b    head2b;
-#endif
     Q4DfDevLayer   layers[Q4_DFLASH_MAX_LAYERS];
 
     uint32_t       max_slots;

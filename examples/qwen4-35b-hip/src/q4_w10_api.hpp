@@ -93,20 +93,6 @@ struct Q4W10HeadScreen {
     uint32_t    ready;
 };
 
-#ifdef Q4_ENABLE_TP2
-struct Q4W10Head2b {
-    void       *codes;      /* [K/64, N] 16-byte packed 2-bit codes */
-    void       *scales;     /* [K/128, N] FP16 per-128 scales */
-    void       *bmax;       /* [8, N/128] FP32 block max scratch */
-    void       *xh;         /* [max_rows, K] FP16 rotated input scratch */
-    const void *suh;        /* borrowed [K] FP16 input Hadamard sign vector */
-    uint32_t    K;
-    uint32_t    N;
-    uint32_t    max_rows;
-    uint32_t    ready;
-};
-#endif
-
 /* Host packers matching Wave 10's GFX12 WMMA 512B coalesced wave bursts. */
 static inline void q4_w10_quant_per128_i8(
     const float *src, int8_t *dst_q, float *dst_sc, size_t rows, size_t cols
@@ -385,17 +371,5 @@ int q4_w10_head_screen_draft_topk(
     float *out_max, uint32_t *out_top_ids, float *out_top_vals,
     uint32_t rows, uint32_t top_k, uint32_t vocab_start, int narrow, hipStream_t stream
 );
-
-#ifdef Q4_ENABLE_TP2
-int q4_w10_head2b_build(
-    const void *trellis, const void *suh, const void *svh,
-    uint32_t halves, uint32_t K, uint32_t N, uint32_t max_rows,
-    Q4W10Head2b *out, size_t *vram_bytes, hipStream_t stream
-);
-void q4_w10_head2b_free(Q4W10Head2b *h);
-int q4_w10_head2b_run(
-    const Q4W10Head2b *h, const void *x_bf16, float *out_f32, uint32_t rows, hipStream_t stream
-);
-#endif
 
 #endif /* Q4_W10_API_HPP */

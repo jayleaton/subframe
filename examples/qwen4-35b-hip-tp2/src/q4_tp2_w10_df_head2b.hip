@@ -213,13 +213,13 @@ static inline size_t q4_dfh_align256(size_t n) { return (n + 255u) & ~size_t(255
 } /* anonymous namespace */
 
 int q4_tp2_head2b_topk16(
-    const Q4W10Head2b *h2b, const void *x_bf16, uint32_t rows, uint32_t vocab_start,
+    const Q4W10HeadScreen *hs, const void *x_bf16, uint32_t rows, uint32_t vocab_start,
     uint32_t top_k, float *d_out_max, uint32_t *d_out_top_ids, float *d_out_top_vals,
     Q4W10Scratch *sc, hipStream_t stream
 ) {
-    if (h2b == nullptr || !h2b->ready || sc == nullptr || sc->arena == nullptr) return 0;
-    if (rows == 0u || rows > h2b->max_rows || top_k == 0u || top_k > 32u) return 0;
-    const uint32_t K = h2b->K, N = h2b->N, nb = N >> 7u;
+    if (hs == nullptr || !hs->ready || sc == nullptr || sc->arena == nullptr) return 0;
+    if (rows == 0u || rows > hs->max_rows || top_k == 0u || top_k > 32u) return 0;
+    const uint32_t K = hs->K, N = hs->N, nb = N >> 7u;
     if (nb == 0u || nb * 4u > 4096u || (K & 127u) != 0u || K > 4096u) return 0;
 
     const size_t n_cand = (size_t)nb * 4u;
@@ -229,15 +229,15 @@ int q4_tp2_head2b_topk16(
     uint32_t *d_cids = (uint32_t *)(sc->arena + cbytes);
 
     q4_tp2_tk_rot_in_f16_k<<<dim3(K >> 7u, rows, 1u), 32u, 0, stream>>>(
-        x_bf16, (const __half *)h2b->suh, (__half *)h2b->xh, K, rows
+        x_bf16, (const __half *)hs->suh, (__half *)hs->xh, K, rows
     );
     const uint32_t step = (rows > 8u) ? 16u : 8u;
     for (uint32_t r0 = 0u; r0 < rows; r0 += step) {
         const uint32_t cnt = (rows - r0 < step) ? (rows - r0) : step;
         Q4Tp2ScreenTop4Args sa{};
-        sa.xh = (const __half *)h2b->xh + (size_t)r0 * K;
-        sa.codes = (const tf_exl3::u32x4 *)h2b->codes;
-        sa.scales = (const __half *)h2b->scales;
+        sa.xh = (const __half *)hs->xh + (size_t)r0 * K;
+        sa.codes = (const tf_exl3::u32x4 *)hs->codes2b;
+        sa.scales = (const __half *)hs->scales2b;
         sa.cand_vals = d_cvals + (size_t)r0 * n_cand;
         sa.cand_ids = d_cids + (size_t)r0 * n_cand;
         sa.vocab_start = vocab_start;

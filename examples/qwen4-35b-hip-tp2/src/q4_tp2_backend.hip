@@ -64,6 +64,9 @@ static SfStatus q4_tp2_post_alloc_scratch(
         if (be->h_ple_pinned != nullptr) { (void)hipHostFree(be->h_ple_pinned); be->h_ple_pinned = nullptr; be->h_ple_pinned_buf[0] = nullptr; }
         Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned, (size_t)M * D * 2u, 0), err, err_cap);
         be->h_ple_pinned_buf[0] = be->h_ple_pinned;
+        if (be->d_ple_emb != nullptr) { (void)hipFree(be->d_ple_emb); be->d_ple_emb = nullptr; be->d_ple_emb_buf[0] = nullptr; }
+        Q4_HIP_CK(hipMalloc((void **)&be->d_ple_emb, (size_t)M * D * sizeof(*be->d_ple_emb)), err, err_cap);
+        be->d_ple_emb_buf[0] = be->d_ple_emb;
         Q4_HIP_CK(hipHostMalloc(&be->comm.step_host_8k, sizeof(Q4Tp2StepHostBuf), 0), err, err_cap);
         if ((s = re(&be->d_token_ids, M)) != SF_OK
             || (s = re(&be->d_pos, M)) != SF_OK
@@ -77,7 +80,6 @@ static SfStatus q4_tp2_post_alloc_scratch(
             || (s = re(&be->d_mixed, (size_t)M * D)) != SF_OK
             || (s = re(&be->d_branch_bf16, (size_t)M * D)) != SF_OK
             || (s = re(&be->d_branch_f32, (size_t)M * D)) != SF_OK
-            || (s = re(&be->d_ple_emb, (size_t)M * D)) != SF_OK
             || (s = re(&be->d_ple_kv, (size_t)M * 5u * D)) != SF_OK
             || (s = re(&be->d_ple_gated, (size_t)M * 4u * D)) != SF_OK
             || (s = re(&be->d_ple_normed, (size_t)M * 4u * D)) != SF_OK
@@ -92,7 +94,6 @@ static SfStatus q4_tp2_post_alloc_scratch(
             || (s = re(&be->d_top_ids, (size_t)M * 8u)) != SF_OK
             || (s = re(&be->d_top_w, (size_t)M * 8u)) != SF_OK
             || (s = re(&be->d_sh_gate, M)) != SF_OK) return s;
-        be->d_ple_emb_buf[0] = be->d_ple_emb;
         Q4_HIP_CK(hipMemset(be->d_ple_emb, 0, (size_t)M * D * 2u), err, err_cap);
         be->scratch_cap = M;
     }
@@ -111,10 +112,6 @@ static SfStatus q4_tp2_post_alloc_scratch(
         if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
         if (s != SF_OK) return s;
     }
-    if (be->has_real_weights && be->has_lm_head && be->lm_head.kind == Q4_PROJ_EXL3)
-        (void)q4_w10_head2b_build(be->lm_head.w, be->lm_head.suh, be->lm_head.svh,
-            be->lm_head.k_bits * 2u, be->lm_head.K, be->lm_head.N,
-            be->max_logit_rows, &be->comm.target_head2b, &be->weight_vram_bytes, be->stream);
     if (be->has_real_weights && st != nullptr)
         q4_tp2_release_weight_shards(st, model_dir, (be->topo.tp_rank == 0u) ? 1 : 0);
     return SF_OK;

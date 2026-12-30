@@ -547,11 +547,9 @@ static void q4_launch_forward_chunk(
 
     uint32_t logit_rows = 0u;
     const uint16_t *lm_in = did_1row_final ? be->d_logit_in : mixed_cur;
-    if (did_1row_final) {
-        logit_rows = 1u;
-    } else if (is_verify || all_row_logits) {
-        logit_rows = M;
-    } else {
+    if (did_1row_final) { logit_rows = 1u; }
+    else if (is_verify || all_row_logits) { logit_rows = M; }
+    else {
         logit_rows = num_slots;
         if (M == num_slots) { lm_in = mixed_cur; }
         else if (use_meta) {
@@ -567,11 +565,14 @@ static void q4_launch_forward_chunk(
             lm_in = be->d_logit_in;
         }
     }
-    const bool used_h2b = (top_k == 0u && logit_rows <= 8u && be->lm_head.kind == Q4_PROJ_EXL3
-        && q4_tp2_head2b_exact_greedy(&be->comm.target_head2b, be->lm_head.w, be->lm_head.svh,
-            be->lm_head.k_bits * 2u, lm_in, logit_rows, be->vocab_start,
-            be->d_out_tokens, be->d_out_max, &be->w10, stream));
-    if (!used_h2b) {
+    const Q4W10HeadTp2Peer tp2_h = is_tp2 ? Q4W10HeadTp2Peer{
+        (float *)be->comm.peer_recv, (const float *)be->comm.local_recv,
+        be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.slot_bytes / sizeof(float)
+    } : Q4W10HeadTp2Peer{};
+    const bool used_hs = (!all_row_logits && be->head_screen.ready && top_k == 0u && logit_rows <= 16u
+        && q4_w10_head_screen_step(&be->head_screen, lm_in, be->d_logits, be->d_out_tokens, be->d_out_max,
+            nullptr, nullptr, nullptr, logit_rows, 0u, be->vocab_start, is_tp2 ? &tp2_h : nullptr, stream) != 0);
+    if (!used_hs) {
         const bool i4_screen = (top_k == 0u && logit_rows <= 16u && be->lm_head_i4_ref != nullptr
             && be->lm_head_i4_ref->kind == Q4_PROJ_INT4_W32_TILED && be->lm_head.kind == Q4_PROJ_INT8_W32_TILED);
         const Q4DevProj *lmp = i4_screen ? be->lm_head_i4_ref : &be->lm_head;

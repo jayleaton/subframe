@@ -7,6 +7,7 @@
 
 #include "q4_hip_common.hpp"
 #include "q4_w10_api.hpp"
+#include "q4_hip_tiled_i8_w128_prefill.hpp"
 #include "q4_safetensors.h"
 #include "../../qwen4-35b-hip-tp2/src/q4_tp2_shard.hpp"
 
@@ -30,10 +31,15 @@ static inline void q4_w10_free_moe_table(Q4W10MoeTable *t) {
 }
 
 static inline void q4_w10_free_scratch(Q4W10Scratch *sc) {
-    if (sc->hc_work)    (void)hipFree(sc->hc_work);
-    if (sc->exl3_flags) (void)hipFree(sc->exl3_flags);
-    if (sc->sel_work)   (void)hipFree(sc->sel_work);
-    if (sc->arena)      (void)hipFree(sc->arena);
+    if (sc->hc_work)     (void)hipFree(sc->hc_work);
+    if (sc->exl3_flags)  (void)hipFree(sc->exl3_flags);
+    if (sc->sel_work)    (void)hipFree(sc->sel_work);
+    if (sc->arena)       (void)hipFree(sc->arena);
+    for (int i = 0; i < 2; ++i) {
+        if (sc->wy_ready[i]) (void)hipEventDestroy(sc->wy_ready[i]);
+        if (sc->wy_free[i])  (void)hipEventDestroy(sc->wy_free[i]);
+    }
+    if (sc->aux_stream)  (void)hipStreamDestroy(sc->aux_stream);
     memset(sc, 0, sizeof(*sc));
 }
 
@@ -42,7 +48,7 @@ static SfStatus q4_w10_alloc_scratch(Q4W10Scratch *sc, char *err, size_t err_cap
     const size_t hc_bytes = 512u + 2u * 16u * 4128u * sizeof(float);
     const size_t fl_bytes = 16384u * sizeof(uint32_t);
     const size_t sel_bytes = 64u * 43072u;
-    const size_t ar_bytes = 256u * 1024u * 1024u;
+    const size_t ar_bytes = 512u * 1024u * 1024u;
     Q4_HIP_CK(hipMalloc(&sc->hc_work, hc_bytes), err, err_cap);
     Q4_HIP_CK(hipMemset(sc->hc_work, 0, hc_bytes), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&sc->exl3_flags, fl_bytes), err, err_cap);
@@ -50,6 +56,11 @@ static SfStatus q4_w10_alloc_scratch(Q4W10Scratch *sc, char *err, size_t err_cap
     Q4_HIP_CK(hipMalloc(&sc->sel_work, sel_bytes), err, err_cap);
     Q4_HIP_CK(hipMemset(sc->sel_work, 0, sel_bytes), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&sc->arena, ar_bytes), err, err_cap);
+    Q4_HIP_CK(hipStreamCreateWithFlags(&sc->aux_stream, hipStreamNonBlocking), err, err_cap);
+    for (int i = 0; i < 2; ++i) {
+        Q4_HIP_CK(hipEventCreateWithFlags(&sc->wy_ready[i], hipEventDisableTiming), err, err_cap);
+        Q4_HIP_CK(hipEventCreateWithFlags(&sc->wy_free[i], hipEventDisableTiming), err, err_cap);
+    }
     sc->arena_bytes = ar_bytes;
     return SF_OK;
 }
@@ -116,12 +127,15 @@ static SfStatus q4_w10_build_moe_table(
     Q4TensorView vr{}, vs{};
     if (q4_st_find_lm(st, kr, &vr) && q4_st_find_lm(st, ks, &vs)
         && vr.dtype == vs.dtype && vr.shape[1] == vs.shape[1]) {
-        std::vector<uint8_t> buf(vr.nbytes + vs.nbytes);
+        const size_t n_real = (size_t)(vr.shape[0] + vs.shape[0]);
+        const size_t n_pad = (n_real + 15u) & ~size_t(15u);
+        const size_t row_bytes = (size_t)vr.shape[1] * 2u;
+        std::vector<uint8_t> buf(n_pad * row_bytes, 0u);
         memcpy(buf.data(), vr.data, vr.nbytes);
         memcpy(buf.data() + vr.nbytes, vs.data, vs.nbytes);
         moe->router257.kind = (vr.dtype == Q4_DTYPE_F16) ? Q4_PROJ_F16 : Q4_PROJ_BF16;
         moe->router257.K = (uint32_t)vr.shape[1];
-        moe->router257.N = (uint32_t)(vr.shape[0] + vs.shape[0]);
+        moe->router257.N = (uint32_t)n_real;
         SfStatus s = q4_upload_raw(buf.data(), buf.size(), &moe->router257.w, bytes, err, err_cap);
         if (s != SF_OK) return s;
     }
@@ -191,33 +205,67 @@ static inline int q4_w10_try_dense_exl3(
 ) {
     if (M == 0u || count == 0u || count > 4u || sc == nullptr || sc->arena == nullptr) return 0;
     const uint32_t K = ps[0]->K;
+    if ((K & 127u) != 0u) return 0;
+    if (M > 64u) {
+        const Q4DevProj *w128_p[4];
+        void *w128_y[4];
+        uint32_t n_w128 = 0u, handled = 0u;
+        uint8_t done[4] = {0, 0, 0, 0};
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (ps[i]->K != K) return 0;
+            if (ps[i]->kind == Q4_PROJ_INT8_W128_TILED) {
+                if (M < 512u) return 0;
+                w128_p[n_w128] = ps[i];
+                w128_y[n_w128] = outs[i];
+                ++n_w128;
+                done[i] = 1u;
+            }
+        }
+        if (n_w128 > 0u) {
+            if (!q4_project_tiled_i8_w128_prefill<OUT_F32>(x_bf16, w128_p, w128_y, n_w128, M, sc, stream)) return 0;
+            handled += n_w128;
+        }
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (done[i] || ps[i]->kind != Q4_PROJ_EXL3 || (ps[i]->N & 127u) != 0u) continue;
+            const uint32_t kb = ps[i]->k_bits;
+            const void *t_ptrs[4], *suh_ptrs[4], *svh_ptrs[4];
+            void *y_ptrs[4];
+            uint32_t ns[4];
+            int y_f32[4];
+            int gc = 0;
+            for (uint32_t j = i; j < count; ++j) {
+                if (!done[j] && ps[j]->kind == Q4_PROJ_EXL3 && ps[j]->k_bits == kb && (ps[j]->N & 127u) == 0u) {
+                    t_ptrs[gc] = ps[j]->w; suh_ptrs[gc] = ps[j]->suh; svh_ptrs[gc] = ps[j]->svh;
+                    y_ptrs[gc] = outs[j]; ns[gc] = ps[j]->N; y_f32[gc] = OUT_F32;
+                    done[j] = 1u; ++gc;
+                }
+            }
+            if (gc > 0) {
+                if (!q4_w10_w4a8_dense_group(x_bf16, gc, t_ptrs, suh_ptrs, svh_ptrs,
+                                             y_ptrs, ns, y_f32, kb * 2u, M, K, sc, stream)) return 0;
+                handled += (uint32_t)gc;
+            }
+        }
+        return (handled == count) ? 1 : 0;
+    }
     const uint32_t kb = ps[0]->k_bits;
-    if (ps[0]->kind != Q4_PROJ_EXL3 || (K & 127u) != 0u) return 0;
+    if (ps[0]->kind != Q4_PROJ_EXL3) return 0;
     const void *t_ptrs[4], *suh_ptrs[4], *svh_ptrs[4];
     void *y_ptrs[4];
     uint32_t ns[4];
-    int y_f32[4];
+    uint32_t tot_nb = 0u;
     for (uint32_t i = 0u; i < count; ++i) {
         if (ps[i]->kind != Q4_PROJ_EXL3 || ps[i]->K != K || ps[i]->k_bits != kb || (ps[i]->N & 127u) != 0u)
             return 0;
         t_ptrs[i] = ps[i]->w; suh_ptrs[i] = ps[i]->suh; svh_ptrs[i] = ps[i]->svh;
-        y_ptrs[i] = outs[i]; ns[i] = ps[i]->N; y_f32[i] = OUT_F32;
+        y_ptrs[i] = outs[i]; ns[i] = ps[i]->N;
+        tot_nb += ps[i]->N >> 7u;
     }
-    if (M <= 32u) {
-        const size_t elem_b = OUT_F32 ? 4u : 2u;
-        for (uint32_t m0 = 0u; m0 < M; m0 += 16u) {
-            const uint32_t mc = (M - m0 < 16u) ? (M - m0) : 16u;
-            void *ys_sub[4];
-            for (uint32_t i = 0u; i < count; ++i)
-                ys_sub[i] = static_cast<uint8_t *>(y_ptrs[i]) + (size_t)m0 * ns[i] * elem_b;
-            if (!q4_w10_mm16_dense(x_bf16 + (size_t)m0 * K, (int)count, t_ptrs, suh_ptrs, svh_ptrs,
-                                   ys_sub, ns, OUT_F32, kb * 2u, mc, K, sc, stream))
-                return 0;
-        }
-        return 1;
+    if (tot_nb <= 4096u) {
+        return q4_w10_mm16_dense(x_bf16, (int)count, t_ptrs, suh_ptrs, svh_ptrs,
+                                 y_ptrs, ns, OUT_F32, kb * 2u, M, K, sc, stream);
     }
-    return q4_w10_w4a8_dense_group(x_bf16, (int)count, t_ptrs, suh_ptrs, svh_ptrs,
-                                   y_ptrs, ns, y_f32, kb * 2u, M, K, sc, stream);
+    return 0;
 }
 
 #endif /* Q4_W10_SETUP_HPP */

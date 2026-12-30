@@ -20,11 +20,20 @@
 #include <chrono>
 #include <vector>
 
-static constexpr uint32_t Q4_PREFILL_CHUNK   = 2048u;
+static constexpr uint32_t Q4_H_ROW_STRIDE    = 2176u;
+static constexpr uint32_t Q4_H_STREAM_PAD    = 256u;
 static constexpr uint32_t Q4_MAX_VERIFY_ROWS = 8u;
 static constexpr uint32_t Q4_TAP_RING_ROWS   = 2048u;
 static constexpr uint32_t Q4_GRAPH_CACHE_CAP = 128u;
 static constexpr uint32_t Q4_QSA_SPLITS      = 16u;
+
+struct Q4PleNextPrefetch {
+    const uint32_t *toks;
+    uint32_t        slot_id;
+    uint32_t        count;
+    uint32_t        buf_idx;
+    int             active;
+};
 
 struct Q4GraphKey {
     uint32_t mode;
@@ -38,19 +47,23 @@ struct Q4GraphKey {
 };
 
 struct Q4StepHostBuf {
-    uint32_t         tokens[Q4_PREFILL_CHUNK];
-    uint32_t         pos[Q4_PREFILL_CHUNK];
-    uint16_t        *rings[Q4_PREFILL_CHUNK];
+    uint32_t         tokens[2][Q4_PREFILL_CHUNK];
+    uint32_t         pos[2][Q4_PREFILL_CHUNK];
+    uint16_t        *rings[2][Q4_PREFILL_CHUNK];
     Q4SlotExecMeta   slot_meta;
     Q4SlotCommitMeta commit_meta;
-    uint32_t         ple_ids[Q4_PREFILL_CHUNK * Q4_NGRAM_HEADS];
+    uint32_t         ple_ids[2][Q4_PREFILL_CHUNK * Q4_NGRAM_HEADS];
     uint32_t         out_tokens[64u];
+    uint32_t         out_top_ids[64u * 64u];
+    float            out_top_vals[64u * 64u], out_lse[64u];
 };
 
 struct Q4GraphEntry {
-    Q4GraphKey    key;
-    hipGraph_t    graph;
+    Q4GraphKey     key;
+    hipGraph_t     graph;
     hipGraphExec_t exec;
+    hipGraph_t     graph_b;
+    hipGraphExec_t exec_b;
 };
 
 struct Q4Backend {
@@ -76,20 +89,17 @@ struct Q4Backend {
     uint32_t       vocab_start;
     uint32_t       vocab_local;
 
-    /* Embeddings (BF16 or INT8_W32) */
+    /* Embeddings (BF16 or INT8_W32) + PLE + 40 layers + final HC + lm_head */
     uint32_t       embed_kind;
     void          *embed_w;
     void          *embed_scales;
-
-    /* PLE weights + non-owning pointer to Q4StIndex (owns 128-shard host mmap) */
     Q4DevPle       ple;
     const Q4StIndex *st_ref;
-
-    /* 40 hybrid layers + final HC mixer + Rank-0 lm_head */
     Q4DevLayer     layers[Q4_MAX_LAYERS];
     Q4DevHc        final_hc;
     Q4DevProj      lm_head;
     const Q4DevProj *lm_head_i4_ref;
+    Q4W10HeadScreen head_screen;
     int            has_lm_head;
 
     /* Slots (GPU buffers allocated lazily on first slot_alloc) */
@@ -103,62 +113,40 @@ struct Q4Backend {
     uint16_t        **d_slot_rings;  /* [Q4_PREFILL_CHUNK] device array of tap_ring ptrs */
     Q4SlotExecMeta   *d_slot_meta;   /* device slot-agnostic execution metadata */
     Q4SlotCommitMeta *d_commit_meta; /* device batched verify-commit metadata */
-    uint16_t      *d_h;              /* [M, 4 * D] BF16 */
-    uint16_t      *d_h_alt;          /* [4 * D] BF16 ping-pong buffer for M=1 fused HC */
-    uint16_t      *d_x_norm;         /* [M, 4 * D] BF16 */
-    Q4W10Scratch   w10;              /* Wave 10 scratch (hc_work, flags, sel_work, 256MiB arena) */
-    float         *d_hc_down;        /* [M, 256] F32 */
-    float         *d_hc_inj_f32;     /* [M, 4] F32 */
-    uint16_t      *d_hc_act;         /* [M, 256] BF16 */
-    uint16_t      *d_hc_inj;         /* [M, 4] BF16 */
-    uint32_t      *d_hc_done;        /* [32] self-resetting HC split-K counters */
-    float         *d_hc_up;          /* [M, 8192] F32 */
-    uint16_t      *d_mixed;          /* [M, D] BF16 */
-    uint16_t      *d_branch_bf16;    /* [M, D] BF16 */
-    float         *d_branch_f32;     /* [M, D] F32 (TP=2 partial sum before P2P AR) */
-    _Float16      *d_xh;             /* [M, max(8192, D)] FP16 EXL3 scratch */
+    uint16_t      *d_h, *d_h_alt, *d_x_norm;
+    float         *d_part_sq, *d_hc_rinv;
+    Q4W10Scratch   w10;
+    float         *d_hc_down, *d_hc_inj_f32, *d_hc_up;
+    uint16_t      *d_hc_act, *d_hc_inj, *d_mixed, *d_branch_bf16;
+    uint32_t      *d_hc_done;
+    float         *d_branch_f32;
+    _Float16      *d_xh;
 
-    /* PLE & zero-alloc pinned host step scratch */
+    /* PLE & zero-alloc double-buffered async pipeline scratch */
+    hipStream_t    ple_stream;
+    hipEvent_t     ple_ready_ev[2], ple_use_done[2], chunk_h2d_done[2];
+    uint8_t        ple_use_armed[2], ple_h2d_armed[2], chunk_h2d_armed[2];
+    int            ple_async_inflight;
+    uint32_t       ple_cur_buf;
+    Q4PleNextPrefetch ple_next;
     Q4StepHostBuf *h_step_pinned;
-    uint16_t      *h_ple_pinned;     /* pinned host [Q4_PREFILL_CHUNK, 2048] BF16 */
-    uint16_t      *d_ple_emb;        /* [M, 2048] BF16 */
-    uint16_t      *d_ple_kv;         /* [M, 10240] BF16 */
-    uint16_t      *d_ple_gated;      /* [M, 8192] BF16 */
-    uint16_t      *d_ple_normed;     /* [M, 8192] BF16 */
-    uint16_t      *d_ple_conv_in;    /* [9 + M, 8192] BF16 */
+    uint16_t      *h_ple_pinned, *h_ple_pinned_buf[2];
+    uint16_t      *d_ple_emb, *d_ple_emb_buf[2];
+    uint16_t      *d_ple_kv, *d_ple_gated, *d_ple_normed, *d_ple_conv_in;
 
     /* GDN / QSA scratch */
-    uint16_t      *d_qkv;            /* [M, 8192] BF16 */
-    uint16_t      *d_z;              /* [M, 4096] BF16 */
-    uint16_t      *d_a;              /* [M, 32] BF16 */
-    uint16_t      *d_b;              /* [M, 32] BF16 */
-    float         *d_q_f32;          /* [M, 4096] F32 */
-    float         *d_k_f32;          /* [M, 2048] F32 */
-    float         *d_v_f32;          /* [M, 4096] F32 */
-    float         *d_gate_f32;       /* [M, 32] F32 */
-    float         *d_beta_f32;       /* [M, 32] F32 */
-    float         *d_gdn_y;          /* [M, 4096] F32 */
-    uint16_t      *d_attn_out;       /* [M, 4096] BF16 */
-    uint16_t      *d_idx_qkv;        /* [M, 640] BF16 */
-    float         *d_idx_q_f32;      /* [M, 512] F32 */
-    float         *d_idx_scores;     /* [M, max_seq / 4] F32 */
-    uint32_t      *d_sel_blocks;     /* [M, 512] */
-    uint32_t      *d_sel_counts;     /* [M] */
-    float         *d_qsa_part_o;     /* [max(64*16, M*4), qsa_q_heads, 256] F32 */
-    float         *d_qsa_part_ml;    /* [max(64*16, M*4), qsa_q_heads, 2] F32 */
-    Q4GdnWyBufs    gdn_wy;           /* Chunkwise WY parallel WMMA GDN prefill scratch */
+    uint16_t      *d_qkv, *d_z, *d_a, *d_b, *d_attn_out, *d_idx_qkv;
+    float         *d_q_f32, *d_k_f32, *d_v_f32, *d_gate_f32, *d_beta_f32, *d_gdn_y;
+    float         *d_idx_q_f32, *d_idx_scores, *d_qsa_part_o, *d_qsa_part_ml;
+    uint32_t      *d_sel_blocks, *d_sel_counts;
+    Q4GdnWyBufs    gdn_wy;
 
     /* MoE scratch */
-    float         *d_router_logits;  /* [M, 256] F32 */
-    uint32_t      *d_top_ids;        /* [M, 8] */
-    float         *d_top_w;          /* [M, 8] */
-    _Float16      *d_moe_mid_xh;     /* [M * 8, 512] FP16 */
-    uint16_t      *d_sh_g;           /* [M, 512] BF16 */
-    uint16_t      *d_sh_u;           /* [M, 512] BF16 */
-    float         *d_sh_gate;        /* [M] F32 */
-    float         *d_sh_out;         /* [M, 2048] F32 */
-    float         *d_moe_down_tmp;   /* [M * 9, 2048] F32 */
-    Q4MoePrefillBufs moe_pb;         /* GPU bucket-sort scratch for Grouped WMMA MoE Prefill */
+    float         *d_router_logits, *d_top_w, *d_sh_gate, *d_sh_out, *d_moe_down_tmp;
+    uint32_t      *d_top_ids;
+    _Float16      *d_moe_mid_xh;
+    uint16_t      *d_sh_g, *d_sh_u;
+    Q4MoePrefillBufs moe_pb;
 
     /* Logits / 2-stage split-V reduction scratch (sharded 50/50 on TP=2!) */
     uint32_t       max_logit_rows;
@@ -193,6 +181,8 @@ static void q4_hip_clear_graphs(Q4Backend *be) {
     for (uint32_t i = 0u; i < Q4_GRAPH_CACHE_CAP; ++i) {
         if (be->graphs[i].exec) (void)hipGraphExecDestroy(be->graphs[i].exec);
         if (be->graphs[i].graph) (void)hipGraphDestroy(be->graphs[i].graph);
+        if (be->graphs[i].exec_b) (void)hipGraphExecDestroy(be->graphs[i].exec_b);
+        if (be->graphs[i].graph_b) (void)hipGraphDestroy(be->graphs[i].graph_b);
         memset(&be->graphs[i], 0, sizeof(be->graphs[i]));
     }
 }
@@ -331,60 +321,62 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
         return SF_OK;
     };
     SfStatus s = SF_OK;
-    if ((s = am(&be->d_token_ids, M)) != SF_OK) return s;
-    if ((s = am(&be->d_pos, M)) != SF_OK) return s;
-    if ((s = am(&be->d_slot_rings, M)) != SF_OK) return s;
-    if ((s = am(&be->d_slot_meta, 1u)) != SF_OK) return s;
-    if ((s = am(&be->d_commit_meta, 1u)) != SF_OK) return s;
-    if ((s = am(&be->d_h, (size_t)M * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_h_alt, (size_t)4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_x_norm, (size_t)M * 4u * D)) != SF_OK) return s;
     if ((s = q4_w10_alloc_scratch(&be->w10, err, err_cap)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_down, (size_t)M * 256u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_inj_f32, (size_t)M * 4u * 8u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_act, (size_t)M * 256u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_inj, (size_t)2u * M * 4u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_done, 32u)) != SF_OK) return s;
+#ifdef Q4_ENABLE_TP2
+    const uint32_t M_dec = M, M_f32 = M;
+#else
+    const bool has_planar = (be->topo.tp_size <= 1u && be->w10.arena != nullptr
+        && be->layers[0].ahc.w10.dn_q != nullptr && be->layers[0].moe.w10.ready != 0u);
+    const uint32_t M_dec = has_planar ? 128u : M;
+    const uint32_t M_f32 = (be->topo.tp_size > 1u) ? M : 64u;
+#endif
+    const size_t h_elems = (size_t)4u * ((size_t)M * Q4_H_ROW_STRIDE + Q4_H_STREAM_PAD);
+
+    if ((s = am(&be->d_token_ids, M)) != SF_OK || (s = am(&be->d_pos, M)) != SF_OK
+        || (s = am(&be->d_slot_rings, M)) != SF_OK || (s = am(&be->d_slot_meta, 1u)) != SF_OK
+        || (s = am(&be->d_commit_meta, 1u)) != SF_OK || (s = am(&be->d_h, h_elems)) != SF_OK
+        || (s = am(&be->d_h_alt, (size_t)64u * 4u * D)) != SF_OK
+        || (s = am(&be->d_x_norm, (size_t)M_dec * 4u * D)) != SF_OK
+        || (s = am(&be->d_part_sq, (size_t)M * 4u * 16u)) != SF_OK
+        || (s = am(&be->d_hc_rinv, (size_t)M * 4u)) != SF_OK
+        || (s = am(&be->d_hc_down, (size_t)M_dec * 256u)) != SF_OK
+        || (s = am(&be->d_hc_inj_f32, (size_t)M_dec * 4u * 8u)) != SF_OK
+        || (s = am(&be->d_hc_act, (size_t)M * 256u)) != SF_OK
+        || (s = am(&be->d_hc_inj, (size_t)2u * M * 4u)) != SF_OK
+        || (s = am(&be->d_hc_done, 32u)) != SF_OK) return s;
     Q4_HIP_CK(hipMemset(be->d_hc_done, 0, 32u * sizeof(uint32_t)), err, err_cap);
-    if ((s = am(&be->d_hc_up, (size_t)64u * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_mixed, (size_t)M * D)) != SF_OK) return s;
-    if ((s = am(&be->d_branch_bf16, (size_t)M * D)) != SF_OK) return s;
-    if ((s = am(&be->d_branch_f32, (size_t)M * D)) != SF_OK) return s;
-    if ((s = am(&be->d_xh, (size_t)64u * 8192u)) != SF_OK) return s;
+    if ((s = am(&be->d_hc_up, (size_t)64u * 4u * D)) != SF_OK || (s = am(&be->d_mixed, (size_t)M * D)) != SF_OK
+        || (s = am(&be->d_branch_bf16, (size_t)M * D)) != SF_OK || (s = am(&be->d_branch_f32, (size_t)M_f32 * D)) != SF_OK
+        || (s = am(&be->d_xh, (size_t)64u * 8192u)) != SF_OK) return s;
 
     Q4_HIP_CK(hipHostMalloc((void **)&be->h_step_pinned, sizeof(Q4StepHostBuf), 0), err, err_cap);
-    Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned, (size_t)M * D * 2u, 0), err, err_cap);
-    if ((s = am(&be->d_ple_emb, (size_t)M * D)) != SF_OK) return s;
-    Q4_HIP_CK(hipMemset(be->d_ple_emb, 0, (size_t)M * D * 2u), err, err_cap);
-    if ((s = am(&be->d_ple_kv, (size_t)M * 5u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_ple_gated, (size_t)M * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_ple_normed, (size_t)M * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_ple_conv_in, (size_t)(M + 9u) * 4u * D)) != SF_OK) return s;
+    for (int bi = 0; bi < 2; ++bi) {
+        Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned_buf[bi], (size_t)M * D * 2u, 0), err, err_cap);
+        if ((s = am(&be->d_ple_emb_buf[bi], (size_t)M * D)) != SF_OK) return s;
+        Q4_HIP_CK(hipMemset(be->d_ple_emb_buf[bi], 0, (size_t)M * D * 2u), err, err_cap);
+    }
+    be->h_ple_pinned = be->h_ple_pinned_buf[0];
+    be->d_ple_emb = be->d_ple_emb_buf[0];
+    if ((s = am(&be->d_ple_kv, (size_t)M_dec * 5u * D)) != SF_OK
+        || (s = am(&be->d_ple_gated, (size_t)M_dec * 4u * D)) != SF_OK
+        || (s = am(&be->d_ple_normed, (size_t)M_dec * 4u * D)) != SF_OK) return s;
+    if ((s = am(&be->d_ple_conv_in, (size_t)(M_dec + 9u) * 4u * D)) != SF_OK) return s;
 
-    if ((s = am(&be->d_qkv, (size_t)M * 8192u)) != SF_OK) return s;
-    if ((s = am(&be->d_z, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_a, (size_t)M * 32u)) != SF_OK) return s;
-    if ((s = am(&be->d_b, (size_t)M * 32u)) != SF_OK) return s;
-    if ((s = am(&be->d_q_f32, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_k_f32, (size_t)M * 2048u)) != SF_OK) return s;
-    if ((s = am(&be->d_v_f32, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_gate_f32, (size_t)M * 32u)) != SF_OK) return s;
-    if ((s = am(&be->d_beta_f32, (size_t)M * 32u)) != SF_OK) return s;
-    if ((s = am(&be->d_gdn_y, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_attn_out, (size_t)M * 4096u)) != SF_OK) return s;
-    if ((s = am(&be->d_idx_qkv, (size_t)M * 640u)) != SF_OK) return s;
-    if ((s = am(&be->d_idx_q_f32, (size_t)M * 512u)) != SF_OK) return s;
-    if ((s = am(&be->d_idx_scores, (size_t)16u * max_blk)) != SF_OK) return s;
-    if ((s = am(&be->d_sel_blocks, (size_t)16u * Q4_QSA_TOP_BLOCKS)) != SF_OK) return s;
-    if ((s = am(&be->d_sel_counts, 16u)) != SF_OK) return s;
-    if ((s = am(&be->d_qsa_part_o, 1u)) != SF_OK) return s;
-    if ((s = am(&be->d_qsa_part_ml, 1u)) != SF_OK) return s;
+    if ((s = am(&be->d_qkv, (size_t)M * 8192u)) != SF_OK || (s = am(&be->d_z, (size_t)M * 4096u)) != SF_OK
+        || (s = am(&be->d_a, (size_t)M * 32u)) != SF_OK || (s = am(&be->d_b, (size_t)M * 32u)) != SF_OK
+        || (s = am(&be->d_q_f32, (size_t)M_dec * 4096u)) != SF_OK || (s = am(&be->d_k_f32, (size_t)M_dec * 2048u)) != SF_OK
+        || (s = am(&be->d_v_f32, (size_t)M_dec * 4096u)) != SF_OK || (s = am(&be->d_gate_f32, (size_t)M_dec * 32u)) != SF_OK
+        || (s = am(&be->d_beta_f32, (size_t)M_dec * 32u)) != SF_OK || (s = am(&be->d_gdn_y, (size_t)M_dec * 4096u)) != SF_OK
+        || (s = am(&be->d_attn_out, (size_t)M * 4096u)) != SF_OK || (s = am(&be->d_idx_qkv, (size_t)M * 640u)) != SF_OK
+        || (s = am(&be->d_idx_q_f32, (size_t)M_dec * 512u)) != SF_OK || (s = am(&be->d_idx_scores, (size_t)16u * max_blk)) != SF_OK
+        || (s = am(&be->d_sel_blocks, (size_t)16u * Q4_QSA_TOP_BLOCKS)) != SF_OK || (s = am(&be->d_sel_counts, 16u)) != SF_OK
+        || (s = am(&be->d_qsa_part_o, 1u)) != SF_OK || (s = am(&be->d_qsa_part_ml, 1u)) != SF_OK) return s;
     if (be->w10.arena == nullptr) {
         if ((s = q4_gdn_wy_alloc(&be->gdn_wy, M, be->gdn_v_heads, err, err_cap)) != SF_OK) return s;
     }
 
-    if ((s = am(&be->d_router_logits, (size_t)M * 288u)) != SF_OK || (s = am(&be->d_top_ids, (size_t)M * 8u)) != SF_OK
-        || (s = am(&be->d_top_w, (size_t)M * 8u)) != SF_OK || (s = am(&be->d_moe_mid_xh, (size_t)64u * 8u * 512u)) != SF_OK
+    if ((s = am(&be->d_router_logits, (size_t)M_dec * 288u)) != SF_OK || (s = am(&be->d_top_ids, (size_t)M * 8u)) != SF_OK
+        || (s = am(&be->d_top_w, (size_t)M * 9u)) != SF_OK || (s = am(&be->d_moe_mid_xh, (size_t)64u * 8u * 512u)) != SF_OK
         || (s = am(&be->d_sh_g, (size_t)64u * 512u)) != SF_OK || (s = am(&be->d_sh_u, (size_t)64u * 512u)) != SF_OK
         || (s = am(&be->d_sh_gate, M)) != SF_OK || (s = am(&be->d_sh_out, (size_t)64u * D)) != SF_OK
         || (s = am(&be->d_moe_down_tmp, (size_t)64u * 9u * D)) != SF_OK
@@ -395,15 +387,23 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     if (be->has_lm_head) {
         const size_t lr = be->max_logit_rows;
         if ((s = am(&be->d_logit_in, lr * D)) != SF_OK || (s = am(&be->d_logits, lr * be->vocab_local)) != SF_OK
-            || (s = am(&be->d_part_max, lr * Q4_LOGIT_SPLITS)) != SF_OK
-            || (s = am(&be->d_part_idx, lr * Q4_LOGIT_SPLITS)) != SF_OK
-            || (s = am(&be->d_part_sum, lr * Q4_LOGIT_SPLITS)) != SF_OK
-            || (s = am(&be->d_part_top_ids, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK
-            || (s = am(&be->d_part_top_vals, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK
-            || (s = am(&be->d_out_tokens, lr)) != SF_OK || (s = am(&be->d_out_max, lr)) != SF_OK
-            || (s = am(&be->d_out_lse, lr)) != SF_OK
-            || (s = am(&be->d_out_top_ids, lr * 64u)) != SF_OK
-            || (s = am(&be->d_out_top_vals, lr * 64u)) != SF_OK) return s;
+            || (s = am(&be->d_part_max, lr * Q4_LOGIT_SPLITS)) != SF_OK || (s = am(&be->d_part_idx, lr * Q4_LOGIT_SPLITS)) != SF_OK
+            || (s = am(&be->d_part_sum, lr * Q4_LOGIT_SPLITS)) != SF_OK || (s = am(&be->d_part_top_ids, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK
+            || (s = am(&be->d_part_top_vals, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK || (s = am(&be->d_out_tokens, lr)) != SF_OK
+            || (s = am(&be->d_out_max, lr)) != SF_OK || (s = am(&be->d_out_lse, lr)) != SF_OK
+            || (s = am(&be->d_out_top_ids, lr * 64u)) != SF_OK || (s = am(&be->d_out_top_vals, lr * 64u)) != SF_OK) return s;
+        if (be->lm_head.kind == Q4_PROJ_EXL3) {
+            const uint32_t hl = be->lm_head.k_bits * 2u;
+            const bool sup = (be->lm_head.K > 0u && be->lm_head.K <= 4096u && (be->lm_head.K & 127u) == 0u
+                && be->lm_head.N > 0u && (be->lm_head.N & 127u) == 0u && (be->lm_head.N >> 7u) <= 2048u
+                && (hl == 8u || hl == 10u || hl == 12u || hl == 16u));
+            if (!q4_w10_head_screen_build(be->lm_head.w, be->lm_head.suh, be->lm_head.svh, hl, be->lm_head.K,
+                    be->lm_head.N, be->max_logit_rows, &be->head_screen, &be->weight_vram_bytes, be->stream)
+                && sup && be->topo.tp_size > 1u) {
+                snprintf(err, err_cap, "head_screen build failed on rank %u", be->topo.tp_rank);
+                return SF_ERR_OUT_OF_MEMORY;
+            }
+        }
     }
     return SF_OK;
 }
@@ -567,23 +567,31 @@ static SfStatus q4_hip_load_all_weights(
         if (s != SF_OK) return s;
     }
 
-    /* 5. Keep all EXL3 GDN/QSA/MoE/lm_head native for Wave 10 mm16 + W4A8 (0 KL loss!); pack PLE & non-W10 fallback only. */
+    /* 5. Convert 8-bit EXL3 GDN/QSA/PLE dense projections to W128 uint4 tiled INT8; fallbacks to W32. */
     float *d_wtmp = nullptr;
     size_t d_wtmp_cap = 0u;
-    auto cvt = [&](Q4DevProj *p) -> SfStatus {
-        return q4_convert_proj_to_tiled_i8(p, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap);
-    };
     for (uint32_t i = 0u; i < be->cfg.num_layers; ++i) {
         Q4DevLayer *L = &be->layers[i];
         Q4DevProj *ps[8];
         int np = 0;
+#ifndef Q4_ENABLE_TP2
+        Q4DevProj *p128[8]; int n128 = 0;
+        if (!L->is_full_attn) { p128[n128++] = &L->gdn.in_qkv; p128[n128++] = &L->gdn.in_z; p128[n128++] = &L->gdn.out_proj; }
+        else { p128[n128++] = &L->qsa.q_proj; p128[n128++] = &L->qsa.k_proj; p128[n128++] = &L->qsa.v_proj; p128[n128++] = &L->qsa.o_proj; p128[n128++] = &L->qsa.idx_qkv; }
+        for (int j = 0; j < n128; ++j) if ((s = q4_convert_proj_to_tiled_i8_w128(p128[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+#endif
         if (!L->ahc.w10.dn_q) { ps[np++] = &L->ahc.down; ps[np++] = &L->ahc.up; }
         if (!L->mhc.w10.dn_q) { ps[np++] = &L->mhc.down; ps[np++] = &L->mhc.up; }
         if (!L->moe.w10.ready) { ps[np++] = &L->moe.sh_gate_proj; ps[np++] = &L->moe.sh_up_proj; ps[np++] = &L->moe.sh_down_proj; }
-        for (int j = 0; j < np; ++j) if ((s = cvt(ps[j])) != SF_OK) goto cvt_done;
+        for (int j = 0; j < np; ++j) if ((s = q4_convert_proj_to_tiled_i8(ps[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
     }
-    if (be->ple.enabled && (s = cvt(&be->ple.kv_proj)) != SF_OK) goto cvt_done;
-    if (!be->final_hc.w10.dn_q && ((s = cvt(&be->final_hc.down)) != SF_OK || (s = cvt(&be->final_hc.up)) != SF_OK)) goto cvt_done;
+#ifdef Q4_ENABLE_TP2
+    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+#else
+    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+#endif
+    if (!be->final_hc.w10.dn_q && ((s = q4_convert_proj_to_tiled_i8(&be->final_hc.down, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
+        || (s = q4_convert_proj_to_tiled_i8(&be->final_hc.up, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK)) goto cvt_done;
 cvt_done:
     if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     return s;

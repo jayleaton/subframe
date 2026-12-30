@@ -204,6 +204,53 @@ impl CoreCluster {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn draft_propose_sampled(
+        &mut self,
+        slot_ids: &[u32],
+        pos_offsets: &[u32],
+        anchor_tokens: &[u32],
+        target_widths: &[u32],
+        slot_sampling: &[SfSlotSamplingParamsV1],
+        flags: u32,
+        out_draft_tokens: &mut [u32],
+        out_widths: &mut [u32],
+        out_confidences: Option<&mut [f32]>,
+    ) -> Result<(), AbiError> {
+        let Some(drafter) = self.drafter.as_mut() else {
+            return Err(AbiError::Unsupported(
+                "draft_propose_sampled without drafter",
+            ));
+        };
+        if let Some(coord) = self.coordinator.as_mut() {
+            coord.draft_propose_sampled(
+                drafter,
+                slot_ids,
+                pos_offsets,
+                anchor_tokens,
+                target_widths,
+                Some(slot_sampling),
+                flags,
+                out_draft_tokens,
+                out_widths,
+                out_confidences,
+            )
+        } else {
+            drafter.propose_sampled(
+                slot_ids,
+                pos_offsets,
+                anchor_tokens,
+                target_widths,
+                slot_sampling,
+                flags,
+                out_draft_tokens,
+                out_widths,
+                out_confidences,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn vision_encode(
         &mut self,
         dtype: u32,

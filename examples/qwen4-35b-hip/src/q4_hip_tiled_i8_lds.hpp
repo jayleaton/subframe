@@ -44,7 +44,8 @@ __global__ void __launch_bounds__(256, 2) q4_tiled_i8_wmma_lds_prefill_kernel(
     uint32_t        N
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    using W_t = typename std::conditional<(BITS == 4), uint32_t, uint64_t>::type;
+    using W_t = typename std::conditional<(BITS == 4 || BITS == 40), uint32_t, uint64_t>::type;
+    using S_t = typename std::conditional<(BITS == 40), uint32_t, uint16_t>::type;
     uint32_t bx, by;
     q4_band_tile(bx, by);
     const uint32_t m0 = by * 128u;
@@ -67,8 +68,8 @@ __global__ void __launch_bounds__(256, 2) q4_tiled_i8_wmma_lds_prefill_kernel(
 
     const W_t *w0_base = static_cast<const W_t *>(w_tiled) + ((size_t)nt0 * ng) * 64u;
     const W_t *w1_base = w0_base + (size_t)ng * 64u;
-    const uint16_t *sc0_base = sc_tiled + ((size_t)nt0 * ng) * 16u;
-    const uint16_t *sc1_base = sc0_base + (size_t)ng * 16u;
+    const S_t *sc0_base = reinterpret_cast<const S_t *>(sc_tiled) + ((size_t)nt0 * ng) * 16u;
+    const S_t *sc1_base = sc0_base + (size_t)ng * 16u;
 
     __shared__ __attribute__((aligned(16))) _Float16 s_x[2][128][64]; /* 32 KB XOR-swizzled */
 
@@ -101,14 +102,14 @@ __global__ void __launch_bounds__(256, 2) q4_tiled_i8_wmma_lds_prefill_kernel(
     };
 
     fetch_x(0u);
-    _Float16 sc0_c = (_Float16)0.0f, sc1_c = (_Float16)0.0f;
+    S_t sc0_c = 0, sc1_c = 0;
     W_t w00_c = 0, w01_c = 0, w10_c = 0, w11_c = 0;
     if (nv0) {
-        sc0_c = __builtin_bit_cast(_Float16, sc0_base[lane16]);
+        sc0_c = sc0_base[lane16];
         w00_c = w0_base[lane]; w01_c = w0_base[32u + lane];
     }
     if (nv1) {
-        sc1_c = __builtin_bit_cast(_Float16, sc1_base[lane16]);
+        sc1_c = sc1_base[lane16];
         w10_c = w1_base[lane]; w11_c = w1_base[32u + lane];
     }
     stash_x(0u);
@@ -124,17 +125,23 @@ __global__ void __launch_bounds__(256, 2) q4_tiled_i8_wmma_lds_prefill_kernel(
     const uint32_t row_off = (uint32_t)(wm * 64 + lane16);
     const uint32_t rsw = (uint32_t)(lane16 & 7);
 
-    auto run_w32 = [&](uint32_t cur, uint32_t sub, _Float16 s0, _Float16 s1,
+    auto run_w32 = [&](uint32_t cur, uint32_t sub, S_t s0, S_t s1,
                        W_t a00, W_t a01, W_t a10, W_t a11) __attribute__((always_inline)) {
         q4_dense_f16x8 b00, b01, b10{}, b11{};
-        if constexpr (BITS == 4) {
-            b00 = q4_dequant_i4x8_to_f16x8(a00, s0);
-            b01 = q4_dequant_i4x8_to_f16x8(a01, s0);
-            if (nv1) { b10 = q4_dequant_i4x8_to_f16x8(a10, s1); b11 = q4_dequant_i4x8_to_f16x8(a11, s1); }
+        if constexpr (BITS == 40) {
+            b00 = q4_dequant_a4x8_to_f16x8(a00, s0);
+            b01 = q4_dequant_a4x8_to_f16x8(a01, s0);
+            if (nv1) { b10 = q4_dequant_a4x8_to_f16x8(a10, s1); b11 = q4_dequant_a4x8_to_f16x8(a11, s1); }
+        } else if constexpr (BITS == 4) {
+            const _Float16 hs0 = __builtin_bit_cast(_Float16, s0), hs1 = __builtin_bit_cast(_Float16, s1);
+            b00 = q4_dequant_i4x8_to_f16x8(a00, hs0);
+            b01 = q4_dequant_i4x8_to_f16x8(a01, hs0);
+            if (nv1) { b10 = q4_dequant_i4x8_to_f16x8(a10, hs1); b11 = q4_dequant_i4x8_to_f16x8(a11, hs1); }
         } else {
-            b00 = q4_dequant_i8x8_to_f16x8(a00, s0);
-            b01 = q4_dequant_i8x8_to_f16x8(a01, s0);
-            if (nv1) { b10 = q4_dequant_i8x8_to_f16x8(a10, s1); b11 = q4_dequant_i8x8_to_f16x8(a11, s1); }
+            const _Float16 hs0 = __builtin_bit_cast(_Float16, s0), hs1 = __builtin_bit_cast(_Float16, s1);
+            b00 = q4_dequant_i8x8_to_f16x8(a00, hs0);
+            b01 = q4_dequant_i8x8_to_f16x8(a01, hs0);
+            if (nv1) { b10 = q4_dequant_i8x8_to_f16x8(a10, hs1); b11 = q4_dequant_i8x8_to_f16x8(a11, hs1); }
         }
         const uint32_t c8_0 = (sub * 4u + (uint32_t)khalf) ^ rsw;
         const uint32_t c8_1 = (sub * 4u + 2u + (uint32_t)khalf) ^ rsw;
@@ -155,15 +162,15 @@ __global__ void __launch_bounds__(256, 2) q4_tiled_i8_wmma_lds_prefill_kernel(
         const uint32_t g1 = s * 2u + 1u;
         if (s + 1u < n64) fetch_x(s + 1u);
 
-        _Float16 sc0_1 = sc0_c, sc1_1 = sc1_c;
+        S_t sc0_1 = sc0_c, sc1_1 = sc1_c;
         W_t w00_1 = w00_c, w01_1 = w01_c, w10_1 = w10_c, w11_1 = w11_c;
         if (nv0) {
-            sc0_1 = __builtin_bit_cast(_Float16, sc0_base[(size_t)g1 * 16u + (uint32_t)lane16]);
+            sc0_1 = sc0_base[(size_t)g1 * 16u + (uint32_t)lane16];
             const W_t *p0 = w0_base + (size_t)g1 * 64u;
             w00_1 = p0[lane]; w01_1 = p0[32u + lane];
         }
         if (nv1) {
-            sc1_1 = __builtin_bit_cast(_Float16, sc1_base[(size_t)g1 * 16u + (uint32_t)lane16]);
+            sc1_1 = sc1_base[(size_t)g1 * 16u + (uint32_t)lane16];
             const W_t *p1 = w1_base + (size_t)g1 * 64u;
             w10_1 = p1[lane]; w11_1 = p1[32u + lane];
         }
@@ -172,12 +179,12 @@ __global__ void __launch_bounds__(256, 2) q4_tiled_i8_wmma_lds_prefill_kernel(
         if (s + 1u < n64) {
             const uint32_t g2 = (s + 1u) * 2u;
             if (nv0) {
-                sc0_c = __builtin_bit_cast(_Float16, sc0_base[(size_t)g2 * 16u + (uint32_t)lane16]);
+                sc0_c = sc0_base[(size_t)g2 * 16u + (uint32_t)lane16];
                 const W_t *p0 = w0_base + (size_t)g2 * 64u;
                 w00_c = p0[lane]; w01_c = p0[32u + lane];
             }
             if (nv1) {
-                sc1_c = __builtin_bit_cast(_Float16, sc1_base[(size_t)g2 * 16u + (uint32_t)lane16]);
+                sc1_c = sc1_base[(size_t)g2 * 16u + (uint32_t)lane16];
                 const W_t *p1 = w1_base + (size_t)g2 * 64u;
                 w10_c = p1[lane]; w11_c = p1[32u + lane];
             }

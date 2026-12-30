@@ -11,7 +11,7 @@ static inline SfStatus q4_ensure_slot_buffers(Q4Backend *be, Q4HipSlot *s, char 
     const size_t ssm_b = (size_t)30u * be->gdn_v_heads * 128u * 128u * sizeof(float);
     const size_t conv_b = (size_t)30u * 3u * be->gdn_conv_ch * sizeof(uint16_t);
     const size_t kv_b = (size_t)10u * be->qsa_kv_heads * be->max_seq_len * 256u * sizeof(uint16_t);
-    const size_t idx_r = (size_t)10u * Q4_PREFILL_CHUNK * 128u * sizeof(uint16_t);
+    const size_t idx_r = (size_t)10u * Q4_IDX_RAW_RING * 128u * sizeof(uint16_t);
     const size_t idx_p = (size_t)10u * ((be->max_seq_len + 3u) / 4u) * 128u * sizeof(uint16_t);
     const size_t ple_b = (size_t)9u * 8192u * sizeof(uint16_t);
     const size_t tap_b = (size_t)Q4_TAP_RING_ROWS * Q4_DFLASH_TAPS * be->cfg.hidden_size * sizeof(uint16_t);
@@ -21,6 +21,7 @@ static inline SfStatus q4_ensure_slot_buffers(Q4Backend *be, Q4HipSlot *s, char 
     Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv, conv_b), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv_snap, conv_b), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&s->gdn_qkv_replay, qkv_rep_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&s->gdn_qkv_replay_alt, qkv_rep_b), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv_replay, conv_b * Q4_MAX_VERIFY_ROWS), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&s->qsa_k, kv_b), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&s->qsa_v, kv_b), err, err_cap);
@@ -39,6 +40,9 @@ static inline void q4_zero_slot_state(Q4Backend *be, Q4HipSlot *s) {
     s->snap_len = 0u;
     s->pooled_blocks = 0u;
     s->replay_count = 0u;
+    s->pending_gdn_acc = 0u;
+    s->gdn_rep_cur = 0u;
+    s->pending_gdn_buf = 0u;
     s->tap_written = 0u;
     for (uint32_t i = 0u; i < Q4_NGRAM_CTX; ++i) s->ngram_hist[i] = be->cfg.ple.eos_token_id;
     if (s->gdn_ssm == nullptr) return;
@@ -63,7 +67,7 @@ static inline void q4_hip_free_slots_and_weights(Q4Backend *be) {
     for (uint32_t s = 0u; s < Q4_MAX_SLOTS; ++s) {
         Q4HipSlot *sl = &be->slots[s];
         df(sl->gdn_ssm);         df(sl->gdn_conv);        df(sl->gdn_conv_snap);
-        df(sl->gdn_qkv_replay);  df(sl->gdn_conv_replay); df(sl->qsa_k);
+        df(sl->gdn_qkv_replay);  df(sl->gdn_qkv_replay_alt); df(sl->gdn_conv_replay); df(sl->qsa_k);
         df(sl->qsa_v);           df(sl->qsa_idx_raw);     df(sl->qsa_idx_pooled);
         df(sl->ple_tail);        df(sl->ple_tail_snap);   df(sl->ple_tail_replay);
         df(sl->tap_ring);
@@ -120,17 +124,20 @@ static inline void q4_hip_free_slots_and_weights(Q4Backend *be) {
         df(L->moe.exp_dn_svh);       L->moe.exp_dn_svh = nullptr;
     }
     q4_free_hc(&be->final_hc);
+    q4_w10_head_screen_free(&be->head_screen);
     q4_free_proj(&be->lm_head);
 
     df(be->d_token_ids);     df(be->d_pos);          df(be->d_slot_rings);
     df(be->d_slot_meta);     df(be->d_commit_meta);
     df(be->d_h);             df(be->d_h_alt);        df(be->d_x_norm);
+    df(be->d_part_sq);       df(be->d_hc_rinv);
     q4_w10_free_scratch(&be->w10);
     df(be->d_hc_down);
     df(be->d_hc_inj_f32);    df(be->d_hc_act);       df(be->d_hc_inj);
     df(be->d_hc_done);       df(be->d_hc_up);        df(be->d_mixed);
     df(be->d_branch_bf16);   df(be->d_branch_f32);   df(be->d_xh);
-    df(be->d_ple_emb);       df(be->d_ple_kv);       df(be->d_ple_gated);
+    df(be->d_ple_emb_buf[0]); df(be->d_ple_emb_buf[1]);
+    df(be->d_ple_kv);        df(be->d_ple_gated);
     df(be->d_ple_normed);    df(be->d_ple_conv_in);
     df(be->d_qkv);           df(be->d_z);            df(be->d_a);
     df(be->d_b);             df(be->d_q_f32);        df(be->d_k_f32);
@@ -151,9 +158,13 @@ static inline void q4_hip_free_slots_and_weights(Q4Backend *be) {
     df(be->d_out_lse);       df(be->d_out_top_ids);  df(be->d_out_top_vals);
 }
 
+static inline float *q4_slot_qkv_rep_ptr(const Q4HipSlot *sl, uint8_t buf) {
+    return (buf != 0u) ? sl->gdn_qkv_replay_alt : sl->gdn_qkv_replay;
+}
+
 static inline void q4_pack_slot_exec_meta(
     Q4Backend *be, const uint32_t *c_sids, const uint32_t *c_rc,
-    uint32_t c_nslots, Q4SlotExecMeta *sm
+    uint32_t c_nslots, int consume_pending_gdn, Q4SlotExecMeta *sm
 ) {
     sm->num_slots = c_nslots;
     uint32_t r_off = 0u;
@@ -161,7 +172,16 @@ static inline void q4_pack_slot_exec_meta(
         Q4HipSlot *sl = &be->slots[c_sids[b]];
         sm->row_off[b] = r_off; sm->row_cnt[b] = c_rc[b];
         sm->gdn_ssm[b] = sl->gdn_ssm; sm->gdn_conv[b] = sl->gdn_conv;
-        sm->gdn_conv_rep[b] = sl->gdn_conv_replay; sm->gdn_qkv_rep[b] = sl->gdn_qkv_replay;
+        sm->gdn_conv_rep[b] = sl->gdn_conv_replay;
+        sm->gdn_qkv_rep[b] = q4_slot_qkv_rep_ptr(sl, sl->gdn_rep_cur);
+        if (consume_pending_gdn && sl->pending_gdn_acc > 0u) {
+            sm->prev_gdn_qkv_rep[b] = q4_slot_qkv_rep_ptr(sl, sl->pending_gdn_buf);
+            sm->prev_gdn_acc[b] = sl->pending_gdn_acc;
+            sl->pending_gdn_acc = 0u;
+        } else {
+            sm->prev_gdn_qkv_rep[b] = nullptr;
+            sm->prev_gdn_acc[b] = 0u;
+        }
         sm->qsa_k[b] = sl->qsa_k; sm->qsa_v[b] = sl->qsa_v;
         sm->qsa_idx_raw[b] = sl->qsa_idx_raw; sm->qsa_idx_pool[b] = sl->qsa_idx_pooled;
         sm->ple_tail[b] = sl->ple_tail; sm->ple_tail_rep[b] = sl->ple_tail_replay;
@@ -171,6 +191,28 @@ static inline void q4_pack_slot_exec_meta(
         }
         r_off += c_rc[b];
     }
+}
+
+static inline void q4_flush_pending_gdn_commits(Q4Backend *be, const uint32_t *slot_ids, uint32_t num_slots) {
+    if (!be->has_real_weights || be->h_step_pinned == nullptr || num_slots == 0u) return;
+    Q4SlotCommitMeta *cm = &be->h_step_pinned->commit_meta;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < num_slots && n < 8u; ++i) {
+        uint32_t sid = slot_ids[i];
+        if (sid >= be->max_slots || !be->slots[sid].in_use) continue;
+        Q4HipSlot *s = &be->slots[sid];
+        if (s->pending_gdn_acc == 0u || s->gdn_ssm == nullptr) continue;
+        cm->acc[n] = s->pending_gdn_acc;
+        cm->gdn_ssm[n] = s->gdn_ssm;
+        cm->gdn_qkv_rep[n] = q4_slot_qkv_rep_ptr(s, s->pending_gdn_buf);
+        s->pending_gdn_acc = 0u;
+        ++n;
+    }
+    if (n == 0u) return;
+    cm->num_slots = n;
+    (void)hipMemcpyAsync(be->d_commit_meta, cm, sizeof(Q4SlotCommitMeta), hipMemcpyHostToDevice, be->stream);
+    q4_gdn_commit_batch_kernel<<<dim3(16u, be->gdn_v_heads, 30u * n), 128, 0, be->stream>>>(
+        be->d_commit_meta, be->gdn_k_heads, be->gdn_v_heads, Q4_MAX_VERIFY_ROWS);
 }
 
 #endif /* Q4_HIP_CLEANUP_HPP */

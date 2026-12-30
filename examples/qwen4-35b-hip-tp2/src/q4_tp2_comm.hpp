@@ -1,10 +1,9 @@
 /*
- * q4_tp2_comm.hpp — Custom zero-RCCL HIP P2P IPC AllReduce & fused HC norm/inject
+ * q4_tp2_comm.hpp — Custom zero-RCCL HIP P2P IPC AllReduce, Broadcast, and Logits Merge
  * for 2x R9700 (gfx1201) TP=2 inside a SINGLE unsplit HIP graph.
  *
- * Wires SubFrame's strictly opt-in `primitives/common/sf_comm_topo.h` and
- * `primitives/hip/sf_hip_comm.h` descriptors with a Linux abstract UNIX socket
- * IPC handle rendezvous keyed by `SfTopologyConfig.rendezvous_port`.
+ * Uses coherent finegrained peer receive buffers (25-28 GB/s/dir on PCIe Gen 5 x16),
+ * uncached cache-line-strided arrival flags, and BF16 payloads to halve PCIe traffic.
  */
 #ifndef Q4_TP2_COMM_HPP
 #define Q4_TP2_COMM_HPP
@@ -23,6 +22,7 @@
 struct Q4Tp2IpcMsg {
     hipIpcMemHandle_t buf_handle;
     hipIpcMemHandle_t flag_handle;
+    hipIpcMemHandle_t mixed_handle;
     uint32_t          rank;
     uint32_t          device_index;
 };
@@ -32,15 +32,25 @@ struct Q4Tp2Comm {
     uint32_t           rank;
     uint32_t           world_size;
     size_t             slot_bytes;      /* bytes per ping-pong slot */
+    size_t             mixed_slot_u16;  /* uint16_t elements per ping-pong d_mixed slot (2048*2048) */
     SfHipPeerSlotsDesc peer_slots;
-    /* Local uncached receive buffer (2 ping-pong slots) and peer-mapped receive buffer */
+    /* Coherent finegrained local receive buffer (2 ping-pong slots) and peer-mapped buffer */
     void              *local_recv;
     void              *peer_recv;
-    uint32_t          *local_flag;      /* uncached monotonic arrival epoch written by peer */
-    uint32_t          *peer_flag;       /* peer's uncached flag written by this rank */
-    uint32_t          *dev_epoch;       /* device-side epoch counter (survives HIP graph replay!) */
-    uint32_t          *dev_block_done;  /* multi-block barrier counter for large prefill AR */
-    uint32_t           host_epoch_unused;
+    uint16_t          *local_mixed;     /* 2 ping-pong finegrained d_mixed slots for zero-copy SP AG */
+    uint16_t          *peer_mixed;      /* peer-mapped finegrained d_mixed slots */
+    uint32_t          *local_flag;      /* uncached cache-line-strided arrival flags (8 KiB) */
+    uint32_t          *peer_flag;       /* peer's uncached arrival flags written by this rank */
+    uint32_t          *dev_epoch;       /* device-side per-channel epoch counters (4 KiB) */
+    uint32_t          *dev_block_done;  /* multi-block barrier counters (64 B = 16 u32) */
+    int8_t            *hc_x_q;          /* 1-launch iu8 HC quantized x [64, 8192] */
+    float             *hc_x_sc;         /* 1-launch iu8 HC per-128 scales [64, 64] */
+    uint32_t          *gdn_qk_flags;    /* fused GDN QK/gnorm barrier flags [512] */
+    float             *gdn_part_ss;     /* fused GDN partial sum-of-squares [8, 32, 8, 4] */
+    hipStream_t        aux_stream;      /* 2-stream overlapped GDN WY prefill stream */
+    hipEvent_t         wy_ready[2];     /* GDN WY conv+prep -> rec handoff events */
+    hipEvent_t         wy_free[2];      /* GDN WY rec -> conv+prep reuse events */
+    void              *step_host_8k;    /* pinned Q4Tp2StepHostBuf sized for 8192-row prefill */
 };
 
 static SfStatus q4_sock_write_all(int fd, const void *buf, size_t n) {
@@ -94,20 +104,33 @@ static SfStatus q4_tp2_comm_init(
     comm->enabled = 1u;
     comm->rank = topo->tp_rank;
     comm->world_size = 2u;
-    /* Align ping-pong slot to 4 KiB; minimum 16 MiB handles up to 2048 prefill rows FP32 */
     size_t aligned = (max_payload_bytes + 4095u) & ~(size_t)4095u;
-    if (aligned < (16u * 1024u * 1024u)) aligned = 16u * 1024u * 1024u;
+    if (aligned < (36u * 1024u * 1024u)) aligned = 36u * 1024u * 1024u;
     comm->slot_bytes = aligned;
 
+    /* Coherent finegrained buffers give ~28 GB/s/dir PCIe Gen5 + L2-cacheable local reads. */
+    comm->mixed_slot_u16 = (size_t)8192u * 2048u;
     Q4_HIP_CK(hipExtMallocWithFlags(&comm->local_recv, 2u * comm->slot_bytes,
+                                    hipDeviceMallocFinegrained), err, err_cap);
+    Q4_HIP_CK(hipExtMallocWithFlags((void **)&comm->local_mixed, 2u * comm->mixed_slot_u16 * sizeof(uint16_t),
+                                    hipDeviceMallocFinegrained), err, err_cap);
+    Q4_HIP_CK(hipExtMallocWithFlags((void **)&comm->local_flag, 8192u,
                                     hipDeviceMallocUncached), err, err_cap);
-    Q4_HIP_CK(hipExtMallocWithFlags((void **)&comm->local_flag, 4096u,
-                                    hipDeviceMallocUncached), err, err_cap);
-    Q4_HIP_CK(hipMemset(comm->local_flag, 0, 4096u), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&comm->dev_epoch, 512u), err, err_cap);
-    Q4_HIP_CK(hipMemset(comm->dev_epoch, 0, 512u), err, err_cap);
+    Q4_HIP_CK(hipMemset(comm->local_flag, 0, 8192u), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->dev_epoch, 4096u), err, err_cap);
+    Q4_HIP_CK(hipMemset(comm->dev_epoch, 0, 4096u), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&comm->dev_block_done, 64u), err, err_cap);
     Q4_HIP_CK(hipMemset(comm->dev_block_done, 0, 64u), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->hc_x_q, 64u * 8192u), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->hc_x_sc, 64u * 64u * sizeof(float)), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_qk_flags, 512u * sizeof(uint32_t)), err, err_cap);
+    Q4_HIP_CK(hipMemset(comm->gdn_qk_flags, 0, 512u * sizeof(uint32_t)), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_part_ss, 8u * 32u * 8u * 4u * sizeof(float)), err, err_cap);
+    Q4_HIP_CK(hipStreamCreateWithFlags(&comm->aux_stream, hipStreamNonBlocking), err, err_cap);
+    for (int i = 0; i < 2; ++i) {
+        Q4_HIP_CK(hipEventCreateWithFlags(&comm->wy_ready[i], hipEventDisableTiming), err, err_cap);
+        Q4_HIP_CK(hipEventCreateWithFlags(&comm->wy_free[i], hipEventDisableTiming), err, err_cap);
+    }
     Q4_HIP_CK(hipDeviceSynchronize(), err, err_cap);
 
     Q4Tp2IpcMsg my_msg{}, peer_msg{};
@@ -115,8 +138,8 @@ static SfStatus q4_tp2_comm_init(
     my_msg.device_index = device_index;
     Q4_HIP_CK(hipIpcGetMemHandle(&my_msg.buf_handle, comm->local_recv), err, err_cap);
     Q4_HIP_CK(hipIpcGetMemHandle(&my_msg.flag_handle, comm->local_flag), err, err_cap);
+    Q4_HIP_CK(hipIpcGetMemHandle(&my_msg.mixed_handle, comm->local_mixed), err, err_cap);
 
-    /* Abstract Linux UNIX socket keyed by rendezvous_port for zero-config 2-process IPC. */
     struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     char key[96];
@@ -156,7 +179,7 @@ static SfStatus q4_tp2_comm_init(
                 break;
             }
             close(cfd);
-            usleep(100000); /* 100 ms retry up to 30s */
+            usleep(100000);
         }
         if (conn_fd < 0) {
             snprintf(err, err_cap, "Rank 1 failed to connect to Rank 0 IPC socket %s", key);
@@ -183,6 +206,8 @@ static SfStatus q4_tp2_comm_init(
                                   hipIpcMemLazyEnablePeerAccess), err, err_cap);
     Q4_HIP_CK(hipIpcOpenMemHandle((void **)&comm->peer_flag, peer_msg.flag_handle,
                                   hipIpcMemLazyEnablePeerAccess), err, err_cap);
+    Q4_HIP_CK(hipIpcOpenMemHandle((void **)&comm->peer_mixed, peer_msg.mixed_handle,
+                                  hipIpcMemLazyEnablePeerAccess), err, err_cap);
 
     (void)sf_hip_peer_slots_init(&comm->peer_slots, 2u, topo->tp_rank,
                                  topo->comm_transport, (uint64_t)comm->slot_bytes);
@@ -197,35 +222,67 @@ static SfStatus q4_tp2_comm_init(
 
 static void q4_tp2_comm_destroy(Q4Tp2Comm *comm) {
     if (comm == nullptr || !comm->enabled) return;
+    if (comm->peer_mixed != nullptr) (void)hipIpcCloseMemHandle(comm->peer_mixed);
     if (comm->peer_recv != nullptr) (void)hipIpcCloseMemHandle(comm->peer_recv);
     if (comm->peer_flag != nullptr) (void)hipIpcCloseMemHandle(comm->peer_flag);
+    if (comm->local_mixed != nullptr) (void)hipFree(comm->local_mixed);
     if (comm->local_recv != nullptr) (void)hipFree(comm->local_recv);
     if (comm->local_flag != nullptr) (void)hipFree(comm->local_flag);
     if (comm->dev_epoch != nullptr) (void)hipFree(comm->dev_epoch);
     if (comm->dev_block_done != nullptr) (void)hipFree(comm->dev_block_done);
+    if (comm->hc_x_q != nullptr) (void)hipFree(comm->hc_x_q);
+    if (comm->hc_x_sc != nullptr) (void)hipFree(comm->hc_x_sc);
+    if (comm->gdn_qk_flags != nullptr) (void)hipFree(comm->gdn_qk_flags);
+    if (comm->gdn_part_ss != nullptr) (void)hipFree(comm->gdn_part_ss);
+    for (int i = 0; i < 2; ++i) {
+        if (comm->wy_ready[i] != nullptr) (void)hipEventDestroy(comm->wy_ready[i]);
+        if (comm->wy_free[i] != nullptr) (void)hipEventDestroy(comm->wy_free[i]);
+    }
+    if (comm->aux_stream != nullptr) (void)hipStreamDestroy(comm->aux_stream);
+    if (comm->step_host_8k != nullptr) (void)hipHostFree(comm->step_host_8k);
     memset(comm, 0, sizeof(*comm));
 }
 
-/*
- * Single-block graph-capturable P2P AllReduce (FP32 partial -> BF16 summed output)
- * for decode / low-M verify (rows <= 32, payload <= 128 KiB).
- * Uses device-side monotonic epoch counter so a SINGLE unsplit HIP graph replays
- * infinitely without host intervention!
- *
- * Deterministic sum order: Rank 0 always adds (local + peer), Rank 1 adds (peer + local)
- * so BOTH ranks produce bit-identical BF16 results!
- */
+static __device__ __forceinline__ uint4 q4_pack_f32x8_to_f16_u4(float4 a, float4 b) {
+    const __half2 h0 = __floats2half2_rn(a.x, a.y);
+    const __half2 h1 = __floats2half2_rn(a.z, a.w);
+    const __half2 h2 = __floats2half2_rn(b.x, b.y);
+    const __half2 h3 = __floats2half2_rn(b.z, b.w);
+    return make_uint4(*reinterpret_cast<const uint32_t *>(&h0),
+                      *reinterpret_cast<const uint32_t *>(&h1),
+                      *reinterpret_cast<const uint32_t *>(&h2),
+                      *reinterpret_cast<const uint32_t *>(&h3));
+}
+
+static __device__ __forceinline__ uint4 q4_pack_f32x8_to_bf16_u4(float4 a, float4 b) {
+    uint32_t w0 = (uint32_t)q4_f32_to_bf16(a.x) | ((uint32_t)q4_f32_to_bf16(a.y) << 16u);
+    uint32_t w1 = (uint32_t)q4_f32_to_bf16(a.z) | ((uint32_t)q4_f32_to_bf16(a.w) << 16u);
+    uint32_t w2 = (uint32_t)q4_f32_to_bf16(b.x) | ((uint32_t)q4_f32_to_bf16(b.y) << 16u);
+    uint32_t w3 = (uint32_t)q4_f32_to_bf16(b.z) | ((uint32_t)q4_f32_to_bf16(b.w) << 16u);
+    return make_uint4(w0, w1, w2, w3);
+}
+
+static __device__ __forceinline__ void q4_unpack_f16_u4(uint4 u, float (&v)[8]) {
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&u.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&u.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&u.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&u.w));
+    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+    v[4] = f2.x; v[5] = f2.y; v[6] = f3.x; v[7] = f3.y;
+}
+
+/* Single-block graph-capturable FP16-wire P2P AllReduce (FP32 partial -> FP16 P2P -> BF16 out). */
 __global__ void __launch_bounds__(512) q4_tp2_ar_f32_to_bf16_kernel(
     const float    *__restrict__ local_in,
     uint16_t       *__restrict__ local_out,
-    float          *__restrict__ peer_recv_base,
-    const float    *__restrict__ local_recv_base,
+    uint16_t       *__restrict__ peer_recv_base,
+    const uint16_t *__restrict__ local_recv_base,
     uint32_t       *__restrict__ peer_flag,
     uint32_t       *__restrict__ local_flag,
     uint32_t       *__restrict__ dev_epoch,
     uint32_t        rank,
-    size_t          slot_f32,
-    size_t          n_floats
+    size_t          slot_u16,
+    size_t          n_elems
 ) {
     __shared__ uint32_t s_ep;
     if (threadIdx.x == 0) {
@@ -234,14 +291,16 @@ __global__ void __launch_bounds__(512) q4_tp2_ar_f32_to_bf16_kernel(
     }
     __syncthreads();
     const uint32_t ep = s_ep;
-    const size_t off = (size_t)(ep & 1u) * slot_f32;
-    float4 *__restrict__ p_dst = reinterpret_cast<float4 *>(peer_recv_base + off);
+    const size_t off = (size_t)(ep & 1u) * slot_u16;
+    uint4 *__restrict__ p_dst = reinterpret_cast<uint4 *>(peer_recv_base + off);
     const float4 *__restrict__ l_src = reinterpret_cast<const float4 *>(local_in);
-    const float4 *__restrict__ l_rcv = reinterpret_cast<const float4 *>(local_recv_base + off);
-    uint64_t *__restrict__ out64 = reinterpret_cast<uint64_t *>(local_out);
-    const size_t n4 = n_floats >> 2u;
+    const uint4 *__restrict__ l_rcv = reinterpret_cast<const uint4 *>(local_recv_base + off);
+    uint4 *__restrict__ out16 = reinterpret_cast<uint4 *>(local_out);
+    const size_t n8 = n_elems >> 3u;
 
-    for (size_t i = threadIdx.x; i < n4; i += blockDim.x) p_dst[i] = l_src[i];
+    for (size_t i = threadIdx.x; i < n8; i += blockDim.x) {
+        p_dst[i] = q4_pack_f32x8_to_f16_u4(l_src[2u * i], l_src[2u * i + 1u]);
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -249,35 +308,39 @@ __global__ void __launch_bounds__(512) q4_tp2_ar_f32_to_bf16_kernel(
         while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {}
     }
     __syncthreads();
-    for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
-        const float4 a = l_src[i];
-        const float4 b = l_rcv[i];
-        const float s0 = (rank == 0u) ? (a.x + b.x) : (b.x + a.x);
-        const float s1 = (rank == 0u) ? (a.y + b.y) : (b.y + a.y);
-        const float s2 = (rank == 0u) ? (a.z + b.z) : (b.z + a.z);
-        const float s3 = (rank == 0u) ? (a.w + b.w) : (b.w + a.w);
-        out64[i] = (uint64_t)q4_f32_to_bf16(s0)
-                 | ((uint64_t)q4_f32_to_bf16(s1) << 16u)
-                 | ((uint64_t)q4_f32_to_bf16(s2) << 32u)
-                 | ((uint64_t)q4_f32_to_bf16(s3) << 48u);
+    for (size_t i = threadIdx.x; i < n8; i += blockDim.x) {
+        float lv[8], pv[8];
+        q4_unpack_f16_u4(q4_pack_f32x8_to_f16_u4(l_src[2u * i], l_src[2u * i + 1u]), lv);
+        q4_unpack_f16_u4(l_rcv[i], pv);
+        float4 s0, s1;
+        if (rank == 0u) {
+            s0 = make_float4(lv[0] + pv[0], lv[1] + pv[1], lv[2] + pv[2], lv[3] + pv[3]);
+            s1 = make_float4(lv[4] + pv[4], lv[5] + pv[5], lv[6] + pv[6], lv[7] + pv[7]);
+        } else {
+            s0 = make_float4(pv[0] + lv[0], pv[1] + lv[1], pv[2] + lv[2], pv[3] + lv[3]);
+            s1 = make_float4(pv[4] + lv[4], pv[5] + lv[5], pv[6] + lv[6], pv[7] + lv[7]);
+        }
+        out16[i] = q4_pack_f32x8_to_bf16_u4(s0, s1);
     }
 }
 
-/* Multi-block exact FP32 P2P AllReduce for prefill (exact TP1/TP2 parity!). */
-__global__ void __launch_bounds__(256) q4_tp2_push_f32_kernel(
+/* Multi-block FP16-wire P2P push/sync/reduce (10-bit mantissa, halves PCIe bytes). */
+__global__ void __launch_bounds__(256) q4_tp2_push_bf16_kernel(
     const float    *__restrict__ local_in,
-    float          *__restrict__ peer_recv_base,
+    uint16_t       *__restrict__ peer_recv_base,
     const uint32_t *__restrict__ dev_epoch,
-    size_t          slot_f32,
+    size_t          slot_u16,
     size_t          n_elems
 ) {
     const uint32_t ep = (*dev_epoch) + 1u;
-    float4 *__restrict__ dst = reinterpret_cast<float4 *>(peer_recv_base + (size_t)(ep & 1u) * slot_f32);
+    uint4 *__restrict__ dst = reinterpret_cast<uint4 *>(peer_recv_base + (size_t)(ep & 1u) * slot_u16);
     const float4 *__restrict__ src = reinterpret_cast<const float4 *>(local_in);
-    const size_t n4 = n_elems >> 2u;
+    const size_t n8 = n_elems >> 3u;
     const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t stride = (size_t)gridDim.x * blockDim.x;
-    for (size_t i = tid; i < n4; i += stride) dst[i] = src[i];
+    for (size_t i = tid; i < n8; i += stride) {
+        dst[i] = q4_pack_f32x8_to_f16_u4(src[2u * i], src[2u * i + 1u]);
+    }
 }
 
 __global__ void __launch_bounds__(32) q4_tp2_sync_epoch_kernel(
@@ -294,33 +357,35 @@ __global__ void __launch_bounds__(32) q4_tp2_sync_epoch_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256) q4_tp2_reduce_f32_kernel(
+__global__ void __launch_bounds__(256) q4_tp2_reduce_bf16_kernel(
     const float    *__restrict__ local_in,
-    const float    *__restrict__ local_recv_base,
+    const uint16_t *__restrict__ local_recv_base,
     uint16_t       *__restrict__ local_out,
     const uint32_t *__restrict__ dev_epoch,
     uint32_t        rank,
-    size_t          slot_f32,
+    size_t          slot_u16,
     size_t          n_elems
 ) {
     const uint32_t ep = *dev_epoch;
-    const float4 *__restrict__ rcv = reinterpret_cast<const float4 *>(local_recv_base + (size_t)(ep & 1u) * slot_f32);
+    const uint4 *__restrict__ rcv = reinterpret_cast<const uint4 *>(local_recv_base + (size_t)(ep & 1u) * slot_u16);
     const float4 *__restrict__ src = reinterpret_cast<const float4 *>(local_in);
-    uint64_t *__restrict__ dst = reinterpret_cast<uint64_t *>(local_out);
-    const size_t n4 = n_elems >> 2u;
+    uint4 *__restrict__ dst = reinterpret_cast<uint4 *>(local_out);
+    const size_t n8 = n_elems >> 3u;
     const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t stride = (size_t)gridDim.x * blockDim.x;
-    for (size_t i = tid; i < n4; i += stride) {
-        const float4 a = src[i];
-        const float4 b = rcv[i];
-        const float s0 = (rank == 0u) ? (a.x + b.x) : (b.x + a.x);
-        const float s1 = (rank == 0u) ? (a.y + b.y) : (b.y + a.y);
-        const float s2 = (rank == 0u) ? (a.z + b.z) : (b.z + a.z);
-        const float s3 = (rank == 0u) ? (a.w + b.w) : (b.w + a.w);
-        dst[i] = (uint64_t)q4_f32_to_bf16(s0)
-               | ((uint64_t)q4_f32_to_bf16(s1) << 16u)
-               | ((uint64_t)q4_f32_to_bf16(s2) << 32u)
-               | ((uint64_t)q4_f32_to_bf16(s3) << 48u);
+    for (size_t i = tid; i < n8; i += stride) {
+        float lv[8], pv[8];
+        q4_unpack_f16_u4(q4_pack_f32x8_to_f16_u4(src[2u * i], src[2u * i + 1u]), lv);
+        q4_unpack_f16_u4(rcv[i], pv);
+        float4 s0, s1;
+        if (rank == 0u) {
+            s0 = make_float4(lv[0] + pv[0], lv[1] + pv[1], lv[2] + pv[2], lv[3] + pv[3]);
+            s1 = make_float4(lv[4] + pv[4], lv[5] + pv[5], lv[6] + pv[6], lv[7] + pv[7]);
+        } else {
+            s0 = make_float4(pv[0] + lv[0], pv[1] + lv[1], pv[2] + lv[2], pv[3] + lv[3]);
+            s1 = make_float4(pv[4] + lv[4], pv[5] + lv[5], pv[6] + lv[6], pv[7] + lv[7]);
+        }
+        dst[i] = q4_pack_f32x8_to_bf16_u4(s0, s1);
     }
 }
 
@@ -334,43 +399,39 @@ static inline void q4_tp2_allreduce_f32_to_bf16(
 ) {
     size_t n = (size_t)rows * (size_t)hidden;
     if (comm == nullptr || !comm->enabled) return;
-    /* Reserve top 128 KiB of each slot for multi-row fused AR+HC; single-block <= 256 KiB. */
-    const size_t slot_f32 = comm->slot_bytes / sizeof(float);
-    uint32_t sched = sf_comm_select_schedule(2u, (uint64_t)(n * sizeof(float)), SF_COMM_PCIE_P2P);
-    if (sched == SF_COMM_SCHED_DIRECT_P2P && (n * sizeof(float)) <= comm->slot_bytes) {
+    const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
+    const size_t usable_bytes = comm->slot_bytes - (1024u * 1024u);
+    uint32_t sched = sf_comm_select_schedule(2u, (uint64_t)(n * sizeof(uint16_t)), SF_COMM_PCIE_P2P);
+    if (sched == SF_COMM_SCHED_DIRECT_P2P && (n * sizeof(uint16_t)) <= usable_bytes) {
         q4_tp2_ar_f32_to_bf16_kernel<<<1, 512, 0, stream>>>(
             local_partial_f32, out_bf16,
-            (float *)comm->peer_recv, (const float *)comm->local_recv,
+            (uint16_t *)comm->peer_recv, (const uint16_t *)comm->local_recv,
             comm->peer_flag, comm->local_flag, comm->dev_epoch,
-            comm->rank, slot_f32, n
+            comm->rank, slot_u16, n
         );
     } else {
-        uint32_t blocks = (uint32_t)(((n >> 2u) + 255u) / 256u);
-        if (blocks > 128u) blocks = 128u;
-        q4_tp2_push_f32_kernel<<<blocks, 256, 0, stream>>>(
-            local_partial_f32, (float *)comm->peer_recv, comm->dev_epoch, slot_f32, n
+        uint32_t blocks = (uint32_t)(((n >> 3u) + 255u) / 256u);
+        if (blocks > 64u) blocks = 64u;
+        q4_tp2_push_bf16_kernel<<<blocks, 256, 0, stream>>>(
+            local_partial_f32, (uint16_t *)comm->peer_recv, comm->dev_epoch, slot_u16, n
         );
         q4_tp2_sync_epoch_kernel<<<1, 32, 0, stream>>>(
             comm->peer_flag, comm->local_flag, comm->dev_epoch
         );
-        q4_tp2_reduce_f32_kernel<<<blocks, 256, 0, stream>>>(
-            local_partial_f32, (const float *)comm->local_recv, out_bf16,
-            comm->dev_epoch, comm->rank, slot_f32, n
+        q4_tp2_reduce_bf16_kernel<<<blocks, 256, 0, stream>>>(
+            local_partial_f32, (const uint16_t *)comm->local_recv, out_bf16,
+            comm->dev_epoch, comm->rank, slot_u16, n
         );
     }
 }
 
-/*
- * Single-block graph-capturable P2P merge of sharded lm_head summaries (Rank 0 <-> Rank 1).
- * Exchanges tiny [rows, 4 + 2*top_k] U32 payload (~16 B greedy, ~1 KiB top-16) and merges
- * argmax, exact FP64 LSE, and exact sorted top-K deterministically on both ranks.
- */
+/* Single-block graph-capturable P2P merge of sharded lm_head summaries (Rank 0 <-> Rank 1). */
 __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
-    uint32_t       *__restrict__ out_tok,   /* [rows] in/out nullable */
-    const float    *__restrict__ local_max, /* [rows] in */
-    float          *__restrict__ out_lse,   /* [rows] in/out nullable */
-    uint32_t       *__restrict__ out_ids,   /* [rows, top_k] in/out nullable */
-    float          *__restrict__ out_vals,  /* [rows, top_k] in/out nullable */
+    uint32_t       *__restrict__ out_tok,
+    const float    *__restrict__ local_max,
+    float          *__restrict__ out_lse,
+    uint32_t       *__restrict__ out_ids,
+    float          *__restrict__ out_vals,
     uint32_t       *__restrict__ peer_recv_base,
     const uint32_t *__restrict__ local_recv_base,
     uint32_t       *__restrict__ peer_flag,
@@ -421,7 +482,10 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
         if (out_tok != nullptr) {
             const uint32_t l_tok = out_tok[r];
             const float l_max = local_max[r];
-            if (p_max > l_max || (p_max == l_max && p_tok < l_tok)) out_tok[r] = p_tok;
+            const bool pn = !(p_max == p_max), ln = !(l_max == l_max);
+            const bool p_wins = (pn || ln) ? (pn && (!ln || p_tok < l_tok))
+                                           : (p_max > l_max || (p_max == l_max && p_tok < l_tok));
+            if (p_wins) out_tok[r] = p_tok;
         }
         if (out_lse != nullptr) {
             const double a = (double)out_lse[r];
@@ -454,50 +518,31 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
     }
 }
 
-/* Single-block P2P broadcast of BF16 activations from Rank 0 -> Rank 1 (DFlash2 lm_head). */
+/* One-way fire-and-forget P2P broadcast of BF16 activations (from src_rank to peer). */
 __global__ void __launch_bounds__(256) q4_tp2_bcast_bf16_kernel(
-    const uint16_t *__restrict__ src_bf16,
-    uint16_t       *__restrict__ dst_bf16,
-    uint16_t       *__restrict__ peer_recv_base,
-    const uint16_t *__restrict__ local_recv_base,
-    uint32_t       *__restrict__ peer_flag,
-    uint32_t       *__restrict__ local_flag,
-    uint32_t       *__restrict__ dev_epoch,
-    uint32_t        rank,
-    size_t          slot_u16,
-    size_t          n_u16
+    const uint16_t *__restrict__ src_bf16, uint16_t *__restrict__ dst_bf16,
+    uint16_t *__restrict__ peer_recv_base, const uint16_t *__restrict__ local_recv_base,
+    uint32_t *__restrict__ peer_flag, uint32_t *__restrict__ local_flag,
+    uint32_t *__restrict__ dev_epoch, uint32_t rank, uint32_t src_rank, size_t slot_u16, size_t n_u16
 ) {
     __shared__ uint32_t s_ep;
-    if (threadIdx.x == 0) {
-        s_ep = (*dev_epoch) + 1u;
-        *dev_epoch = s_ep;
-    }
+    if (threadIdx.x == 0) { s_ep = (*dev_epoch) + 1u; *dev_epoch = s_ep; }
     __syncthreads();
     const uint32_t ep = s_ep;
-    const size_t off = (size_t)(ep & 1u) * slot_u16;
-    const size_t n8 = n_u16 >> 3u;
-    if (rank == 0u) {
+    const size_t off = (size_t)(ep & 1u) * slot_u16, n8 = n_u16 >> 3u;
+    if (rank == src_rank) {
         uint4 *__restrict__ p_dst = reinterpret_cast<uint4 *>(peer_recv_base + off);
         const uint4 *__restrict__ l_src = reinterpret_cast<const uint4 *>(src_bf16);
         for (size_t i = threadIdx.x; i < n8; i += blockDim.x) p_dst[i] = l_src[i];
         __threadfence_system();
         __syncthreads();
-        if (threadIdx.x == 0) {
-            __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
-            while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {}
-        }
+        if (threadIdx.x == 0) __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
     } else {
-        if (threadIdx.x == 0) {
-            while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {}
-        }
+        if (threadIdx.x == 0) { while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {} }
         __syncthreads();
         const uint4 *__restrict__ l_rcv = reinterpret_cast<const uint4 *>(local_recv_base + off);
         uint4 *__restrict__ l_dst = reinterpret_cast<uint4 *>(dst_bf16);
         for (size_t i = threadIdx.x; i < n8; i += blockDim.x) l_dst[i] = l_rcv[i];
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
-        }
     }
 }
 
@@ -510,27 +555,25 @@ static inline void q4_tp2_merge_logits(
         out_tok, local_max, out_lse, out_ids, out_vals,
         (uint32_t *)comm->peer_recv, (const uint32_t *)comm->local_recv,
         comm->peer_flag, comm->local_flag, comm->dev_epoch,
-        comm->slot_bytes / sizeof(uint32_t), rows, top_k
-    );
+        comm->slot_bytes / sizeof(uint32_t), rows, top_k);
 }
 
 static inline void q4_tp2_bcast_bf16(
     const Q4Tp2Comm *comm, const uint16_t *src_bf16, uint16_t *dst_bf16,
-    size_t n_u16, hipStream_t stream
+    size_t n_u16, hipStream_t stream, uint32_t src_rank = 0u
 ) {
     if (comm == nullptr || !comm->enabled) return;
     q4_tp2_bcast_bf16_kernel<<<1, 256, 0, stream>>>(
         src_bf16, dst_bf16, (uint16_t *)comm->peer_recv, (const uint16_t *)comm->local_recv,
         comm->peer_flag, comm->local_flag, comm->dev_epoch,
-        comm->rank, comm->slot_bytes / sizeof(uint16_t), n_u16
-    );
+        comm->rank, src_rank, comm->slot_bytes / sizeof(uint16_t), n_u16);
 }
 
 #else
 
-struct Q4Tp2Comm { uint32_t enabled; };
+struct Q4Tp2Comm { uint32_t enabled; uint32_t *gdn_qk_flags; float *gdn_part_ss; };
 static inline SfStatus q4_tp2_comm_init(Q4Tp2Comm *c, uint32_t dev, const Q4Topo *t, size_t b, char *e, size_t ec) {
-    (void)dev; (void)t; (void)b; (void)e; (void)ec; c->enabled = 0u; return SF_OK;
+    (void)dev; (void)t; (void)b; (void)e; (void)ec; memset(c, 0, sizeof(*c)); return SF_OK;
 }
 static inline void q4_tp2_comm_destroy(Q4Tp2Comm *c) { (void)c; }
 static inline void q4_tp2_allreduce_f32_to_bf16(
@@ -541,8 +584,8 @@ static inline void q4_tp2_merge_logits(
     uint32_t *i, float *v, uint32_t r, uint32_t k, hipStream_t s
 ) { (void)c; (void)t; (void)m; (void)l; (void)i; (void)v; (void)r; (void)k; (void)s; }
 static inline void q4_tp2_bcast_bf16(
-    const Q4Tp2Comm *c, const uint16_t *src, uint16_t *dst, size_t n, hipStream_t s
-) { (void)c; (void)src; (void)dst; (void)n; (void)s; }
+    const Q4Tp2Comm *c, const uint16_t *src, uint16_t *dst, size_t n, hipStream_t s, uint32_t sr = 0u
+) { (void)c; (void)src; (void)dst; (void)n; (void)s; (void)sr; }
 
 #endif /* Q4_ENABLE_TP2 */
 

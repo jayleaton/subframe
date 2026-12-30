@@ -16,6 +16,8 @@ struct Q4SlotExecMeta {
     uint16_t *gdn_conv[8];
     uint16_t *gdn_conv_rep[8];
     float    *gdn_qkv_rep[8];
+    float    *prev_gdn_qkv_rep[8];
+    uint32_t  prev_gdn_acc[8];
     uint16_t *qsa_k[8];
     uint16_t *qsa_v[8];
     uint16_t *qsa_idx_raw[8];

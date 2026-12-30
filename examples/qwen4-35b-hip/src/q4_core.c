@@ -211,6 +211,12 @@ static SfStatus core_load_weights(SfCore *core, const SfWeightLoadParams *params
         if (core->st != NULL) { q4_st_close(core->st); core->st = NULL; }
         return st;
     }
+#ifndef Q4_ENABLE_TP2
+    if (core->st != NULL) {
+        q4_st_release_weight_shards(core->st, params->model_dir);
+        q4_ple_prefetch_start(core->st);
+    }
+#endif
     core->weights_loaded = 1u;
     return SF_OK;
 }
@@ -479,6 +485,28 @@ static SfStatus core_draft_restore(SfCore *core, SfDrafter *drafter, uint32_t sl
     return SF_ERR_UNSUPPORTED;
 }
 
+static SfStatus core_draft_propose_sampled(
+    SfCore *core, SfDrafter *drafter,
+    const SfDraftProposeInput *in, const SfSlotSamplingParamsV1 *slot_sampling,
+    SfDraftProposeOutput *out
+) {
+    if (core == NULL || drafter == NULL || in == NULL || out == NULL) return SF_ERR_INVALID_ARG;
+    if (in->struct_size < (uint32_t)sizeof(SfDraftProposeInput)
+        || out->struct_size < (uint32_t)sizeof(SfDraftProposeOutput)) {
+        return fail_core(core, SF_ERR_INVALID_ARG, "draft_propose_sampled struct_size too small");
+    }
+    return q4_backend_draft_propose_sampled(core->be, drafter->be, in, slot_sampling, out,
+                                            core->last_error, sizeof(core->last_error));
+}
+
+static const SfDraftProposeSampledExtV1 g_sampled_draft_ext = {
+    .header = {
+        .struct_size = (uint32_t)sizeof(SfDraftProposeSampledExtV1),
+        .abi_version = SF_ABI_VERSION,
+    },
+    .draft_propose_sampled = core_draft_propose_sampled,
+};
+
 static const SfCoreVtableV1 g_vtable = {
     .struct_size          = (uint32_t)sizeof(SfCoreVtableV1),
     .abi_version          = SF_ABI_VERSION,
@@ -517,6 +545,8 @@ const SfCoreVtableV1 *sf_core_export_v1(void) {
 }
 
 const void *sf_core_query_extension_v1(const char *ext_id) {
-    (void)ext_id;
+    if (ext_id != NULL && strcmp(ext_id, SF_EXT_SAMPLED_DRAFT_V1) == 0) {
+        return &g_sampled_draft_ext;
+    }
     return NULL;
 }

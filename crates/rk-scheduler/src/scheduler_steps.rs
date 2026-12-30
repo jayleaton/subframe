@@ -2,7 +2,7 @@
 
 use crate::api::{EngineError, FinishReason, TokenEvent};
 use crate::policy::{DecodeRoute, DecodeRouteContext, sanitize_decode_route};
-use crate::sampler::sample_from_topk;
+use crate::sampler::sample_from_topk_keyed;
 pub(crate) use crate::scheduler::record_step_telemetry_parts;
 use crate::scheduler::{Scheduler, SlotPhase};
 use rk_abi::{
@@ -342,7 +342,22 @@ impl Scheduler {
             self.scratch.token_ids.push(slot.anchor_token);
         }
 
-        let top_k = self.sampling_policy.top_k;
+        let mut max_req_k = 0u32;
+        let mut any_unbounded = false;
+        for i in 0..n {
+            let idx = self.scratch.decode_sampled_idx[i];
+            if let Some(s) = self.active[idx].as_ref() {
+                match s.top_k {
+                    Some(tk) => max_req_k = max_req_k.max(tk.clamp(1, self.sampling_policy.top_k)),
+                    None => any_unbounded = true,
+                }
+            }
+        }
+        let top_k = if any_unbounded || max_req_k == 0 {
+            self.sampling_policy.top_k
+        } else {
+            max_req_k
+        };
         let flags = self.deterministic_step_flag()
             | SF_STEP_FLAG_RETURN_TOPK
             | if self.config.capture_phase {
@@ -402,14 +417,15 @@ impl Scheduler {
                 let eff_k = slot
                     .top_k
                     .map_or(k_usize, |tk| (tk as usize).clamp(1, k_usize));
-                let tok = sample_from_topk(
+                let tok = sample_from_topk_keyed(
                     &self.scratch.out_top_ids[base..base + eff_k],
                     &self.scratch.out_top_logits[base..base + eff_k],
                     self.scratch.out_row_lse[i],
                     slot.temperature,
                     slot.top_p,
                     slot.min_p,
-                    &mut slot.rng,
+                    slot.seed,
+                    u64::from(slot.pos),
                     &mut self.scratch.probs_scratch,
                 );
                 slot.first_decode_step = false;

@@ -194,7 +194,7 @@ void q4_w10_qsa_decode_meta(
 }
 
 void q4_w10_qsa_prefill(
-    const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
+    const void *q_in, int q_is_bf16, const void *qg_bf16, const float *idx_q_f32,
     const void *k_bf16, const void *v_bf16, const void *idx_pooled_bf16,
     const uint32_t *pos, void *out_bf16,
     uint32_t rows, uint32_t pos_start, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
@@ -207,8 +207,8 @@ void q4_w10_qsa_prefill(
     const uint32_t end_blk = (pos_start + rows) >> 2u;
     const uint32_t max_stride = (end_blk < 64u) ? 64u : ((end_blk + 63u) & ~63u);
 
-    /* Ensure scores_u16 + ids + q16 fit comfortably in sc->arena */
-    const size_t fixed_per_row = (size_t)heads * 256u * 2u + 520u * 4u
+    /* Ensure scores_u16 + ids (+ optional q16) fit comfortably in sc->arena */
+    const size_t fixed_per_row = (q_is_bf16 ? 0u : ((size_t)heads * 256u * 2u)) + 520u * 4u
                                + (size_t)max_stride * 2u + 256u;
     const size_t avail = (sc->arena_bytes > 16u * 1024u * 1024u) ? (sc->arena_bytes - 16u * 1024u * 1024u) : sc->arena_bytes;
     uint32_t chunk_cap = (uint32_t)(avail / fixed_per_row);
@@ -220,21 +220,27 @@ void q4_w10_qsa_prefill(
         const uint32_t rc = (rows - r0 < chunk_cap) ? (rows - r0) : chunk_cap;
         const uint32_t chunk_pos0 = pos_start + r0;
         const uint32_t active_blk = (chunk_pos0 + rc) >> 2u;
-        const float *q_c = q_f32 + (size_t)r0 * heads * 256u;
         const uint16_t *qg_c = static_cast<const uint16_t *>(qg_bf16) + (size_t)r0 * heads * 512u;
         const float *iq_c = idx_q_f32 ? (idx_q_f32 + (size_t)r0 * 512u) : nullptr;
         uint16_t *out_c = static_cast<uint16_t *>(out_bf16) + (size_t)r0 * heads * 256u;
 
         size_t off = 0u;
-        uint16_t *q16 = (uint16_t *)(sc->arena + off);
-        off += q4_qsa_align256((size_t)rc * heads * 256u * sizeof(uint16_t));
+        const uint16_t *q16 = nullptr;
+        if (q_is_bf16) {
+            q16 = static_cast<const uint16_t *>(q_in) + (size_t)r0 * heads * 256u;
+        } else {
+            uint16_t *q16_w = (uint16_t *)(sc->arena + off);
+            off += q4_qsa_align256((size_t)rc * heads * 256u * sizeof(uint16_t));
+            const float *q_c = static_cast<const float *>(q_in) + (size_t)r0 * heads * 256u;
+            const size_t n_vec4 = ((size_t)rc * heads * 256u) >> 2u;
+            q4_w10_pack_q16_bf16_k<<<(uint32_t)((n_vec4 + 255u) / 256u), 256u, 0, stream>>>(q_c, q16_w, n_vec4);
+            q16 = q16_w;
+        }
         int *complete = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
         int *ends     = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
         int *count    = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
         int *sparse   = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
 
-        const size_t n_vec4 = ((size_t)rc * heads * 256u) >> 2u;
-        q4_w10_pack_q16_bf16_k<<<(uint32_t)((n_vec4 + 255u) / 256u), 256u, 0, stream>>>(q_c, q16, n_vec4);
         const int chunk_sparse = (is_sparse && iq_c != nullptr && active_blk > (uint32_t)kTop) ? 1 : 0;
         q4_w10_qsa_prep_pos_k<<<(rc + 255u) / 256u, 256u, 0, stream>>>(
             pos + r0, complete, ends, count, sparse, rc, chunk_sparse);
@@ -284,5 +290,200 @@ void q4_w10_qsa_prefill(
             q16, k_bf16, v_bf16, ids, id_stride, count, sparse, qg_c, nullptr, out_c,
             (int)rc, (int)heads, (int)kv_heads, (long long)max_seq, scale,
             kTop, (int)row_phase, compact, nullptr, 0.0f, 0.0f, nullptr);
+    }
+}
+
+/* Vectorized 128-bit V -> v_cache and incomplete-block tail idx_k -> idx_raw_cache copy. */
+__global__ void __launch_bounds__(256) q4_w10_qsa_v_idxraw_k(
+    const uint16_t *__restrict__ v_raw,
+    const uint16_t *__restrict__ idx_qkv,
+    const uint32_t *__restrict__ pos,
+    uint16_t       *__restrict__ v_cache,
+    uint16_t       *__restrict__ idx_raw_cache,
+    uint32_t rows, uint32_t tail_keep, uint32_t kv_heads, uint32_t idx_heads, uint32_t cap
+) {
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x * 8u + wave;
+    if (r >= rows) return;
+    const uint32_t p = pos[r];
+    for (uint32_t h = 0u; h < kv_heads; ++h) {
+        const uint4 v8 = reinterpret_cast<const uint4 *>(
+            v_raw + ((size_t)r * kv_heads + h) * 256u)[lane];
+        reinterpret_cast<uint4 *>(
+            v_cache + ((size_t)h * cap + p) * 256u)[lane] = v8;
+    }
+    if (r + tail_keep >= rows && lane < 16u) {
+        const uint32_t width = (idx_heads + 1u) * 128u;
+        const uint4 k8 = reinterpret_cast<const uint4 *>(
+            idx_qkv + (size_t)r * width + (size_t)idx_heads * 128u)[lane];
+        reinterpret_cast<uint4 *>(
+            idx_raw_cache + (size_t)(p & 2047u) * 128u)[lane] = k8;
+    }
+}
+
+__global__ void __launch_bounds__(128) q4_w10_qsa_pool_only_k(
+    const uint16_t *__restrict__ idx_qkv,
+    const uint16_t *__restrict__ raw_cache,
+    const float    *__restrict__ ik_norm,
+    const uint32_t *__restrict__ pos,
+    uint16_t       *__restrict__ pool_cache,
+    uint32_t pos_start, uint32_t idx_heads, float theta, float eps
+) {
+    __shared__ float s_v[128];
+    __shared__ float smem[4];
+    const uint32_t r = blockIdx.x;
+    const uint32_t d = threadIdx.x;
+    const uint32_t p = pos[r];
+    if ((p & 3u) != 3u) return;
+    const uint32_t pb = p >> 2u;
+    const uint32_t width = (idx_heads + 1u) * 128u;
+    const uint32_t k_off = idx_heads * 128u + d;
+    float mean = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t pk = pb * 4u + k;
+        const uint16_t raw = (pk >= pos_start)
+            ? idx_qkv[(size_t)(pk - pos_start) * width + k_off]
+            : raw_cache[(size_t)(pk & 2047u) * 128u + d];
+        mean += bf16_to_float(raw);
+    }
+    const float x = bf16_to_float(float_to_bf16(mean * 0.25f));
+    const float ws = fn_wave_sum_dpp(x * x);
+    if ((d & 31u) == 0u) smem[d >> 5u] = ws;
+    __syncthreads();
+    const float tot = smem[0] + smem[1] + smem[2] + smem[3];
+    s_v[d] = bf16_to_float(float_to_bf16(x * rsqrtf(tot / 128.0f + eps) * ik_norm[d]));
+    __syncthreads();
+    float y = s_v[d];
+    if (d < 64u) {
+        const uint32_t f = (d < 32u) ? d : (d - 32u);
+        const float ang = (float)(pb * 4u) / powf(theta, (float)f * (1.0f / 32.0f));
+        const float c = cosf(ang), s = sinf(ang);
+        y = (d < 32u) ? (s_v[f] * c - s_v[f + 32u] * s) : (s_v[f] * s + s_v[f + 32u] * c);
+    }
+    pool_cache[(size_t)pb * 128u + d] = float_to_bf16(y);
+}
+
+void q4_w10_qsa_prefill_v2(
+    const void *qg_bf16, const void *k_raw_bf16, const void *v_raw_bf16, const void *idx_qkv_bf16,
+    const float *q_norm, const float *k_norm, const float *iq_norm, const float *ik_norm,
+    void *k_cache_bf16, void *v_cache_bf16, void *idx_raw_cache_bf16, void *idx_pool_cache_bf16,
+    const uint32_t *pos, void *out_bf16,
+    uint32_t rows, uint32_t pos_start, uint32_t heads, uint32_t kv_heads, uint32_t idx_heads,
+    uint32_t max_seq, int is_sparse, float scale, float theta, float eps,
+    Q4W10Scratch *sc, hipStream_t stream
+) {
+    if (rows == 0u) return;
+    /* 1. Populate K, idx_pool (reading previous chunk's tail from idx_raw_cache), then V + new tail. */
+    const uint32_t k_groups = (kv_heads + 7u) / 8u;
+    tf_fn_qk_rope_q16_bf16<<<(rows * k_groups + 7u) / 8u, 256u, 0, stream>>>(
+        k_raw_bf16, (long long)(kv_heads * 256u), 256, k_norm, eps,
+        (int)rows, (int)kv_heads, 256, theta, reinterpret_cast<const int *>(pos),
+        k_cache_bf16, (long long)max_seq);
+    q4_w10_qsa_pool_only_k<<<rows, 128u, 0, stream>>>(
+        static_cast<const uint16_t *>(idx_qkv_bf16),
+        static_cast<const uint16_t *>(idx_raw_cache_bf16), ik_norm, pos,
+        static_cast<uint16_t *>(idx_pool_cache_bf16), pos_start, idx_heads, theta, eps);
+    const uint32_t tail_keep = (pos_start + rows) & 3u;
+    q4_w10_qsa_v_idxraw_k<<<(rows + 7u) / 8u, 256u, 0, stream>>>(
+        static_cast<const uint16_t *>(v_raw_bf16), static_cast<const uint16_t *>(idx_qkv_bf16),
+        pos, static_cast<uint16_t *>(v_cache_bf16), static_cast<uint16_t *>(idx_raw_cache_bf16),
+        rows, tail_keep, kv_heads, idx_heads, max_seq);
+
+    constexpr int kTop = 512;
+    const uint32_t gqa = heads / kv_heads;
+    const uint32_t gz = (gqa + 7u) / 8u;
+    const uint32_t end_blk = (pos_start + rows) >> 2u;
+    const uint32_t max_stride = (end_blk < 64u) ? 64u : ((end_blk + 63u) & ~63u);
+
+    const size_t fixed_per_row = (size_t)heads * 256u * 2u + (size_t)idx_heads * 128u * 2u
+                               + 520u * 4u + (size_t)max_stride * 2u + 256u;
+    const size_t avail = (sc->arena_bytes > 16u * 1024u * 1024u)
+        ? (sc->arena_bytes - 16u * 1024u * 1024u) : sc->arena_bytes;
+    uint32_t chunk_cap = (uint32_t)(avail / fixed_per_row);
+    if (chunk_cap > 4096u) chunk_cap = 4096u;
+    chunk_cap &= ~15u;
+    if (chunk_cap < 16u) chunk_cap = 16u;
+
+    for (uint32_t r0 = 0u; r0 < rows; r0 += chunk_cap) {
+        const uint32_t rc = (rows - r0 < chunk_cap) ? (rows - r0) : chunk_cap;
+        const uint32_t chunk_pos0 = pos_start + r0;
+        const uint32_t dense_n = is_sparse
+            ? ((chunk_pos0 < 2051u) ? ((2051u - chunk_pos0 < rc) ? (2051u - chunk_pos0) : rc) : 0u)
+            : rc;
+        const uint32_t sp_n = rc - dense_n;
+        const uint16_t *qg_c = static_cast<const uint16_t *>(qg_bf16) + (size_t)r0 * heads * 512u;
+        uint16_t *out_c = static_cast<uint16_t *>(out_bf16) + (size_t)r0 * heads * 256u;
+
+        size_t off = 0u;
+        int *complete = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
+        int *ends     = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
+        int *count    = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
+        int *sparse   = (int *)(sc->arena + off); off += q4_qsa_align256(rc * sizeof(int));
+        q4_w10_qsa_prep_pos_k<<<(rc + 255u) / 256u, 256u, 0, stream>>>(
+            pos + r0, complete, ends, count, sparse, rc, (sp_n > 0u) ? 1 : 0);
+
+        if (dense_n > 0u) {
+            uint16_t *q16 = (uint16_t *)(sc->arena + off);
+            const uint32_t q_groups = (heads + 7u) / 8u;
+            tf_fn_qk_rope_q16_bf16<<<(dense_n * q_groups + 7u) / 8u, 256u, 0, stream>>>(
+                qg_c, (long long)(heads * 512u), 512, q_norm, eps,
+                (int)dense_n, (int)heads, 256, theta, reinterpret_cast<const int *>(pos + r0),
+                q16, 0);
+            tf_fn_dense_attn_wmma12_bf16<<<dim3((dense_n + 15u) / 16u, kv_heads, gz), 256u, 0, stream>>>(
+                q16, k_cache_bf16, v_cache_bf16, ends, nullptr, qg_c, nullptr, out_c,
+                (int)dense_n, (int)heads, (int)kv_heads, (long long)max_seq, scale);
+        }
+
+        if (sp_n > 0u) {
+            const uint32_t sp_r0 = r0 + dense_n;
+            const uint32_t sp_pos0 = chunk_pos0 + dense_n;
+            const uint32_t active_blk = (sp_pos0 + sp_n) >> 2u;
+            const uint32_t stride_u = (active_blk < 64u) ? 64u : ((active_blk + 63u) & ~63u);
+            const long long score_stride = (long long)stride_u;
+            const int compact = (active_blk <= 65535u) ? 2 : 1;
+            const long long id_stride = (compact == 2) ? (long long)((kTop + 1) / 2 + 4) : (long long)(kTop + 4);
+
+            uint16_t *iq16 = (uint16_t *)(sc->arena + off);
+            off += q4_qsa_align256((size_t)sp_n * idx_heads * 128u * sizeof(uint16_t));
+            uint16_t *scores_u16 = (uint16_t *)(sc->arena + off);
+            off += q4_qsa_align256((size_t)sp_n * stride_u * sizeof(uint16_t));
+            int *ids = (int *)(sc->arena + off);
+
+            const uint16_t *iq_raw = static_cast<const uint16_t *>(idx_qkv_bf16)
+                                   + (size_t)sp_r0 * (idx_heads + 1u) * 128u;
+            const uint32_t iq_groups = (idx_heads + 3u) / 4u;
+            tf_fn_qk_rope_q16_bf16<<<(sp_n * iq_groups + 7u) / 8u, 256u, 0, stream>>>(
+                iq_raw, (long long)((idx_heads + 1u) * 128u), 128, iq_norm, eps,
+                (int)sp_n, (int)idx_heads, 128, theta, reinterpret_cast<const int *>(pos + sp_r0),
+                iq16, 0);
+
+            const uint32_t tiles = (sp_n + 63u) / 64u;
+            uint32_t segs = (256u + tiles - 1u) / tiles;
+            const uint32_t min_segs = (stride_u + 32767u) / 32768u;
+            if (segs < min_segs) segs = min_segs;
+            const uint32_t max_segs = stride_u / 64u;
+            if (segs > max_segs) segs = max_segs;
+            if (segs == 0u) segs = 1u;
+            const uint32_t seg_blocks = (((stride_u + segs - 1u) / segs) + 63u) & ~63u;
+            tf_fn_idx_keys_wmma12_bf16<<<dim3(tiles, segs, 1u), 256u, 0, stream>>>(
+                iq16, idx_pool_cache_bf16, complete + dense_n, scores_u16, score_stride,
+                (int)sp_n, kTop, (int)seg_blocks, 1);
+            tf_fn_idx_keys_select_bf16<<<(sp_n + 3u) / 4u, 128u, 0, stream>>>(
+                scores_u16, iq16, idx_pool_cache_bf16, score_stride,
+                complete + dense_n, ends + dense_n,
+                ids, id_stride, count + dense_n, sparse + dense_n, (int)sp_n, kTop, 4, 1, compact);
+
+            /* Fused in-register Q RMSNorm + RoPE inside sparse_pair_wmma12 (zero q16 global traffic!). */
+            const uint16_t *qg_sp = qg_c + (size_t)dense_n * heads * 512u;
+            uint16_t *out_sp = out_c + (size_t)dense_n * heads * 256u;
+            const uint32_t row_phase = sp_pos0 & 1u;
+            tf_fn_sparse_pair_wmma12_bf16<<<dim3((sp_n + row_phase + 7u) / 8u, kv_heads, gz), 128u, 0, stream>>>(
+                qg_sp, k_cache_bf16, v_cache_bf16, ids, id_stride, count + dense_n, sparse + dense_n,
+                qg_sp, nullptr, out_sp, (int)sp_n, (int)heads, (int)kv_heads, (long long)max_seq, scale,
+                kTop, (int)row_phase, compact, q_norm, eps, theta,
+                reinterpret_cast<const int *>(pos + sp_r0));
+        }
     }
 }

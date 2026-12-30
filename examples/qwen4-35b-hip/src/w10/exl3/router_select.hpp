@@ -11,6 +11,7 @@ template <int NWORDS>
 struct RouterSelectSm {
     __attribute__((aligned(8))) uint32_t mask[257][NWORDS];
     uint32_t active_bits[9];
+    int xcnt;
 };
 
 __device__ __forceinline__ float rt_readlane(float v, int lane) {
@@ -60,7 +61,7 @@ template <int THREADS, int NWORDS>
 __device__ __forceinline__ void router_select_group_fast(
     RouterSelectSm<NWORDS>& sm, const float* __restrict__ logits, int* __restrict__ pick, float* __restrict__ wts,
     int* __restrict__ uids, int* __restrict__ ucount, int* __restrict__ members,
-    int M, int E, int top_k, int include_shared, int maxm) {
+    int M, int E, int top_k, int include_shared, int maxm, int* __restrict__ xitems = nullptr, int chunk = 0) {
     constexpr int kWaves = THREADS / 32;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int slots = top_k + include_shared;
@@ -75,6 +76,7 @@ __device__ __forceinline__ void router_select_group_fast(
         }
     }
     if (tid < 9) sm.active_bits[tid] = 0u;
+    if (tid == 0) sm.xcnt = 0;
     __syncthreads();
 
     for (int row = wave; row < M; row += kWaves) {
@@ -204,9 +206,14 @@ __device__ __forceinline__ void router_select_group_fast(
                         m &= m - 1u;
                     }
                 }
+                append_chunks(xitems, &sm.xcnt, chunk, place, j);
                 for (; j < maxm; ++j) members[place * maxm + j] = -1;
             }
         }
+    }
+    if (xitems != nullptr) {
+        __syncthreads();
+        if (tid == 0) xitems[0] = sm.xcnt;
     }
 }
 

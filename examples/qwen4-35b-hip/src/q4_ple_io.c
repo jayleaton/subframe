@@ -1,10 +1,13 @@
 /*
- * q4_ple_io.c — Parallel POSIX pread() + POSIX_FADV_RANDOM PLE n-gram table reader.
+ * q4_ple_io.c — Parallel mmap (MADV_RANDOM, pread fallback), background page-cache
+ * prefetcher, and async PLE n-gram gather.
  *
- * Avoids Linux default mmap 128 KB readahead & single-threaded page-fault stalls on
- * 39 GiB ngram_embedding.safetensors by using a persistent zero-alloc 16-worker pool
- * issuing concurrent random 256-byte pread() calls at NVMe queue depth 16.
+ * Uses MAP_SHARED + MADV_RANDOM so cached pages copy at host RAM bandwidth (~100 GB/s,
+ * zero syscall overhead) without triggering 128 KB Linux readahead thrashing on misses.
+ * At load time, spawns cancelable background readers (bounded by MemAvailable - 4 GiB)
+ * walking tail-to-head so long-ngram shards are page-cache warm before prefill requests.
  */
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "q4_safetensors.h"
@@ -12,20 +15,38 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
-#define Q4_PLE_WORKERS 16u
+#define Q4_PLE_WORKERS   16u
+#define Q4_PLE_BLOCK     64u
+#define Q4_PLE_PF_THREADS 4u
+#define Q4_PLE_PF_CHUNK  (2ull * 1024ull * 1024ull)
+#define Q4_PLE_HEADROOM  (4ull * 1024ull * 1024ull * 1024ull)
 
 typedef struct Q4PlePool {
     pthread_t       threads[Q4_PLE_WORKERS];
+    pthread_t       pf_threads[Q4_PLE_PF_THREADS];
+    uint32_t        pf_started;
+    _Atomic int     pf_stop;
+    _Atomic int     pf_busy;
+    _Atomic uint64_t pf_next_chunk;
+    uint64_t        pf_start_off;
+    uint64_t        pf_end_off;
+    uint64_t        pf_total_chunks;
+    const uint8_t  *pf_mmap;
+    uint64_t        pf_file_size;
+    int             pf_fd;
     pthread_mutex_t mu;
     pthread_cond_t  cv_work;
     pthread_cond_t  cv_done;
     uint32_t        gen;
     uint32_t        active_workers;
     int             stop;
+    int             in_flight;
     /* Current batch parameters (read-only by workers during active gen) */
     const Q4StIndex *idx;
     const uint32_t  *row_ids;
@@ -34,7 +55,75 @@ typedef struct Q4PlePool {
     _Atomic uint32_t next_item;
 } Q4PlePool;
 
-static void q4_ple_read_one(
+static uint64_t q4_read_mem_available_bytes(void) {
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (fp == NULL) return 0ull;
+    char line[256];
+    uint64_t avail_kb = 0ull;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, "MemAvailable:", 13) == 0) {
+            const char *p = line + 13;
+            while (*p == ' ' || *p == '\t') ++p;
+            avail_kb = strtoull(p, NULL, 10);
+            break;
+        }
+    }
+    fclose(fp);
+    return avail_kb * 1024ull;
+}
+
+static void *q4_ple_prefetch_main(void *arg) {
+    Q4PlePool *p = (Q4PlePool *)arg;
+    uint8_t *buf = (uint8_t *)malloc((size_t)Q4_PLE_PF_CHUNK);
+    if (buf == NULL) return NULL;
+    const long pg = sysconf(_SC_PAGESIZE);
+    const size_t max_pgs = (pg > 0) ? (((size_t)Q4_PLE_PF_CHUNK + (size_t)pg - 1u) / (size_t)pg + 1u) : 0u;
+    unsigned char *mc_vec = (p->pf_mmap != NULL && max_pgs > 0u) ? (unsigned char *)malloc(max_pgs) : NULL;
+    const uint64_t total_chunks = p->pf_total_chunks;
+    const uint64_t end_off = p->pf_end_off;
+    const uint64_t start_off = p->pf_start_off;
+    for (;;) {
+        if (atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) break;
+        if (atomic_load_explicit(&p->pf_busy, memory_order_relaxed)) {
+            usleep(2000);
+            continue;
+        }
+        uint64_t ci = atomic_fetch_add_explicit(&p->pf_next_chunk, 1ull, memory_order_relaxed);
+        if (ci >= total_chunks) break;
+        /* Walk tail-to-head so longest n-gram heads (most random) warm first. */
+        uint64_t dist = (ci + 1ull) * Q4_PLE_PF_CHUNK;
+        uint64_t off = (dist < end_off - start_off) ? (end_off - dist) : start_off;
+        uint64_t hi = end_off - ci * Q4_PLE_PF_CHUNK;
+        size_t len = (hi > off) ? (size_t)(hi - off) : 0u;
+        if (len > (size_t)Q4_PLE_PF_CHUNK) len = (size_t)Q4_PLE_PF_CHUNK;
+        /* Skip chunks already resident in OS page cache (avoids 25 GB warm-start copy overhead). */
+        if (mc_vec != NULL && len > 0u && off + (uint64_t)len <= p->pf_file_size) {
+            uint64_t aligned_off = off & ~((uint64_t)pg - 1ull);
+            size_t aligned_len = (size_t)((off + (uint64_t)len) - aligned_off);
+            size_t npg = (aligned_len + (size_t)pg - 1u) / (size_t)pg;
+            if (npg <= max_pgs && mincore((void *)(p->pf_mmap + aligned_off), aligned_len, mc_vec) == 0) {
+                int all_in = 1;
+                for (size_t k = 0u; k < npg; ++k) {
+                    if ((mc_vec[k] & 1u) == 0u) { all_in = 0; break; }
+                }
+                if (all_in) continue;
+            }
+        }
+        size_t done = 0u;
+        while (done < len && !atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) {
+            size_t want = len - done;
+            if (want > (size_t)Q4_PLE_PF_CHUNK) want = (size_t)Q4_PLE_PF_CHUNK;
+            ssize_t n = pread(p->pf_fd, buf + done, want, (off_t)(off + done));
+            if (n <= 0) break;
+            done += (size_t)n;
+        }
+    }
+    free(mc_vec);
+    free(buf);
+    return NULL;
+}
+
+static inline void q4_ple_read_one(
     const Q4StIndex *idx, uint64_t row, uint32_t dim, uint16_t *dst
 ) {
     const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
@@ -47,21 +136,27 @@ static void q4_ple_read_one(
         ++sid;
     }
     uint64_t local = row - idx->ple_shards[sid].row_start;
-    if (local < idx->ple_shards[sid].num_rows && idx->ple_fd >= 0) {
-        off_t off = (off_t)(idx->ple_shards[sid].file_offset + local * (uint64_t)row_bytes);
-        size_t done = 0u;
-        uint8_t *out = (uint8_t *)dst;
-        while (done < row_bytes) {
-            ssize_t n = pread(idx->ple_fd, out + done, row_bytes - done, off + (off_t)done);
-            if (n <= 0) {
-                memset(out + done, 0, row_bytes - done);
-                break;
-            }
-            done += (size_t)n;
+    if (local < idx->ple_shards[sid].num_rows) {
+        uint64_t off = idx->ple_shards[sid].file_offset + local * (uint64_t)row_bytes;
+        if (idx->ple_mmap != NULL && off + (uint64_t)row_bytes <= idx->ple_file_size) {
+            memcpy(dst, idx->ple_mmap + off, row_bytes);
+            return;
         }
-    } else {
-        memset(dst, 0, row_bytes);
+        if (idx->ple_fd >= 0) {
+            size_t done = 0u;
+            uint8_t *out = (uint8_t *)dst;
+            while (done < row_bytes) {
+                ssize_t n = pread(idx->ple_fd, out + done, row_bytes - done, (off_t)(off + done));
+                if (n <= 0) {
+                    memset(out + done, 0, row_bytes - done);
+                    break;
+                }
+                done += (size_t)n;
+            }
+            return;
+        }
     }
+    memset(dst, 0, row_bytes);
 }
 
 static void *q4_ple_worker_main(void *arg) {
@@ -85,9 +180,13 @@ static void *q4_ple_worker_main(void *arg) {
         pthread_mutex_unlock(&p->mu);
 
         for (;;) {
-            uint32_t i = atomic_fetch_add_explicit(&p->next_item, 1u, memory_order_relaxed);
-            if (i >= total) break;
-            q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
+            uint32_t i0 = atomic_fetch_add_explicit(&p->next_item, Q4_PLE_BLOCK, memory_order_relaxed);
+            if (i0 >= total) break;
+            uint32_t i1 = i0 + Q4_PLE_BLOCK;
+            if (i1 > total) i1 = total;
+            for (uint32_t i = i0; i < i1; ++i) {
+                q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
+            }
         }
 
         pthread_mutex_lock(&p->mu);
@@ -101,6 +200,15 @@ static void *q4_ple_worker_main(void *arg) {
 
 SfStatus q4_ple_pool_init(Q4StIndex *idx) {
     if (idx == NULL || idx->ple_fd < 0 || idx->ple_num_shards == 0u) return SF_OK;
+    if (idx->ple_file_size > 0ull) {
+        void *m = mmap(NULL, (size_t)idx->ple_file_size, PROT_READ, MAP_SHARED, idx->ple_fd, 0);
+        if (m != MAP_FAILED) {
+#ifdef MADV_RANDOM
+            (void)madvise(m, (size_t)idx->ple_file_size, MADV_RANDOM);
+#endif
+            idx->ple_mmap = (const uint8_t *)m;
+        }
+    }
     Q4PlePool *p = (Q4PlePool *)calloc(1u, sizeof(Q4PlePool));
     if (p == NULL) return SF_ERR_OUT_OF_MEMORY;
     pthread_mutex_init(&p->mu, NULL);
@@ -123,14 +231,81 @@ SfStatus q4_ple_pool_init(Q4StIndex *idx) {
         free(p);
         return SF_ERR_INTERNAL;
     }
+
     idx->ple_pool = p;
     return SF_OK;
+}
+
+void q4_ple_prefetch_start(Q4StIndex *idx) {
+    if (idx == NULL || idx->ple_pool == NULL || idx->ple_mmap == NULL
+        || idx->ple_file_size == 0ull || idx->ple_fd < 0) {
+        return;
+    }
+    Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
+    if (p->pf_started > 0u) return;
+    /* Warm OS page cache in background (tail-to-head) after GPU weight shards are released. */
+    uint64_t avail = q4_read_mem_available_bytes();
+    if (avail <= Q4_PLE_HEADROOM) return;
+    uint64_t budget = avail - Q4_PLE_HEADROOM;
+    if (budget > idx->ple_file_size) budget = idx->ple_file_size;
+    p->pf_fd = idx->ple_fd;
+    p->pf_mmap = idx->ple_mmap;
+    p->pf_file_size = idx->ple_file_size;
+    p->pf_end_off = idx->ple_file_size;
+    p->pf_start_off = idx->ple_file_size - budget;
+    p->pf_total_chunks = (budget + Q4_PLE_PF_CHUNK - 1ull) / Q4_PLE_PF_CHUNK;
+    atomic_store_explicit(&p->pf_stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->pf_busy, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->pf_next_chunk, 0ull, memory_order_relaxed);
+    for (uint32_t i = 0u; i < Q4_PLE_PF_THREADS; ++i) {
+        if (pthread_create(&p->pf_threads[i], NULL, q4_ple_prefetch_main, p) != 0) break;
+        p->pf_started += 1u;
+    }
+}
+
+void q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir) {
+    if (idx == NULL) return;
+    for (uint32_t i = 0u; i < idx->num_entries; ++i) free(idx->entries[i].name);
+    free(idx->entries);
+    idx->entries = NULL;
+    idx->num_entries = 0u;
+    idx->cap_entries = 0u;
+    free(idx->buckets);
+    idx->buckets = NULL;
+    idx->bucket_mask = 0u;
+    for (uint32_t i = 0u; i < idx->num_shards; ++i) {
+        sf_mmap_close(&idx->shards[i].mmap);
+#ifdef POSIX_FADV_DONTNEED
+        if (model_dir != NULL && idx->shards[i].filename != NULL) {
+            char spath[1024];
+            int n = snprintf(spath, sizeof(spath), "%s/%s", model_dir, idx->shards[i].filename);
+            if (n > 0 && (size_t)n < sizeof(spath)) {
+                int fd = open(spath, O_RDONLY);
+                if (fd >= 0) {
+                    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                    close(fd);
+                }
+            }
+        }
+#else
+        (void)model_dir;
+#endif
+        free(idx->shards[i].filename);
+    }
+    free(idx->shards);
+    idx->shards = NULL;
+    idx->num_shards = 0u;
 }
 
 void q4_ple_pool_destroy(Q4StIndex *idx) {
     if (idx == NULL) return;
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
     if (p != NULL) {
+        atomic_store_explicit(&p->pf_stop, 1, memory_order_relaxed);
+        for (uint32_t i = 0u; i < p->pf_started; ++i) {
+            pthread_join(p->pf_threads[i], NULL);
+        }
+        q4_st_gather_ple_wait(idx);
         pthread_mutex_lock(&p->mu);
         p->stop = 1;
         pthread_cond_broadcast(&p->cv_work);
@@ -144,10 +319,63 @@ void q4_ple_pool_destroy(Q4StIndex *idx) {
         free(p);
         idx->ple_pool = NULL;
     }
+    if (idx->ple_mmap != NULL) {
+        (void)munmap((void *)idx->ple_mmap, (size_t)idx->ple_file_size);
+        idx->ple_mmap = NULL;
+        idx->ple_file_size = 0ull;
+    }
     if (idx->ple_fd >= 0) {
         close(idx->ple_fd);
         idx->ple_fd = -1;
     }
+}
+
+void q4_st_gather_ple_start(
+    const Q4StIndex *idx,
+    const uint32_t *row_ids,
+    uint32_t total_heads,
+    uint16_t *dst_bf16
+) {
+    uint32_t dim = (idx != NULL && idx->ple_dim > 0u) ? idx->ple_dim : 128u;
+    if (idx == NULL || idx->ple_num_shards == 0u || idx->ple_shards == NULL
+        || (idx->ple_mmap == NULL && idx->ple_fd < 0)) {
+        memset(dst_bf16, 0, (size_t)total_heads * dim * sizeof(uint16_t));
+        return;
+    }
+    Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
+    if (p == NULL || total_heads < 16u) {
+        for (uint32_t i = 0u; i < total_heads; ++i) {
+            q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst_bf16 + (size_t)i * dim);
+        }
+        return;
+    }
+    pthread_mutex_lock(&p->mu);
+    while (p->active_workers > 0u) {
+        pthread_cond_wait(&p->cv_done, &p->mu);
+    }
+    atomic_store_explicit(&p->pf_busy, 1, memory_order_relaxed);
+    p->idx = idx;
+    p->row_ids = row_ids;
+    p->dst_bf16 = dst_bf16;
+    p->total_heads = total_heads;
+    atomic_store_explicit(&p->next_item, 0u, memory_order_relaxed);
+    p->active_workers = Q4_PLE_WORKERS;
+    p->in_flight = 1;
+    p->gen += 1u;
+    pthread_cond_broadcast(&p->cv_work);
+    pthread_mutex_unlock(&p->mu);
+}
+
+void q4_st_gather_ple_wait(const Q4StIndex *idx) {
+    if (idx == NULL || idx->ple_pool == NULL) return;
+    Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
+    pthread_mutex_lock(&p->mu);
+    while (p->active_workers > 0u) {
+        pthread_cond_wait(&p->cv_done, &p->mu);
+    }
+    p->in_flight = 0;
+    atomic_store_explicit(&p->pf_busy, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&p->mu);
 }
 
 void q4_st_gather_ple_bf16(
@@ -156,29 +384,6 @@ void q4_st_gather_ple_bf16(
     uint32_t total_heads,
     uint16_t *dst_bf16
 ) {
-    uint32_t dim = (idx != NULL && idx->ple_dim > 0u) ? idx->ple_dim : 128u;
-    if (idx == NULL || idx->ple_num_shards == 0u || idx->ple_shards == NULL || idx->ple_fd < 0) {
-        memset(dst_bf16, 0, (size_t)total_heads * dim * sizeof(uint16_t));
-        return;
-    }
-    Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
-    if (p == NULL || total_heads < 4u) {
-        for (uint32_t i = 0u; i < total_heads; ++i) {
-            q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst_bf16 + (size_t)i * dim);
-        }
-        return;
-    }
-    pthread_mutex_lock(&p->mu);
-    p->idx = idx;
-    p->row_ids = row_ids;
-    p->dst_bf16 = dst_bf16;
-    p->total_heads = total_heads;
-    atomic_store_explicit(&p->next_item, 0u, memory_order_relaxed);
-    p->active_workers = Q4_PLE_WORKERS;
-    p->gen += 1u;
-    pthread_cond_broadcast(&p->cv_work);
-    while (p->active_workers > 0u) {
-        pthread_cond_wait(&p->cv_done, &p->mu);
-    }
-    pthread_mutex_unlock(&p->mu);
+    q4_st_gather_ple_start(idx, row_ids, total_heads, dst_bf16);
+    q4_st_gather_ple_wait(idx);
 }

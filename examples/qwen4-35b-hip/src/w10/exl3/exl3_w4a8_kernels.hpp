@@ -179,7 +179,7 @@ __device__ __forceinline__ void moe_gateup_split_w4a8_body(const Exl3W4A8MoeGate
     const uint32_t* tw = uniform_ptr((tptrs ? reinterpret_cast<const uint32_t*>(tptrs[e])
                                             : tbase + static_cast<long long>(e) * a.stride_e) + nb * a.stride_nb);
     void* yout = mat ? a.u_out : a.g_out;
-    if constexpr (K2 == 8) {
+    if constexpr (K2 == 8 || K2 == 10) {
         w4a8_moe_mirror_core<Op, K2, true, false, 1>(use_u ? a.xu_q : a.xg_q, use_u ? a.xu_scale : a.xg_scale,
             use_u ? a.xu_sum : a.xg_sum, tw, a.stride_k, (mat ? a.svh_u : a.svh_g) + static_cast<long long>(e) * a.N,
             nullptr, yout, 1, a.N, first, cnt, a.K, nb);
@@ -472,7 +472,7 @@ tf_exl3_w4a8_moe_silu_rot_in(const Exl3W4A8MoeSiluRotArgs a) {
 TF_EXL3_W4A8_KERNELS(4, TF_EXL3_W8_LB512_6, TF_EXL3_W8_LB256, TF_EXL3_W8_LB256, TF_EXL3_W8_LB256)
 TF_EXL3_W4A8_KERNELS(6, TF_EXL3_W8_LB512_6, TF_EXL3_W8_LB256, TF_EXL3_W8_LB256, TF_EXL3_W8_LB256)
 TF_EXL3_W4A8_KERNELS(8, TF_EXL3_W8_LB512, TF_EXL3_W8_LB256_8, TF_EXL3_W8_LB256_8, TF_EXL3_W8_LB256_8)
-TF_EXL3_W4A8_KERNELS(10, TF_EXL3_W8_LB512_6, TF_EXL3_W8_LB256, TF_EXL3_W8_LB256_8, TF_EXL3_W8_LB256)
+TF_EXL3_W4A8_KERNELS(10, TF_EXL3_W8_LB512_6, TF_EXL3_W8_LB256_8, TF_EXL3_W8_LB256_8, TF_EXL3_W8_LB256)
 TF_EXL3_W4A8_KERNELS(12, TF_EXL3_W8_LB512_6, TF_EXL3_W8_LB256, TF_EXL3_W8_LB256, TF_EXL3_W8_LB256_8)
 TF_EXL3_W4A8_KERNELS(16, TF_EXL3_W8_LB512_6, TF_EXL3_W8_LB256_8, TF_EXL3_W8_LB256_8, TF_EXL3_W8_LB256_8)
 #undef TF_EXL3_W4A8_KERNELS

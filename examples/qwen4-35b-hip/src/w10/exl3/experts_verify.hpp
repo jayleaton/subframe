@@ -7,6 +7,7 @@
 #include "decode.hpp"
 #include "dense.hpp"
 #include "experts.hpp"
+#include "experts_verify_items.hpp"
 #include "experts_verify_tiles.hpp"
 
 namespace tf_exl3 {
@@ -37,6 +38,9 @@ struct Exl3FusedGateUpVerifyArgs {
     __half* xd;
     unsigned int* flags;
     float limit;
+    const int* xitems;
+    int xcap;
+    int chunk;
 };
 
 struct Exl3FusedDownVerifyArgs {
@@ -65,6 +69,9 @@ struct Exl3FusedDownVerifyArgs {
     const float* comb_wts;
     int out_kind;
     int slots;
+    const int* xitems;
+    int xcap;
+    int chunk;
 };
 
 // Reduce WK=4 accumulators across up to RM members through dynamic LDS red[4][red_rows][128] and store z_gu.
@@ -289,7 +296,8 @@ __device__ __forceinline__ void stage_down_x(const Exl3FusedDownVerifyArgs& a, i
 // Per-width gate/up pass loop: keeps each K2 width isolated outside the m0 loop so constants never co-live.
 template <int MODE, int WN, int MAX_GRP, int MAX_RED>
 __device__ __forceinline__ void gateup_verify_kloop(const Exl3FusedGateUpVerifyArgs& a, const uint32_t* T, int k2,
-                                                    const __half* suh_base, int u, int nb, int mat, int split,
+                                                    const __half* suh_base, int u, int m_lo, int m_hi, int nb,
+                                                    int mat, int split,
                                                     int k_slice, int k_start, int n_blks, int t0, int wk, int wave,
                                                     int lane, int kt0, int per_wave, int col, int grp, int red_rows,
                                                     __half* sh_xh, uint32_t* sh_x32, float* red) {
@@ -298,9 +306,9 @@ __device__ __forceinline__ void gateup_verify_kloop(const Exl3FusedGateUpVerifyA
     const int k_u32 = k_slice >> 1;
     const int kt_lds = k_start >> 4;
 
-    for (int m0 = 0; m0 < a.maxm; m0 += grp) {
-        if (m0) lds_barrier();
-        const int my_p = (lane < grp && m0 + lane < a.maxm) ? a.members[(long long)u * a.maxm + m0 + lane] : -1;
+    for (int m0 = m_lo; m0 < m_hi; m0 += grp) {
+        if (m0 != m_lo) lds_barrier();
+        const int my_p = (lane < grp && m0 + lane < m_hi) ? a.members[(long long)u * a.maxm + m0 + lane] : -1;
         const int sub = __builtin_amdgcn_readfirstlane(__popcll(__ballot(my_p >= 0)));
         if (sub == 0) break;
 
@@ -318,7 +326,7 @@ __device__ __forceinline__ void gateup_verify_kloop(const Exl3FusedGateUpVerifyA
                                                            red, acc0, acc1);
             };
             if (sub == 1) run_rm(std::integral_constant<int, 1>{});
-            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
+            else if (sub == 2) run_rm(std::integral_constant<int, 2>{});
             else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
             else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
             else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
@@ -334,7 +342,7 @@ __device__ __forceinline__ void gateup_verify_kloop(const Exl3FusedGateUpVerifyA
                                                            red, acc0, acc1);
             };
             if (sub == 1) run_rm(std::integral_constant<int, 1>{});
-            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
+            else if (sub == 2) run_rm(std::integral_constant<int, 2>{});
             else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
             else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
             else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
@@ -350,7 +358,7 @@ __device__ __forceinline__ void gateup_verify_kloop(const Exl3FusedGateUpVerifyA
                                                            red, acc0, acc1);
             };
             if (sub == 1) run_rm(std::integral_constant<int, 1>{});
-            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
+            else if (sub == 2) run_rm(std::integral_constant<int, 2>{});
             else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
             else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
             else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
@@ -361,6 +369,7 @@ __device__ __forceinline__ void gateup_verify_kloop(const Exl3FusedGateUpVerifyA
 // Per-width down pass loop: keeps each K2 width isolated outside the m0 loop so constants never co-live.
 template <int MODE, int WN, int MAX_GRP, int MAX_RED>
 __device__ __forceinline__ void down_verify_kloop(const Exl3FusedDownVerifyArgs& a, const uint32_t* T, int k2, int u,
+                                                  int m_lo, int m_hi,
                                                   int e, int nb, int n_blks, int t0, int wk, int wave, int lane,
                                                   int kt0, int per_wave, int col, int grp, int red_rows, __half* sh_xd,
                                                   uint32_t* sh_x32, float* red) {
@@ -368,9 +377,9 @@ __device__ __forceinline__ void down_verify_kloop(const Exl3FusedDownVerifyArgs&
     constexpr int NWAVES = WN * 4;
     const int i_u32 = a.I >> 1;
 
-    for (int m0 = 0; m0 < a.maxm; m0 += grp) {
-        if (m0) lds_barrier();
-        const int my_p = (lane < grp && m0 + lane < a.maxm) ? a.members[(long long)u * a.maxm + m0 + lane] : -1;
+    for (int m0 = m_lo; m0 < m_hi; m0 += grp) {
+        if (m0 != m_lo) lds_barrier();
+        const int my_p = (lane < grp && m0 + lane < m_hi) ? a.members[(long long)u * a.maxm + m0 + lane] : -1;
         const int sub = __builtin_amdgcn_readfirstlane(__popcll(__ballot(my_p >= 0)));
         if (sub == 0) break;
 
@@ -388,7 +397,7 @@ __device__ __forceinline__ void down_verify_kloop(const Exl3FusedDownVerifyArgs&
                                                          acc1);
             };
             if (sub == 1) run_rm(std::integral_constant<int, 1>{});
-            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
+            else if (sub == 2) run_rm(std::integral_constant<int, 2>{});
             else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
             else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
             else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
@@ -404,7 +413,7 @@ __device__ __forceinline__ void down_verify_kloop(const Exl3FusedDownVerifyArgs&
                                                          acc1);
             };
             if (sub == 1) run_rm(std::integral_constant<int, 1>{});
-            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
+            else if (sub == 2) run_rm(std::integral_constant<int, 2>{});
             else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
             else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
             else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
@@ -420,7 +429,7 @@ __device__ __forceinline__ void down_verify_kloop(const Exl3FusedDownVerifyArgs&
                                                          acc1);
             };
             if (sub == 1) run_rm(std::integral_constant<int, 1>{});
-            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
+            else if (sub == 2) run_rm(std::integral_constant<int, 2>{});
             else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
             else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
             else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
@@ -430,9 +439,9 @@ __device__ __forceinline__ void down_verify_kloop(const Exl3FusedDownVerifyArgs&
 
 template <int WN, int MAX_GRP, int MAX_RED>
 __device__ __forceinline__ void moe_gateup_verify_body(const Exl3FusedGateUpVerifyArgs& a) {
-    const int uc = a.ucount[0];
-    if (static_cast<int>(blockIdx.y) >= uc) return;
-    const int nb = blockIdx.x, u = __builtin_amdgcn_readfirstlane((uc - 1) - static_cast<int>(blockIdx.y));
+    VerifyItem it;
+    if (!verify_item(a, a.ucount[0], it)) return;
+    const int nb = blockIdx.x, u = it.u;
     const int zz = blockIdx.z, split = zz % a.SK, mat = zz / a.SK;
     const int e = __builtin_amdgcn_readfirstlane(a.uids[u]);
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -459,7 +468,8 @@ __device__ __forceinline__ void moe_gateup_verify_body(const Exl3FusedGateUpVeri
     float* red = reinterpret_cast<float*>(dyn_sm);
 
     auto gu = [&](auto mode) {
-        gateup_verify_kloop<decltype(mode)::value, WN, MAX_GRP, MAX_RED>(a, T, k2, suh_base, u, nb, mat, split, k_slice,
+        gateup_verify_kloop<decltype(mode)::value, WN, MAX_GRP, MAX_RED>(a, T, k2, suh_base, u, it.m_lo, it.m_hi, nb,
+                                                                         mat, split, k_slice,
                                                                          k_start, n_blks, t0, wk, wave, lane, kt0,
                                                                          per_wave, col, grp, red_rows, sh_xh, sh_x32,
                                                                          red);
@@ -474,7 +484,7 @@ __device__ __forceinline__ void moe_gateup_verify_body(const Exl3FusedGateUpVeri
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     lds_barrier();
     int& is_last = *reinterpret_cast<int*>(dyn_sm);
-    const int fidx = u * (a.N >> 7) + nb;
+    const int fidx = static_cast<int>(blockIdx.y) * (a.N >> 7) + nb;
     if (threadIdx.x == 0) {
         const unsigned int prev =
             __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
@@ -490,7 +500,7 @@ __device__ __forceinline__ void moe_gateup_verify_body(const Exl3FusedGateUpVeri
     load4_h(a.svh_g, eo, sg);
     load4_h(a.svh_u, eo, su);
     load4_h(a.suh_d, eo, sd);
-    for (int m = wave; m < a.maxm; m += NWAVES) {
+    for (int m = it.m_lo + wave; m < it.m_hi; m += NWAVES) {
         const int p = a.members[(long long)u * a.maxm + m];
         if (p < 0) break;
         float gv[4] = {0.f, 0.f, 0.f, 0.f};
@@ -526,9 +536,9 @@ __device__ __forceinline__ void moe_gateup_verify_body(const Exl3FusedGateUpVeri
 
 template <int WN, int MAX_GRP, int MAX_RED>
 __device__ __forceinline__ void moe_down_verify_body(const Exl3FusedDownVerifyArgs& a) {
-    const int uc = a.ucount[0];
-    if (static_cast<int>(blockIdx.y) >= uc) return;
-    const int nb = blockIdx.x, u = __builtin_amdgcn_readfirstlane((uc - 1) - static_cast<int>(blockIdx.y));
+    VerifyItem it;
+    if (!verify_item(a, a.ucount[0], it)) return;
+    const int nb = blockIdx.x, u = it.u;
     const int e = __builtin_amdgcn_readfirstlane(a.uids[u]);
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
     const int wn = wave >> 2, wk = wave & 3;
@@ -551,7 +561,8 @@ __device__ __forceinline__ void moe_down_verify_body(const Exl3FusedDownVerifyAr
     float* red = reinterpret_cast<float*>(dyn_sm);
 
     auto dn = [&](auto mode) {
-        down_verify_kloop<decltype(mode)::value, WN, MAX_GRP, MAX_RED>(a, T, k2, u, e, nb, n_blks, t0, wk, wave, lane,
+        down_verify_kloop<decltype(mode)::value, WN, MAX_GRP, MAX_RED>(a, T, k2, u, it.m_lo, it.m_hi, e, nb, n_blks,
+                                                                       t0, wk, wave, lane,
                                                                        kt0, per_wave, col, grp, red_rows, sh_xd, sh_x32,
                                                                        red);
     };

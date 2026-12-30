@@ -321,6 +321,27 @@ static inline SfStatus q4_convert_proj_to_tiled_i4(
 /* 2. Coalesced FP16 WMMA Kernels for TILED INT8_W32 & INT4_W32              */
 /* ========================================================================= */
 
+/* Bit-exact packed AFFINE-4x8 -> FP16x8 dequant (q in 0..15, sc_bi = lo16:sc | hi16:bias). */
+static __device__ __forceinline__ q4_dense_f16x8 q4_dequant_a4x8_to_f16x8(uint32_t raw, uint32_t sc_bi) {
+    const uint32_t u_lo = raw & 0x0F0F0F0Fu;
+    const uint32_t u_hi = (raw >> 4u) & 0x0F0F0F0Fu;
+    const _Float16 sc = __builtin_bit_cast(_Float16, (uint16_t)(sc_bi & 0xFFFFu));
+    const _Float16 bi = __builtin_bit_cast(_Float16, (uint16_t)(sc_bi >> 16u));
+    const q4_dense_f16x2 off = {(_Float16)-1024.0f, (_Float16)-1024.0f};
+    const q4_dense_f16x2 sc2 = {sc, sc};
+    const q4_dense_f16x2 bi2 = {bi, bi};
+    const q4_dense_f16x2 h01 = (__builtin_bit_cast(q4_dense_f16x2, __builtin_amdgcn_perm(0x64646464u, u_lo, 0x04010400u)) + off) * sc2 + bi2;
+    const q4_dense_f16x2 h23 = (__builtin_bit_cast(q4_dense_f16x2, __builtin_amdgcn_perm(0x64646464u, u_lo, 0x04030402u)) + off) * sc2 + bi2;
+    const q4_dense_f16x2 h45 = (__builtin_bit_cast(q4_dense_f16x2, __builtin_amdgcn_perm(0x64646464u, u_hi, 0x04010400u)) + off) * sc2 + bi2;
+    const q4_dense_f16x2 h67 = (__builtin_bit_cast(q4_dense_f16x2, __builtin_amdgcn_perm(0x64646464u, u_hi, 0x04030402u)) + off) * sc2 + bi2;
+    uint4 pack;
+    pack.x = __builtin_bit_cast(uint32_t, h01);
+    pack.y = __builtin_bit_cast(uint32_t, h23);
+    pack.z = __builtin_bit_cast(uint32_t, h45);
+    pack.w = __builtin_bit_cast(uint32_t, h67);
+    return __builtin_bit_cast(q4_dense_f16x8, pack);
+}
+
 struct Q4TiledI8MultiArgs {
     const void     *w[4];
     const uint16_t *sc[4];
@@ -335,7 +356,7 @@ struct Q4TiledI8MultiArgs {
  *   - M1 == 1: tiny 256-512B LDS s_red for max CU occupancy on M=1 decode.
  *   - NW_K == 4 or 8: 1 N-tile = 16 cols/block, intra-block Split-K.
  */
-template <int BITS, int OUT_F32, int NW_K, int M1>
+template <int BITS, int OUT_F32, int NW_K, int M_MODE>
 __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
     const uint16_t     *__restrict__ x_bf16,
     Q4TiledI8MultiArgs  args,
@@ -347,7 +368,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
     const int wave = threadIdx.x >> 5;
     const int lane16 = lane & 15;
     const int khalf = lane >> 4;
-    const bool m_valid = M1 ? (lane16 == 0) : ((uint32_t)lane16 < M);
+    const bool m_valid = (M_MODE == 1) ? (lane16 == 0) : ((M_MODE == 8) ? (lane16 < (int)M && lane16 < 8) : ((uint32_t)lane16 < M));
     const uint32_t g_nt = blockIdx.x;
     if (g_nt >= args.nt_off[args.count]) return;
 
@@ -358,24 +379,25 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
     const uint32_t ng = K >> 5u;
     if ((nt << 4u) >= N) return;
 
-    const uint16_t *sc_base = args.sc[pi] + ((size_t)nt * ng) * 16u;
+    using S_t = typename std::conditional<(BITS == 40), uint32_t, uint16_t>::type;
+    const S_t *sc_base = reinterpret_cast<const S_t *>(args.sc[pi]) + ((size_t)nt * ng) * 16u;
     const uint32_t k_start = (uint32_t)wave;
     const uint32_t k_step  = (uint32_t)NW_K;
     q4_f32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     if (k_start < ng) {
-        using W_t = typename std::conditional<(BITS == 4), uint32_t, uint64_t>::type;
+        using W_t = typename std::conditional<(BITS == 4 || BITS == 40), uint32_t, uint64_t>::type;
         const W_t *w_base = static_cast<const W_t *>(args.w[pi]) + ((size_t)nt * ng) * 64u;
-        _Float16 sc_cur = __builtin_bit_cast(_Float16, __builtin_nontemporal_load(sc_base + (size_t)k_start * 16u + (uint32_t)lane16));
+        S_t sc_cur = __builtin_nontemporal_load(sc_base + (size_t)k_start * 16u + (uint32_t)lane16);
         W_t r0_cur = __builtin_nontemporal_load(w_base + (size_t)k_start * 64u + lane);
         W_t r1_cur = __builtin_nontemporal_load(w_base + (size_t)k_start * 64u + 32u + lane);
 
         for (uint32_t kg = k_start; kg < ng; kg += k_step) {
             const uint32_t kg_nxt = kg + k_step;
-            _Float16 sc_nxt = sc_cur;
+            S_t sc_nxt = sc_cur;
             W_t r0_nxt = r0_cur, r1_nxt = r1_cur;
             if (kg_nxt < ng) {
-                sc_nxt = __builtin_bit_cast(_Float16, __builtin_nontemporal_load(sc_base + (size_t)kg_nxt * 16u + (uint32_t)lane16));
+                sc_nxt = __builtin_nontemporal_load(sc_base + (size_t)kg_nxt * 16u + (uint32_t)lane16);
                 const W_t *wtn = w_base + (size_t)kg_nxt * 64u;
                 r0_nxt = __builtin_nontemporal_load(wtn + lane);
                 r1_nxt = __builtin_nontemporal_load(wtn + 32u + lane);
@@ -388,19 +410,24 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
                 av0 = q4_load_bf16x8_as_f16x8(xp);
                 av1 = q4_load_bf16x8_as_f16x8(xp + 16u);
             }
-            if constexpr (BITS == 4) {
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_dequant_i4x8_to_f16x8(r0_cur, sc_cur), acc);
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_dequant_i4x8_to_f16x8(r1_cur, sc_cur), acc);
+            if constexpr (BITS == 40) {
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_dequant_a4x8_to_f16x8(r0_cur, sc_cur), acc);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_dequant_a4x8_to_f16x8(r1_cur, sc_cur), acc);
+            } else if constexpr (BITS == 4) {
+                const _Float16 hs = __builtin_bit_cast(_Float16, sc_cur);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_dequant_i4x8_to_f16x8(r0_cur, hs), acc);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_dequant_i4x8_to_f16x8(r1_cur, hs), acc);
             } else {
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_dequant_i8x8_to_f16x8(r0_cur, sc_cur), acc);
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_dequant_i8x8_to_f16x8(r1_cur, sc_cur), acc);
+                const _Float16 hs = __builtin_bit_cast(_Float16, sc_cur);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_dequant_i8x8_to_f16x8(r0_cur, hs), acc);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_dequant_i8x8_to_f16x8(r1_cur, hs), acc);
             }
             sc_cur = sc_nxt; r0_cur = r0_nxt; r1_cur = r1_nxt;
         }
     }
 
     const uint32_t col = (nt << 4u) + (uint32_t)lane16;
-    if constexpr (M1) {
+    if constexpr (M_MODE == 1) {
         __shared__ float s_red1[NW_K][16];
         if (khalf == 0) s_red1[wave][lane16] = acc[0];
         __syncthreads();
@@ -411,6 +438,29 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
             void *y_out = args.y[pi];
             if constexpr (OUT_F32) static_cast<float *>(y_out)[col] = tot;
             else static_cast<uint16_t *>(y_out)[col] = q4_f32_to_bf16(tot);
+        }
+        return;
+    }
+    if constexpr (M_MODE == 8) {
+        __shared__ float s_red8[NW_K][8][16];
+        if (khalf == 0) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) s_red8[wave][e][lane16] = acc[e];
+        }
+        __syncthreads();
+        if (wave == 0 && khalf == 0) {
+            void *y_out = args.y[pi];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if ((uint32_t)e < M) {
+                    float tot = s_red8[0][e][lane16];
+#pragma unroll
+                    for (int w = 1; w < NW_K; ++w) tot += s_red8[w][e][lane16];
+                    const size_t idx = (size_t)e * N + col;
+                    if constexpr (OUT_F32) static_cast<float *>(y_out)[idx] = tot;
+                    else static_cast<uint16_t *>(y_out)[idx] = q4_f32_to_bf16(tot);
+                }
+            }
         }
         return;
     }
@@ -441,7 +491,10 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
 #endif
 }
 
+#include "q4_hip_tiled_i8_nt2.hpp"
 #include "q4_hip_tiled_i8_prefill.hpp"
+#include "q4_hip_tiled_iu8.hpp"
+#include "q4_hip_tiled_i8_w128.hpp"
 
 template <int BITS, int OUT_F32>
 static inline void q4_project_tiled_bits_multi(
@@ -450,12 +503,16 @@ static inline void q4_project_tiled_bits_multi(
     void            *const *ys,
     uint32_t         count,
     uint32_t         M,
-    hipStream_t      stream
+    hipStream_t      stream,
+    void            *xh_scratch = nullptr,
+    int              pre_quant = 0
 ) {
+    uint32_t tot_nt = 0u;
+    for (uint32_t i = 0u; i < count; ++i) tot_nt += (ps[i]->N >> 4u);
     if (M <= 64u) {
         Q4TiledI8MultiArgs args{};
         args.count = count;
-        uint32_t tot_nt = 0u;
+        tot_nt = 0u;
         for (uint32_t i = 0u; i < count; ++i) {
             args.w[i] = ps[i]->w;
             args.sc[i] = (const uint16_t *)ps[i]->suh;
@@ -465,19 +522,34 @@ static inline void q4_project_tiled_bits_multi(
             tot_nt += (ps[i]->N >> 4u);
         }
         args.nt_off[count] = tot_nt;
-        const bool use_8w = (tot_nt <= 128u && (ps[0]->K >> 5u) >= 32u);
-        if (M == 1u) {
-            if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 1><<<tot_nt, 256, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
-            else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 1><<<tot_nt, 128, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
-        } else if (M <= 16u) {
-            if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
-            else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
-        } else {
-            dim3 g32(tot_nt, (M + 31u) >> 5u);
-            if (use_8w) q4_tiled_i8_multi_m32_kernel<BITS, OUT_F32, 8><<<g32, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
-            else q4_tiled_i8_multi_m32_kernel<BITS, OUT_F32, 4><<<g32, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+        if constexpr (BITS == 8) {
+            if (q4_project_tiled_iu8_multi<OUT_F32>(x_bf16, args, tot_nt, M, ps[0]->K, xh_scratch, stream, pre_quant)) return;
         }
-        return;
+        if (M <= 32u || tot_nt < 256u) {
+            const bool use_8w = (tot_nt <= 128u && (ps[0]->K >> 5u) >= 32u);
+            if (M == 1u) {
+                if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 1><<<tot_nt, 256, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
+                else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 1><<<tot_nt, 128, 0, stream>>>(x_bf16, args, 1u, ps[0]->K);
+            } else if (M <= 16u) {
+                bool all_n32 = (tot_nt >= 256u);
+                for (uint32_t i = 0u; all_n32 && i < count; ++i) if ((args.N[i] & 31u) != 0u) all_n32 = false;
+                if (all_n32) {
+                    if (M <= 8u) q4_tiled_i8_multi_m16_nt2_kernel<BITS, OUT_F32, 4, 1><<<tot_nt >> 1u, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                    else q4_tiled_i8_multi_m16_nt2_kernel<BITS, OUT_F32, 4, 0><<<tot_nt >> 1u, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                } else if (M <= 8u) {
+                    if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 8><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                    else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 8><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                } else {
+                    if (use_8w) q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 8, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                    else q4_tiled_i8_multi_m16_kernel<BITS, OUT_F32, 4, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                }
+            } else {
+                dim3 g32(tot_nt, (M + 31u) >> 5u);
+                if (use_8w) q4_tiled_i8_multi_m32_kernel<BITS, OUT_F32, 8><<<g32, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                else q4_tiled_i8_multi_m32_kernel<BITS, OUT_F32, 4><<<g32, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+            }
+            return;
+        }
     }
     for (uint32_t i = 0u; i < count; ++i) {
         dim3 g((ps[i]->N + 127u) / 128u, (M + 127u) / 128u);
@@ -491,12 +563,16 @@ static inline void q4_project_tiled_bits_multi(
 template <int OUT_F32>
 static inline void q4_project_tiled_i8_multi(
     const uint16_t *x_bf16, const Q4DevProj *const *ps, void *const *ys,
-    uint32_t count, uint32_t M, hipStream_t stream
+    uint32_t count, uint32_t M, hipStream_t stream, void *xh_scratch = nullptr, int pre_quant = 0
 ) {
-    if (ps[0]->kind == Q4_PROJ_INT4_W32_TILED)
-        q4_project_tiled_bits_multi<4, OUT_F32>(x_bf16, ps, ys, count, M, stream);
+    if (ps[0]->kind == Q4_PROJ_INT8_W128_TILED)
+        q4_project_tiled_i8_w128_multi<OUT_F32>(x_bf16, ps, ys, count, M, stream, xh_scratch, pre_quant);
+    else if (ps[0]->kind == Q4_PROJ_AFFINE4_W32_TILED)
+        q4_project_tiled_bits_multi<40, OUT_F32>(x_bf16, ps, ys, count, M, stream, xh_scratch, pre_quant);
+    else if (ps[0]->kind == Q4_PROJ_INT4_W32_TILED)
+        q4_project_tiled_bits_multi<4, OUT_F32>(x_bf16, ps, ys, count, M, stream, xh_scratch, pre_quant);
     else
-        q4_project_tiled_bits_multi<8, OUT_F32>(x_bf16, ps, ys, count, M, stream);
+        q4_project_tiled_bits_multi<8, OUT_F32>(x_bf16, ps, ys, count, M, stream, xh_scratch, pre_quant);
 }
 
 #endif /* Q4_HIP_TILED_I8_HPP */

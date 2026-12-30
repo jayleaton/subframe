@@ -29,7 +29,7 @@ __global__ void __launch_bounds__(128) q4_qsa_idx_pool_only_kernel(
     if ((p & 3u) != 3u) return;
     const uint32_t b = p >> 2u;
     float mean = 0.0f;
-    for (uint32_t k = 0u; k < 4u; ++k) mean += q4_bf16_to_f32(raw_cache[(size_t)((b * 4u + k) & 2047u) * 128u + d]);
+    for (uint32_t k = 0u; k < 4u; ++k) mean += q4_bf16_to_f32(raw_cache[(size_t)((b * 4u + k) & (Q4_IDX_RAW_RING - 1u)) * 128u + d]);
     float x = q4_round_bf16(mean * 0.25f);
     float ws = q4_wave_sum(x * x);
     if ((d & 31u) == 0u) smem[d >> 5u] = ws;
@@ -41,8 +41,9 @@ __global__ void __launch_bounds__(128) q4_qsa_idx_pool_only_kernel(
     const uint32_t half = rotary >> 1u;
     if (d < rotary) {
         uint32_t f = (d < half) ? d : (d - half);
-        float ang = (float)(b * 4u) / powf(theta, (float)f / (float)half);
-        float c = cosf(ang), s = sinf(ang);
+        float ang = (float)(b * 4u) * exp2f(-log2f(theta) * ((float)f / (float)half));
+        float c, s;
+        __sincosf(ang, &s, &c);
         y = (d < half) ? (s_v[f] * c - s_v[f + half] * s) : (s_v[f] * s + s_v[f + half] * c);
     }
     pool_cache[(size_t)b * 128u + d] = q4_f32_to_bf16(y);
@@ -82,9 +83,9 @@ __global__ void __launch_bounds__(128) q4_qsa_idx_q_kernel(
     const uint32_t half = rotary >> 1u;
     if (d < rotary) {
         uint32_t f = (d < half) ? d : (d - half);
-        float freq = 1.0f / powf(theta, (float)f / (float)half);
-        float ang = (float)pos[r] * freq;
-        float c = cosf(ang), s = sinf(ang);
+        float ang = (float)pos[r] * exp2f(-log2f(theta) * ((float)f / (float)half));
+        float c, s;
+        __sincosf(ang, &s, &c);
         y = (d < half)
             ? (s_norm[f] * c - s_norm[f + half] * s)
             : (s_norm[f] * s + s_norm[f + half] * c);

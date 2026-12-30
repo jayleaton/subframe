@@ -57,6 +57,9 @@ void q4_w10_gdn_wy_prefill(
     const uint32_t n_conv = 3u * ch;
     const uint32_t sub_cap = (rows < kSubMax) ? rows : kSubMax;
     const uint32_t chunks_cap = (sub_cap + kBt - 1u) / kBt;
+    const int use_overlap = (rows > kSubMax && sc->aux_stream != nullptr
+                             && sc->arena_bytes >= 64u * 1024u * 1024u) ? 1 : 0;
+    const uint32_t n_slots = use_overlap ? 2u : 1u;
 
     size_t off = 0u;
     float *cst_f32 = (float *)(sc->arena + off);
@@ -67,20 +70,29 @@ void q4_w10_gdn_wy_prefill(
     off += 512u;
     float *kw_f32 = (float *)(sc->arena + off);
     off += 512u;
-
-    uint16_t *q_sub = (uint16_t *)(sc->arena + off);
-    off += q4_wy_align256((size_t)chunks_cap * key_heads * kBt * kD * sizeof(uint16_t));
-    uint16_t *k_kt_sub = (uint16_t *)(sc->arena + off);
-    off += q4_wy_align256((size_t)chunks_cap * key_heads * kBt * kD * sizeof(uint16_t));
     uint16_t *vb_sub = (uint16_t *)(sc->arena + off);
     off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * kD * sizeof(uint16_t));
-    float *g2_sub = (float *)(sc->arena + off);
-    off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
-    float *b_sub = (float *)(sc->arena + off);
-    off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
-    float *bg_sub = (float *)(sc->arena + off);
-    off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
-    uint16_t *lw_buf = (uint16_t *)(sc->arena + off);
+
+    uint16_t *q_sub[2] = {nullptr, nullptr};
+    uint16_t *k_kt_sub[2] = {nullptr, nullptr};
+    float    *g2_sub[2] = {nullptr, nullptr};
+    float    *b_sub[2] = {nullptr, nullptr};
+    float    *bg_sub[2] = {nullptr, nullptr};
+    uint16_t *lw_buf[2] = {nullptr, nullptr};
+    for (uint32_t s = 0u; s < n_slots; ++s) {
+        q_sub[s] = (uint16_t *)(sc->arena + off);
+        off += q4_wy_align256((size_t)chunks_cap * key_heads * kBt * kD * sizeof(uint16_t));
+        k_kt_sub[s] = (uint16_t *)(sc->arena + off);
+        off += q4_wy_align256((size_t)chunks_cap * key_heads * kBt * kD * sizeof(uint16_t));
+        g2_sub[s] = (float *)(sc->arena + off);
+        off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
+        b_sub[s] = (float *)(sc->arena + off);
+        off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
+        bg_sub[s] = (float *)(sc->arena + off);
+        off += q4_wy_align256((size_t)chunks_cap * value_heads * kBt * sizeof(float));
+        lw_buf[s] = (uint16_t *)(sc->arena + off);
+        off += q4_wy_align256((size_t)chunks_cap * value_heads * (size_t)tf::rocm::kWyLwStride * sizeof(uint16_t));
+    }
 
     q4_wy_prep_state_k<<<(n_conv + 255u) / 256u, 256u, 0, stream>>>(
         conv_state_bf16, cst_f32, qw_f32, kw_f32, n_conv
@@ -92,10 +104,16 @@ void q4_w10_gdn_wy_prefill(
     const uint16_t *z16 = (const uint16_t *)z_bf16;
     uint16_t *out16 = (uint16_t *)out_bf16;
 
-    for (uint32_t sub_off = 0u; sub_off < rows; sub_off += sub_cap) {
+    uint32_t pass = 0u;
+    for (uint32_t sub_off = 0u; sub_off < rows; sub_off += sub_cap, ++pass) {
         const uint32_t sub_len = (rows - sub_off < sub_cap) ? (rows - sub_off) : sub_cap;
         const uint32_t chunks = (sub_len + kBt - 1u) / kBt;
         const int write_nst = (sub_off == 0u) ? 1 : 0;
+        const uint32_t b = use_overlap ? (pass & 1u) : 0u;
+
+        if (use_overlap && pass >= 2u) {
+            (void)hipStreamWaitEvent(stream, sc->wy_free[b], 0);
+        }
 
         tf::rocm::WyConvArgs ca{};
         ca.qkv = qkv_bf16;
@@ -109,12 +127,12 @@ void q4_w10_gdn_wy_prefill(
         ca.b_in = b_bf16;
         ca.a_log = a_log;
         ca.dt_bias = dt_bias;
-        ca.q_sub = q_sub;
-        ca.k_sub = k_kt_sub;
+        ca.q_sub = q_sub[b];
+        ca.k_sub = k_kt_sub[b];
         ca.vb_sub = vb_sub;
-        ca.g2_sub = g2_sub;
-        ca.b_sub = b_sub;
-        ca.bg_sub = bg_sub;
+        ca.g2_sub = g2_sub[b];
+        ca.b_sub = b_sub[b];
+        ca.bg_sub = bg_sub[b];
         ca.kind = 2; /* BF16 */
         ca.sub_off = (int)sub_off;
         ca.sub_len = (int)sub_len;
@@ -128,15 +146,22 @@ void q4_w10_gdn_wy_prefill(
         tf_gdn_wy_conv<<<n_main + n_g + n_st, 64u, 0, stream>>>(ca);
 
         tf_gdn_wy_prep<<<dim3(chunks, key_heads, 1u), 256u, 0, stream>>>(
-            q_sub, k_kt_sub, vb_sub, g2_sub, b_sub, bg_sub, lw_buf,
+            q_sub[b], k_kt_sub[b], vb_sub, g2_sub[b], b_sub[b], bg_sub[b], lw_buf[b],
             (int)sub_len, (int)key_heads, (int)value_heads
         );
 
+        hipStream_t rec_s = stream;
+        if (use_overlap) {
+            (void)hipEventRecord(sc->wy_ready[b], stream);
+            (void)hipStreamWaitEvent(sc->aux_stream, sc->wy_ready[b], 0);
+            rec_s = sc->aux_stream;
+        }
+
         tf::rocm::WyRecArgs ra{};
-        ra.q_sub = q_sub;
-        ra.kt_sub = k_kt_sub;
-        ra.lw_buf = lw_buf;
-        ra.g2_sub = g2_sub;
+        ra.q_sub = q_sub[b];
+        ra.kt_sub = k_kt_sub[b];
+        ra.lw_buf = lw_buf[b];
+        ra.g2_sub = g2_sub[b];
         ra.state = ssm_state_f32;
         ra.norm_w = norm_w;
         ra.z = z16 + (size_t)sub_off * vw;
@@ -148,8 +173,15 @@ void q4_w10_gdn_wy_prefill(
         ra.sub_len = (int)sub_len;
         ra.key_heads = (int)key_heads;
         ra.value_heads = (int)value_heads;
-        tf_gdn_wy_rec<<<value_heads, 512u, 0, stream>>>(ra);
+        tf_gdn_wy_rec<<<value_heads, 512u, 0, rec_s>>>(ra);
+
+        if (use_overlap) {
+            (void)hipEventRecord(sc->wy_free[b], sc->aux_stream);
+        }
     }
 
+    if (use_overlap && pass > 0u) {
+        (void)hipStreamWaitEvent(stream, sc->wy_free[(pass - 1u) & 1u], 0);
+    }
     q4_wy_store_conv_k<<<(n_conv + 255u) / 256u, 256u, 0, stream>>>(nst_f32, conv_state_bf16, n_conv);
 }

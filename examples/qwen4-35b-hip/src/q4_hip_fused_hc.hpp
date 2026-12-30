@@ -9,9 +9,10 @@
 
 /* ========================================================================= */
 /* 1. Multi-Row Parallel Exact FP32 TP=2 P2P AllReduce + HC Norm/Inject      */
-/*    Grid: dim3(4, M), tpb=256 (32 blocks on 32 CUs for M=8, ZERO s_br!)    */
+/*    Grid: dim3(M), tpb=256 (1 block/row, 1x uncached read, deadlock-free)  */
 /* ========================================================================= */
 #ifdef Q4_ENABLE_TP2
+template <int OUT_F16>
 __global__ void __launch_bounds__(256) q4_tp2_ar_hc_norm_inject_kernel(
     const float    *__restrict__ local_in,
     float          *__restrict__ peer_recv_base,
@@ -32,29 +33,25 @@ __global__ void __launch_bounds__(256) q4_tp2_ar_hc_norm_inject_kernel(
     (void)M;
     __shared__ uint32_t s_ep;
     __shared__ float    s_smem[8];
-    const uint32_t s = blockIdx.x;   /* 0..3 HC stream */
-    const uint32_t r = blockIdx.y;   /* 0..M-1 row */
+    const uint32_t r = blockIdx.x;   /* 0..M-1 row */
     const uint32_t tid = threadIdx.x;
-    const uint32_t ep_idx = 1u + r * 4u + s;
+    const uint32_t ep_idx = 1u + r;
     if (tid == 0u) {
         s_ep = dev_epoch[ep_idx] + 1u;
         dev_epoch[ep_idx] = s_ep;
     }
     __syncthreads();
     const uint32_t ep = s_ep;
-    /* Reserve top 32768 floats (128 KiB) of each 16 MiB ping-pong slot -> zero overlap with ep0! */
-    const size_t off = (size_t)(ep & 1u) * slot_f32 + (slot_f32 - 32768u) + (size_t)r * D;
+    /* Reserve top 131072 floats (512 KiB) of each ping-pong slot -> supports M <= 64! */
+    const size_t off = (size_t)(ep & 1u) * slot_f32 + (slot_f32 - 131072u) + (size_t)r * D;
     const float4 *__restrict__ l_src = reinterpret_cast<const float4 *>(local_in + (size_t)r * D);
-
-    if (s == 0u) {
-        float4 *__restrict__ p_dst = reinterpret_cast<float4 *>(peer_recv_base + off);
-        p_dst[tid] = l_src[tid];
-        p_dst[tid + 256u] = l_src[tid + 256u];
-        __threadfence_system();
-        __syncthreads();
-        if (tid == 0u) __atomic_store_n(peer_flag + 1u + r, ep, __ATOMIC_RELEASE);
-    }
+    float4 *__restrict__ p_dst = reinterpret_cast<float4 *>(peer_recv_base + off);
+    p_dst[tid] = l_src[tid];
+    p_dst[tid + 256u] = l_src[tid + 256u];
+    __threadfence_system();
+    __syncthreads();
     if (tid == 0u) {
+        __atomic_store_n(peer_flag + 1u + r, ep, __ATOMIC_RELEASE);
         while (__atomic_load_n(local_flag + 1u + r, __ATOMIC_ACQUIRE) < ep) {}
     }
     __syncthreads();
@@ -76,34 +73,39 @@ __global__ void __launch_bounds__(256) q4_tp2_ar_hc_norm_inject_kernel(
         br[6] = q4_round_bf16(b1.z + a1.z); br[7] = q4_round_bf16(b1.w + a1.w);
     }
 
-    const size_t s_base = (size_t)s * D;
-    const size_t base = (size_t)(r * 4u + s) * D;
-    const float inj = q4_bf16_to_f32(inject[r * 4u + s]);
-    const uint4 rh = *reinterpret_cast<const uint4 *>(h + base + d0);
-    const uint16_t *hp = reinterpret_cast<const uint16_t *>(&rh);
-    float vals[8];
-    float sum = 0.0f;
 #pragma unroll
-    for (uint32_t j = 0u; j < 8u; ++j) {
-        float v = q4_round_bf16(q4_bf16_to_f32(hp[j]) + q4_round_bf16(br[j] * inj));
-        vals[j] = v;
-        sum = fmaf(v, v, sum);
-    }
-    sum = q4_wave_sum(sum);
-    if ((tid & 31u) == 0u) s_smem[tid >> 5u] = sum;
-    __syncthreads();
-    const float tot = s_smem[0] + s_smem[1] + s_smem[2] + s_smem[3]
-                    + s_smem[4] + s_smem[5] + s_smem[6] + s_smem[7];
-    const float rinv = rsqrtf(tot / (float)D + eps);
-    uint16_t ho[8], xo[8];
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const size_t s_base = (size_t)s * D;
+        const size_t base = (size_t)(r * 4u + s) * D;
+        const float inj = q4_bf16_to_f32(inject[r * 4u + s]);
+        const uint4 rh = *reinterpret_cast<const uint4 *>(h + base + d0);
+        const uint16_t *hp = reinterpret_cast<const uint16_t *>(&rh);
+        float vals[8];
+        float sum = 0.0f;
 #pragma unroll
-    for (uint32_t j = 0u; j < 8u; ++j) {
-        ho[j] = q4_f32_to_bf16(vals[j]);
-        float y = q4_round_bf16((vals[j] * rinv) * scale[s_base + d0 + j]);
-        xo[j] = __builtin_bit_cast(uint16_t, (_Float16)y);
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            float v = q4_round_bf16(q4_bf16_to_f32(hp[j]) + q4_round_bf16(br[j] * inj));
+            vals[j] = v;
+            sum = fmaf(v, v, sum);
+        }
+        sum = q4_wave_sum(sum);
+        if ((tid & 31u) == 0u) s_smem[tid >> 5u] = sum;
+        __syncthreads();
+        const float tot = s_smem[0] + s_smem[1] + s_smem[2] + s_smem[3]
+                        + s_smem[4] + s_smem[5] + s_smem[6] + s_smem[7];
+        const float rinv = rsqrtf(tot / (float)D + eps);
+        uint16_t ho[8], xo[8];
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            ho[j] = q4_f32_to_bf16(vals[j]);
+            float y = q4_round_bf16((vals[j] * rinv) * scale[s_base + d0 + j]);
+            if constexpr (OUT_F16) xo[j] = __builtin_bit_cast(uint16_t, (_Float16)y);
+            else xo[j] = q4_f32_to_bf16(y);
+        }
+        *reinterpret_cast<uint4 *>(h + base + d0) = *reinterpret_cast<const uint4 *>(ho);
+        *reinterpret_cast<uint4 *>(x_out + base + d0) = *reinterpret_cast<const uint4 *>(xo);
+        if (s < 3u) __syncthreads();
     }
-    *reinterpret_cast<uint4 *>(h + base + d0) = *reinterpret_cast<const uint4 *>(ho);
-    *reinterpret_cast<uint4 *>(x_out + base + d0) = *reinterpret_cast<const uint4 *>(xo);
 }
 #endif
 
@@ -254,6 +256,7 @@ __global__ void __launch_bounds__(128) q4_gdn_conv_qknorm_kernel(
     conv_state[2u * ch + c] = q4_f32_to_bf16(s2);
 }
 
+template <int Q_OUT_BF16 = 0>
 __global__ void __launch_bounds__(256) q4_qsa_prep_fused_kernel(
     const uint16_t *__restrict__ q_in,
     const uint16_t *__restrict__ k_in,
@@ -263,7 +266,7 @@ __global__ void __launch_bounds__(256) q4_qsa_prep_fused_kernel(
     const float    *__restrict__ k_norm,
     const float    *__restrict__ ik_norm,
     const uint32_t *__restrict__ pos,
-    float          *__restrict__ q_out,
+    void           *__restrict__ q_out,
     uint16_t       *__restrict__ k_cache,
     uint16_t       *__restrict__ v_cache,
     uint16_t       *__restrict__ raw_cache,
@@ -274,7 +277,7 @@ __global__ void __launch_bounds__(256) q4_qsa_prep_fused_kernel(
     uint32_t        idx_heads,
     uint32_t        rotary,
     uint32_t        cap,
-    float           theta,
+    float           neg_log2_theta,
     float           eps,
     uint32_t        do_pool
 ) {
@@ -300,13 +303,18 @@ __global__ void __launch_bounds__(256) q4_qsa_prep_fused_kernel(
         float y = s_v[d];
         if (d < rotary) {
             uint32_t f = (d < half) ? d : (d - half);
-            float ang = (float)p / powf(theta, (float)f / (float)half);
-            float c = cosf(ang), s = sinf(ang);
+            float ang = (float)p * exp2f(neg_log2_theta * ((float)f / (float)half));
+            float c, s;
+            __sincosf(ang, &s, &c);
             y = (d < half) ? (s_v[f] * c - s_v[f + half] * s) : (s_v[f] * s + s_v[f + half] * c);
         }
-        y = q4_round_bf16(y);
-        if (is_q) q_out[((size_t)r * q_heads + h) * 256u + d] = y;
-        else k_cache[((size_t)h * cap + p) * 256u + d] = q4_f32_to_bf16(y);
+        if (is_q) {
+            const size_t qidx = ((size_t)r * q_heads + h) * 256u + d;
+            if constexpr (Q_OUT_BF16) static_cast<uint16_t *>(q_out)[qidx] = q4_f32_to_bf16(y);
+            else static_cast<float *>(q_out)[qidx] = q4_round_bf16(y);
+        } else {
+            k_cache[((size_t)h * cap + p) * 256u + d] = q4_f32_to_bf16(y);
+        }
         return;
     }
     if (blk < q_heads + 2u * kv_heads) {
@@ -315,14 +323,14 @@ __global__ void __launch_bounds__(256) q4_qsa_prep_fused_kernel(
         return;
     }
     const uint32_t width = (idx_heads + 1u) * 128u;
-    if (d < 128u) raw_cache[(size_t)(p & 2047u) * 128u + d] = idx_qkv[(size_t)r * width + (size_t)idx_heads * 128u + d];
+    if (d < 128u) raw_cache[(size_t)(p & (Q4_IDX_RAW_RING - 1u)) * 128u + d] = idx_qkv[(size_t)r * width + (size_t)idx_heads * 128u + d];
     if (!do_pool || (p & 3u) != 3u) return;
     __syncthreads();
     const uint32_t b = p >> 2u;
     float x = 0.0f;
     if (d < 128u) {
         float mean = 0.0f;
-        for (uint32_t k = 0u; k < 4u; ++k) mean += q4_bf16_to_f32(raw_cache[(size_t)((b * 4u + k) & 2047u) * 128u + d]);
+        for (uint32_t k = 0u; k < 4u; ++k) mean += q4_bf16_to_f32(raw_cache[(size_t)((b * 4u + k) & (Q4_IDX_RAW_RING - 1u)) * 128u + d]);
         x = q4_round_bf16(mean * 0.25f);
     }
     float tot = q4_block_sum(x * x, smem);
@@ -332,8 +340,9 @@ __global__ void __launch_bounds__(256) q4_qsa_prep_fused_kernel(
         float y = s_v[d];
         if (d < rotary) {
             uint32_t f = (d < half) ? d : (d - half);
-            float ang = (float)(b * 4u) / powf(theta, (float)f / (float)half);
-            float c = cosf(ang), s = sinf(ang);
+            float ang = (float)(b * 4u) * exp2f(neg_log2_theta * ((float)f / (float)half));
+            float c, s;
+            __sincosf(ang, &s, &c);
             y = (d < half) ? (s_v[f] * c - s_v[f + half] * s) : (s_v[f] * s + s_v[f + half] * c);
         }
         pool_cache[(size_t)b * 128u + d] = q4_f32_to_bf16(y);

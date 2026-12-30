@@ -37,37 +37,43 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m32_kernel(
     const uint32_t ng = K >> 5u;
     if ((nt << 4u) >= N) return;
 
-    const uint16_t *sc_base = args.sc[pi] + ((size_t)nt * ng) * 16u;
+    using S_t = typename std::conditional<(BITS == 40), uint32_t, uint16_t>::type;
+    const S_t *sc_base = reinterpret_cast<const S_t *>(args.sc[pi]) + ((size_t)nt * ng) * 16u;
     const uint32_t k_start = (uint32_t)wave;
     const uint32_t k_step  = (uint32_t)NW_K;
     q4_f32x8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     q4_f32x8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     if (k_start < ng) {
-        using W_t = typename std::conditional<(BITS == 4), uint32_t, uint64_t>::type;
+        using W_t = typename std::conditional<(BITS == 4 || BITS == 40), uint32_t, uint64_t>::type;
         const W_t *w_base = static_cast<const W_t *>(args.w[pi]) + ((size_t)nt * ng) * 64u;
-        _Float16 sc_cur = __builtin_bit_cast(_Float16, __builtin_nontemporal_load(sc_base + (size_t)k_start * 16u + (uint32_t)lane16));
+        S_t sc_cur = __builtin_nontemporal_load(sc_base + (size_t)k_start * 16u + (uint32_t)lane16);
         W_t r0_cur = __builtin_nontemporal_load(w_base + (size_t)k_start * 64u + lane);
         W_t r1_cur = __builtin_nontemporal_load(w_base + (size_t)k_start * 64u + 32u + lane);
 
         for (uint32_t kg = k_start; kg < ng; kg += k_step) {
             const uint32_t kg_nxt = kg + k_step;
-            _Float16 sc_nxt = sc_cur;
+            S_t sc_nxt = sc_cur;
             W_t r0_nxt = r0_cur, r1_nxt = r1_cur;
             if (kg_nxt < ng) {
-                sc_nxt = __builtin_bit_cast(_Float16, __builtin_nontemporal_load(sc_base + (size_t)kg_nxt * 16u + (uint32_t)lane16));
+                sc_nxt = __builtin_nontemporal_load(sc_base + (size_t)kg_nxt * 16u + (uint32_t)lane16);
                 const W_t *wtn = w_base + (size_t)kg_nxt * 64u;
                 r0_nxt = __builtin_nontemporal_load(wtn + lane);
                 r1_nxt = __builtin_nontemporal_load(wtn + 32u + lane);
             }
             const uint32_t k_grp = kg << 5u;
             q4_dense_f16x8 bv0, bv1;
-            if constexpr (BITS == 4) {
-                bv0 = q4_dequant_i4x8_to_f16x8(r0_cur, sc_cur);
-                bv1 = q4_dequant_i4x8_to_f16x8(r1_cur, sc_cur);
+            if constexpr (BITS == 40) {
+                bv0 = q4_dequant_a4x8_to_f16x8(r0_cur, sc_cur);
+                bv1 = q4_dequant_a4x8_to_f16x8(r1_cur, sc_cur);
+            } else if constexpr (BITS == 4) {
+                const _Float16 hs = __builtin_bit_cast(_Float16, sc_cur);
+                bv0 = q4_dequant_i4x8_to_f16x8(r0_cur, hs);
+                bv1 = q4_dequant_i4x8_to_f16x8(r1_cur, hs);
             } else {
-                bv0 = q4_dequant_i8x8_to_f16x8(r0_cur, sc_cur);
-                bv1 = q4_dequant_i8x8_to_f16x8(r1_cur, sc_cur);
+                const _Float16 hs = __builtin_bit_cast(_Float16, sc_cur);
+                bv0 = q4_dequant_i8x8_to_f16x8(r0_cur, hs);
+                bv1 = q4_dequant_i8x8_to_f16x8(r1_cur, hs);
             }
             q4_dense_f16x8 av0 = {0,0,0,0,0,0,0,0}, av1 = {0,0,0,0,0,0,0,0};
             if (mv0) {

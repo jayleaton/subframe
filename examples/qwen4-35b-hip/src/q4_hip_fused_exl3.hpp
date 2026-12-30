@@ -495,16 +495,17 @@ static inline void q4_launch_exl3_fused_wmma_bits(
 template <int OUT_F32>
 static inline void q4_project_exl3_multi(
     const uint16_t *x_bf16, const Q4DevProj *const *projs, void *const *outs, uint32_t count,
-    _Float16 *xh_scratch, uint32_t M, hipStream_t stream, float *splitk_tmp = nullptr
+    _Float16 *xh_scratch, uint32_t M, hipStream_t stream, float *splitk_tmp = nullptr, int pre_quant = 0
 ) {
     uint32_t K = projs[0]->K;
     uint32_t k0 = projs[0]->kind;
-    bool all_tiled = (k0 == Q4_PROJ_INT8_W32_TILED || k0 == Q4_PROJ_INT4_W32_TILED);
+    bool all_tiled = (k0 == Q4_PROJ_INT8_W32_TILED || k0 == Q4_PROJ_INT4_W32_TILED
+                      || k0 == Q4_PROJ_AFFINE4_W32_TILED || k0 == Q4_PROJ_INT8_W128_TILED);
     for (uint32_t i = 0u; i < count && all_tiled; ++i) {
         if (projs[i]->kind != k0 || projs[i]->K != K) all_tiled = false;
     }
     if (all_tiled) {
-        q4_project_tiled_i8_multi<OUT_F32>(x_bf16, projs, outs, count, M, stream);
+        q4_project_tiled_i8_multi<OUT_F32>(x_bf16, projs, outs, count, M, stream, xh_scratch, pre_quant);
         return;
     }
     uint32_t kb = projs[0]->k_bits;

@@ -444,3 +444,12 @@ SfStatus q4_backend_draft_propose(
     }
     return SF_OK;
 }
+
+SfStatus q4_backend_draft_propose_sampled(
+    Q4Backend *be, Q4DrafterBe *dr,
+    const SfDraftProposeInput *in, const SfSlotSamplingParamsV1 *slot_sampling,
+    SfDraftProposeOutput *out, char *err, size_t err_cap
+) {
+    (void)slot_sampling;
+    return q4_backend_draft_propose(be, dr, in, out, err, err_cap);
+}

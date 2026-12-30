@@ -512,6 +512,8 @@ const void *sf_core_query_extension_v1(const char *ext_id);
 
 /* Opt-in v1.x extension for per-slot stochastic sampling inside step() (including USE_MTP). */
 #define SF_EXT_SAMPLING_STEP_V1 "subframe.sampling_step.v1"
+/* Opt-in v1.x extension for per-slot keyed stochastic draft proposal. */
+#define SF_EXT_SAMPLED_DRAFT_V1 "subframe.sampled_draft.v1"
 
 typedef struct SfSlotSamplingParamsV1 {
     float    temperature; /* <= 0.0f selects greedy argmax for this slot */
@@ -527,6 +529,12 @@ typedef struct SfSamplingStepExtV1 {
                              const SfSlotSamplingParamsV1 *slot_sampling,
                              SfStepOutput *out, SfStepTelemetry *opt_tel);
 } SfSamplingStepExtV1;
+
+typedef struct SfDraftProposeSampledExtV1 {
+    SfExtensionHeader header;
+    SfStatus (*draft_propose_sampled)(SfCore *core, SfDrafter *drafter, const SfDraftProposeInput *in,
+                                      const SfSlotSamplingParamsV1 *slot_sampling, SfDraftProposeOutput *out);
+} SfDraftProposeSampledExtV1;
 
 /* Compile-Time ABI Layout Assertions (mirrored in crates/rk-abi) */
 SF_STATIC_ASSERT(sizeof(SfExtensionHeader) == 8u, "SfExtensionHeader size");
@@ -580,6 +588,8 @@ SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, draft_clone_slot) == 176u, "SfCoreVtab
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, vision_encode) == 216u, "SfCoreVtableV1.vision_encode offset");
 SF_STATIC_ASSERT(sizeof(SfSamplingStepExtV1) == 16u, "SfSamplingStepExtV1 size");
 SF_STATIC_ASSERT(offsetof(SfSamplingStepExtV1, step_sampled) == 8u, "SfSamplingStepExtV1.step_sampled offset");
+SF_STATIC_ASSERT(sizeof(SfDraftProposeSampledExtV1) == 16u, "SfDraftProposeSampledExtV1 size");
+SF_STATIC_ASSERT(offsetof(SfDraftProposeSampledExtV1, draft_propose_sampled) == 8u, "SfDraftProposeSampledExtV1.draft_propose_sampled offset");
 #endif
 
 #ifdef __cplusplus

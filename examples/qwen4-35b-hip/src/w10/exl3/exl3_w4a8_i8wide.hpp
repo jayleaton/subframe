@@ -74,8 +74,12 @@ __device__ __forceinline__ void prepack_nb_group_body(const Exl3W4A8PrepackGroup
 }
 
 // 256M x 256N x 64K double-buffered W4A8 core (512T = 4x4 waves of 64x64, 64 KiB LDS, N-block-major B, K % 64 == 0).
-__device__ __forceinline__ void w4a8_i8core_256x256_bk64(const Exl3W4A8DenseMat& mat, int row0, int cnt, int nb0,
-                                                         int nb1, bool has_nb1, int K) {
+// Emits per-output fp32 values of the ptw1 cores: `EmitFn(long long g_row, int col_base, o4, lane)`.
+template <typename EmitFn>
+__device__ __forceinline__ void w4a8_i8wide_tile_256x256_bk64(const int8_t* xq, const float* x_scale,
+                                                              const float* x_sum, const uint32_t* B, const __half* svh,
+                                                              int row0, int cnt, int nb0, int nb1, bool has_nb1, int K,
+                                                              EmitFn&& emit) {
 #if TF_DEVICE_WMMA_GFX12
     union StageMem {
         struct {
@@ -97,11 +101,11 @@ __device__ __forceinline__ void w4a8_i8core_256x256_bk64(const Exl3W4A8DenseMat&
     const int n_k32 = K >> 5;
 
     const int a_row = tid >> 1, a_half = tid & 1;
-    const int8_t* x_tile = uniform_ptr(mat.xq + static_cast<long long>(row0) * K);
+    const int8_t* x_tile = uniform_ptr(xq + static_cast<long long>(row0) * K);
     const uint32_t xoff = static_cast<uint32_t>(min(a_row, cnt - 1)) * static_cast<uint32_t>(K) +
                           static_cast<uint32_t>(a_half * 16);
     const int b_nb_sel = tid >> 8, b_t = tid & 255;
-    const uint32_t* w_base = uniform_ptr(mat.T + static_cast<long long>(b_nb_sel ? nb1 : nb0) * n_k32 * 1024) +
+    const uint32_t* w_base = uniform_ptr(B + static_cast<long long>(b_nb_sel ? nb1 : nb0) * n_k32 * 1024) +
                              b_t * 4;
 
     u32x4 rx, rw;
@@ -178,8 +182,8 @@ __device__ __forceinline__ void w4a8_i8core_256x256_bk64(const Exl3W4A8DenseMat&
     lds_barrier();
 
     if (tid < 256) {
-        sm.e.sc[tid] = tid < cnt ? (kW8Scale * mat.x_scale[row0 + tid]) : 0.f;
-        sm.e.sm[tid] = tid < cnt ? (kW8Bias * mat.x_sum[row0 + tid]) : 0.f;
+        sm.e.sc[tid] = tid < cnt ? (kW8Scale * x_scale[row0 + tid]) : 0.f;
+        sm.e.sm[tid] = tid < cnt ? (kW8Bias * x_sum[row0 + tid]) : 0.f;
     }
     lds_barrier();
 
@@ -187,7 +191,7 @@ __device__ __forceinline__ void w4a8_i8core_256x256_bk64(const Exl3W4A8DenseMat&
     const int e_w8 = wave & 7;
     const int col_base = (e_nb_sel ? nb1 : nb0) * 128 + 4 * lane;
     float sv[4];
-    load4_f16(mat.svh, col_base, sv);
+    load4_f16(svh, col_base, sv);
 #pragma unroll
     for (int half_wm = 0; half_wm < 2; ++half_wm) {
         if (half_wm * 128 >= cnt) break;
@@ -220,16 +224,25 @@ __device__ __forceinline__ void w4a8_i8core_256x256_bk64(const Exl3W4A8DenseMat&
                         fwht128(v, lane);
                         float o4[4] = {v[0] * kHadScale * sv[0], v[1] * kHadScale * sv[1],
                                        v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]};
-                        ptw1_store4_nt(mat.y, mat.y_kind, static_cast<long long>(row0 + row) * mat.N + col_base, o4);
+                        emit(static_cast<long long>(row0 + row), col_base, o4, lane);
                     }
                 }
             }
         }
     }
 #else
-    (void)mat, (void)row0, (void)cnt, (void)nb0, (void)nb1, (void)has_nb1, (void)K;
+    (void)xq, (void)x_scale, (void)x_sum, (void)B, (void)svh, (void)row0, (void)cnt, (void)nb0, (void)nb1, (void)has_nb1,
+        (void)K, (void)emit;
     __builtin_trap();
 #endif
+}
+
+__device__ __forceinline__ void w4a8_i8core_256x256_bk64(const Exl3W4A8DenseMat& mat, int row0, int cnt, int nb0,
+                                                         int nb1, bool has_nb1, int K) {
+    w4a8_i8wide_tile_256x256_bk64(mat.xq, mat.x_scale, mat.x_sum, mat.T, mat.svh, row0, cnt, nb0, nb1, has_nb1, K,
+                                  [&](long long g_row, int col_base, const float (&o4)[4], int) {
+                                      ptw1_store4_nt(mat.y, mat.y_kind, g_row * mat.N + col_base, o4);
+                                  });
 }
 
 // 256M x 128N x 32K double-buffered W4A8 core (256T = 4x2 waves of 64x64, 24 KiB LDS -> 2 WGs/CU, N-block-major B).

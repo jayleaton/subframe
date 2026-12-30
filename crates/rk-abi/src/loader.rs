@@ -5,9 +5,10 @@ use crate::consts::{SF_ABI_VERSION_MAJOR, SF_OK};
 use crate::error::{AbiError, StatusCode};
 use crate::types::{SfDeviceCaps, SfIsaCaps};
 use crate::vtable::{
-    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SF_EXT_SAMPLING_STEP_V1,
-    SfCoreExportV1Fn, SfCoreQueryExtensionV1Fn, SfCoreVtableV1, SfExtensionHeader,
-    SfSamplingStepExtV1, SfSamplingStepFn,
+    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SF_EXT_SAMPLED_DRAFT_V1,
+    SF_EXT_SAMPLING_STEP_V1, SfCoreExportV1Fn, SfCoreQueryExtensionV1Fn, SfCoreVtableV1,
+    SfDraftProposeSampledExtV1, SfDraftProposeSampledFn, SfExtensionHeader, SfSamplingStepExtV1,
+    SfSamplingStepFn,
 };
 use core::ffi::{CStr, c_char, c_void};
 use core::mem::size_of;
@@ -22,6 +23,7 @@ pub struct CoreLibrary {
     vtable: *const SfCoreVtableV1,
     query_extension: Option<SfCoreQueryExtensionV1Fn>,
     sampling_step_ext: Option<SfSamplingStepFn>,
+    draft_propose_sampled_ext: Option<SfDraftProposeSampledFn>,
 }
 
 // SAFETY: `CoreLibrary` only owns the immutable vtable pointer and OS shared-library
@@ -70,12 +72,14 @@ impl CoreLibrary {
         };
 
         let sampling_step_ext = resolve_sampling_step_ext(query_extension)?;
+        let draft_propose_sampled_ext = resolve_draft_propose_sampled_ext(query_extension)?;
 
         Ok(Arc::new(Self {
             _dynamic: Some(lib),
             vtable: vtable_ptr,
             query_extension,
             sampling_step_ext,
+            draft_propose_sampled_ext,
         }))
     }
 
@@ -102,11 +106,13 @@ impl CoreLibrary {
         let ptr = ptr::from_ref(vtable);
         validate_vtable_ptr(ptr)?;
         let sampling_step_ext = resolve_sampling_step_ext(query_extension)?;
+        let draft_propose_sampled_ext = resolve_draft_propose_sampled_ext(query_extension)?;
         Ok(Arc::new(Self {
             _dynamic: None,
             vtable: ptr,
             query_extension,
             sampling_step_ext,
+            draft_propose_sampled_ext,
         }))
     }
 
@@ -173,6 +179,18 @@ impl CoreLibrary {
     #[must_use]
     pub fn sampling_step_fn(&self) -> Option<SfSamplingStepFn> {
         self.sampling_step_ext
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_sampled_draft_ext(&self) -> bool {
+        self.draft_propose_sampled_ext.is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn draft_propose_sampled_fn(&self) -> Option<SfDraftProposeSampledFn> {
+        self.draft_propose_sampled_ext
     }
 
     /// Safely retrieve the calling thread's last error via `core_last_error(NULL)`.
@@ -253,6 +271,35 @@ fn resolve_sampling_step_ext(
     let f = table
         .step_sampled
         .ok_or(AbiError::MissingRequiredFn("step_sampled"))?;
+    Ok(Some(f))
+}
+
+fn resolve_draft_propose_sampled_ext(
+    query_extension: Option<SfCoreQueryExtensionV1Fn>,
+) -> Result<Option<SfDraftProposeSampledFn>, AbiError> {
+    let Some(query_fn) = query_extension else {
+        return Ok(None);
+    };
+    let c_id = CString::new(SF_EXT_SAMPLED_DRAFT_V1).expect("static ext_id has no NUL");
+    // SAFETY: `c_id` is a valid NUL-terminated C string and `query_fn` lives as long as `CoreLibrary`.
+    let ptr = unsafe { query_fn(c_id.as_ptr()) };
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let min_size = size_of::<SfDraftProposeSampledExtV1>();
+    // SAFETY: Extension tables start with `SfExtensionHeader`.
+    let header = unsafe { ptr.cast::<SfExtensionHeader>().read() };
+    validate_descriptor_header(
+        "SfDraftProposeSampledExtV1",
+        header.struct_size,
+        min_size,
+        header.abi_version,
+    )?;
+    // SAFETY: `header.struct_size >= size_of::<SfDraftProposeSampledExtV1>()`.
+    let table = unsafe { &*ptr.cast::<SfDraftProposeSampledExtV1>() };
+    let f = table
+        .draft_propose_sampled
+        .ok_or(AbiError::MissingRequiredFn("draft_propose_sampled"))?;
     Ok(Some(f))
 }
 

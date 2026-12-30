@@ -6,6 +6,7 @@
 #define Q4_HIP_DENSE_HPP
 
 #include "q4_hip_common.hpp"
+#include "q4_hip_dense_lds.hpp"
 #include <type_traits>
 
 typedef __bf16   q4_bf16x8      __attribute__((ext_vector_type(8)));
@@ -25,14 +26,10 @@ static __device__ __forceinline__ q4_dense_f16x8 q4_load_bf16x8_as_f16x8(const u
     return __builtin_bit_cast(q4_dense_f16x8, out);
 #else
     q4_dense_f16x8 v;
-    v[0] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.x & 0xFFFFu));
-    v[1] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.x >> 16u));
-    v[2] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.y & 0xFFFFu));
-    v[3] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.y >> 16u));
-    v[4] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.z & 0xFFFFu));
-    v[5] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.z >> 16u));
-    v[6] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.w & 0xFFFFu));
-    v[7] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.w >> 16u));
+    v[0] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.x & 0xFFFFu)); v[1] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.x >> 16u));
+    v[2] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.y & 0xFFFFu)); v[3] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.y >> 16u));
+    v[4] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.z & 0xFFFFu)); v[5] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.z >> 16u));
+    v[6] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.w & 0xFFFFu)); v[7] = (_Float16)q4_bf16_to_f32((uint16_t)(raw.w >> 16u));
     return v;
 #endif
 }
@@ -495,6 +492,14 @@ static inline void q4_launch_dense_proj(
         return;
     }
     if (M > 16u && p.N >= 16u && (p.K & 15u) == 0u) {
+        if constexpr (PROJ_KIND == Q4_PROJ_BF16 || PROJ_KIND == Q4_PROJ_F16) {
+            if (M >= 32u && p.N >= 64u && (p.K & 63u) == 0u) {
+                dim3 g((p.N + 63u) / 64u, (M + 63u) / 64u);
+                q4_dense_bf16_lds_wmma_kernel<(PROJ_KIND == Q4_PROJ_F16) ? 1 : 0, OUT_F32><<<g, 256, 0, stream>>>(
+                    x_bf16, (const uint16_t *)p.w, y_out, M, p.K, p.N);
+                return;
+            }
+        }
         if (M >= 32u) {
             dim3 g((p.N + 63u) / 64u, (M + 63u) / 64u);
             q4_dense_wmma_kernel<PROJ_KIND, OUT_F32, 2><<<g, 128, 0, stream>>>(

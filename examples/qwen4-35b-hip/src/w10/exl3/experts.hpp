@@ -33,12 +33,21 @@ __device__ __forceinline__ float round_bf16(float v) {
     return __uint_as_float(((u + (((u >> 16) & 1u) + 0x7fffu)) >> 16) << 16);
 }
 
+// Chunks of an expert's n members past its first `chunk`, appended to xitems as place | chunk << 16 (count at
+// xitems[0] once the block finishes): the verify kernels' extra work items.
+__device__ __forceinline__ void append_chunks(int* xitems, int* sh_count, int chunk, int place, int n) {
+    if (xitems == nullptr || chunk <= 0 || n <= chunk) return;
+    const int extra = (n - 1) / chunk;
+    const int at = atomicAdd(sh_count, extra);
+    for (int c = 1; c <= extra; ++c) xitems[at + c] = place | (c << 16);
+}
+
 // Single-block 512T (16-wave) register-top-k router + bf16 softmax + shared gate + ascending grouping (M<=MAXR,
 // E<=256); a wave takes rows wave, wave + 16, .. with the same per-row steps at any M.
 template <int MAXR = 16>
 __device__ __forceinline__ void select_group_body(const float* logits, int* pick, float* wts, int* uids, int* ucount,
                                                   int* members, int M, int E, int top_k, int include_shared,
-                                                  int maxm) {
+                                                  int maxm, int* xitems = nullptr, int chunk = 0) {
     constexpr int kMaxE = 257;
     constexpr int kWords = (MAXR * 9 + 31) / 32;
     __shared__ uint32_t mask[kMaxE][kWords];
@@ -48,6 +57,8 @@ __device__ __forceinline__ void select_group_body(const float* logits, int* pick
     __shared__ int wave_tot[9];
 
     const int tid = threadIdx.x;
+    (void)xitems;
+    (void)chunk;
     const int lane = tid & 31;
     const int wave = tid >> 5;
     const int slots = top_k + include_shared;

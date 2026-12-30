@@ -415,6 +415,7 @@ SfStatus q4_st_open_ple(Q4StIndex *idx, const char *model_dir, char *err, size_t
     hbuf[hlen] = '\0';
     uint64_t base = 8ull + hlen;
     idx->ple_fd = fd;
+    idx->ple_file_size = fsize;
 
     idx->ple_shards = (Q4PleShardView *)calloc(256u, sizeof(Q4PleShardView));
     if (idx->ple_shards == NULL) { free(hbuf); return SF_ERR_OUT_OF_MEMORY; }

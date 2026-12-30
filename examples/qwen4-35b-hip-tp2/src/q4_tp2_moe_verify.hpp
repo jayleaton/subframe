@@ -18,7 +18,7 @@ using namespace tf_exl3;
 
 template <int NWORDS>
 struct RouterCompactSm {
-    __attribute__((aligned(8))) uint32_t mask[256][NWORDS];
+    __attribute__((aligned(16))) uint32_t mask[256][NWORDS];
     uint32_t wmask[256];
     uint32_t active_bits[8];
     uint32_t sh_items[8];
@@ -53,7 +53,7 @@ __device__ __forceinline__ WorkItem unpack_work_item(uint32_t w) {
     return it;
 }
 
-template <int THREADS, int NWORDS>
+template <int THREADS, int NWORDS, int SK = 1>
 __device__ __forceinline__ void router_select_group_compact(
     RouterCompactSm<NWORDS> &sm, const float *__restrict__ logits, float *__restrict__ wts,
     int *__restrict__ members, uint32_t *__restrict__ work_items, int *__restrict__ work_meta,
@@ -62,10 +62,18 @@ __device__ __forceinline__ void router_select_group_compact(
     constexpr int kWaves = THREADS / 32;
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, wave = tid >> 5;
     const int slots = top_k + include_shared;
+    const bool pack_routed = (top_k == 8 && include_shared == 1);
+    const size_t stride_sk = (size_t)M * (size_t)(E + 1);
 
     for (int e = tid; e < E; e += THREADS) {
         if constexpr (NWORDS == 2) {
             *reinterpret_cast<uint64_t *>(&sm.mask[e][0]) = 0ull;
+        } else if constexpr (NWORDS == 4 || NWORDS == 8 || NWORDS == 16) {
+            sm.wmask[e] = 0u;
+#pragma unroll
+            for (int w = 0; w < NWORDS; w += 4) {
+                *reinterpret_cast<uint4 *>(&sm.mask[e][w]) = make_uint4(0u, 0u, 0u, 0u);
+            }
         } else {
             sm.wmask[e] = 0u;
 #pragma unroll
@@ -82,12 +90,23 @@ __device__ __forceinline__ void router_select_group_compact(
     __syncthreads();
 
     for (int row = wave; row < M; row += kWaves) {
-        const float *row_l = logits + (long long)row * (E + 1);
+        const float *row_l = logits + (size_t)row * (E + 1);
         float lv[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int id = lane + j * 32;
-            lv[j] = (id < E) ? *gl(row_l + id) : -INFINITY;
+            if (id < E) {
+                if constexpr (SK == 2) {
+                    lv[j] = *gl(row_l + id) + *gl(row_l + stride_sk + id);
+                } else if constexpr (SK == 4) {
+                    lv[j] = (*gl(row_l + id) + *gl(row_l + stride_sk + id))
+                          + (*gl(row_l + 2u * stride_sk + id) + *gl(row_l + 3u * stride_sk + id));
+                } else {
+                    lv[j] = *gl(row_l + id);
+                }
+            } else {
+                lv[j] = -INFINITY;
+            }
         }
         float my_top = 0.f;
         int my_idx = 0;
@@ -132,21 +151,31 @@ __device__ __forceinline__ void router_select_group_compact(
         }
         if (lane < top_k) {
             const int q = row * slots + lane;
-            const int qw = q >> 5;
+            const int qb = pack_routed ? (row * 8 + lane) : q;
+            const int qw = qb >> 5;
             wts[q] = round_bf16(my_ev / total);
-            atomicOr(&sm.mask[my_idx][qw], 1u << (q & 31));
+            atomicOr(&sm.mask[my_idx][qw], 1u << (qb & 31));
             if constexpr (NWORDS > 2) atomicOr(&sm.wmask[my_idx], 1u << qw);
             atomicOr(&sm.active_bits[my_idx >> 5], 1u << (my_idx & 31));
         }
         if (lane == top_k && include_shared) {
-            const float gate = round_bf16(*gl(row_l + E));
+            float raw_g;
+            if constexpr (SK == 2) {
+                raw_g = *gl(row_l + E) + *gl(row_l + stride_sk + E);
+            } else if constexpr (SK == 4) {
+                raw_g = (*gl(row_l + E) + *gl(row_l + stride_sk + E))
+                      + (*gl(row_l + 2u * stride_sk + E) + *gl(row_l + 3u * stride_sk + E));
+            } else {
+                raw_g = *gl(row_l + E);
+            }
+            const float gate = round_bf16(raw_g);
             const int q = row * slots + top_k;
             wts[q] = round_bf16(1.f / (1.f + expf(-gate)));
         }
     }
     __syncthreads();
 
-    const int w_hi = (M * slots + 31) >> 5;
+    const int w_hi = ((pack_routed ? (M * 8) : (M * slots)) + 31) >> 5;
     if (tid < E) {
         const int e = tid;
         const uint32_t abw = sm.active_bits[e >> 5];
@@ -157,7 +186,10 @@ __device__ __forceinline__ void router_select_group_compact(
                 for (int w = 0; w < w_hi && w < 2; ++w) {
                     const uint32_t m = sm.mask[e][w];
                     if (m) {
-                        if (cnt == 0) first_p = (w << 5) + (__ffs(m) - 1);
+                        if (cnt == 0) {
+                            const int qr = (w << 5) + (__ffs(m) - 1);
+                            first_p = pack_routed ? (qr + (qr >> 3)) : qr;
+                        }
                         cnt += __popc(m);
                     }
                 }
@@ -167,7 +199,10 @@ __device__ __forceinline__ void router_select_group_compact(
                     const int w = __ffs(wm) - 1;
                     wm &= wm - 1u;
                     const uint32_t m = sm.mask[e][w];
-                    if (cnt == 0) first_p = (w << 5) + (__ffs(m) - 1);
+                    if (cnt == 0) {
+                        const int qr = (w << 5) + (__ffs(m) - 1);
+                        first_p = pack_routed ? (qr + (qr >> 3)) : qr;
+                    }
                     cnt += __popc(m);
                 }
             }
@@ -182,7 +217,8 @@ __device__ __forceinline__ void router_select_group_compact(
                         uint32_t m = sm.mask[e][w];
                         while (m) {
                             const int b = __ffs(m) - 1;
-                            members[off + j++] = (w << 5) + b;
+                            const int qr = (w << 5) + b;
+                            members[off + j++] = pack_routed ? (qr + (qr >> 3)) : qr;
                             m &= m - 1u;
                         }
                     }
@@ -194,7 +230,8 @@ __device__ __forceinline__ void router_select_group_compact(
                         uint32_t m = sm.mask[e][w];
                         while (m) {
                             const int b = __ffs(m) - 1;
-                            members[off + j++] = (w << 5) + b;
+                            const int qr = (w << 5) + b;
+                            members[off + j++] = pack_routed ? (qr + (qr >> 3)) : qr;
                             m &= m - 1u;
                         }
                     }
@@ -288,12 +325,13 @@ __device__ __forceinline__ int item_load_p(
 }
 
 /* Stage [0..sub) rows of x[row, k0..k0+kc) * suh -> fwht128 * kHadScale -> xs[m * ldx + off] as FP16. */
+template <int NW = 8>
 __device__ __forceinline__ void stage_x_rot_f16(
     const void *x, int x_kind, const __half *suh_base, _Float16 *xs,
     int my_p, int sub, int slots, int K, int k0, int kc, int ldx, int wave, int lane
 ) {
     const int blks = kc >> 7;
-    for (int idx = wave; idx < sub * blks; idx += 8) {
+    for (int idx = wave; idx < sub * blks; idx += NW) {
         const int m = idx / blks;
         const int off = (idx % blks) * 128 + 4 * lane;
         const int row = __shfl(my_p, m, 32) / slots;
@@ -339,17 +377,17 @@ struct WmmaTileFetch {
     }
 };
 
-/* WN=8, WK=1, NT=1 GFX12 WMMA 16x16x16_f16 K-loop over 1..16 rows with chunked activation staging. */
+/* 2-deep overlapped VMEM prefetch + ping-pong ws[2] GFX12 WMMA K-loop (<=50 VGPRs, 1 barrier/K-tile). */
 #if TF_DEVICE_WMMA_GFX12
 template <int K2, typename StageFn>
-__device__ __forceinline__ tf::exl3::f32x8 run_wmma_chunked(
-    const uint32_t *T, int N, int nb, int wave, int lane, int kt0, int n_kt, int chunk_kt,
-    _Float16 *xs, int ldx, uint32_t *ws_w, int sub, StageFn &&stage_chunk
+__device__ __forceinline__ tf::exl3::f32x8 run_wmma_chunked_pp(
+    const uint32_t *T, int N, int nb, int wave_l, int lane, int kt0, int n_kt, int chunk_kt,
+    _Float16 *xs, int ldx, uint32_t *ws0, uint32_t *ws1, int sub, StageFn &&stage_chunk
 ) {
     constexpr int TW = 4 * K2;
     using Fetch = WmmaTileFetch<K2>;
     const long long stride_k = (long long)(N >> 4) * TW;
-    const uint32_t *strip = T + (long long)nb * (8LL * TW) + (long long)kt0 * stride_k + (long long)wave * TW;
+    const uint32_t *strip = T + (long long)nb * (8LL * TW) + (long long)kt0 * stride_k + (long long)wave_l * TW;
     const tf::exl3::CompactWin<K2> win(lane);
     const int m = lane & 15, h = lane >> 4;
     const int mr = (m < sub) ? m : 0;
@@ -364,6 +402,8 @@ __device__ __forceinline__ tf::exl3::f32x8 run_wmma_chunked(
     };
     typename Fetch::RegT pf0 = pf_load(0);
     typename Fetch::RegT pf1 = pf_load(1);
+    Fetch::store(ws0, pf0, lane);
+    pf0 = pf_load(2);
 
     for (int c0 = 0; c0 < n_kt; c0 += chunk_kt) {
         if (c0 > 0) lds_barrier();
@@ -371,26 +411,24 @@ __device__ __forceinline__ tf::exl3::f32x8 run_wmma_chunked(
         lds_barrier();
         const int c_end = (c0 + chunk_kt < n_kt) ? (c0 + chunk_kt) : n_kt;
         for (int j = c0; j < c_end; j += 2) {
-            __builtin_amdgcn_wave_barrier();
-            Fetch::store(ws_w, pf0, lane);
-            pf0 = pf_load(j + 2);
-            __builtin_amdgcn_wave_barrier();
+            Fetch::store(ws1, pf1, lane);
+            pf1 = pf_load(j + 3);
             {
                 const int kx = ((j - c0) << 4) + 8 * h;
                 const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8 *>(xs + mr * ldx + kx);
-                const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws_w, win);
+                const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws0, win);
                 acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc);
             }
-            if (j + 1 < c_end) {
-                __builtin_amdgcn_wave_barrier();
-                Fetch::store(ws_w, pf1, lane);
-                pf1 = pf_load(j + 3);
-                __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_wave_barrier();
+            Fetch::store(ws0, pf0, lane);
+            pf0 = pf_load(j + 4);
+            {
                 const int kx = (((j + 1) - c0) << 4) + 8 * h;
                 const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8 *>(xs + mr * ldx + kx);
-                const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws_w, win);
+                const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws1, win);
                 acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc);
             }
+            __builtin_amdgcn_wave_barrier();
         }
     }
     return acc;

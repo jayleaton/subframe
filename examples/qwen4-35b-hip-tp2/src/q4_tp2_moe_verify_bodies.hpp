@@ -11,19 +11,20 @@
 namespace q4_tp2_moe {
 
 __device__ __forceinline__ int pick_gu_kchunk(int sub, int k_slice) {
-    int kc = (sub <= 2) ? 1024 : ((sub <= 4) ? 512 : ((sub <= 8) ? 256 : 128));
+    int kc = (sub <= 1) ? 2048 : ((sub <= 2) ? 1024 : ((sub <= 4) ? 512 : ((sub <= 8) ? 256 : 128)));
     if (kc > k_slice) kc = k_slice;
     return kc;
 }
 
 #if TF_DEVICE_WMMA_GFX12
 
-/* Execute one WN=8, WK=1, NT=1 gate or up projection over `sub` rows (1..16) and emit per-row 4-float chunks via EmitFn. */
+/* Execute one WN=8 (N=128, 256T) gate or up projection over `sub` rows (1..16) with 2-deep ping-pong WMMA. */
 template <int K2_R, int K2_S, typename EmitFn>
-__device__ __forceinline__ void gu_exec_mat(
-    const GateUpVerifyArgs &a, const WorkItem &it, int my_p, int nb, int k_start, int k_slice,
+__device__ __forceinline__ void gu_exec_mat_w8(
+    const GateUpVerifyArgs &a, const WorkItem &it, int nb, int my_p, int k_start, int k_slice,
     const uint32_t *T, const __half *suh_base,
-    _Float16 *xs, float (*red)[128], uint32_t *ws_w, int wave, int lane, EmitFn &&emit_row
+    _Float16 *xs, float (*red)[128], uint32_t *ws0, uint32_t *ws1,
+    int wave, int lane, EmitFn &&emit_row
 ) {
     const int kt0 = k_start >> 4;
     const int n_kt = k_slice >> 4;
@@ -31,13 +32,13 @@ __device__ __forceinline__ void gu_exec_mat(
     const int ldx = kc + 8;
     const int chunk_kt = kc >> 4;
     auto stage = [&](int c0) {
-        stage_x_rot_f16(a.x, a.x_kind, suh_base, xs, my_p, it.sub, a.slots, a.K, k_start + (c0 << 4), kc, ldx, wave, lane);
+        stage_x_rot_f16<8>(a.x, a.x_kind, suh_base, xs, my_p, it.sub, a.slots, a.K, k_start + (c0 << 4), kc, ldx, wave, lane);
     };
     tf::exl3::f32x8 acc;
     if (it.is_shared) {
-        acc = run_wmma_chunked<K2_S>(T, a.N, nb, wave, lane, kt0, n_kt, chunk_kt, xs, ldx, ws_w, it.sub, stage);
+        acc = run_wmma_chunked_pp<K2_S>(T, a.N, nb, wave, lane, kt0, n_kt, chunk_kt, xs, ldx, ws0, ws1, it.sub, stage);
     } else {
-        acc = run_wmma_chunked<K2_R>(T, a.N, nb, wave, lane, kt0, n_kt, chunk_kt, xs, ldx, ws_w, it.sub, stage);
+        acc = run_wmma_chunked_pp<K2_R>(T, a.N, nb, wave, lane, kt0, n_kt, chunk_kt, xs, ldx, ws0, ws1, it.sub, stage);
     }
 
     const int m = lane & 15, h = lane >> 4;
@@ -62,7 +63,54 @@ __device__ __forceinline__ void gu_exec_mat(
     }
 }
 
-/* Split-K / split-mat gate/up (SK=1..4): 6.25 KiB LDS, 56 VGPRs, full 16 waves/SIMD occupancy. */
+/* Execute one WN=16 (N=256, 512T) gate or up projection over `sub` rows (1..16) with 2-deep ping-pong WMMA. */
+template <int K2_R, int K2_S, typename EmitFn>
+__device__ __forceinline__ void gu_exec_mat_w16(
+    const GateUpVerifyArgs &a, const WorkItem &it, int my_p, int k_start, int k_slice,
+    const uint32_t *T, const __half *suh_base,
+    _Float16 *xs, float (*red)[8][128], uint32_t *ws0, uint32_t *ws1,
+    int wave, int lane, EmitFn &&emit_row
+) {
+    const int nb = wave >> 3;
+    const int wave_l = wave & 7;
+    const int kt0 = k_start >> 4;
+    const int n_kt = k_slice >> 4;
+    const int kc = pick_gu_kchunk(it.sub, k_slice);
+    const int ldx = kc + 8;
+    const int chunk_kt = kc >> 4;
+    auto stage = [&](int c0) {
+        stage_x_rot_f16<16>(a.x, a.x_kind, suh_base, xs, my_p, it.sub, a.slots, a.K, k_start + (c0 << 4), kc, ldx, wave, lane);
+    };
+    tf::exl3::f32x8 acc;
+    if (it.is_shared) {
+        acc = run_wmma_chunked_pp<K2_S>(T, a.N, nb, wave_l, lane, kt0, n_kt, chunk_kt, xs, ldx, ws0, ws1, it.sub, stage);
+    } else {
+        acc = run_wmma_chunked_pp<K2_R>(T, a.N, nb, wave_l, lane, kt0, n_kt, chunk_kt, xs, ldx, ws0, ws1, it.sub, stage);
+    }
+
+    const int m = lane & 15, h = lane >> 4;
+    const int n_hp = (it.sub + 7) >> 3;
+#pragma unroll
+    for (int hp = 0; hp < 2; ++hp) {
+        if (hp < n_hp) {
+            lds_barrier();
+            if (h == hp) {
+                const int c = wave_l * 16 + m;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) red[nb][i][c] = acc[i];
+            }
+            lds_barrier();
+            const int r = hp * 8 + wave_l;
+            if (r < it.sub) {
+                const float4 u0 = *reinterpret_cast<const float4 *>(&red[nb][wave_l][4 * lane]);
+                float v[4] = { u0.x, u0.y, u0.z, u0.w };
+                emit_row(r, v);
+            }
+        }
+    }
+}
+
+/* Split-K / split-mat gate/up (256T, WN=8, 8.25 KiB LDS -> 4 WGs/CU, fine-grained C1/C2 tail). */
 template <int K2_R, int K2_S>
 __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) {
     const int y = static_cast<int>(blockIdx.y);
@@ -83,13 +131,13 @@ __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) 
         __attribute__((aligned(16))) _Float16 xs[16 * 136];
         __attribute__((aligned(16))) float red[8][128];
     } sm;
-    __shared__ __attribute__((aligned(16))) uint32_t ws[8][64];
+    __shared__ __attribute__((aligned(16))) uint32_t ws[2][8][64];
 
     const uint32_t *T = reinterpret_cast<const uint32_t *>((mat ? a.tp_u : a.tp_g)[it.e]);
     const __half *suh = (mat ? a.suh_u : a.suh_g) + (long long)it.e * a.K;
 
-    gu_exec_mat<K2_R, K2_S>(
-        a, it, my_p, nb, k_start, k_slice, T, suh, sm.xs, sm.red, ws[wave], wave, lane,
+    gu_exec_mat_w8<K2_R, K2_S>(
+        a, it, nb, my_p, k_start, k_slice, T, suh, sm.xs, sm.red, ws[0][wave], ws[1][wave], wave, lane,
         [&](int r, float (&v)[4]) {
             const int pm = __shfl(my_p, r, 32);
             const long long dst = ((long long)(mat * a.SK + split) * a.P + pm) * a.N + col;
@@ -145,30 +193,47 @@ __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) 
     }
 }
 
-/* Fused single-WG Gate+Up for SK==1 (M>48): 0 z_gu HBM traffic, 0 flags atomics, 14.25 KiB LDS (4 WGs/CU). */
+/* Fused single-WG Gate+Up (512T, WN=16, full N=256 in 1 WG: 2x less stage_x_rot+fwht128, 29 KiB LDS -> 2 WGs/CU). */
 template <int K2_R, int K2_S>
 __device__ __forceinline__ void gateup_fused_sk1_body(const GateUpVerifyArgs &a) {
     const int y = static_cast<int>(blockIdx.y);
     if (y >= a.work_meta[0]) return;
     const WorkItem it = unpack_work_item(a.work_items[y]);
-    const int nb = static_cast<int>(blockIdx.x);
     const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x >> 5));
+    const int nb = wave >> 3;
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int col = nb * 128 + 4 * lane;
     const int my_p = item_load_p(it, a.members, a.slots, a.top_k, lane);
     const long long eo = (long long)it.e * a.N + col;
+    const bool use_heavy = (it.is_shared && K2_S > 10);
 
     __shared__ union {
-        __attribute__((aligned(16))) _Float16 xs[16 * 136];
-        __attribute__((aligned(16))) float red[8][128];
+        struct {
+            __attribute__((aligned(16))) union {
+                _Float16 xs[16 * 136];
+                float red[2][8][128];
+            } u;
+            __attribute__((aligned(16))) uint32_t ws[2][16][40];
+            __attribute__((aligned(16))) float g_buf[16][256];
+        } routed;
+        struct {
+            __attribute__((aligned(16))) union {
+                _Float16 xs[16 * 136];
+                float red[2][8][128];
+            } u;
+            __attribute__((aligned(16))) uint32_t ws[2][16][64];
+        } heavy;
     } sm;
-    __shared__ __attribute__((aligned(16))) uint32_t ws[8][64];
-    __shared__ __attribute__((aligned(16))) float g_buf[16][128];
+
+    _Float16 *xs_p = use_heavy ? sm.heavy.u.xs : sm.routed.u.xs;
+    float (*red_p)[8][128] = use_heavy ? sm.heavy.u.red : sm.routed.u.red;
+    uint32_t *ws0 = use_heavy ? sm.heavy.ws[0][wave] : sm.routed.ws[0][wave];
+    uint32_t *ws1 = use_heavy ? sm.heavy.ws[1][wave] : sm.routed.ws[1][wave];
 
     const uint32_t *Tg = reinterpret_cast<const uint32_t *>(a.tp_g[it.e]);
     const __half *suh_g = a.suh_g + (long long)it.e * a.K;
-    gu_exec_mat<K2_R, K2_S>(
-        a, it, my_p, nb, 0, a.K, Tg, suh_g, sm.xs, sm.red, ws[wave], wave, lane,
+    gu_exec_mat_w16<K2_R, K2_S>(
+        a, it, my_p, 0, a.K, Tg, suh_g, xs_p, red_p, ws0, ws1, wave, lane,
         [&](int r, float (&v)[4]) {
             fwht128(v, lane);
             float sg[4];
@@ -179,20 +244,28 @@ __device__ __forceinline__ void gateup_fused_sk1_body(const GateUpVerifyArgs &a)
                 if (a.limit > 0.f) g = (g < a.limit || g != g) ? g : a.limit;
                 v[j] = g;
             }
-            *reinterpret_cast<float4 *>(&g_buf[r][4 * lane]) = make_float4(v[0], v[1], v[2], v[3]);
+            if (use_heavy) {
+                const int pm = __shfl(my_p, r, 32);
+                *reinterpret_cast<float4 *>(a.z_gu + (long long)pm * a.N + col) = make_float4(v[0], v[1], v[2], v[3]);
+            } else {
+                *reinterpret_cast<float4 *>(&sm.routed.g_buf[r][col]) = make_float4(v[0], v[1], v[2], v[3]);
+            }
         });
     lds_barrier();
 
     const uint32_t *Tu = reinterpret_cast<const uint32_t *>(a.tp_u[it.e]);
     const __half *suh_u = a.suh_u + (long long)it.e * a.K;
-    gu_exec_mat<K2_R, K2_S>(
-        a, it, my_p, nb, 0, a.K, Tu, suh_u, sm.xs, sm.red, ws[wave], wave, lane,
+    gu_exec_mat_w16<K2_R, K2_S>(
+        a, it, my_p, 0, a.K, Tu, suh_u, xs_p, red_p, ws0, ws1, wave, lane,
         [&](int r, float (&v)[4]) {
             fwht128(v, lane);
             float su[4], sd[4];
             load4_h(a.svh_u, eo, su);
             load4_h(a.suh_d, eo, sd);
-            const float4 g4 = *reinterpret_cast<const float4 *>(&g_buf[r][4 * lane]);
+            const int pm = __shfl(my_p, r, 32);
+            const float4 g4 = use_heavy
+                ? *gl(reinterpret_cast<const float4 *>(a.z_gu + (long long)pm * a.N + col))
+                : *reinterpret_cast<const float4 *>(&sm.routed.g_buf[r][col]);
             const float gv[4] = { g4.x, g4.y, g4.z, g4.w };
             float act_v[4], out[4];
 #pragma unroll
@@ -206,12 +279,11 @@ __device__ __forceinline__ void gateup_fused_sk1_body(const GateUpVerifyArgs &a)
             fwht128(act_v, lane);
 #pragma unroll
             for (int j = 0; j < 4; ++j) out[j] = act_v[j] * kHadScale;
-            const int pm = __shfl(my_p, r, 32);
             store4_h(a.xd, (long long)pm * a.N + col, out);
         });
 }
 
-/* WN=8, WK=1, NT=1 down verify (I=256 -> 16 K-tiles/wave, 0 WK reduction, 10.25 KiB LDS -> 4 WGs/CU). */
+/* WN=8, WK=1, NT=1 down verify (256T, 4 WGs/CU, 12.25 KiB LDS, zero tail loads, system-scope P2P release fence). */
 template <int K2_R, int K2_S>
 __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     const int y = static_cast<int>(blockIdx.y);
@@ -225,13 +297,13 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     const uint32_t *T = reinterpret_cast<const uint32_t *>(a.tp_d[it.e]);
     const __half *svh = a.svh_d + (long long)it.e * a.D + col;
 
-    constexpr int kLdx = 264; /* 256 + 8 fp16 bank-conflict padding */
+    constexpr int kLdx = 264;
     __shared__ union {
         __attribute__((aligned(16))) _Float16 xs[16 * kLdx];
         __attribute__((aligned(16))) float red[8][128];
         int done_rows[32];
     } sm;
-    __shared__ __attribute__((aligned(16))) uint32_t ws[8][64];
+    __shared__ __attribute__((aligned(16))) uint32_t ws[2][8][64];
 
     const int n_kt = a.I >> 4;
     const int n_blks = a.I >> 7;
@@ -249,9 +321,9 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     };
     tf::exl3::f32x8 acc;
     if (it.is_shared) {
-        acc = run_wmma_chunked<K2_S>(T, a.D, nb, wave, lane, 0, n_kt, n_kt, sm.xs, kLdx, ws[wave], it.sub, stage);
+        acc = run_wmma_chunked_pp<K2_S>(T, a.D, nb, wave, lane, 0, n_kt, n_kt, sm.xs, kLdx, ws[0][wave], ws[1][wave], it.sub, stage);
     } else {
-        acc = run_wmma_chunked<K2_R>(T, a.D, nb, wave, lane, 0, n_kt, n_kt, sm.xs, kLdx, ws[wave], it.sub, stage);
+        acc = run_wmma_chunked_pp<K2_R>(T, a.D, nb, wave, lane, 0, n_kt, n_kt, sm.xs, kLdx, ws[0][wave], ws[1][wave], it.sub, stage);
     }
     const int m = lane & 15, h = lane >> 4;
     const int n_hp = (it.sub + 7) >> 3;
@@ -338,6 +410,7 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
                         a.p2p_block_done + 4u, (uint32_t)n_done, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                     if (prev + (uint32_t)n_done == target) {
                         __scoped_atomic_store_n(a.p2p_block_done + 4u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                        __atomic_thread_fence(__ATOMIC_RELEASE);
                         __atomic_store_n(a.p2p_peer_flag + 64u, p2p_ep, __ATOMIC_RELEASE);
                     }
                 }

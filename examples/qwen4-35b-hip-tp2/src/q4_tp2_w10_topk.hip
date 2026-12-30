@@ -14,6 +14,7 @@ namespace {
 
 static constexpr uint32_t Q4_TK_SPLITS = 64u;
 static constexpr uint32_t Q4_TK_FSPLITS = 16u;
+using q4_tk_f32x4 = float __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ uint32_t q4_tk_f32_to_ord(float f) {
     const uint32_t u = __float_as_uint(f);
@@ -163,12 +164,11 @@ q4_tp2_logits_p1_topk_k(
     float vals[16], best_v = -INFINITY;
     uint32_t cnt = 0u, best_i = 0xFFFFFFFFu;
     for (uint32_t i4 = s4 + tid; i4 < e4; i4 += 512u) {
-        const float4 v4 = L4[i4];
-        const float a[4] = { v4.x, v4.y, v4.z, v4.w };
+        const q4_tk_f32x4 v4 = __builtin_nontemporal_load(reinterpret_cast<const q4_tk_f32x4 *>(L4 + i4));
         const uint32_t base_id = vocab_offset + (i4 << 2u);
 #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
-            const float v = a[j]; const uint32_t gid = base_id + j;
+            const float v = v4[j]; const uint32_t gid = base_id + j;
             vals[cnt++] = v;
             if (v > best_v || (v == best_v && gid < best_i)) { best_v = v; best_i = gid; }
         }
@@ -179,8 +179,9 @@ q4_tp2_logits_p1_topk_k(
     if (tid == 0u) { part_max[p_at] = bmax; part_idx[p_at] = bidx; }
 
     if (part_sum != nullptr) {
-        double lsum = 0.0;
-        for (uint32_t j = 0u; j < cnt; ++j) lsum += (double)expf(vals[j] - bmax);
+        float lsum_f = 0.0f;
+        for (uint32_t j = 0u; j < cnt; ++j) lsum_f += expf(vals[j] - bmax);
+        double lsum = (double)lsum_f;
 #pragma unroll
         for (int m = 16; m > 0; m >>= 1) lsum += __shfl_xor(lsum, m, 32);
         if ((tid & 31u) == 0u) s_sum[tid >> 5u] = lsum;
@@ -326,12 +327,11 @@ q4_tp2_logits_p1_k(
     float vals[16], best_v = -INFINITY;
     uint32_t cnt = 0u, best_i = 0xFFFFFFFFu;
     for (uint32_t i4 = s4 + tid; i4 < e4; i4 += 256u) {
-        const float4 v4 = L4[i4];
-        const float a[4] = { v4.x, v4.y, v4.z, v4.w };
+        const q4_tk_f32x4 v4 = __builtin_nontemporal_load(reinterpret_cast<const q4_tk_f32x4 *>(L4 + i4));
         const uint32_t base_id = vocab_offset + (i4 << 2u);
 #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
-            const float v = a[j]; const uint32_t gid = base_id + j;
+            const float v = v4[j]; const uint32_t gid = base_id + j;
             if (cnt < 16u) vals[cnt++] = v;
             if (v > best_v || (v == best_v && gid < best_i)) { best_v = v; best_i = gid; }
         }
@@ -349,21 +349,22 @@ q4_tp2_logits_p1_k(
     const size_t p_at = (size_t)row * Q4_TK_SPLITS + sp;
     if (tid == 0u) { part_max[p_at] = bmax; part_idx[p_at] = bidx; }
     if (part_sum != nullptr) {
-        double lsum = 0.0;
+        float lsum_f = 0.0f;
         const bool all_in_reg = ((e4 - s4) <= 1024u) && (sp != Q4_TK_SPLITS - 1u || (vocab_local & 3u) == 0u || cnt < 16u);
         if (all_in_reg) {
-            for (uint32_t j = 0u; j < cnt; ++j) lsum += (double)expf(vals[j] - bmax);
+            for (uint32_t j = 0u; j < cnt; ++j) lsum_f += expf(vals[j] - bmax);
         } else {
             for (uint32_t i4 = s4 + tid; i4 < e4; i4 += 256u) {
-                const float4 v4 = L4[i4];
-                lsum += (double)expf(v4.x - bmax) + (double)expf(v4.y - bmax)
-                      + (double)expf(v4.z - bmax) + (double)expf(v4.w - bmax);
+                const q4_tk_f32x4 v4 = __builtin_nontemporal_load(reinterpret_cast<const q4_tk_f32x4 *>(L4 + i4));
+                lsum_f += (expf(v4[0] - bmax) + expf(v4[1] - bmax))
+                        + (expf(v4[2] - bmax) + expf(v4[3] - bmax));
             }
             if (sp == Q4_TK_SPLITS - 1u) {
                 const uint32_t idx = (n4 << 2u) + tid;
-                if (idx < vocab_local) lsum += (double)expf(L[idx] - bmax);
+                if (idx < vocab_local) lsum_f += expf(L[idx] - bmax);
             }
         }
+        double lsum = (double)lsum_f;
 #pragma unroll
         for (int m = 16; m > 0; m >>= 1) lsum += __shfl_xor(lsum, m, 32);
         if ((tid & 31u) == 0u) s_sum[tid >> 5u] = lsum;

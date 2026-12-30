@@ -12,12 +12,15 @@
 #include "q4_tp2_p4_state.hpp"
 
 static constexpr uint32_t Q4_TP2_GRAPH_CACHE_CAP = 256u;
+static constexpr uint32_t Q4_TP2_DF_GRAPH_CAP = 128u;
 static constexpr uint32_t Q4_TP2_GRAPH_FLAG_MASK =
     SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_ALL_ROW_LOGITS | SF_STEP_FLAG_PREFILL_NO_LOGITS;
 
 struct Q4Tp2GraphCache {
-    Q4GraphEntry entries[Q4_TP2_GRAPH_CACHE_CAP];
-    uint32_t     evict_next;
+    Q4GraphEntry   entries[Q4_TP2_GRAPH_CACHE_CAP];
+    uint32_t       evict_next;
+    Q4DfGraphEntry df_graphs[Q4_TP2_DF_GRAPH_CAP];
+    uint32_t       df_evict_next;
 };
 
 static inline Q4Tp2GraphCache *q4_tp2_get_graph_cache(Q4Backend *be) {
@@ -33,6 +36,10 @@ static inline void q4_tp2_clear_graph_cache(Q4Backend *be) {
     for (uint32_t i = 0u; i < Q4_TP2_GRAPH_CACHE_CAP; ++i) {
         if (gc->entries[i].exec != nullptr) (void)hipGraphExecDestroy(gc->entries[i].exec);
         if (gc->entries[i].graph != nullptr) (void)hipGraphDestroy(gc->entries[i].graph);
+    }
+    for (uint32_t i = 0u; i < Q4_TP2_DF_GRAPH_CAP; ++i) {
+        if (gc->df_graphs[i].exec != nullptr) (void)hipGraphExecDestroy(gc->df_graphs[i].exec);
+        if (gc->df_graphs[i].graph != nullptr) (void)hipGraphDestroy(gc->df_graphs[i].graph);
     }
     free(gc);
     be->comm.tp2_graphs_256 = nullptr;
@@ -426,12 +433,12 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr) {
         Q4DfGraphKey key{};
         key.num_slots = ns; key.batch_w = bw; key.narrow = narrow; key.valid = 1u;
         int free_idx = -1;
-        for (uint32_t g = 0u; g < Q4_DF_GRAPH_CAP; ++g) {
-            if (dr->graphs[g].key.valid && memcmp(&dr->graphs[g].key, &key, sizeof(key)) == 0) return;
-            if (free_idx < 0 && !dr->graphs[g].key.valid) free_idx = (int)g;
+        for (uint32_t g = 0u; g < Q4_TP2_DF_GRAPH_CAP; ++g) {
+            if (gc->df_graphs[g].key.valid && memcmp(&gc->df_graphs[g].key, &key, sizeof(key)) == 0) return;
+            if (free_idx < 0 && !gc->df_graphs[g].key.valid) free_idx = (int)g;
         }
         if (free_idx < 0) return;
-        Q4DfGraphEntry *ent = &dr->graphs[free_idx];
+        Q4DfGraphEntry *ent = &gc->df_graphs[free_idx];
         if (hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal) != hipSuccess) return;
         q4_df_launch_propose_body(be, dr, ns, bw, (int)narrow, be->stream);
         if (hipStreamEndCapture(be->stream, &ent->graph) != hipSuccess) { ent->graph = nullptr; return; }
@@ -441,27 +448,29 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr) {
         ent->key = key;
     };
     for (uint32_t ns = 1u; ns <= 8u; ++ns) {
-        cap_df(ns, 7u, 1u); cap_df(ns, 5u, 1u); cap_df(ns, 3u, 1u);
+        for (uint32_t bw = 1u; bw <= 7u; ++bw) cap_df(ns, bw, 1u);
     }
-    const uint32_t df_extra[6][2] = { {1u, 2u}, {2u, 2u}, {4u, 2u}, {4u, 1u}, {8u, 2u}, {8u, 1u} };
-    for (int i = 0; i < 6; ++i) cap_df(df_extra[i][0], df_extra[i][1], 1u);
 }
 
 static SfStatus q4_df_run_graphed(
     Q4Backend *be, Q4DrafterBe *dr, uint32_t num_slots, uint32_t batch_w, int narrow, char *err, size_t err_cap
 ) {
+    Q4Tp2GraphCache *gc = q4_tp2_get_graph_cache(be);
+    Q4DfGraphEntry *tbl = (gc != nullptr) ? gc->df_graphs : dr->graphs;
+    const uint32_t cap = (gc != nullptr) ? Q4_TP2_DF_GRAPH_CAP : Q4_DF_GRAPH_CAP;
     static uint32_t s_df_evict_next = 0u;
+    uint32_t &ev_next = (gc != nullptr) ? gc->df_evict_next : s_df_evict_next;
     Q4DfGraphKey key{};
     key.num_slots = num_slots; key.batch_w = batch_w; key.narrow = (uint8_t)(narrow ? 1u : 0u); key.valid = 1u;
 
     int found = -1, free_idx = -1;
-    for (uint32_t g = 0u; g < Q4_DF_GRAPH_CAP; ++g) {
-        if (dr->graphs[g].key.valid && memcmp(&dr->graphs[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }
-        if (free_idx < 0 && !dr->graphs[g].key.valid) free_idx = (int)g;
+    for (uint32_t g = 0u; g < cap; ++g) {
+        if (tbl[g].key.valid && memcmp(&tbl[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }
+        if (free_idx < 0 && !tbl[g].key.valid) free_idx = (int)g;
     }
-    if (found >= 0) { Q4_HIP_CK(hipGraphLaunch(dr->graphs[found].exec, be->stream), err, err_cap); return SF_OK; }
-    if (free_idx < 0) { free_idx = (int)(s_df_evict_next % Q4_DF_GRAPH_CAP); s_df_evict_next = (s_df_evict_next + 1u) % Q4_DF_GRAPH_CAP; }
-    Q4DfGraphEntry *ent = &dr->graphs[free_idx];
+    if (found >= 0) { Q4_HIP_CK(hipGraphLaunch(tbl[found].exec, be->stream), err, err_cap); return SF_OK; }
+    if (free_idx < 0) { free_idx = (int)(ev_next % cap); ev_next = (ev_next + 1u) % cap; }
+    Q4DfGraphEntry *ent = &tbl[free_idx];
     if (ent->exec != nullptr) (void)hipGraphExecDestroy(ent->exec);
     if (ent->graph != nullptr) (void)hipGraphDestroy(ent->graph);
     memset(ent, 0, sizeof(*ent));

@@ -85,18 +85,15 @@ q4_tp2_router257_k2048_f16_k(
 #pragma unroll
         for (int e = 0; e < 8; ++e) s_red[wave][r0 + (uint32_t)e][lane16] = acc[mt][e];
         __syncthreads();
-        if (wave == 0u && valid_n) {
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const uint32_t lr = r0 + (uint32_t)e;
-                const uint32_t gr = row_base + (uint32_t)(mt * 16) + lr;
-                if (gr < M) {
-                    const float v = ((s_red[0][lr][lane16] + s_red[1][lr][lane16])
-                                   + (s_red[2][lr][lane16] + s_red[3][lr][lane16]))
-                                  + ((s_red[4][lr][lane16] + s_red[5][lr][lane16])
-                                   + (s_red[6][lr][lane16] + s_red[7][lr][lane16]));
-                    y_out[(size_t)gr * N + col] = v;
-                }
+        if (valid_n) {
+            const uint32_t lr = wave * 2u + khalf;
+            const uint32_t gr = row_base + (uint32_t)(mt * 16) + lr;
+            if (gr < M) {
+                const float v = ((s_red[0][lr][lane16] + s_red[1][lr][lane16])
+                               + (s_red[2][lr][lane16] + s_red[3][lr][lane16]))
+                              + ((s_red[4][lr][lane16] + s_red[5][lr][lane16])
+                               + (s_red[6][lr][lane16] + s_red[7][lr][lane16]));
+                y_out[(size_t)gr * N + col] = v;
             }
         }
     }
@@ -148,11 +145,15 @@ q4_tp2_router257_select_k(
         acc[mt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         av0[mt] = valid_m[mt] ? r257_load_bf16x8_as_f16x8(xp[mt]) : r257_f16x8{0, 0, 0, 0, 0, 0, 0, 0};
     }
-    r257_f16x8 bv0 = valid_n ? *reinterpret_cast<const r257_f16x8 *>(wp) : r257_f16x8{0, 0, 0, 0, 0, 0, 0, 0};
+    r257_f16x8 bv0 = valid_n
+        ? *reinterpret_cast<const r257_f16x8 *>(wp)
+        : r257_f16x8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
     for (int s = 0; s < N_IT; ++s) {
         r257_f16x8 bvn{};
-        if (s + 1 < N_IT && valid_n) bvn = *reinterpret_cast<const r257_f16x8 *>(wp + (s + 1) * 16);
+        if (s + 1 < N_IT && valid_n) {
+            bvn = *reinterpret_cast<const r257_f16x8 *>(wp + (s + 1) * 16);
+        }
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             r257_f16x8 avn{};
@@ -174,10 +175,22 @@ q4_tp2_router257_select_k(
 #pragma unroll
         for (int e = 0; e < 8; ++e) sm.s_red[wave][r0 + (uint32_t)e][lane16] = acc[mt][e];
         __syncthreads();
-        if (wave == 0u && valid_n) {
+        if constexpr (NW >= 16) {
+            if (wave < 16u && valid_n) {
+                const uint32_t lr = wave;
+                const uint32_t gr = row_base + (uint32_t)(mt * 16) + lr;
+                if (gr < M) {
+                    const int w0 = (int)khalf * (NW / 2);
+                    float v = sm.s_red[w0][lr][lane16];
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const uint32_t lr = r0 + (uint32_t)e;
+                    for (int w = 1; w < NW / 2; ++w) v += sm.s_red[w0 + w][lr][lane16];
+                    v += __shfl_xor(v, 16, 32);
+                    if (khalf == 0u) y_out[(size_t)gr * N + col] = v;
+                }
+            }
+        } else {
+            if (wave < 8u && valid_n) {
+                const uint32_t lr = wave * 2u + khalf;
                 const uint32_t gr = row_base + (uint32_t)(mt * 16) + lr;
                 if (gr < M) {
                     float v = sm.s_red[0][lr][lane16];
@@ -201,7 +214,7 @@ q4_tp2_router257_select_k(
     __syncthreads();
     if (s_is_last) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        router_select_group_compact<THREADS, NWORDS>(
+        router_select_group_compact<THREADS, NWORDS, 1>(
             sm.rc, y_out, wts, members, work_items, work_meta, (int)M, (int)E, (int)top_k, 1, chunk);
     }
 #else

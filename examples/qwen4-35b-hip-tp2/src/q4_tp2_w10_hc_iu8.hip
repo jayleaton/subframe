@@ -61,6 +61,7 @@ __global__ void __launch_bounds__(256) q4_tp2_hc_push_f16_k(
             dev_block_done + 4u, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
         if (prev == rows - 1u) {
             __scoped_atomic_store_n(dev_block_done + 4u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
             __atomic_store_n(peer_flag + 64u, ep, __ATOMIC_RELEASE);
         }
     }
@@ -160,8 +161,12 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
 
     __shared__ union {
         float norm[NW];
+        float norm4[STREAMS][NW];
         __attribute__((aligned(16))) int8_t xs_q[NW][HALF_ROWS * 64];
-        __attribute__((aligned(16))) float red[NW][M_G][17];
+        struct {
+            __attribute__((aligned(16))) float red[NW][HALF_ROWS][16];
+            __attribute__((aligned(16))) float inj_red[NW][HALF_ROWS];
+        } p1;
         __attribute__((aligned(16))) int8_t act_q[HALF_ROWS][LOW];
         __attribute__((aligned(16))) float g[STREAMS][4][M_G][32];
     } sm;
@@ -169,7 +174,7 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
     __shared__ uint32_t sh_ep;
     __shared__ int sh_last;
 
-    /* ===== OVERLAP: Pre-issue ALL 4 dn_q HBM loads across all 64 WGs immediately while PCIe RTT lands! ===== */
+    /* ===== OVERLAP: Pre-issue ALL 4 dn_q HBM loads + 1-u32 w_inj immediately while PCIe RTT lands! ===== */
     const int nt = wg & 15;
     const int ks = wg >> 4;
     const int col0 = nt * 16;
@@ -186,6 +191,9 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
     const u32x4 w1 = __builtin_nontemporal_load(gl(dn_wave + 1 * 32 + lane));
     const u32x4 w2 = __builtin_nontemporal_load(gl(dn_wave + 2 * 32 + lane));
     const u32x4 w3 = __builtin_nontemporal_load(gl(dn_wave + 3 * 32 + lane));
+    const uint32_t w_inj = do_inj
+        ? __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(gl(a.dn_q + (long long)(LOW + nt) * K + k_wave)) + lane)
+        : 0u;
 
     if (tid == 0) {
         sh_ep = __scoped_atomic_load_n(a.dev_epoch + 40u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
@@ -198,7 +206,9 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
     float *part = reinterpret_cast<float *>(static_cast<uint8_t *>(a.work) + 512);
 
     /* ===== Phase 0b+0c: Tight-poll peer FP16 -> fused reduce + inject + RMSNorm + per-128 INT8 quant ===== */
-    const int n_norm = R * STREAMS;
+    constexpr int SPW = (M_CAP <= 16) ? 1 : ((M_CAP <= 32) ? 2 : 4);
+    constexpr int WPR = STREAMS / SPW;
+    const int n_norm = R * WPR;
     const int n_norm_wgs = (n_norm < 64) ? n_norm : 64;
     if (wg < n_norm_wgs) {
         if (tid == 0) {
@@ -215,16 +225,18 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
         __syncthreads();
         const int d0 = tid * 4;
         for (int wi = wg; wi < n_norm; wi += 64) {
-            const int r = wi >> 2, s = wi & 3;
-            float vals[4], lv[4], pv[4], br[4];
+            const int r = wi / WPR, s0 = (wi % WPR) * SPW;
+            float lv[4], pv[4], br[4], vals[SPW][4];
             hc_unpack_f16_u2(hc_pack_f32x4_to_f16_u2(*reinterpret_cast<const float4 *>(a.local_branch_f32 + (size_t)r * DIMS + (size_t)d0)), lv);
             hc_unpack_f16_u2(*reinterpret_cast<const uint2 *>(a.local_recv_base + p2p_off + (size_t)r * DIMS + (size_t)d0), pv);
 #pragma unroll
             for (int j = 0; j < 4; ++j) br[j] = round_k<2>((a.rank == 0u) ? (lv[j] + pv[j]) : (pv[j] + lv[j]));
-            hc_inject_stream(a, br, vals, &sm.norm[wave], r, s, d0, lane);
+#pragma unroll
+            for (int k = 0; k < SPW; ++k) hc_inject_stream(a, br, vals[k], &sm.norm4[k][wave], r, s0 + k, d0, lane);
             __syncthreads();
-            hc_norm_quant_stream(a, vals, sm.norm, r, s, d0, wave, lane);
-            __syncthreads();
+#pragma unroll
+            for (int k = 0; k < SPW; ++k) hc_norm_quant_stream(a, vals[k], sm.norm4[k], r, s0 + k, d0, wave, lane);
+            if (wi + 64 < n_norm) __syncthreads();
         }
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
@@ -233,7 +245,7 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
         }
     }
     const float wsc = a.dn_sc[(long long)(col0 + wm_c) * N_KB + kb_g];
-    const float isc = (do_inj && wm_c == 0) ? a.dn_sc[(long long)(LOW + nt) * N_KB + kb_g] : 0.f;
+    const float isc = do_inj ? a.dn_sc[(long long)(LOW + nt) * N_KB + kb_g] : 0.f;
     if (tid == 0) {
         while (__scoped_atomic_load_n(flags + 16, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < (unsigned int)n_norm_wgs) {
             __builtin_amdgcn_s_sleep(1);
@@ -242,7 +254,7 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
     }
     __syncthreads();
 
-    /* ===== Phase 1: 1 kb/wave zero-dequant iu8 WMMA W_down + gates (2-half loop at M=64 -> ZERO spill!) ===== */
+    /* ===== Phase 1: 1 kb/wave zero-dequant iu8 WMMA W_down + sdot4 inj (0 d_inj WMMA imbalance, -16 VGPRs!) ===== */
     u32x4 uw[4];
     {
         const int x_r0 = lane >> 2;
@@ -256,9 +268,10 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             const int r_hi = ((r_lo + 32) < R) ? (r_lo + 32) : R;
             const float xsl = (r_lo + lane < R) ? a.x_sc[(long long)(r_lo + lane) * N_KB + kb_g] : 0.0f;
 
-            hc_iu8_i32x8 d_blk[MT_STEP], d_inj[MT_STEP];
+            hc_iu8_i32x8 d_blk[MT_STEP];
 #pragma unroll
-            for (int tl = 0; tl < MT_STEP; ++tl) { d_blk[tl] = hc_iu8_i32x8{}; d_inj[tl] = hc_iu8_i32x8{}; }
+            for (int tl = 0; tl < MT_STEP; ++tl) d_blk[tl] = hc_iu8_i32x8{};
+            int acc_inj = 0;
 
             auto run_c64 = [&](int hh, const u32x4 &c0, const u32x4 &c1) __attribute__((always_inline)) {
                 const int koff = k_wave + hh * 64;
@@ -274,22 +287,9 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
                     { (int)c0[0], (int)c0[1] }, { (int)c0[2], (int)c0[3] },
                     { (int)c1[0], (int)c1[1] }, { (int)c1[2], (int)c1[3] },
                 };
-                hc_iu8_i32x2 bi_c[4];
-                if (do_inj && wm_c == 0) {
-                    const int8_t *ip = a.dn_q + (long long)(LOW + nt) * K + koff + 8 * wm_h;
-#pragma unroll
-                    for (int kk = 0; kk < 4; ++kk) {
-                        const uint2 ib = *gl(reinterpret_cast<const uint2 *>(ip + kk * 16));
-                        bi_c[kk] = { (int)ib.x, (int)ib.y };
-                    }
-                } else {
-#pragma unroll
-                    for (int kk = 0; kk < 4; ++kk) bi_c[kk] = hc_iu8_i32x2{ 0, 0 };
-                }
 #pragma unroll
                 for (int kk = 0; kk < 4; ++kk) {
                     const int u = 2 * kk + wm_h;
-                    const hc_iu8_i32x2 bi = bi_c[kk];
 #pragma unroll
                     for (int tl = 0; tl < MT_STEP; ++tl) {
                         const int rr_l = tl * 16 + wm_m;
@@ -297,7 +297,17 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
                         const hc_iu8_i32x2 xa = *reinterpret_cast<const hc_iu8_i32x2 *>(
                             &sm.xs_q[wave][mr * 64 + ((u ^ (mr & 7)) * 8)]);
                         d_blk[tl] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb[kk], d_blk[tl], false);
-                        if (do_inj) d_inj[tl] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, bi, d_inj[tl], false);
+                    }
+                }
+                if (do_inj) {
+                    const int rl = (r_lo + lane < r_hi) ? lane : 0;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const uint2 x2 = *reinterpret_cast<const uint2 *>(&sm.xs_q[wave][rl * 64 + ((u ^ (rl & 7)) * 8)]);
+                        const int wl = __builtin_amdgcn_readlane(static_cast<int>(w_inj), hh * 16 + u * 2 + 0);
+                        const int wh = __builtin_amdgcn_readlane(static_cast<int>(w_inj), hh * 16 + u * 2 + 1);
+                        acc_inj = __builtin_amdgcn_sudot4(true, static_cast<int>(x2.x), true, wl, acc_inj, false);
+                        acc_inj = __builtin_amdgcn_sudot4(true, static_cast<int>(x2.y), true, wh, acc_inj, false);
                     }
                 }
                 __builtin_amdgcn_wave_barrier();
@@ -306,40 +316,43 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             run_c64(0, w0, w1);
             run_c64(1, w2, w3);
 
+            __syncthreads();
 #pragma unroll
             for (int tl = 0; tl < MT_STEP; ++tl) {
-                const int mt = mh * 2 + tl;
-                const int r_base = mt * 16;
-                __syncthreads();
+                const int r_base = (mh * 2 + tl) * 16;
                 if (!(M_CAP == 8 && wm_h != 0)) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
                         const int r = 8 * wm_h + e;
                         const int rg = r_base + r;
                         const float xs_r = __shfl(xsl, (rg < R) ? (rg & 31) : 0, 32);
-                        if (rg < R) {
-                            sm.red[wave][r][wm_c] = ((float)d_blk[tl][e] * xs_r) * wsc;
-                            if (do_inj && wm_c == 0) sm.red[wave][r][16] = ((float)d_inj[tl][e] * xs_r) * isc;
-                        }
+                        if (rg < R) sm.p1.red[wave][tl * 16 + r][wm_c] = ((float)d_blk[tl][e] * xs_r) * wsc;
                     }
                 }
-                __syncthreads();
-                if (rr < M_G && r_base + rr < R) {
-                    const float s0 = (sm.red[0][rr][cc] + sm.red[1][rr][cc]) + (sm.red[2][rr][cc] + sm.red[3][rr][cc]);
-                    const float s1 = (sm.red[4][rr][cc] + sm.red[5][rr][cc]) + (sm.red[6][rr][cc] + sm.red[7][rr][cc]);
-                    const float s2 = (sm.red[8][rr][cc] + sm.red[9][rr][cc]) + (sm.red[10][rr][cc] + sm.red[11][rr][cc]);
-                    const float s3 = (sm.red[12][rr][cc] + sm.red[13][rr][cc]) + (sm.red[14][rr][cc] + sm.red[15][rr][cc]);
-                    dst_p[mt * kTileStride + rr * 16 + cc] = (s0 + s1) + (s2 + s3);
-                }
-                if (do_inj && tid < M_G && r_base + tid < R) {
-                    const float s0 = (sm.red[0][tid][16] + sm.red[1][tid][16]) + (sm.red[2][tid][16] + sm.red[3][tid][16]);
-                    const float s1 = (sm.red[4][tid][16] + sm.red[5][tid][16]) + (sm.red[6][tid][16] + sm.red[7][tid][16]);
-                    const float s2 = (sm.red[8][tid][16] + sm.red[9][tid][16]) + (sm.red[10][tid][16] + sm.red[11][tid][16]);
-                    const float s3 = (sm.red[12][tid][16] + sm.red[13][tid][16]) + (sm.red[14][tid][16] + sm.red[15][tid][16]);
-                    dst_p[mt * kTileStride + 256 + tid] = (s0 + s1) + (s2 + s3);
-                }
+            }
+            if (do_inj && lane < HALF_ROWS && r_lo + lane < R) {
+                sm.p1.inj_red[wave][lane] = ((float)acc_inj * xsl) * isc;
             }
             __syncthreads();
+            if (rr < HALF_ROWS && r_lo + rr < R) {
+                const int tl = rr >> 4, lr = rr & 15;
+                const int mt = mh * 2 + tl;
+                const float s0 = (sm.p1.red[0][rr][cc] + sm.p1.red[1][rr][cc]) + (sm.p1.red[2][rr][cc] + sm.p1.red[3][rr][cc]);
+                const float s1 = (sm.p1.red[4][rr][cc] + sm.p1.red[5][rr][cc]) + (sm.p1.red[6][rr][cc] + sm.p1.red[7][rr][cc]);
+                const float s2 = (sm.p1.red[8][rr][cc] + sm.p1.red[9][rr][cc]) + (sm.p1.red[10][rr][cc] + sm.p1.red[11][rr][cc]);
+                const float s3 = (sm.p1.red[12][rr][cc] + sm.p1.red[13][rr][cc]) + (sm.p1.red[14][rr][cc] + sm.p1.red[15][rr][cc]);
+                dst_p[mt * kTileStride + lr * 16 + cc] = (s0 + s1) + (s2 + s3);
+            }
+            if (do_inj && tid < HALF_ROWS && r_lo + tid < R) {
+                const int tl = tid >> 4, lr = tid & 15;
+                const int mt = mh * 2 + tl;
+                const float s0 = (sm.p1.inj_red[0][tid] + sm.p1.inj_red[1][tid]) + (sm.p1.inj_red[2][tid] + sm.p1.inj_red[3][tid]);
+                const float s1 = (sm.p1.inj_red[4][tid] + sm.p1.inj_red[5][tid]) + (sm.p1.inj_red[6][tid] + sm.p1.inj_red[7][tid]);
+                const float s2 = (sm.p1.inj_red[8][tid] + sm.p1.inj_red[9][tid]) + (sm.p1.inj_red[10][tid] + sm.p1.inj_red[11][tid]);
+                const float s3 = (sm.p1.inj_red[12][tid] + sm.p1.inj_red[13][tid]) + (sm.p1.inj_red[14][tid] + sm.p1.inj_red[15][tid]);
+                dst_p[mt * kTileStride + 256 + lr] = (s0 + s1) + (s2 + s3);
+            }
+            if (mh + 1 < N_MH) __syncthreads();
         }
 
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);

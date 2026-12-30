@@ -67,7 +67,7 @@ q4_w10_moe_down_sk2_combine_m1_k(tf_exl3::Exl3DownSk2CombineM1Args a) {
     q4_tp2_moe_gu_sk_k##KR_##_##KS_(q4_tp2_moe::GateUpVerifyArgs a) { \
         Q4_MOE_GFX12_OR_TRAP((q4_tp2_moe::gateup_sk_split_body<KR_, KS_>(a))); \
     } \
-    extern "C" __global__ void __launch_bounds__(256) \
+    extern "C" __global__ void __launch_bounds__(512) \
     q4_tp2_moe_gu_f1_k##KR_##_##KS_(q4_tp2_moe::GateUpVerifyArgs a) { \
         Q4_MOE_GFX12_OR_TRAP((q4_tp2_moe::gateup_fused_sk1_body<KR_, KS_>(a))); \
     } \
@@ -185,35 +185,37 @@ static void q4_tp2_moe_decode_verify_impl(
     __half *xd = (__half *)(sc->arena + off); off += q4_w10_align256((size_t)pairs * inter * sizeof(__half));
     float *y_out = (float *)(sc->arena + off);
 
-    if (w_router_f16 != nullptr && router_out_f32 != nullptr && d == 2048u && rows <= 32u
-        && pairs <= 320u && experts == 256u && sc->exl3_flags != nullptr) {
+    if (w_router_f16 != nullptr && router_out_f32 != nullptr && d == 2048u && rows <= 16u
+        && experts == 256u && top_k == 8u && inter >= 128u && sc->exl3_flags != nullptr) {
         const uint32_t gx = (experts + 1u + 15u) / 16u;
         unsigned int *rf = &sc->exl3_flags[16383u];
         const uint16_t *xb = static_cast<const uint16_t *>(x_bf16);
-        if (rows <= 16u && pairs <= 64u) {
-            q4_tp2_moe::q4_tp2_router257_select_k<256, 1, 2><<<dim3(gx, 1u, 1u), 256u, 0, stream>>>(
-                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
-        } else if (rows <= 16u && pairs <= 160u) {
-            q4_tp2_moe::q4_tp2_router257_select_k<256, 1, 5><<<dim3(gx, 1u, 1u), 256u, 0, stream>>>(
+        if (rows <= 8u) {
+            q4_tp2_moe::q4_tp2_router257_select_k<1024, 1, 2><<<dim3(gx, 1u, 1u), 1024u, 0, stream>>>(
                 xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
         } else {
-            q4_tp2_moe::q4_tp2_router257_select_k<512, 2, 10><<<dim3(gx, 1u, 1u), 512u, 0, stream>>>(
+            q4_tp2_moe::q4_tp2_router257_select_k<1024, 1, 4><<<dim3(gx, 1u, 1u), 1024u, 0, stream>>>(
                 xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
         }
     } else {
         if (w_router_f16 != nullptr && router_out_f32 != nullptr) {
             q4_tp2_moe_router257_f16(static_cast<const uint16_t *>(x_bf16), w_router_f16, router_out_f32, rows, d, experts + 1u, stream);
         }
-        if (pairs <= 64u) {
+        const uint32_t r_bits = (top_k == 8u) ? (rows * 8u) : pairs;
+        if (r_bits <= 64u) {
             q4_tp2_moe_select_compact_k<512, 2><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
                 logits257, wts, members, work_items, work_meta,
                 (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
-        } else if (pairs <= 160u) {
-            q4_tp2_moe_select_compact_k<512, 5><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+        } else if (r_bits <= 128u) {
+            q4_tp2_moe_select_compact_k<512, 4><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
                 logits257, wts, members, work_items, work_meta,
                 (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
-        } else if (pairs <= 320u) {
-            q4_tp2_moe_select_compact_k<1024, 10><<<dim3(1u, 1u, 1u), 1024u, 0, stream>>>(
+        } else if (r_bits <= 256u) {
+            q4_tp2_moe_select_compact_k<1024, 8><<<dim3(1u, 1u, 1u), 1024u, 0, stream>>>(
+                logits257, wts, members, work_items, work_meta,
+                (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
+        } else if (r_bits <= 512u) {
+            q4_tp2_moe_select_compact_k<1024, 16><<<dim3(1u, 1u, 1u), 1024u, 0, stream>>>(
                 logits257, wts, members, work_items, work_meta,
                 (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
         } else {
@@ -274,13 +276,14 @@ static void q4_tp2_moe_decode_verify_impl(
     da.p2p_slot_u16 = p2p_slot_u16;
     da.p2p_rows = (int)rows;
 
+    if (inter != 256u) { std::fprintf(stderr, "q4_tp2_moe_verify: unsupported inter=%u (expected 256)\n", inter); std::abort(); }
     const uint32_t kr_gu = tbl->gu_halves, ks_gu = tbl->sh_gu_halves;
     const uint32_t kr_dn = tbl->dn_halves, ks_dn = tbl->sh_dn_halves;
-    const dim3 gu_grid(inter / 128u, grid_y, (sk_gu == 1u) ? 1u : (sk_gu * 2u));
+    const dim3 gu_grid((sk_gu == 1u) ? 1u : (inter / 128u), grid_y, (sk_gu == 1u) ? 1u : (sk_gu * 2u));
     const dim3 dn_grid(d / 128u, grid_y, 1u);
 
 #define Q4_LAUNCH_GU(KR_, KS_) \
-    do { if (sk_gu == 1u) q4_tp2_moe_gu_f1_k##KR_##_##KS_<<<gu_grid, 256u, 0, stream>>>(ga); \
+    do { if (sk_gu == 1u) q4_tp2_moe_gu_f1_k##KR_##_##KS_<<<gu_grid, 512u, 0, stream>>>(ga); \
          else q4_tp2_moe_gu_sk_k##KR_##_##KS_<<<gu_grid, 256u, 0, stream>>>(ga); } while (0)
 #define Q4_LAUNCH_DN(KR_, KS_) \
     q4_tp2_moe_dn_v2_k##KR_##_##KS_<<<dn_grid, 256u, 0, stream>>>(da)
@@ -292,7 +295,6 @@ static void q4_tp2_moe_decode_verify_impl(
     else if (kr_gu == 8u && ks_gu == 8u)   Q4_LAUNCH_GU(8, 8);
     else { std::fprintf(stderr, "q4_tp2_moe_verify: unsupported gu halves (%u, %u)\n", kr_gu, ks_gu); std::abort(); }
 
-    if (inter != 256u) { std::fprintf(stderr, "q4_tp2_moe_verify: unsupported inter=%u (expected 256)\n", inter); std::abort(); }
     if (kr_dn == 8u && ks_dn == 16u)       Q4_LAUNCH_DN(8, 16);
     else if (kr_dn == 10u && ks_dn == 16u) Q4_LAUNCH_DN(10, 16);
     else if (kr_dn == 8u && ks_dn == 12u)  Q4_LAUNCH_DN(8, 12);

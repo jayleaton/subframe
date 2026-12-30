@@ -189,7 +189,22 @@ static inline int q4_tp2_try_dense_exl3(
     return 1;
 }
 
-/* TP=2 MoE dispatch: fast LDS F16 router257, 3-launch verify up to M=64, fused SP-RS prefill! */
+static __device__ __forceinline__ uint32_t q4_tp2_sp_pack4(float a, float b, float c, float d, float inv) {
+    const uint32_t b0 = (uint32_t)(__float2int_rn(fminf(fmaxf(a * inv, -127.0f), 127.0f)) & 0xFF);
+    const uint32_t b1 = (uint32_t)(__float2int_rn(fminf(fmaxf(b * inv, -127.0f), 127.0f)) & 0xFF);
+    const uint32_t b2 = (uint32_t)(__float2int_rn(fminf(fmaxf(c * inv, -127.0f), 127.0f)) & 0xFF);
+    const uint32_t b3 = (uint32_t)(__float2int_rn(fminf(fmaxf(d * inv, -127.0f), 127.0f)) & 0xFF);
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+__global__ void __launch_bounds__(256) q4_tp2_push_sync_f16_kernel(
+    const float *__restrict__ local_in, uint16_t *__restrict__ peer_recv_base,
+    uint32_t *__restrict__ peer_flag, uint32_t *__restrict__ local_flag,
+    uint32_t *__restrict__ dev_epoch, uint32_t *__restrict__ dev_block_done,
+    size_t slot_u16, size_t n_elems
+);
+
+/* TP=2 MoE dispatch: fast LDS F16 router257 (M<=64), TP1-parity router + INT8-g16 RS (M>64). */
 static inline void q4_tp2_launch_moe_layer(
     const Q4DevMoe &moe, const Q4MoePrefillBufs &pb, Q4W10Scratch *w10,
     const uint16_t *x_bf16, float *router_logits, uint32_t *top_ids, float *top_w,
@@ -201,44 +216,32 @@ static inline void q4_tp2_launch_moe_layer(
     if (out_rs_pushed != nullptr) *out_rs_pushed = 0;
     if (moe.w10.ready && w10 != nullptr && w10->arena != nullptr && y_out != nullptr
         && (inter & 255u) == 0u && num_experts == 256u && moe.router257.w != nullptr) {
-        if (moe.router257.kind == Q4_PROJ_F16 && M >= 2u && (D & 127u) == 0u) {
-            q4_tp2_dense_f16_wmma(
-                x_bf16, (const uint16_t *)moe.router257.w, router_logits, 1,
-                M, D, moe.router257.N, stream
+        if (M <= 64u) {
+            if (moe.router257.kind == Q4_PROJ_F16 && M >= 2u && (D & 127u) == 0u) {
+                q4_tp2_dense_f16_wmma(
+                    x_bf16, (const uint16_t *)moe.router257.w, router_logits, 1,
+                    M, D, moe.router257.N, stream
+                );
+            } else {
+                q4_project<1>(x_bf16, moe.router257, router_logits, xh_scratch, M, stream);
+            }
+            if (M == 1u) {
+                q4_w10_moe_decode_m1(router_logits, x_bf16, &moe.w10, y_out, is_tp2, D, num_experts, 8u, w10, stream);
+            } else {
+                q4_w10_moe_decode_verify(router_logits, x_bf16, &moe.w10, y_out, is_tp2, M, D, num_experts, 8u, w10, stream);
+            }
+            return;
+        }
+        if (moe.router257.kind == Q4_PROJ_BF16 || moe.router257.kind == Q4_PROJ_F16) {
+            q4_w10_moe_router_prefill(
+                x_bf16, moe.router257.w, (moe.router257.kind == Q4_PROJ_F16) ? 1 : 0,
+                top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream
             );
         } else {
             q4_project<1>(x_bf16, moe.router257, router_logits, xh_scratch, M, stream);
-        }
-        if (M == 1u) {
-            q4_w10_moe_decode_m1(router_logits, x_bf16, &moe.w10, y_out, is_tp2, D, num_experts, 8u, w10, stream);
-            return;
-        }
-        if (M <= 64u) {
-            q4_w10_moe_decode_verify(router_logits, x_bf16, &moe.w10, y_out, is_tp2, M, D, num_experts, 8u, w10, stream);
-            return;
-        }
-        q4_router_topk8_kernel<2><<<M, 32, 0, stream>>>(
-            router_logits, top_ids, top_w, M, num_experts, sh_gate_f32
-        );
-        if (sp_active && is_tp2 && comm != nullptr && comm->enabled && (D % 1024u) == 0u) {
-            const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
-            if (q4_tp2_w10_w4a8_moe_prefill_sp_rs(
-                    x_bf16, top_ids, top_w, sh_gate_f32,
-                    moe.exp_gate_trellis, moe.exp_gate_suh, moe.exp_gate_svh,
-                    moe.exp_up_trellis, moe.exp_up_suh, moe.exp_up_svh,
-                    moe.exp_dn_trellis, moe.exp_dn_suh, moe.exp_dn_svh,
-                    moe.gu_trellis_stride, moe.dn_trellis_stride, moe.w10.gu_halves, moe.w10.dn_halves,
-                    moe.sh_gate_proj.w, moe.sh_gate_proj.suh, moe.sh_gate_proj.svh,
-                    moe.sh_up_proj.w, moe.sh_up_proj.suh, moe.sh_up_proj.svh,
-                    moe.sh_down_proj.w, moe.sh_down_proj.suh, moe.sh_down_proj.svh,
-                    moe.w10.sh_gu_halves, moe.w10.sh_dn_halves,
-                    static_cast<float *>(y_out), (uint16_t *)comm->peer_recv,
-                    comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->dev_block_done,
-                    comm->rank, slot_u16, M, D, inter, num_experts, w10, stream,
-                    comm->aux_stream, comm->wy_ready[0], comm->wy_free[0])) {
-                if (out_rs_pushed != nullptr) *out_rs_pushed = 1;
-                return;
-            }
+            q4_router_topk8_kernel<2><<<M, 32, 0, stream>>>(
+                router_logits, top_ids, top_w, M, num_experts, sh_gate_f32
+            );
         }
         q4_w10_w4a8_moe_prefill(
             x_bf16, top_ids, top_w, sh_gate_f32, 8u,
@@ -253,6 +256,20 @@ static inline void q4_tp2_launch_moe_layer(
             y_out, is_tp2, nullptr, nullptr, nullptr, 0u, 0u,
             M, D, inter, num_experts, w10, stream
         );
+        if (sp_active && is_tp2 && comm != nullptr && comm->enabled) {
+            const uint32_t half_M = (M + 1u) >> 1u;
+            const size_t n = (size_t)half_M * (size_t)D;
+            const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
+            const size_t peer_off = (size_t)(1u - comm->rank) * n;
+            uint32_t blocks = (uint32_t)(((n >> 4u) + 255u) / 256u);
+            if (blocks > 32u) blocks = 32u;
+            if (blocks == 0u) blocks = 1u;
+            q4_tp2_push_sync_f16_kernel<<<blocks, 256u, 0, stream>>>(
+                static_cast<const float *>(y_out) + peer_off, (uint16_t *)comm->peer_recv,
+                comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->dev_block_done, slot_u16, n
+            );
+            if (out_rs_pushed != nullptr) *out_rs_pushed = 1;
+        }
         return;
     }
     q4_launch_moe_layer(
@@ -262,7 +279,7 @@ static inline void q4_tp2_launch_moe_layer(
     );
 }
 
-/* FP16-wire P2P push+sync + fused reduce/inject/RMSNorm/INT8-quant kernels. */
+/* INT8-g16 BF16-scale P2P push+sync + fused reduce/inject/RMSNorm/INT8-quant kernels. */
 
 __global__ void __launch_bounds__(256) q4_tp2_push_sync_f16_kernel(
     const float *__restrict__ local_in, uint16_t *__restrict__ peer_recv_base,
@@ -274,10 +291,31 @@ __global__ void __launch_bounds__(256) q4_tp2_push_sync_f16_kernel(
     if (threadIdx.x == 0u) s_ep = __scoped_atomic_load_n(dev_epoch, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
     __syncthreads();
     const uint32_t ep = s_ep;
-    uint4 *__restrict__ dst = reinterpret_cast<uint4 *>(peer_recv_base + (size_t)(ep & 1u) * slot_u16);
+    uint8_t *__restrict__ slot_u8 = reinterpret_cast<uint8_t *>(peer_recv_base + (size_t)(ep & 1u) * slot_u16);
+    uint4 *__restrict__ dst_q = reinterpret_cast<uint4 *>(slot_u8);
+    uint4 *__restrict__ dst_sc = reinterpret_cast<uint4 *>(slot_u8 + slot_u16);
     const float4 *__restrict__ src = reinterpret_cast<const float4 *>(local_in);
-    const size_t n8 = n_elems >> 3u, tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x, stride = (size_t)gridDim.x * blockDim.x;
-    for (size_t i = tid; i < n8; i += stride) dst[i] = q4_pack_f32x8_to_f16_u4(src[2u * i], src[2u * i + 1u]);
+    const size_t n16 = n_elems >> 4u, tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x, stride = (size_t)gridDim.x * blockDim.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    for (size_t i = tid; i < n16; i += stride) {
+        const float4 a = src[4u * i + 0u], b = src[4u * i + 1u], c = src[4u * i + 2u], d = src[4u * i + 3u];
+        float am = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(c.x), fabsf(c.y)), fmaxf(fabsf(c.z), fabsf(c.w))));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(d.x), fabsf(d.y)), fmaxf(fabsf(d.z), fabsf(d.w))));
+        const uint16_t sc_b = q4_f32_to_bf16(am * (1.0f / 127.0f) * 1.004f);
+        const float sc_q = q4_bf16_to_f32(sc_b);
+        const float inv = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+        dst_q[i] = make_uint4(
+            q4_tp2_sp_pack4(a.x, a.y, a.z, a.w, inv), q4_tp2_sp_pack4(b.x, b.y, b.z, b.w, inv),
+            q4_tp2_sp_pack4(c.x, c.y, c.z, c.w, inv), q4_tp2_sp_pack4(d.x, d.y, d.z, d.w, inv));
+        const uint32_t s32 = (uint32_t)sc_b;
+        const uint32_t p = s32 | (__shfl_down(s32, 1, 32) << 16u);
+        const uint32_t p2 = __shfl_down(p, 2, 32);
+        const uint32_t p3 = __shfl_down(p, 4, 32);
+        const uint32_t p4 = __shfl_down(p2, 4, 32);
+        if ((lane & 7u) == 0u) dst_sc[i >> 3u] = make_uint4(p, p2, p3, p4);
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0u) {
@@ -288,14 +326,6 @@ __global__ void __launch_bounds__(256) q4_tp2_push_sync_f16_kernel(
             while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) __builtin_amdgcn_s_sleep(1);
         }
     }
-}
-
-static __device__ __forceinline__ uint32_t q4_tp2_sp_pack4(float a, float b, float c, float d, float inv) {
-    const uint32_t b0 = (uint32_t)(__float2int_rn(fminf(fmaxf(a * inv, -127.0f), 127.0f)) & 0xFF);
-    const uint32_t b1 = (uint32_t)(__float2int_rn(fminf(fmaxf(b * inv, -127.0f), 127.0f)) & 0xFF);
-    const uint32_t b2 = (uint32_t)(__float2int_rn(fminf(fmaxf(c * inv, -127.0f), 127.0f)) & 0xFF);
-    const uint32_t b3 = (uint32_t)(__float2int_rn(fminf(fmaxf(d * inv, -127.0f), 127.0f)) & 0xFF);
-    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
 }
 
 __global__ void __launch_bounds__(256) q4_tp2_rs_hc_norm_inject_ch_kernel(
@@ -312,14 +342,20 @@ __global__ void __launch_bounds__(256) q4_tp2_rs_hc_norm_inject_ch_kernel(
     float br[8];
     if (do_inject) {
         const uint32_t ep = dev_epoch[ep_idx];
-        const size_t off = (size_t)(ep & 1u) * slot_u16 + slot_base_u16;
         const float4 *__restrict__ l_src = reinterpret_cast<const float4 *>(local_my_half + (size_t)r * D);
-        float lv[8], pv[8];
-        q4_unpack_f16_u4(q4_pack_f32x8_to_f16_u4(l_src[tid * 2u], l_src[tid * 2u + 1u]), lv);
-        q4_unpack_f16_u4(reinterpret_cast<const uint4 *>(local_recv_base + off + (size_t)r * D)[tid], pv);
+        const float4 la = l_src[tid * 2u], lb = l_src[tid * 2u + 1u];
+        const float lv[8] = { la.x, la.y, la.z, la.w, lb.x, lb.y, lb.z, lb.w };
+        const uint8_t *slot_u8 = reinterpret_cast<const uint8_t *>(local_recv_base + (size_t)(ep & 1u) * slot_u16);
+        const uint16_t *sc_u16 = reinterpret_cast<const uint16_t *>(slot_u8 + slot_u16);
+        const size_t elem_off = slot_base_u16 + (size_t)r * D + d0;
+        const float sc_p = q4_bf16_to_f32(sc_u16[elem_off >> 4u]);
+        const uint2 q2 = *reinterpret_cast<const uint2 *>(slot_u8 + elem_off);
+        const int8_t *qb = reinterpret_cast<const int8_t *>(&q2);
 #pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j)
-            br[j] = q4_round_bf16((rank == 0u) ? (lv[j] + pv[j]) : (pv[j] + lv[j]));
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const float pv = (float)qb[j] * sc_p;
+            br[j] = q4_round_bf16((rank == 0u) ? (lv[j] + pv) : (pv + lv[j]));
+        }
     }
 
     for (uint32_t k = 0u; k < streams_per_wg; ++k) {
@@ -420,9 +456,10 @@ static inline void q4_tp2_ar_hc_norm_inject_bf16(
 ) {
     const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
     const size_t n = (size_t)M * (size_t)D;
-    uint32_t blocks = (uint32_t)(((n >> 3u) + 255u) / 256u);
+    uint32_t blocks = (uint32_t)(((n >> 4u) + 255u) / 256u);
     const uint32_t max_blk = (M <= 64u) ? 16u : 32u;
     if (blocks > max_blk) blocks = max_blk;
+    if (blocks == 0u) blocks = 1u;
     q4_tp2_push_sync_f16_kernel<<<blocks, 256u, 0, stream>>>(
         local_in, (uint16_t *)comm->peer_recv, comm->peer_flag, comm->local_flag,
         comm->dev_epoch, comm->dev_block_done, slot_u16, n
@@ -444,8 +481,9 @@ static inline void q4_tp2_rs_hc_norm_inject_bf16(
     const size_t my_off = (size_t)comm->rank * n;
     const size_t peer_off = (size_t)(1u - comm->rank) * n;
     if (!rs_already_pushed) {
-        uint32_t blocks = (uint32_t)(((n >> 3u) + 255u) / 256u);
+        uint32_t blocks = (uint32_t)(((n >> 4u) + 255u) / 256u);
         if (blocks > 32u) blocks = 32u;
+        if (blocks == 0u) blocks = 1u;
         q4_tp2_push_sync_f16_kernel<<<blocks, 256u, 0, stream>>>(
             local_full_f32 + peer_off, (uint16_t *)comm->peer_recv, comm->peer_flag,
             comm->local_flag, comm->dev_epoch, comm->dev_block_done, slot_u16, n

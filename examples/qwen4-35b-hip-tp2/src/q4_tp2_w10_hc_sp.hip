@@ -9,6 +9,7 @@
 
 #include "q4_w10_api.hpp"
 #include "exl3/plain.hpp"
+#include <mutex>
 
 namespace {
 
@@ -489,6 +490,24 @@ void q4_tp2_sp_hc_planar_1row_final(
     );
 }
 
+static uint8_t *q4_tp2_get_ag_tmp(size_t need_bytes) {
+    static uint8_t *buf[8] = {};
+    static size_t cap[8] = {};
+    static std::mutex mu;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) return nullptr;
+    if (cap[dev] < need_bytes) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (cap[dev] < need_bytes) {
+            if (buf[dev] != nullptr) (void)hipFree(buf[dev]);
+            buf[dev] = nullptr; cap[dev] = 0u;
+            size_t alloc = (need_bytes < (6u * 1024u * 1024u)) ? (6u * 1024u * 1024u) : need_bytes;
+            if (hipMalloc((void **)&buf[dev], alloc) == hipSuccess) cap[dev] = alloc;
+        }
+    }
+    return buf[dev];
+}
+
 void q4_tp2_sp_hc_planar_step(
     const float *local_my_half, const uint16_t *local_recv_base,
     uint16_t *h_planar, float *rinv, const float *hc_norm,
@@ -499,16 +518,16 @@ void q4_tp2_sp_hc_planar_step(
     uint32_t rank, size_t slot_u16, uint32_t half_M, float eps, int do_inject, hipStream_t stream
 ) {
     const long long h_ss = (long long)half_M * Q4_TP2_HCP_RS + 256;
-    if (do_inject) {
-        q4_tp2_rs_inject_planar_rinv_k<<<dim3(1u, half_M, 1u), 256u, 0, stream>>>(
-            local_my_half, local_recv_base, dev_epoch, slot_u16,
-            h_planar, inj_in, rinv, rank, half_M, h_ss, eps
-        );
-    }
     constexpr uint32_t kStripe = 2048u;
     for (uint32_t m0 = 0u; m0 < half_M; m0 += kStripe) {
         const uint32_t mc = (half_M - m0 < kStripe) ? (half_M - m0) : kStripe;
         const int is_last = (m0 + mc >= half_M) ? 1 : 0;
+        if (do_inject) {
+            q4_tp2_rs_inject_planar_rinv_k<<<dim3(1u, mc, 1u), 256u, 0, stream>>>(
+                local_my_half, local_recv_base, dev_epoch, slot_u16,
+                h_planar, inj_in, rinv, rank, m0, mc, h_ss, eps
+            );
+        }
         if (mc <= 1280u) {
             q4_tp2_hc_gates_i8_planar_k<1><<<dim3(1u, (mc + 15u) >> 4u, 1u), 256u, 0, stream>>>(
                 h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
@@ -525,8 +544,16 @@ void q4_tp2_sp_hc_planar_step(
         q4_tp2_hc_mix_ag_planar_k<<<dim3(16u, gy, 1u), 256u, 0, stream>>>(
             act_q, act_sc, w->up_q, w->up_sc, h_planar, rinv, hc_norm,
             local_mixed, peer_mixed, peer_flag, local_flag, dev_epoch, dev_block_done,
-            (int)m0, (int)mc, h_ss, 16u * gy, is_last
+            (int)m0, (int)mc, half_M, h_ss, 16u * gy, is_last
         );
+    }
+    if (peer_mixed != nullptr && half_M > 0u) {
+        const uint32_t r_split = (half_M * 5u + 7u) >> 3u;
+        uint8_t *ag_tmp = q4_tp2_get_ag_tmp((size_t)r_split * 2560u + 4096u);
+        uint16_t *peer_buf = (rank == 0u) ? (local_mixed + (size_t)half_M * 2048u)
+                                          : (local_mixed - (size_t)half_M * 2048u);
+        q4_tp2_ag_unpack_hi_save_lo_k<<<dim3(1u, half_M, 1u), 256u, 0, stream>>>(peer_buf, ag_tmp, half_M, r_split);
+        q4_tp2_ag_unpack_lo_k<<<dim3(1u, r_split, 1u), 256u, 0, stream>>>(peer_buf, ag_tmp, r_split);
     }
 }
 

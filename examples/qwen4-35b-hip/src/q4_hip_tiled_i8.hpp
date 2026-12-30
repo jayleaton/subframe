@@ -493,6 +493,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_multi_m16_kernel(
 
 #include "q4_hip_tiled_i8_nt2.hpp"
 #include "q4_hip_tiled_i8_prefill.hpp"
+#include "q4_hip_a4_m64.hpp"
 #include "q4_hip_tiled_iu8.hpp"
 #include "q4_hip_tiled_i8_w128.hpp"
 
@@ -524,6 +525,16 @@ static inline void q4_project_tiled_bits_multi(
         args.nt_off[count] = tot_nt;
         if constexpr (BITS == 8) {
             if (q4_project_tiled_iu8_multi<OUT_F32>(x_bf16, args, tot_nt, M, ps[0]->K, xh_scratch, stream, pre_quant)) return;
+        }
+        if constexpr (BITS == 40) {
+            if (M > 32u) {
+                bool all_n64 = true;
+                for (uint32_t i = 0u; i < count; ++i) if ((args.N[i] & 63u) != 0u) all_n64 = false;
+                if (all_n64) {
+                    q4_a4_multi_m64_kernel<OUT_F32><<<tot_nt >> 2u, 256, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                    return;
+                }
+            }
         }
         if (M <= 32u || tot_nt < 256u) {
             const bool use_8w = (tot_nt <= 128u && (ps[0]->K >> 5u) >= 32u);

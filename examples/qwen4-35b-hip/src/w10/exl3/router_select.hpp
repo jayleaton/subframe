@@ -67,15 +67,15 @@ __device__ __forceinline__ void router_select_group_fast(
     const int slots = top_k + include_shared;
     const int E_tot = E + include_shared;
 
-    for (int e = tid; e < E_tot; e += THREADS) {
+    const int w_hi = (M * slots + 31) >> 5;
+    for (int e = tid; e < E; e += THREADS) {
         if constexpr (NWORDS == 2) {
             *reinterpret_cast<uint64_t*>(&sm.mask[e][0]) = 0ull;
         } else {
-#pragma unroll
-            for (int w = 0; w < NWORDS; ++w) sm.mask[e][w] = 0u;
+            for (int w = 0; w < w_hi; ++w) sm.mask[e][w] = 0u;
         }
     }
-    if (tid < 9) sm.active_bits[tid] = 0u;
+    if (tid < 9) sm.active_bits[tid] = (include_shared && M > 0 && tid == (E >> 5)) ? (1u << (E & 31)) : 0u;
     if (tid == 0) sm.xcnt = 0;
     __syncthreads();
 
@@ -161,8 +161,6 @@ __device__ __forceinline__ void router_select_group_fast(
             const int q = row * slots + top_k;
             pick[q] = E;
             wts[q] = round_bf16(1.f / (1.f + expf(-gate)));
-            atomicOr(&sm.mask[E][q >> 5], 1u << (q & 31));
-            atomicOr(&sm.active_bits[E >> 5], 1u << (E & 31));
         }
     }
     __syncthreads();
@@ -182,7 +180,12 @@ __device__ __forceinline__ void router_select_group_fast(
             int place = __popc(abw & (bit - 1u));
             for (int w = 0; w < bw; ++w) place += __popc(sm.active_bits[w]);
             uids[place] = e;
-            if (maxm == 4 && NWORDS == 2 && (reinterpret_cast<uintptr_t>(members) & 15u) == 0u) {
+            if (include_shared && e == E) {
+                const int cnt = (M < maxm) ? M : maxm;
+                for (int j = 0; j < cnt; ++j) members[place * maxm + j] = j * slots + top_k;
+                append_chunks(xitems, &sm.xcnt, chunk, place, cnt);
+                for (int j = cnt; j < maxm; ++j) members[place * maxm + j] = -1;
+            } else if (maxm == 4 && NWORDS == 2 && (reinterpret_cast<uintptr_t>(members) & 15u) == 0u) {
                 int out[4] = {-1, -1, -1, -1};
                 int j = 0;
                 uint32_t m0 = sm.mask[e][0], m1 = sm.mask[e][1];
@@ -197,8 +200,7 @@ __device__ __forceinline__ void router_select_group_fast(
                 *reinterpret_cast<int4*>(members + place * 4) = make_int4(out[0], out[1], out[2], out[3]);
             } else {
                 int j = 0;
-#pragma unroll
-                for (int w = 0; w < NWORDS; ++w) {
+                for (int w = 0; w < w_hi; ++w) {
                     uint32_t m = sm.mask[e][w];
                     while (m && j < maxm) {
                         const int b = __ffs(m) - 1;

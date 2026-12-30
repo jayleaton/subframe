@@ -347,26 +347,47 @@ __global__ void __launch_bounds__(256) q4_logits_stage1_kernel(
     __shared__ float    s_wv[8][64];
     __shared__ uint32_t s_wi[8][64];
 
-    const uint32_t sp = blockIdx.x;
-    const uint32_t row = blockIdx.y;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t wave = threadIdx.x >> 5u;
-    const uint32_t chunk = (vocab_local + Q4_LOGIT_SPLITS - 1u) / Q4_LOGIT_SPLITS;
+    const uint32_t sp = blockIdx.x, row = blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31u, wave = threadIdx.x >> 5u;
+    const uint32_t chunk = (((vocab_local + Q4_LOGIT_SPLITS - 1u) / Q4_LOGIT_SPLITS) + 3u) & ~3u;
     const uint32_t start = sp * chunk;
     const uint32_t end = (start + chunk < vocab_local) ? (start + chunk) : vocab_local;
     const float *L = logits + (size_t)row * vocab_local;
 
     float vals[16];
-    uint32_t ids[16];
-    uint32_t cnt = 0u;
+    uint32_t alive = 0u;
     float best_v = -INFINITY;
     uint32_t best_i = 0xFFFFFFFFu;
+    uint32_t best_j = 16u;
 
-    for (uint32_t i = start + threadIdx.x; i < end; i += 256u) {
-        float v = __builtin_nontemporal_load(L + i);
-        uint32_t gid = vocab_offset + i;
-        if (cnt < 16u) { vals[cnt] = v; ids[cnt] = gid; ++cnt; }
-        if (v > best_v || (v == best_v && gid < best_i)) { best_v = v; best_i = gid; }
+    /* Vectorized L3-cached float4 loads (4 x float4 = 16 floats/thread, covers vocab <= 262144). */
+#pragma unroll
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        const uint32_t base = start + (g * 256u + threadIdx.x) * 4u;
+        float q[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        if (base + 3u < end) {
+            const float4 f4 = *reinterpret_cast<const float4 *>(L + base);
+            q[0] = f4.x; q[1] = f4.y; q[2] = f4.z; q[3] = f4.w;
+            alive |= (0xFu << (g * 4u));
+        } else if (base < end) {
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                if (base + c < end) { q[c] = L[base + c]; alive |= (1u << (g * 4u + c)); }
+            }
+        }
+#pragma unroll
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const uint32_t j = g * 4u + c;
+            vals[j] = q[c];
+            if (alive & (1u << j)) {
+                const uint32_t gid = vocab_offset + base + c;
+                if (q[c] > best_v || (q[c] == best_v && gid < best_i)) { best_v = q[c]; best_i = gid; best_j = j; }
+            }
+        }
+    }
+    for (uint32_t i = start + 4096u + threadIdx.x; i < end; i += 256u) {
+        const float v = L[i];
+        const uint32_t gid = vocab_offset + i;
+        if (v > best_v || (v == best_v && gid < best_i)) { best_v = v; best_i = gid; best_j = 16u; }
     }
 
     float bmax = -INFINITY;
@@ -379,9 +400,12 @@ __global__ void __launch_bounds__(256) q4_logits_stage1_kernel(
     }
 
     if (part_sum != nullptr) {
-        /* Accumulate 16 non-negative expf terms in FP32 (32x faster than FP64 on RDNA4), reduce in FP64. */
         float fsum = 0.0f;
-        for (uint32_t j = 0u; j < cnt; ++j) fsum += expf(vals[j] - bmax);
+#pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            if (alive & (1u << j)) fsum += expf(vals[j] - bmax);
+        }
+        for (uint32_t i = start + 4096u + threadIdx.x; i < end; i += 256u) fsum += expf(L[i] - bmax);
         double lsum = (double)fsum;
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) lsum += __shfl_xor(lsum, mask, 32);
@@ -389,6 +413,7 @@ __global__ void __launch_bounds__(256) q4_logits_stage1_kernel(
         __syncthreads();
         if (threadIdx.x == 0) {
             double tot = 0.0;
+#pragma unroll
             for (int w = 0; w < 8; ++w) tot += s_sum[w];
             part_sum[p_at] = tot;
         }
@@ -398,7 +423,7 @@ __global__ void __launch_bounds__(256) q4_logits_stage1_kernel(
         const uint32_t K = (top_k > 64u) ? 64u : top_k;
         const size_t t_base = p_at * K;
         float kv = best_v;
-        uint32_t ki = best_i;
+        uint32_t ki = best_i, kj = best_j;
         for (uint32_t k = 0u; k < K; ++k) {
             float wv = kv;
             uint32_t wi = ki;
@@ -410,10 +435,14 @@ __global__ void __launch_bounds__(256) q4_logits_stage1_kernel(
             }
             if (lane == 0u) { s_wv[wave][k] = wv; s_wi[wave][k] = wi; }
             if (ki == wi && wi != 0xFFFFFFFFu) {
-                kv = -INFINITY; ki = 0xFFFFFFFFu;
-                for (uint32_t j = 0u; j < cnt; ++j) {
-                    if (ids[j] == wi) { vals[j] = -INFINITY; }
-                    else if (vals[j] > kv || (vals[j] == kv && ids[j] < ki)) { kv = vals[j]; ki = ids[j]; }
+                if (kj < 16u) alive &= ~(1u << kj);
+                kv = -INFINITY; ki = 0xFFFFFFFFu; kj = 16u;
+#pragma unroll
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    if (alive & (1u << j)) {
+                        const uint32_t gid = vocab_offset + start + ((j >> 2u) * 256u + threadIdx.x) * 4u + (j & 3u);
+                        if (vals[j] > kv || (vals[j] == kv && gid < ki)) { kv = vals[j]; ki = gid; kj = j; }
+                    }
                 }
             }
         }

@@ -314,12 +314,11 @@ static void q4_launch_forward_chunk(
                     ro += rc;
                 }
             } else if (use_fused_gdn) {
-                const bool fuse_gn = (M <= 16u);
                 q4_launch_gdn_fused_meta(be->d_qkv, L.gdn.conv_w, be->d_mixed,
                     (const uint16_t *)L.gdn.in_a.w, (const uint16_t *)L.gdn.in_b.w, (L.gdn.in_a.kind == Q4_PROJ_F16) ? 1 : 0,
                     L.gdn.a_log, L.gdn.dt_bias, be->d_slot_meta, conv_l, ssm_l, (size_t)L.type_index * Q4_MAX_VERIFY_ROWS * qkv_rep_step,
                     Q4_MAX_VERIFY_ROWS, be->d_gdn_y, be->w10.exl3_flags, num_slots, D, be->gdn_k_heads, be->gdn_v_heads, be->cfg.rms_norm_eps,
-                    L.gdn.norm_w, be->d_z, fuse_gn ? be->d_attn_out : nullptr, be->d_k_f32, be->cfg.gdn_gate_silu, is_verify, stream);
+                    L.gdn.norm_w, be->d_z, be->d_attn_out, be->d_k_f32, be->cfg.gdn_gate_silu, is_verify, stream);
             } else if (use_meta) {
                 dim3 cg(2u * be->gdn_k_heads + be->gdn_v_heads, num_slots);
                 if (is_verify) q4_gdn_conv_qknorm_meta_kernel<1><<<cg, 128, 0, stream>>>(be->d_qkv, L.gdn.conv_w, be->d_slot_meta, conv_l, Q4_MAX_VERIFY_ROWS, be->d_q_f32, be->d_k_f32, be->d_v_f32, be->gdn_k_heads, be->gdn_v_heads, be->cfg.rms_norm_eps);
@@ -346,7 +345,7 @@ static void q4_launch_forward_chunk(
                 }
             }
             int gdn_preq = 0;
-            if (!use_wy_w10 && !(use_fused_gdn && M <= 16u)) {
+            if (!use_wy_w10 && !use_fused_gdn) {
                 const uint32_t th = M * be->gdn_v_heads;
                 if (M > 16u && M <= 64u && L.gdn.out_proj.kind == Q4_PROJ_INT8_W32_TILED) {
                     int8_t *oq = (int8_t *)be->d_xh;

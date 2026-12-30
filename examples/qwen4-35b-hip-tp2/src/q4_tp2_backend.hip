@@ -26,6 +26,9 @@ struct Q4Tp2StepHostBuf {
     uint32_t ple_ids[Q4_TP2_PREFILL_CHUNK * Q4_NGRAM_HEADS];
     Q4SlotExecMeta slot_meta;
     uint32_t out_tokens[64];
+    uint32_t out_top_ids[64u * 64u];
+    float    out_top_vals[64u * 64u];
+    float    out_lse[64u];
 };
 
 extern "C" void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_dir, int start_ple_prefetch);
@@ -263,22 +266,22 @@ extern "C" SfStatus q4_backend_step(
                     int64_t cur[Q4_NGRAM_CTX] = { sl->ngram_hist[0], sl->ngram_hist[1] };
                     for (uint32_t r = 0u; r < rc; ++r) {
                         q4_ple_hash_ids(&be->cfg.ple, cur, c_toks + ro + r, 1u,
-                                        hb->ple_ids + (size_t)r * Q4_NGRAM_HEADS, next_hist);
+                                        hb->ple_ids + (size_t)(ro + r) * Q4_NGRAM_HEADS, next_hist);
                         cur[0] = next_hist[0]; cur[1] = next_hist[1];
                         sl->replay_ngram_hist[r][0] = cur[0];
                         sl->replay_ngram_hist[r][1] = cur[1];
                     }
                     sl->ngram_hist[0] = cur[0]; sl->ngram_hist[1] = cur[1];
                 } else {
-                    q4_ple_hash_ids(&be->cfg.ple, sl->ngram_hist, c_toks + ro, rc, hb->ple_ids, next_hist);
+                    q4_ple_hash_ids(&be->cfg.ple, sl->ngram_hist, c_toks + ro, rc,
+                                    hb->ple_ids + (size_t)ro * Q4_NGRAM_HEADS, next_hist);
                     sl->ngram_hist[0] = next_hist[0]; sl->ngram_hist[1] = next_hist[1];
                 }
-                if (!skip_r1_ple)
-                    q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, rc * Q4_NGRAM_HEADS,
-                                          be->h_ple_pinned + (size_t)ro * be->cfg.hidden_size);
             }
             ro += rc;
         }
+        if (need_ple_io && !skip_r1_ple)
+            q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, M * Q4_NGRAM_HEADS, be->h_ple_pinned);
 
         Q4_HIP_CK(hipMemcpyAsync(be->d_token_ids, hb->tokens, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
         Q4_HIP_CK(hipMemcpyAsync(be->d_pos, hb->pos, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
@@ -298,8 +301,9 @@ extern "C" SfStatus q4_backend_step(
         const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 8u && (!c_want_logits || M <= be->max_logit_rows));
         Q4Tp2GraphCache *gc = can_graph ? q4_tp2_get_graph_cache(be) : nullptr;
         if (can_graph && gc != nullptr) {
+            const uint32_t key_ns = (is_verify && c_nslots >= 3u) ? 8u : c_nslots;
             Q4GraphKey key{};
-            key.mode = in->mode; key.num_slots = c_nslots; key.total_tokens = M;
+            key.mode = in->mode; key.num_slots = key_ns; key.total_tokens = M;
             key.flags = in->flags & Q4_TP2_GRAPH_FLAG_MASK; key.top_k = c_topk;
             key.is_sparse = (uint8_t)is_sparse; key.valid = 1u;
             int found = -1, free_idx = -1;
@@ -321,7 +325,7 @@ extern "C" SfStatus q4_backend_step(
                 if (ent->graph != nullptr) (void)hipGraphDestroy(ent->graph);
                 memset(ent, 0, sizeof(*ent));
                 Q4_HIP_CK(hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal), err, err_cap);
-                q4_launch_forward_chunk(be, c_sids, c_pos0, c_rc, c_nslots, M, is_verify, is_sparse,
+                q4_launch_forward_chunk(be, c_sids, c_pos0, c_rc, key_ns, M, is_verify, is_sparse,
                                         c_want_logits, c_all_logits, c_topk, nullptr, be->stream);
                 Q4_HIP_CK(hipStreamEndCapture(be->stream, &ent->graph), err, err_cap);
                 Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
@@ -334,7 +338,7 @@ extern "C" SfStatus q4_backend_step(
                                     capture_phase ? ph_ns : nullptr, be->stream);
         }
 
-        uint32_t copy_out_n = 0u;
+        uint32_t copy_out_n = 0u, copy_topk_lr = 0u;
         if (c_want_logits && be->topo.tp_rank == 0u) {
             uint32_t lr = (is_verify || c_all_logits) ? M : c_nslots;
             if (c_out_toks != nullptr) {
@@ -352,13 +356,25 @@ extern "C" SfStatus q4_backend_step(
                 }
             }
             if (c_topk > 0u) {
-                Q4_HIP_CK(hipMemcpyAsync(c_out_tids, be->d_out_top_ids, (size_t)lr * c_topk * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
-                Q4_HIP_CK(hipMemcpyAsync(c_out_tvals, be->d_out_top_vals, (size_t)lr * c_topk * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
-                Q4_HIP_CK(hipMemcpyAsync(c_out_lse, be->d_out_lse, (size_t)lr * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+                if (lr <= 64u && c_topk <= 64u) {
+                    Q4_HIP_CK(hipMemcpyAsync(hb->out_top_ids, be->d_out_top_ids, (size_t)lr * c_topk * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+                    Q4_HIP_CK(hipMemcpyAsync(hb->out_top_vals, be->d_out_top_vals, (size_t)lr * c_topk * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+                    Q4_HIP_CK(hipMemcpyAsync(hb->out_lse, be->d_out_lse, (size_t)lr * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+                    copy_topk_lr = lr;
+                } else {
+                    Q4_HIP_CK(hipMemcpyAsync(c_out_tids, be->d_out_top_ids, (size_t)lr * c_topk * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+                    Q4_HIP_CK(hipMemcpyAsync(c_out_tvals, be->d_out_top_vals, (size_t)lr * c_topk * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+                    Q4_HIP_CK(hipMemcpyAsync(c_out_lse, be->d_out_lse, (size_t)lr * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+                }
             }
         }
         Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
         if (copy_out_n > 0u && c_out_toks != nullptr) memcpy(c_out_toks, hb->out_tokens, (size_t)copy_out_n * 4u);
+        if (copy_topk_lr > 0u) {
+            memcpy(c_out_tids, hb->out_top_ids, (size_t)copy_topk_lr * c_topk * 4u);
+            memcpy(c_out_tvals, hb->out_top_vals, (size_t)copy_topk_lr * c_topk * 4u);
+            memcpy(c_out_lse, hb->out_lse, (size_t)copy_topk_lr * 4u);
+        }
         return SF_OK;
     };
 

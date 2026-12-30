@@ -306,11 +306,12 @@ __global__ void __launch_bounds__(512) q4_tp2_ar_f32_to_bf16_kernel(
     for (size_t i = threadIdx.x; i < n8; i += blockDim.x) {
         p_dst[i] = q4_pack_f32x8_to_f16_u4(l_src[2u * i], l_src[2u * i + 1u]);
     }
-    __threadfence_system();
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (threadIdx.x == 0) {
         __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
-        while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {}
+        while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
     __syncthreads();
     for (size_t i = threadIdx.x; i < n8; i += blockDim.x) {
@@ -356,9 +357,9 @@ __global__ void __launch_bounds__(32) q4_tp2_sync_epoch_kernel(
     if (threadIdx.x == 0) {
         uint32_t ep = (*dev_epoch) + 1u;
         *dev_epoch = ep;
-        __threadfence_system();
         __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
-        while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {}
+        while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
 }
 
@@ -461,8 +462,8 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
         ? ((top_k > 64u) ? 64u : top_k) : 0u;
     const uint32_t stride = 4u + 2u * K;
 
-    __shared__ uint32_t s_ids[32][64];
-    __shared__ float s_vals[32][64];
+    __shared__ uint32_t s_ids[64][64];
+    __shared__ float s_vals[64][64];
     for (uint32_t idx = threadIdx.x; idx < rows * (2u + K); idx += blockDim.x) {
         const uint32_t r = idx / (2u + K), w = idx % (2u + K);
         uint2 *dst2 = reinterpret_cast<uint2 *>(p_dst + (size_t)r * stride);
@@ -473,17 +474,18 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
             dst2[w] = make_uint2(out_ids[(size_t)r * top_k + k], __float_as_uint(out_vals[(size_t)r * top_k + k]));
         }
     }
-    __threadfence_system();
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (threadIdx.x == 0) {
         __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
-        while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {}
+        while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
     __syncthreads();
 
-    for (uint32_t r0 = 0u; r0 < rows; r0 += 32u) {
+    for (uint32_t r0 = 0u; r0 < rows; r0 += 64u) {
         const uint32_t r = r0 + threadIdx.x;
-        if (threadIdx.x < 32u && r < rows) {
+        if (threadIdx.x < 64u && r < rows) {
             const uint32_t *rcv = l_rcv + (size_t)r * stride;
             const uint32_t p_tok = rcv[0];
             const float p_max = __uint_as_float(rcv[1]);
@@ -515,7 +517,7 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
                 }
             }
         }
-        if (r0 + 32u < rows) __syncthreads();
+        if (r0 + 64u < rows) __syncthreads();
     }
 }
 
@@ -535,11 +537,14 @@ __global__ void __launch_bounds__(256) q4_tp2_bcast_bf16_kernel(
         uint4 *__restrict__ p_dst = reinterpret_cast<uint4 *>(peer_recv_base + off);
         const uint4 *__restrict__ l_src = reinterpret_cast<const uint4 *>(src_bf16);
         for (size_t i = threadIdx.x; i < n8; i += blockDim.x) p_dst[i] = l_src[i];
-        __threadfence_system();
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
         if (threadIdx.x == 0) __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
     } else {
-        if (threadIdx.x == 0) { while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {} }
+        if (threadIdx.x == 0) {
+            while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        }
         __syncthreads();
         const uint4 *__restrict__ l_rcv = reinterpret_cast<const uint4 *>(local_recv_base + off);
         uint4 *__restrict__ l_dst = reinterpret_cast<uint4 *>(dst_bf16);

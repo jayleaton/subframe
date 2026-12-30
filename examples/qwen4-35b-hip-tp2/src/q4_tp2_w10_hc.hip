@@ -103,7 +103,7 @@ q4_tp2_hc_ar_norm_gates_mix_m1_k(const Q4Tp2HcArM1Args tp) {
 
     if (write_hx) {
         if (tid < 256) reinterpret_cast<u32x4 *>(tp.peer_recv_base + off)[tid] = lb_f16;
-        __threadfence_system();
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
         if (tid == 0) __atomic_store_n(tp.peer_flag + 16u, ep, __ATOMIC_RELEASE);
     }
@@ -131,14 +131,13 @@ q4_tp2_hc_ar_norm_gates_mix_m1_k(const Q4Tp2HcArM1Args tp) {
     /* ONLY WG (0,0) polls uncached local_flag[16], then broadcasts via L2-cached dev_epoch[33]! */
     if (tid == 0) {
         if (write_hx) {
-            while (__atomic_load_n(tp.local_flag + 16u, __ATOMIC_ACQUIRE) < ep) {
-                __builtin_amdgcn_s_sleep(1);
-            }
+            while (__atomic_load_n(tp.local_flag + 16u, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             __scoped_atomic_store_n(tp.dev_epoch + 33u, ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         } else {
-            while (__scoped_atomic_load_n(tp.dev_epoch + 33u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) < ep) {
+            while (__scoped_atomic_load_n(tp.dev_epoch + 33u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < ep)
                 __builtin_amdgcn_s_sleep(2);
-            }
+            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
         }
     }
     __syncthreads();

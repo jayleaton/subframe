@@ -12,29 +12,12 @@ using hc_iu8_i32x2 = int __attribute__((ext_vector_type(2)));
 using hc_iu8_i32x8 = int __attribute__((ext_vector_type(8)));
 
 struct Tp2HcWaitIu8Args {
-    uint16_t       *h;
-    const float    *local_branch_f32;
-    const uint16_t *inj_in;
-    uint16_t       *x_out;
-    int8_t         *x_q;
-    float          *x_sc;
-    const float    *scale;
-    const int8_t   *dn_q;
-    const float    *dn_sc;
-    const int8_t   *up_q;
-    const float    *up_sc;
-    uint16_t       *act;
-    uint16_t       *inj_out;
-    uint16_t       *mixed;
-    void           *work;
-    const uint16_t *local_recv_base;
-    uint32_t       *local_flag;
-    uint32_t       *dev_epoch;
-    uint32_t        rank;
-    size_t          slot_u16;
-    float           eps;
-    int             rows;
-    int             n_down;
+    uint16_t *h; const float *local_branch_f32; const uint16_t *inj_in; uint16_t *x_out;
+    int8_t *x_q; float *x_sc; const float *scale;
+    const int8_t *dn_q; const float *dn_sc; const int8_t *up_q; const float *up_sc;
+    uint16_t *act; uint16_t *inj_out; uint16_t *mixed; void *work;
+    const uint16_t *local_recv_base; uint32_t *local_flag; uint32_t *dev_epoch;
+    uint32_t rank; size_t slot_u16; float eps; int rows; int n_down;
 };
 
 __device__ __forceinline__ uint4 hc_pack_f32x8_to_f16_u4(float4 a, float4 b) {
@@ -71,7 +54,7 @@ __global__ void __launch_bounds__(256) q4_tp2_hc_push_f16_k(
     const float4 *src = reinterpret_cast<const float4 *>(local_branch_f32);
     uint4 *dst = reinterpret_cast<uint4 *>(peer_recv_base + p2p_off);
     dst[i] = hc_pack_f32x8_to_f16_u4(src[2u * i], src[2u * i + 1u]);
-    __threadfence_system();
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (tid == 0u) {
         const uint32_t prev = __scoped_atomic_fetch_add(
@@ -178,12 +161,13 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
     if (wg < n_norm_wgs) {
         if (tid == 0) {
             if (wg == 0) {
-                while (__atomic_load_n(a.local_flag + 64u, __ATOMIC_ACQUIRE) < ep) __builtin_amdgcn_s_sleep(1);
+                while (__atomic_load_n(a.local_flag + 64u, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 __scoped_atomic_store_n(a.dev_epoch + 41u, ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             } else {
-                while (__scoped_atomic_load_n(a.dev_epoch + 41u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) < ep) {
+                while (__scoped_atomic_load_n(a.dev_epoch + 41u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < ep)
                     __builtin_amdgcn_s_sleep(1);
-                }
+                __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
             }
         }
         __syncthreads();
@@ -237,8 +221,9 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             *reinterpret_cast<uint32_t *>(a.x_q + base) = hc_iu8_pack4(y0, y1, y2, y3, inv);
             __syncthreads();
         }
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        __syncthreads();
         if (tid == 0) {
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             __scoped_atomic_fetch_add(flags + 16, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         }
     }
@@ -352,8 +337,9 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             __syncthreads();
         }
 
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        __syncthreads();
         if (tid == 0) {
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             const unsigned int prev = __scoped_atomic_fetch_add(flags + nt, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
             sh_last = (prev == (unsigned int)(KS - 1)) ? 1 : 0;
             if (sh_last) __scoped_atomic_store_n(flags + nt, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -380,9 +366,9 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
                     a.inj_out[(long long)(r_base + tid) * STREAMS + nt] = float_to_bf16(2.f * round_k<2>(sigmoid(v_out)));
                 }
             }
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             __syncthreads();
             if (tid == 0) {
-                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
                 __scoped_atomic_fetch_add(flags + 17, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             }
         }
@@ -548,6 +534,33 @@ q4_tp2_hc_wait_iu8_m64_k(const Tp2HcWaitIu8Args a) {
 #endif
 }
 
+static void q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
+    void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out,
+    int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w,
+    void *act, void *inj_out, void *mixed, void *hc_work, float eps,
+    uint16_t *peer_recv_base, const uint16_t *local_recv_base,
+    uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
+    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, hipStream_t stream
+) {
+    if (!already_pushed) {
+        q4_tp2_hc_push_f16_k<<<rows, 256u, 0, stream>>>(
+            local_branch_f32, peer_recv_base, peer_flag, dev_epoch, dev_block_done, slot_u16, rows);
+    }
+    Tp2HcWaitIu8Args a{};
+    a.h = static_cast<uint16_t *>(h_inout); a.local_branch_f32 = local_branch_f32;
+    a.inj_in = static_cast<const uint16_t *>(inj_in); a.x_out = static_cast<uint16_t *>(x_out);
+    a.x_q = x_q; a.x_sc = x_sc; a.scale = scale;
+    a.dn_q = w->dn_q; a.dn_sc = w->dn_sc; a.up_q = w->up_q; a.up_sc = w->up_sc;
+    a.act = static_cast<uint16_t *>(act); a.inj_out = static_cast<uint16_t *>(inj_out);
+    a.mixed = static_cast<uint16_t *>(mixed); a.work = hc_work;
+    a.local_recv_base = local_recv_base; a.local_flag = local_flag; a.dev_epoch = dev_epoch;
+    a.rank = rank; a.slot_u16 = slot_u16; a.eps = eps; a.rows = (int)rows; a.n_down = (int)w->n_down;
+    if (rows <= 8u)       q4_tp2_hc_wait_iu8_m8_k<<<64u, 512u, 0, stream>>>(a);
+    else if (rows <= 16u) q4_tp2_hc_wait_iu8_m16_k<<<64u, 512u, 0, stream>>>(a);
+    else if (rows <= 32u) q4_tp2_hc_wait_iu8_m32_k<<<64u, 512u, 0, stream>>>(a);
+    else                  q4_tp2_hc_wait_iu8_m64_k<<<64u, 512u, 0, stream>>>(a);
+}
+
 void q4_tp2_hc_ar_norm_gates_mix_iu8(
     void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out,
     int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w,
@@ -556,34 +569,22 @@ void q4_tp2_hc_ar_norm_gates_mix_iu8(
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
     uint32_t rank, size_t slot_u16, uint32_t rows, hipStream_t stream
 ) {
-    q4_tp2_hc_push_f16_k<<<rows, 256u, 0, stream>>>(
-        local_branch_f32, peer_recv_base, peer_flag, dev_epoch, dev_block_done, slot_u16, rows);
-    Tp2HcWaitIu8Args a{};
-    a.h = static_cast<uint16_t *>(h_inout);
-    a.local_branch_f32 = local_branch_f32;
-    a.inj_in = static_cast<const uint16_t *>(inj_in);
-    a.x_out = static_cast<uint16_t *>(x_out);
-    a.x_q = x_q;
-    a.x_sc = x_sc;
-    a.scale = scale;
-    a.dn_q = w->dn_q;
-    a.dn_sc = w->dn_sc;
-    a.up_q = w->up_q;
-    a.up_sc = w->up_sc;
-    a.act = static_cast<uint16_t *>(act);
-    a.inj_out = static_cast<uint16_t *>(inj_out);
-    a.mixed = static_cast<uint16_t *>(mixed);
-    a.work = hc_work;
-    a.local_recv_base = local_recv_base;
-    a.local_flag = local_flag;
-    a.dev_epoch = dev_epoch;
-    a.rank = rank;
-    a.slot_u16 = slot_u16;
-    a.eps = eps;
-    a.rows = static_cast<int>(rows);
-    a.n_down = static_cast<int>(w->n_down);
-    if (rows <= 8u)       q4_tp2_hc_wait_iu8_m8_k<<<64u, 512u, 0, stream>>>(a);
-    else if (rows <= 16u) q4_tp2_hc_wait_iu8_m16_k<<<64u, 512u, 0, stream>>>(a);
-    else if (rows <= 32u) q4_tp2_hc_wait_iu8_m32_k<<<64u, 512u, 0, stream>>>(a);
-    else                  q4_tp2_hc_wait_iu8_m64_k<<<64u, 512u, 0, stream>>>(a);
+    q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
+        h_inout, local_branch_f32, inj_in, x_out, x_q, x_sc, scale, w, act, inj_out, mixed, hc_work,
+        eps, peer_recv_base, local_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
+        rank, slot_u16, rows, 0, stream);
+}
+
+void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(
+    void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out,
+    int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w,
+    void *act, void *inj_out, void *mixed, void *hc_work, float eps,
+    uint16_t *peer_recv_base, const uint16_t *local_recv_base,
+    uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
+    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, hipStream_t stream
+) {
+    q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
+        h_inout, local_branch_f32, inj_in, x_out, x_q, x_sc, scale, w, act, inj_out, mixed, hc_work,
+        eps, peer_recv_base, local_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
+        rank, slot_u16, rows, already_pushed, stream);
 }

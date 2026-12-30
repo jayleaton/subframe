@@ -494,11 +494,12 @@ q4_tp2_ag_split_bf16_k(
         uint4 *own_dst = reinterpret_cast<uint4 *>(dst_full + n0_u16);
         for (size_t i = threadIdx.x; i < my_n8; i += blockDim.x) own_dst[i] = src[i];
     }
-    __threadfence_system();
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (threadIdx.x == 0u) {
         __atomic_store_n(peer_flag + 96u, ep, __ATOMIC_RELEASE);
-        while (__atomic_load_n(local_flag + 96u, __ATOMIC_ACQUIRE) < ep) {}
+        while (__atomic_load_n(local_flag + 96u, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
     __syncthreads();
     const uint4 *l_rcv = reinterpret_cast<const uint4 *>(local_recv_base + off);
@@ -525,8 +526,8 @@ int q4_tp2_head_screen_draft_topk(
         x_bf16, (const __half *)h->suh, (__half *)h->xh, K, rows);
 
     const bool is_rank1 = (vocab_start == 124160u);
-    for (uint32_t r0 = 0u; r0 < rows; r0 += 32u) {
-        const uint32_t cnt = (rows - r0 < 32u) ? (rows - r0) : 32u;
+    for (uint32_t r0 = 0u; r0 < rows; r0 += 64u) {
+        const uint32_t cnt = (rows - r0 < 64u) ? (rows - r0) : 64u;
         const __half *xh_c = (const __half *)h->xh + (size_t)r0 * K;
         tf_exl3::Exl3MmArgs ma{};
         ma.x[0] = xh_c; ma.suh[0] = nullptr; ma.T[0] = (const uint32_t *)h->trellis;

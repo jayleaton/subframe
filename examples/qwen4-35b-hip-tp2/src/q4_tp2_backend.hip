@@ -4,7 +4,19 @@
  * 8192-token prefill chunking (4x fewer MoE weight reads), and 3-launch verify MoE.
  */
 #include "q4_tp2_forward.hpp"
+#include "q4_hip_prefill_planar.hpp"
 #define Q4_HIP_FORWARD_HPP
+
+static inline void q4_launch_forward_chunk(
+    Q4Backend *be, const uint32_t *slot_ids, const uint32_t *pos_offsets,
+    const uint32_t *row_counts, uint32_t num_slots, uint32_t M,
+    int is_verify, int is_sparse, int want_logits, int all_row_logits,
+    uint32_t top_k, uint64_t *ph_ns, Q4GraphEntry *split_ent, hipStream_t stream
+) {
+    (void)split_ent;
+    q4_launch_forward_chunk(be, slot_ids, pos_offsets, row_counts, num_slots, M,
+                            is_verify, is_sparse, want_logits, all_row_logits, top_k, ph_ns, stream);
+}
 
 #ifdef Q4_ENABLE_TP2
 struct Q4Tp2StepHostBuf {
@@ -49,8 +61,9 @@ static SfStatus q4_tp2_post_alloc_scratch(
         const size_t arena_b = 512u * 1024u * 1024u;
         Q4_HIP_CK(hipMalloc((void **)&be->w10.arena, arena_b), err, err_cap);
         be->w10.arena_bytes = arena_b;
-        if (be->h_ple_pinned != nullptr) { (void)hipHostFree(be->h_ple_pinned); be->h_ple_pinned = nullptr; }
+        if (be->h_ple_pinned != nullptr) { (void)hipHostFree(be->h_ple_pinned); be->h_ple_pinned = nullptr; be->h_ple_pinned_buf[0] = nullptr; }
         Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned, (size_t)M * D * 2u, 0), err, err_cap);
+        be->h_ple_pinned_buf[0] = be->h_ple_pinned;
         Q4_HIP_CK(hipHostMalloc(&be->comm.step_host_8k, sizeof(Q4Tp2StepHostBuf), 0), err, err_cap);
         if ((s = re(&be->d_token_ids, M)) != SF_OK
             || (s = re(&be->d_pos, M)) != SF_OK
@@ -79,6 +92,7 @@ static SfStatus q4_tp2_post_alloc_scratch(
             || (s = re(&be->d_top_ids, (size_t)M * 8u)) != SF_OK
             || (s = re(&be->d_top_w, (size_t)M * 8u)) != SF_OK
             || (s = re(&be->d_sh_gate, M)) != SF_OK) return s;
+        be->d_ple_emb_buf[0] = be->d_ple_emb;
         Q4_HIP_CK(hipMemset(be->d_ple_emb, 0, (size_t)M * D * 2u), err, err_cap);
         be->scratch_cap = M;
     }
@@ -207,7 +221,7 @@ extern "C" SfStatus q4_backend_step(
         Q4_HIP_CK(hipMemcpyAsync(be->d_pos, hb->pos, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
         Q4_HIP_CK(hipMemcpyAsync(be->d_slot_rings, hb->rings, (size_t)M * sizeof(uint16_t *), hipMemcpyHostToDevice, be->stream), err, err_cap);
         if (M <= 64u && c_nslots <= 8u) {
-            q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, &hb->slot_meta);
+            q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, 0, &hb->slot_meta);
             Q4_HIP_CK(hipMemcpyAsync(be->d_slot_meta, &hb->slot_meta, sizeof(Q4SlotExecMeta), hipMemcpyHostToDevice, be->stream), err, err_cap);
         }
         if (need_ple_io && !skip_r1_ple) {

@@ -461,8 +461,8 @@ static void q4_launch_forward_chunk(
             ep.mark(Q4_PH_MOE_EXP, stream);
             if (is_tp2) {
                 if (be->ple.enabled && (li + 1u) == be->ple.layer_id) {
-                    if (tp2_f32) q4_tp2_allreduce_f32_to_bf16(&be->comm, be->d_branch_f32, be->d_branch_bf16, M, D, stream);
-                    else q4_tp2_allreduce_bf16_inplace(&be->comm, be->d_branch_bf16, M, D, stream);
+                    (void)tp2_f32;
+                    q4_tp2_allreduce_f32_to_bf16(&be->comm, be->d_branch_f32, be->d_branch_bf16, M, D, stream);
                     have_pending_branch = 1; have_pending_tp2_ar = 0;
                     ep.mark(Q4_PH_TP2_AR, stream);
                 } else { have_pending_tp2_ar = 1; have_pending_branch = 0; }
@@ -485,8 +485,7 @@ static void q4_launch_forward_chunk(
         uint16_t *il = inj_cur + lr * 4u, *ial = inj_alt;
         uint16_t *bl = be->d_branch_bf16 + lr * D;
         if (have_pending_tp2_ar) {
-            if (tp2_f32) q4_tp2_allreduce_f32_to_bf16(&be->comm, be->d_branch_f32 + lr * D, bl, 1u, D, stream);
-            else q4_tp2_allreduce_bf16_inplace(&be->comm, bl, 1u, D, stream);
+            q4_tp2_allreduce_f32_to_bf16(&be->comm, be->d_branch_f32 + lr * D, bl, 1u, D, stream);
             ep.mark(Q4_PH_TP2_AR, stream);
         }
         q4_launch_hc_step(be, be->final_hc, bl, &hl, &hal, &il, &ial, 1u, 0, 0, stream);

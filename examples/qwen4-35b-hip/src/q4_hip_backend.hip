@@ -277,6 +277,9 @@ extern "C" SfStatus q4_backend_slot_commit_batch(
         q4_gdn_conv_ple_commit_batch_kernel<<<dim3(31u, (max_u4 + 255u) / 256u, num_slots), 256, 0, be->stream>>>(
             be->d_commit_meta, conv_le_u4, ple_tail_u4, ple_row_u4, Q4_MAX_VERIFY_ROWS);
     }
+#ifdef Q4_ENABLE_TP2
+    q4_flush_pending_gdn_commits(be, slot_ids, num_slots);
+#endif
     return SF_OK;
 }
 
@@ -369,9 +372,13 @@ extern "C" SfStatus q4_backend_step(
     uint64_t ph_ns[Q4_PH_COUNT];
     memset(ph_ns, 0, sizeof(ph_ns));
 
+#ifdef Q4_ENABLE_TP2
+    const bool can_planar_be = false, allow_split_ple = false;
+#else
     const bool can_planar_be = (be->comm.enabled == 0u && !is_verify && be->cfg.hc_count == 4u
         && be->cfg.hidden_size == 2048u && be->w10.arena != nullptr
-        && be->layers[0].ahc.w10.dn_q != nullptr && be->layers[0].moe.w10.ready != 0u);
+        && be->layers[0].ahc.w10.dn_q != nullptr && be->layers[0].moe.w10.ready != 0u), allow_split_ple = true;
+#endif
     be->ple_async_inflight = 0; be->ple_next.active = 0;
 
     auto run_chunk = [&](const uint32_t *c_sids, const uint32_t *c_pos0, const uint32_t *c_rc,
@@ -383,7 +390,7 @@ extern "C" SfStatus q4_backend_step(
         const bool ple_ready = (be->ple.enabled && be->st_ref != nullptr && be->st_ref->ple_num_shards > 0u);
         const bool use_async_ple = (can_planar_be && M >= 128u && ple_ready);
         const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 8u && (!c_want_logits || M <= be->max_logit_rows));
-        const bool split_ple = (can_graph && ple_ready && be->ple.layer_id < be->cfg.num_layers);
+        const bool split_ple = (allow_split_ple && can_graph && ple_ready && be->ple.layer_id < be->cfg.num_layers);
         if (be->chunk_h2d_armed[bi]) {
             Q4_HIP_CK(hipEventSynchronize(be->chunk_h2d_done[bi]), err, err_cap);
             be->chunk_h2d_armed[bi] = 0u;

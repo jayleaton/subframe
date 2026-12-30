@@ -23,6 +23,9 @@ extern "C" void q4_backend_draft_destroy(Q4Backend *be, Q4DrafterBe *dr) {
     if (dr == nullptr) return;
     if (be != nullptr && be->lm_head_i4_ref == &dr->lm_head_i4) be->lm_head_i4_ref = nullptr;
     q4_df_clear_graphs(dr);
+#ifdef Q4_ENABLE_TP2
+    q4_w10_head2b_free(&dr->head2b);
+#endif
     q4_free_proj(&dr->lm_head_i4);
     q4_free_proj(&dr->fc);
     q4_free_proj(&dr->sel_proj);

@@ -124,7 +124,9 @@ static inline void q4_hip_free_slots_and_weights(Q4Backend *be) {
         df(L->moe.exp_dn_svh);       L->moe.exp_dn_svh = nullptr;
     }
     q4_free_hc(&be->final_hc);
+#ifndef Q4_ENABLE_TP2
     q4_w10_head_screen_free(&be->head_screen);
+#endif
     q4_free_proj(&be->lm_head);
 
     df(be->d_token_ids);     df(be->d_pos);          df(be->d_slot_rings);

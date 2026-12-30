@@ -310,7 +310,7 @@ static void q4_df_launch_propose_body(
         dim3 agrid(16u, block_rows, num_slots);
         q4_df_attn_kernel<<<agrid, 256, 0, stream>>>(
             dr->d_qf, dr->d_kf, dr->d_v, dr->d_prop_args,
-            (size_t)l * layer_kv_elems, dr->d_attn, block_rows, win
+            (size_t)l * layer_kv_elems, dr->d_attn, block_rows, win, dr->cfg.is_causal
         );
         const Q4DevProj *op = &L.o_proj; void *oo = dr->d_conv_out;
         q4_tp2_df_project_multi<0>(dr->d_attn, &op, &oo, 1u, total_rows, stream);
@@ -368,7 +368,7 @@ static void q4_df_launch_propose_body(
                             be->d_out_top_ids, be->d_out_top_vals, draft_rows, tk, stream);
     }
     q4_df_bigram_decode_kernel<<<num_slots, 256, 0, stream>>>(
-        dr->d_pred_cb, dr->d_succ_cb, dr->d_prop_args->anchors,
+        dr->d_pred_cb, dr->d_succ_cb, dr->d_prop_args,
         be->d_out_top_ids, be->d_out_top_vals, dr->d_sel,
         dr->d_draft_out, dr->d_conf_out, batch_w, tk, dr->cfg.vocab_size
     );
@@ -483,9 +483,10 @@ static SfStatus q4_df_run_graphed(
     return SF_OK;
 }
 
-extern "C" SfStatus q4_backend_draft_propose(
+extern "C" SfStatus q4_backend_draft_propose_sampled(
     Q4Backend *be, Q4DrafterBe *dr,
-    const SfDraftProposeInput *in, SfDraftProposeOutput *out, char *err, size_t err_cap
+    const SfDraftProposeInput *in, const SfSlotSamplingParamsV1 *slot_sampling,
+    SfDraftProposeOutput *out, char *err, size_t err_cap
 ) {
     uint32_t max_w = (dr->cfg.block_size > 1u) ? (dr->cfg.block_size - 1u) : 7u;
     uint32_t batch_w = 0u;
@@ -534,6 +535,9 @@ extern "C" SfStatus q4_backend_draft_propose(
         if (s != SF_OK) return s;
         pa->kv_lens[b] = dr->slots[sid].kv_len;
         pa->anchors[b] = in->anchor_tokens[b];
+        pa->slot_pos0[b] = in->pos_offsets[b];
+        pa->slot_temp[b] = (slot_sampling != nullptr) ? slot_sampling[b].temperature : 0.0f;
+        pa->slot_seed[b] = (slot_sampling != nullptr) ? slot_sampling[b].seed : 0ULL;
         pa->k_cache[b] = dr->slots[sid].k_cache;
         pa->v_cache[b] = dr->slots[sid].v_cache;
         pa->tokens[(size_t)b * block_rows] = in->anchor_tokens[b];
@@ -565,6 +569,13 @@ extern "C" SfStatus q4_backend_draft_propose(
         out_off += w;
     }
     return SF_OK;
+}
+
+extern "C" SfStatus q4_backend_draft_propose(
+    Q4Backend *be, Q4DrafterBe *dr,
+    const SfDraftProposeInput *in, SfDraftProposeOutput *out, char *err, size_t err_cap
+) {
+    return q4_backend_draft_propose_sampled(be, dr, in, nullptr, out, err, err_cap);
 }
 
 #endif /* Q4_TP2_DFLASH_RUN_HPP */

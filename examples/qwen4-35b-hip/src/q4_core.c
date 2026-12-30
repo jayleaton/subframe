@@ -211,10 +211,12 @@ static SfStatus core_load_weights(SfCore *core, const SfWeightLoadParams *params
         if (core->st != NULL) { q4_st_close(core->st); core->st = NULL; }
         return st;
     }
+#ifndef Q4_ENABLE_TP2
     if (core->st != NULL) {
         q4_st_release_weight_shards(core->st, params->model_dir);
         q4_ple_prefetch_start(core->st);
     }
+#endif
     core->weights_loaded = 1u;
     return SF_OK;
 }

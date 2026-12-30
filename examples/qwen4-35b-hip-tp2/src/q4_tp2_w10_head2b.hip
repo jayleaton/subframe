@@ -4,7 +4,7 @@
  * picks top S strips per row (768-1024 candidate tokens/row), and rescores ONLY the unique candidate
  * strips with bit-exact 8-bit EXL3 (reusing rotated head2b.xh), saving ~300 us/step with 0-ULP parity.
  */
-#include "../../qwen4-35b-hip/src/w10/q4_w10_head2b.hip"
+#include "q4_tp2_head2b_base.hpp"
 
 namespace {
 

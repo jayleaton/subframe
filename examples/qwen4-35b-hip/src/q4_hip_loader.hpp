@@ -322,33 +322,32 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     };
     SfStatus s = SF_OK;
     if ((s = q4_w10_alloc_scratch(&be->w10, err, err_cap)) != SF_OK) return s;
+#ifdef Q4_ENABLE_TP2
+    const uint32_t M_dec = M, M_f32 = M;
+#else
     const bool has_planar = (be->topo.tp_size <= 1u && be->w10.arena != nullptr
         && be->layers[0].ahc.w10.dn_q != nullptr && be->layers[0].moe.w10.ready != 0u);
     const uint32_t M_dec = has_planar ? 128u : M;
     const uint32_t M_f32 = (be->topo.tp_size > 1u) ? M : 64u;
+#endif
     const size_t h_elems = (size_t)4u * ((size_t)M * Q4_H_ROW_STRIDE + Q4_H_STREAM_PAD);
 
-    if ((s = am(&be->d_token_ids, M)) != SF_OK) return s;
-    if ((s = am(&be->d_pos, M)) != SF_OK) return s;
-    if ((s = am(&be->d_slot_rings, M)) != SF_OK) return s;
-    if ((s = am(&be->d_slot_meta, 1u)) != SF_OK) return s;
-    if ((s = am(&be->d_commit_meta, 1u)) != SF_OK) return s;
-    if ((s = am(&be->d_h, h_elems)) != SF_OK) return s;
-    if ((s = am(&be->d_h_alt, (size_t)64u * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_x_norm, (size_t)M_dec * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_part_sq, (size_t)M * 4u * 16u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_rinv, (size_t)M * 4u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_down, (size_t)M_dec * 256u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_inj_f32, (size_t)M_dec * 4u * 8u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_act, (size_t)M * 256u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_inj, (size_t)2u * M * 4u)) != SF_OK) return s;
-    if ((s = am(&be->d_hc_done, 32u)) != SF_OK) return s;
+    if ((s = am(&be->d_token_ids, M)) != SF_OK || (s = am(&be->d_pos, M)) != SF_OK
+        || (s = am(&be->d_slot_rings, M)) != SF_OK || (s = am(&be->d_slot_meta, 1u)) != SF_OK
+        || (s = am(&be->d_commit_meta, 1u)) != SF_OK || (s = am(&be->d_h, h_elems)) != SF_OK
+        || (s = am(&be->d_h_alt, (size_t)64u * 4u * D)) != SF_OK
+        || (s = am(&be->d_x_norm, (size_t)M_dec * 4u * D)) != SF_OK
+        || (s = am(&be->d_part_sq, (size_t)M * 4u * 16u)) != SF_OK
+        || (s = am(&be->d_hc_rinv, (size_t)M * 4u)) != SF_OK
+        || (s = am(&be->d_hc_down, (size_t)M_dec * 256u)) != SF_OK
+        || (s = am(&be->d_hc_inj_f32, (size_t)M_dec * 4u * 8u)) != SF_OK
+        || (s = am(&be->d_hc_act, (size_t)M * 256u)) != SF_OK
+        || (s = am(&be->d_hc_inj, (size_t)2u * M * 4u)) != SF_OK
+        || (s = am(&be->d_hc_done, 32u)) != SF_OK) return s;
     Q4_HIP_CK(hipMemset(be->d_hc_done, 0, 32u * sizeof(uint32_t)), err, err_cap);
-    if ((s = am(&be->d_hc_up, (size_t)64u * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_mixed, (size_t)M * D)) != SF_OK) return s;
-    if ((s = am(&be->d_branch_bf16, (size_t)M * D)) != SF_OK) return s;
-    if ((s = am(&be->d_branch_f32, (size_t)M_f32 * D)) != SF_OK) return s;
-    if ((s = am(&be->d_xh, (size_t)64u * 8192u)) != SF_OK) return s;
+    if ((s = am(&be->d_hc_up, (size_t)64u * 4u * D)) != SF_OK || (s = am(&be->d_mixed, (size_t)M * D)) != SF_OK
+        || (s = am(&be->d_branch_bf16, (size_t)M * D)) != SF_OK || (s = am(&be->d_branch_f32, (size_t)M_f32 * D)) != SF_OK
+        || (s = am(&be->d_xh, (size_t)64u * 8192u)) != SF_OK) return s;
 
     Q4_HIP_CK(hipHostMalloc((void **)&be->h_step_pinned, sizeof(Q4StepHostBuf), 0), err, err_cap);
     for (int bi = 0; bi < 2; ++bi) {
@@ -358,9 +357,9 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     }
     be->h_ple_pinned = be->h_ple_pinned_buf[0];
     be->d_ple_emb = be->d_ple_emb_buf[0];
-    if ((s = am(&be->d_ple_kv, (size_t)M_dec * 5u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_ple_gated, (size_t)M_dec * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_ple_normed, (size_t)M_dec * 4u * D)) != SF_OK) return s;
+    if ((s = am(&be->d_ple_kv, (size_t)M_dec * 5u * D)) != SF_OK
+        || (s = am(&be->d_ple_gated, (size_t)M_dec * 4u * D)) != SF_OK
+        || (s = am(&be->d_ple_normed, (size_t)M_dec * 4u * D)) != SF_OK) return s;
     if ((s = am(&be->d_ple_conv_in, (size_t)(M_dec + 9u) * 4u * D)) != SF_OK) return s;
 
     if ((s = am(&be->d_qkv, (size_t)M * 8192u)) != SF_OK || (s = am(&be->d_z, (size_t)M * 4096u)) != SF_OK
@@ -397,11 +396,13 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
             || (s = am(&be->d_out_lse, lr)) != SF_OK
             || (s = am(&be->d_out_top_ids, lr * 64u)) != SF_OK
             || (s = am(&be->d_out_top_vals, lr * 64u)) != SF_OK) return s;
+#ifndef Q4_ENABLE_TP2
         if (be->lm_head.kind == Q4_PROJ_EXL3) {
             (void)q4_w10_head_screen_build(
                 be->lm_head.w, be->lm_head.suh, be->lm_head.svh, be->lm_head.k_bits * 2u,
                 be->lm_head.K, be->lm_head.N, be->max_logit_rows, &be->head_screen, &be->weight_vram_bytes, be->stream);
         }
+#endif
     }
     return SF_OK;
 }
@@ -570,17 +571,24 @@ static SfStatus q4_hip_load_all_weights(
     size_t d_wtmp_cap = 0u;
     for (uint32_t i = 0u; i < be->cfg.num_layers; ++i) {
         Q4DevLayer *L = &be->layers[i];
-        Q4DevProj *p128[8], *ps[8];
-        int n128 = 0, np = 0;
+        Q4DevProj *ps[8];
+        int np = 0;
+#ifndef Q4_ENABLE_TP2
+        Q4DevProj *p128[8]; int n128 = 0;
         if (!L->is_full_attn) { p128[n128++] = &L->gdn.in_qkv; p128[n128++] = &L->gdn.in_z; p128[n128++] = &L->gdn.out_proj; }
         else { p128[n128++] = &L->qsa.q_proj; p128[n128++] = &L->qsa.k_proj; p128[n128++] = &L->qsa.v_proj; p128[n128++] = &L->qsa.o_proj; p128[n128++] = &L->qsa.idx_qkv; }
+        for (int j = 0; j < n128; ++j) if ((s = q4_convert_proj_to_tiled_i8_w128(p128[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+#endif
         if (!L->ahc.w10.dn_q) { ps[np++] = &L->ahc.down; ps[np++] = &L->ahc.up; }
         if (!L->mhc.w10.dn_q) { ps[np++] = &L->mhc.down; ps[np++] = &L->mhc.up; }
         if (!L->moe.w10.ready) { ps[np++] = &L->moe.sh_gate_proj; ps[np++] = &L->moe.sh_up_proj; ps[np++] = &L->moe.sh_down_proj; }
-        for (int j = 0; j < n128; ++j) if ((s = q4_convert_proj_to_tiled_i8_w128(p128[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
         for (int j = 0; j < np; ++j) if ((s = q4_convert_proj_to_tiled_i8(ps[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
     }
+#ifdef Q4_ENABLE_TP2
+    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+#else
     if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+#endif
     if (!be->final_hc.w10.dn_q && ((s = q4_convert_proj_to_tiled_i8(&be->final_hc.down, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
         || (s = q4_convert_proj_to_tiled_i8(&be->final_hc.up, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK)) goto cvt_done;
 cvt_done:

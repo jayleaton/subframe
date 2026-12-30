@@ -291,6 +291,16 @@ void q4_st_gather_ple_bf16(
     pthread_mutex_unlock(&p->mu);
 }
 
+void q4_st_gather_ple_start(
+    const Q4StIndex *idx, const uint32_t *row_ids, uint32_t total_heads, uint16_t *dst_bf16
+) {
+    q4_st_gather_ple_bf16(idx, row_ids, total_heads, dst_bf16);
+}
+
+void q4_st_gather_ple_wait(const Q4StIndex *idx) {
+    (void)idx;
+}
+
 void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_dir, int start_ple_prefetch) {
     if (idx == NULL) return;
     for (uint32_t i = 0u; i < idx->num_entries; ++i) free(idx->entries[i].name);

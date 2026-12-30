@@ -104,11 +104,13 @@ __global__ void __launch_bounds__(128) q4_gdn_conv_qknorm_meta_kernel(
     const uint16_t u_s0 = conv_state[0u * ch + c];
     const uint16_t u_s1 = conv_state[1u * ch + c];
     const uint16_t u_s2 = conv_state[2u * ch + c];
+#ifndef Q4_ENABLE_TP2
     if (conv_replay != nullptr) {
         conv_replay[0u * ch + c] = u_s0;
         conv_replay[1u * ch + c] = u_s1;
         conv_replay[2u * ch + c] = u_s2;
     }
+#endif
     float s0 = q4_bf16_to_f32(u_s0);
     float s1 = q4_bf16_to_f32(u_s1);
     float s2 = q4_bf16_to_f32(u_s2);
@@ -117,7 +119,9 @@ __global__ void __launch_bounds__(128) q4_gdn_conv_qknorm_meta_kernel(
     for (uint32_t r = 0u; r < rc; ++r) {
         const uint32_t gr = ro + r;
         const uint16_t xu = qkv_in[(size_t)gr * ch + c];
+#ifndef Q4_ENABLE_TP2
         if (conv_replay != nullptr) conv_replay[(size_t)(3u + r) * ch + c] = xu;
+#endif
         const float x = q4_bf16_to_f32(xu);
         const float y = q4_silu(s0 * w0 + s1 * w1 + s2 * w2 + x * w3);
         if (blk < 2u * k_heads) {
@@ -133,6 +137,14 @@ __global__ void __launch_bounds__(128) q4_gdn_conv_qknorm_meta_kernel(
             v_out[(size_t)gr * vw + (c - 2u * kw)] = y;
         }
         s0 = s1; s1 = s2; s2 = x;
+#ifdef Q4_ENABLE_TP2
+        if (conv_replay != nullptr) {
+            uint16_t *rs = conv_replay + (size_t)r * 3u * ch;
+            rs[0u * ch + c] = q4_f32_to_bf16(s0);
+            rs[1u * ch + c] = q4_f32_to_bf16(s1);
+            rs[2u * ch + c] = q4_f32_to_bf16(s2);
+        }
+#endif
     }
     conv_state[0u * ch + c] = q4_f32_to_bf16(s0);
     conv_state[1u * ch + c] = q4_f32_to_bf16(s1);
@@ -444,9 +456,14 @@ __global__ void __launch_bounds__(256) q4_gdn_conv_ple_commit_batch_kernel(
             const uint4 *src = reinterpret_cast<const uint4 *>(cm->gdn_conv_snap[b]) + (size_t)seg * conv_le_u4;
             dst[idx] = src[idx];
         } else if (acc < rc) {
+#ifdef Q4_ENABLE_TP2
+            const uint4 *src = reinterpret_cast<const uint4 *>(cm->gdn_conv_rep[b])
+                             + ((size_t)seg * max_verify + (size_t)(acc - 1u)) * conv_le_u4;
+#else
             const uint32_t conv_row_u4 = conv_le_u4 / 3u;
             const uint4 *src = reinterpret_cast<const uint4 *>(cm->gdn_conv_rep[b])
                              + (size_t)seg * max_verify * conv_le_u4 + (size_t)acc * conv_row_u4;
+#endif
             dst[idx] = src[idx];
         }
         return;

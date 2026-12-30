@@ -437,7 +437,7 @@ static void q4_launch_forward_chunk(
             ep.mark(Q4_PH_QSA_PROJ, stream);
 
             const size_t kv_l = (size_t)L.type_index * be->qsa_kv_heads * be->max_seq_len * 256u;
-            const size_t idx_rl = (size_t)L.type_index * Q4_PREFILL_CHUNK * 128u;
+            const size_t idx_rl = (size_t)L.type_index * Q4_IDX_RAW_RING * 128u;
             const size_t idx_pl = (size_t)L.type_index * ((be->max_seq_len + 3u) / 4u) * 128u;
             const float attn_scale = 0.0625f;
             if (use_meta) {

@@ -247,7 +247,7 @@ static inline void q4_tp2_launch_moe_layer(
             }
         }
         q4_w10_w4a8_moe_prefill(
-            x_bf16, top_ids, top_w, sh_gate_f32,
+            x_bf16, top_ids, top_w, sh_gate_f32, 8u,
             moe.exp_gate_trellis, moe.exp_gate_suh, moe.exp_gate_svh,
             moe.exp_up_trellis, moe.exp_up_suh, moe.exp_up_svh,
             moe.exp_dn_trellis, moe.exp_dn_suh, moe.exp_dn_svh,
@@ -256,7 +256,8 @@ static inline void q4_tp2_launch_moe_layer(
             moe.sh_up_proj.w, moe.sh_up_proj.suh, moe.sh_up_proj.svh,
             moe.sh_down_proj.w, moe.sh_down_proj.suh, moe.sh_down_proj.svh,
             moe.w10.sh_gu_halves, moe.w10.sh_dn_halves,
-            y_out, is_tp2, M, D, inter, num_experts, w10, stream
+            y_out, is_tp2, nullptr, nullptr, nullptr, 0u, 0u,
+            M, D, inter, num_experts, w10, stream
         );
         return;
     }

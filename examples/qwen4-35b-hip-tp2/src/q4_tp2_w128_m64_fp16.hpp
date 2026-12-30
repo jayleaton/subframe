@@ -110,11 +110,9 @@ __global__ void __launch_bounds__(NW_K * 64) q4_tp2_w128_m64_bf16_k(
 
     if constexpr (OUT_F32) {
         if (p2p.peer_recv != nullptr) {
+            if (wave_k == 0) __threadfence_system();
             __syncthreads();
-            if (wave == 0) {
-                __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-                if (lane == 0) q4_tp2_w128_p2p_signal(p2p, p2p_ep);
-            }
+            if (wave == 0 && lane == 0) q4_tp2_w128_p2p_signal(p2p, p2p_ep);
         }
     }
 #else

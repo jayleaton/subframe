@@ -186,14 +186,14 @@ static void q4_tp2_moe_decode_verify_impl(
     float *y_out = (float *)(sc->arena + off);
 
     if (w_router_f16 != nullptr && router_out_f32 != nullptr && d == 2048u && rows <= 32u
-        && experts == 256u && sc->exl3_flags != nullptr) {
+        && pairs <= 320u && experts == 256u && sc->exl3_flags != nullptr) {
         const uint32_t gx = (experts + 1u + 15u) / 16u;
         unsigned int *rf = &sc->exl3_flags[16383u];
         const uint16_t *xb = static_cast<const uint16_t *>(x_bf16);
-        if (pairs <= 64u) {
+        if (rows <= 16u && pairs <= 64u) {
             q4_tp2_moe::q4_tp2_router257_select_k<256, 1, 2><<<dim3(gx, 1u, 1u), 256u, 0, stream>>>(
                 xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
-        } else if (rows <= 16u) {
+        } else if (rows <= 16u && pairs <= 160u) {
             q4_tp2_moe::q4_tp2_router257_select_k<256, 1, 5><<<dim3(gx, 1u, 1u), 256u, 0, stream>>>(
                 xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
         } else {

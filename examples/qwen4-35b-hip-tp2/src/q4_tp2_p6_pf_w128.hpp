@@ -68,62 +68,69 @@ static inline void q4_tp2_launch_quant_x_w128(
     else                 q4_tp2_quant_x_w128_perrow_k<<<M, 256u, 0, stream>>>(x_bf16, x_q, x_sc, K);
 }
 
-/* Specialized N==16 paired FP16 WMMA (128T, BM=64): reads X once/wave, computes both wa & wb with 1-ahead prefetch. */
-__global__ void __launch_bounds__(128) q4_tp2_p6_dense_f16_pair16_wmma_k(
+/* Coalesced BK=64 LDS-staged N==16 paired FP16 WMMA (256T, BM=64): 128B-coalesced 1x X read, 0 spills. */
+__global__ void __launch_bounds__(256) q4_tp2_p6_dense_f16_pair16_wmma_k(
     const uint16_t *__restrict__ x_bf16, const uint16_t *__restrict__ wa, const uint16_t *__restrict__ wb,
     uint16_t *__restrict__ ya_bf16, uint16_t *__restrict__ yb_bf16, uint32_t M, uint32_t K
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    const int lane = (int)(threadIdx.x & 31u), wave = (int)(threadIdx.x >> 5u);
-    const int lane16 = lane & 15, khalf = lane >> 4;
-    const uint32_t m0 = blockIdx.y * 64u + (uint32_t)(wave * 16);
+    __shared__ __attribute__((aligned(16))) uint16_t sx[2][64][72];
+    const int tid = (int)threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31, lane16 = lane & 15, khalf = lane >> 4;
+    const int wm = wave >> 1, wn = wave & 1;
+    const uint32_t m0 = blockIdx.y * 64u;
     if (m0 >= M) return;
-    const uint32_t mr = m0 + (uint32_t)lane16;
-    const bool r_ok = (mr < M);
-    const uint16_t *xrow = x_bf16 + (size_t)(r_ok ? mr : (M - 1u)) * K + (uint32_t)(khalf * 8);
-    const uint16_t *wa_row = wa + (size_t)lane16 * K + (uint32_t)(khalf * 8);
-    const uint16_t *wb_row = wb + (size_t)lane16 * K + (uint32_t)(khalf * 8);
 
-    auto cvt_bf16_f16 = [](uint4 raw) __attribute__((always_inline)) -> q4_dense_f16x8 {
-        q4_dense_f16x8 out;
-        out[0] = (_Float16)__float2half_rn(__uint_as_float((raw.x & 0xFFFFu) << 16u));
-        out[1] = (_Float16)__float2half_rn(__uint_as_float(raw.x & 0xFFFF0000u));
-        out[2] = (_Float16)__float2half_rn(__uint_as_float((raw.y & 0xFFFFu) << 16u));
-        out[3] = (_Float16)__float2half_rn(__uint_as_float(raw.y & 0xFFFF0000u));
-        out[4] = (_Float16)__float2half_rn(__uint_as_float((raw.z & 0xFFFFu) << 16u));
-        out[5] = (_Float16)__float2half_rn(__uint_as_float(raw.z & 0xFFFF0000u));
-        out[6] = (_Float16)__float2half_rn(__uint_as_float((raw.w & 0xFFFFu) << 16u));
-        out[7] = (_Float16)__float2half_rn(__uint_as_float(raw.w & 0xFFFF0000u));
-        return out;
+    const uint32_t lr = (uint32_t)(tid >> 3), lc = (uint32_t)((tid & 7) * 8);
+    const uint32_t r0 = (m0 + lr < M) ? (m0 + lr) : (M - 1u);
+    const uint32_t r1 = (m0 + lr + 32u < M) ? (m0 + lr + 32u) : (M - 1u);
+    const uint16_t *x0_base = x_bf16 + (size_t)r0 * K + lc;
+    const uint16_t *x1_base = x_bf16 + (size_t)r1 * K + lc;
+    const uint16_t *w_row = (wn ? wb : wa) + (size_t)lane16 * K + (uint32_t)(khalf * 8);
+
+    auto cvt_bf16_f16 = [](uint4 raw) __attribute__((always_inline)) -> uint4 {
+        return make_uint4(
+            __builtin_bit_cast(uint32_t, __float22half2_rn(make_float2(__uint_as_float((raw.x & 0xFFFFu) << 16u), __uint_as_float(raw.x & 0xFFFF0000u)))),
+            __builtin_bit_cast(uint32_t, __float22half2_rn(make_float2(__uint_as_float((raw.y & 0xFFFFu) << 16u), __uint_as_float(raw.y & 0xFFFF0000u)))),
+            __builtin_bit_cast(uint32_t, __float22half2_rn(make_float2(__uint_as_float((raw.z & 0xFFFFu) << 16u), __uint_as_float(raw.z & 0xFFFF0000u)))),
+            __builtin_bit_cast(uint32_t, __float22half2_rn(make_float2(__uint_as_float((raw.w & 0xFFFFu) << 16u), __uint_as_float(raw.w & 0xFFFF0000u))))
+        );
     };
 
-    q4_f32x8 acc_a = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    q4_f32x8 acc_b = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    q4_f32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    uint4 rx0 = *reinterpret_cast<const uint4 *>(x0_base);
+    uint4 rx1 = *reinterpret_cast<const uint4 *>(x1_base);
+    *reinterpret_cast<uint4 *>(&sx[0][lr][lc]) = cvt_bf16_f16(rx0);
+    *reinterpret_cast<uint4 *>(&sx[0][lr + 32u][lc]) = cvt_bf16_f16(rx1);
+    __syncthreads();
 
-    uint4 xr = *reinterpret_cast<const uint4 *>(xrow);
-    q4_dense_f16x8 ba = *reinterpret_cast<const q4_dense_f16x8 *>(wa_row);
-    q4_dense_f16x8 bb = *reinterpret_cast<const q4_dense_f16x8 *>(wb_row);
-    for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
-        const uint4 x_cur = xr;
-        const q4_dense_f16x8 ba_cur = ba, bb_cur = bb;
-        if (k0 + 16u < K) {
-            xr = *reinterpret_cast<const uint4 *>(xrow + k0 + 16u);
-            ba = *reinterpret_cast<const q4_dense_f16x8 *>(wa_row + k0 + 16u);
-            bb = *reinterpret_cast<const q4_dense_f16x8 *>(wb_row + k0 + 16u);
+    for (uint32_t k0 = 0u; k0 < K; k0 += 64u) {
+        const int cur = (int)((k0 >> 6u) & 1u), nxt = cur ^ 1;
+        if (k0 + 64u < K) {
+            rx0 = *reinterpret_cast<const uint4 *>(x0_base + k0 + 64u);
+            rx1 = *reinterpret_cast<const uint4 *>(x1_base + k0 + 64u);
         }
-        const q4_dense_f16x8 av = cvt_bf16_f16(x_cur);
-        acc_a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, ba_cur, acc_a);
-        acc_b = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bb_cur, acc_b);
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const q4_dense_f16x8 av = *reinterpret_cast<const q4_dense_f16x8 *>(
+                &sx[cur][wm * 16 + lane16][kk * 16 + khalf * 8]);
+            const q4_dense_f16x8 bv = *reinterpret_cast<const q4_dense_f16x8 *>(
+                w_row + k0 + (uint32_t)(kk * 16));
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bv, acc);
+        }
+        if (k0 + 64u < K) {
+            *reinterpret_cast<uint4 *>(&sx[nxt][lr][lc]) = cvt_bf16_f16(rx0);
+            *reinterpret_cast<uint4 *>(&sx[nxt][lr + 32u][lc]) = cvt_bf16_f16(rx1);
+            __syncthreads();
+        }
     }
 
-    const uint32_t out_r0 = m0 + (uint32_t)(khalf * 8);
+    uint16_t *y_sel = wn ? yb_bf16 : ya_bf16;
+    const uint32_t out_r0 = m0 + (uint32_t)(wm * 16 + khalf * 8);
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
         const uint32_t r = out_r0 + (uint32_t)e;
-        if (r < M) {
-            ya_bf16[(size_t)r * 16u + (uint32_t)lane16] = q4_f32_to_bf16(acc_a[e]);
-            yb_bf16[(size_t)r * 16u + (uint32_t)lane16] = q4_f32_to_bf16(acc_b[e]);
-        }
+        if (r < M) y_sel[(size_t)r * 16u + (uint32_t)lane16] = q4_f32_to_bf16(acc[e]);
     }
 #else
     (void)x_bf16; (void)wa; (void)wb; (void)ya_bf16; (void)yb_bf16; (void)M; (void)K;

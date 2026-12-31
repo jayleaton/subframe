@@ -126,17 +126,19 @@ static __device__ __forceinline__ void q4_tp2_w128_wmma_4x4(
 #endif
 }
 
-template <int OUT_F32>
+template <int OUT_F32, bool NT_STORE = true>
 static __device__ __forceinline__ void q4_tp2_w128_store4_nt(void *dst, size_t off, q4_tp2_p128_f32x4 u4) {
     if constexpr (OUT_F32) {
-        __builtin_nontemporal_store(u4, reinterpret_cast<q4_tp2_p128_f32x4 *>(static_cast<float *>(dst) + off));
+        q4_tp2_p128_f32x4 *p = reinterpret_cast<q4_tp2_p128_f32x4 *>(static_cast<float *>(dst) + off);
+        if constexpr (NT_STORE) __builtin_nontemporal_store(u4, p);
+        else *p = u4;
     } else {
         const uint32_t lo = (uint32_t)q4_f32_to_bf16(u4[0]) | ((uint32_t)q4_f32_to_bf16(u4[1]) << 16u);
         const uint32_t hi = (uint32_t)q4_f32_to_bf16(u4[2]) | ((uint32_t)q4_f32_to_bf16(u4[3]) << 16u);
-        __builtin_nontemporal_store(
-            q4_tp2_p128_u32x2{lo, hi},
-            reinterpret_cast<q4_tp2_p128_u32x2 *>(static_cast<uint16_t *>(dst) + off)
-        );
+        q4_tp2_p128_u32x2 *p = reinterpret_cast<q4_tp2_p128_u32x2 *>(static_cast<uint16_t *>(dst) + off);
+        const q4_tp2_p128_u32x2 v = {lo, hi};
+        if constexpr (NT_STORE) __builtin_nontemporal_store(v, p);
+        else *p = v;
     }
 }
 
@@ -260,7 +262,7 @@ static __device__ __forceinline__ void q4_tp2_w128_tile_256x256_bk64(
 }
 
 /* 256M x 128N x 32K double-buffered LDS A+B pure-iu8 WMMA core (256T, 24 KiB LDS, 2 WGs/CU). */
-template <int OUT_F32>
+template <int OUT_F32, bool NT_STORE = true>
 static __device__ __forceinline__ void q4_tp2_w128_tile_256x128_bk32(
     const int8_t *__restrict__ x_q, const float *__restrict__ x_sc,
     const uint4 *__restrict__ w_tiled, const uint16_t *__restrict__ sc_chan,
@@ -354,7 +356,7 @@ static __device__ __forceinline__ void q4_tp2_w128_tile_256x128_bk32(
                 const uint32_t row = (uint32_t)((half_wm * 2 + (rloc >> 4)) * 64 + 16 * ti + (rloc & 15));
                 if (row < cnt) {
                     const q4_tp2_p128_f32x4 u4 = *reinterpret_cast<const q4_tp2_p128_f32x4 *>(&sm.e.epi[rloc][4 * lane]);
-                    q4_tp2_w128_store4_nt<OUT_F32>(y_out, ((size_t)row0 + row) * N + col_base, u4);
+                    q4_tp2_w128_store4_nt<OUT_F32, NT_STORE>(y_out, ((size_t)row0 + row) * N + col_base, u4);
                 }
             }
         }
@@ -393,7 +395,7 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_group_256x256_k(
         K, args.N[pi]);
 }
 
-template <int OUT_F32>
+template <int OUT_F32, bool NT_STORE = true>
 __global__ void Q4_TP2_W128_LB256 q4_tp2_w128_group_256x128_k(
     const int8_t *__restrict__ x_q, const float *__restrict__ x_sc,
     Q4Tp2W128PrefillArgs args, uint32_t M, uint32_t K
@@ -405,7 +407,7 @@ __global__ void Q4_TP2_W128_LB256 q4_tp2_w128_group_256x128_k(
     while (pi + 1u < args.count && bx >= args.nb_off[pi + 1u]) ++pi;
     const uint32_t row0 = by * 256u;
     if (row0 >= M) return;
-    q4_tp2_w128_tile_256x128_bk32<OUT_F32>(
+    q4_tp2_w128_tile_256x128_bk32<OUT_F32, NT_STORE>(
         x_q, x_sc, args.w[pi], args.sc[pi], args.y[pi],
         row0, (M - row0 < 256u) ? (M - row0) : 256u, bx - args.nb_off[pi], K, args.N[pi]);
 }
@@ -506,8 +508,8 @@ static inline void q4_tp2_dense_f16_pair_wmma(
     uint16_t *ya_bf16, uint16_t *yb_bf16, uint32_t M, uint32_t K, uint32_t N, hipStream_t stream
 ) {
     if (M == 0u || N == 0u || N > 32u) return;
-    if (N == 16u) {
-        q4_tp2_p6_dense_f16_pair16_wmma_k<<<dim3(1u, (M + 63u) >> 6u), 128u, 0, stream>>>(
+    if (N == 16u && (K & 63u) == 0u) {
+        q4_tp2_p6_dense_f16_pair16_wmma_k<<<dim3(1u, (M + 63u) >> 6u), 256u, 0, stream>>>(
             x_bf16, wa, wb, ya_bf16, yb_bf16, M, K
         );
         return;

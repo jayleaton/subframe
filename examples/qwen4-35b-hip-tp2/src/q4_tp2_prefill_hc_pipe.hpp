@@ -72,7 +72,9 @@ void q4_tp2_sp_hc_planar_step(
         }
     }
     if (aux != nullptr) {
-        const uint32_t mc0 = (half_M >= 4096u) ? 2304u : kStripe;
+        const uint32_t mc0 = (half_M <= 3072u)
+            ? (((half_M - 1024u) + 31u) & ~31u)
+            : (((half_M * 5u) / 8u + 31u) & ~31u);
         const uint32_t mc1 = half_M - mc0;
         int8_t *aq1 = act_q + (size_t)mc0 * 256u;
         float *asc1 = act_sc + (size_t)mc0 * 2u;
@@ -86,12 +88,14 @@ void q4_tp2_sp_hc_planar_step(
             h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
             0, (int)mc0, (int)w->n_down, h_ss);
 
+        uint32_t gy0 = (mc0 + 63u) >> 6u;
+        if (gy0 > 4u) gy0 = 4u;
         (void)hipEventRecord(aux->ev_ready[0], stream);
         (void)hipStreamWaitEvent(aux->stream, aux->ev_ready[0], 0);
-        q4_tp2_hc_mix_ag_planar_k<1><<<dim3(16u, 4u, 1u), 256u, 0, aux->stream>>>(
+        q4_tp2_hc_mix_ag_planar_k<1><<<dim3(16u, gy0, 1u), 256u, 0, aux->stream>>>(
             act_q, act_sc, w->up_q, w->up_sc, h_planar, rinv, hc_norm,
             local_mixed, peer_mixed, peer_flag, local_flag, dev_epoch, dev_block_done,
-            0, (int)mc0, half_M, h_ss, 64u, 0);
+            0, (int)mc0, half_M, h_ss, 16u * gy0, 0);
         (void)hipEventRecord(aux->ev_free[0], aux->stream);
 
         if (do_inject) {
@@ -110,8 +114,7 @@ void q4_tp2_sp_hc_planar_step(
         }
         (void)hipStreamWaitEvent(stream, aux->ev_free[0], 0);
         uint32_t gy1 = (mc1 + 63u) >> 6u;
-        const uint32_t gy1_cap = (mc1 == 1792u) ? 4u : 8u;
-        if (gy1 > gy1_cap) gy1 = gy1_cap;
+        if (gy1 > 4u) gy1 = 4u;
         q4_tp2_hc_mix_ag_planar_k<1><<<dim3(16u, gy1, 1u), 256u, 0, stream>>>(
             aq1, asc1, w->up_q, w->up_sc, h_planar, rinv, hc_norm,
             local_mixed, peer_mixed, peer_flag, local_flag, dev_epoch, dev_block_done,

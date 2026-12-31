@@ -237,7 +237,7 @@ q4_tp2_router16_f16_wmma_k(const Q4Tp2RouterArgs a) {
 #endif
 }
 
-/* Double-buffered 512T 128x256x32 FP16 WMMA router (48 KiB LDS, 8 w/SIMD, 64 barriers, 2x less W BW). */
+/* 128B-coalesced BK=64 paired-fetch 512T 128x256 FP16 WMMA router (48 KiB LDS, 32 WMMAs/fetch). */
 __global__ void __launch_bounds__(512)
 q4_tp2_router16_f16_wmma_512_k(const Q4Tp2RouterArgs a) {
 #if TF_DEVICE_WMMA_GFX12
@@ -256,79 +256,88 @@ q4_tp2_router16_f16_wmma_512_k(const Q4Tp2RouterArgs a) {
 
     const int tid = threadIdx.x, wave = uniform_i32(tid >> 5), lane = tid & 31;
     const int wr = uniform_i32(wave >> 2), wc = uniform_i32(wave & 3), h = lane >> 4, c = lane & 15;
-    const int r0 = tid >> 2, c8 = tid & 3, steps = a.K / 32;
-    const u32x4 *xsrc = reinterpret_cast<const u32x4 *>(
-                            static_cast<const uint16_t *>(a.x) + static_cast<long long>(m0 + min(r0, cnt - 1)) * a.K) + c8;
+    const int r0 = tid >> 3, c8_64 = tid & 7, is_hi = c8_64 >> 2, c8 = c8_64 & 3, steps64 = a.K >> 6;
+    const uint16_t *x16 = static_cast<const uint16_t *>(a.x);
+    const u32x4 *xsrc0 = reinterpret_cast<const u32x4 *>(x16 + static_cast<long long>(m0 + min(r0, cnt - 1)) * a.K) + c8_64;
+    const u32x4 *xsrc1 = reinterpret_cast<const u32x4 *>(x16 + static_cast<long long>(m0 + min(r0 + 64, cnt - 1)) * a.K) + c8_64;
     const uint16_t *w_sh = a.rows16 + static_cast<long long>(a.experts) * a.K;
-    const bool load_sh = (wc == 0) && (c == 0);
-    const u32x4 *wsrc0 = reinterpret_cast<const u32x4 *>(
-                             a.rows16 + static_cast<long long>(min(r0, a.experts - 1)) * a.K) + c8;
-    const u32x4 *wsrc1 = reinterpret_cast<const u32x4 *>(
-                             a.rows16 + static_cast<long long>(min(r0 + 128, a.experts - 1)) * a.K) + c8;
+    const int sh_ks = uniform_i32(wc >> 1), sh_mt = uniform_i32(wc & 1);
+    const bool load_sh = (c == 0);
+    const u32x4 *wsrc0 = reinterpret_cast<const u32x4 *>(a.rows16 + static_cast<long long>(min(r0, a.experts - 1)) * a.K) + c8_64;
+    const u32x4 *wsrc1 = reinterpret_cast<const u32x4 *>(a.rows16 + static_cast<long long>(min(r0 + 64, a.experts - 1)) * a.K) + c8_64;
+    const u32x4 *wsrc2 = reinterpret_cast<const u32x4 *>(a.rows16 + static_cast<long long>(min(r0 + 128, a.experts - 1)) * a.K) + c8_64;
+    const u32x4 *wsrc3 = reinterpret_cast<const u32x4 *>(a.rows16 + static_cast<long long>(min(r0 + 192, a.experts - 1)) * a.K) + c8_64;
 
     q4_rt_f32x8 acc[2][4];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[i][j] = q4_rt_f32x8{};
-    q4_rt_f32x8 sh_acc[2] = {q4_rt_f32x8{}, q4_rt_f32x8{}};
+    q4_rt_f32x8 sh_acc = q4_rt_f32x8{};
 
-    u32x4 rx{}, rw0{}, rw1{};
-    q4_rt_f16x8 sh0{}, sh1{};
-    auto fetch = [&](int step) {
-        const int off4 = step * 4;
-        rx = *gl(xsrc + off4);
-        rw0 = *gl(wsrc0 + off4);
-        rw1 = *gl(wsrc1 + off4);
+    u32x4 rx0{}, rx1{}, rw0{}, rw1{}, rw2{}, rw3{};
+    q4_rt_f16x8 sh_w0{}, sh_w1{};
+    auto fetch64 = [&](int k64) {
+        const int off8 = k64 * 8;
+        rx0 = *gl(xsrc0 + off8); rx1 = *gl(xsrc1 + off8);
+        rw0 = *gl(wsrc0 + off8); rw1 = *gl(wsrc1 + off8);
+        rw2 = *gl(wsrc2 + off8); rw3 = *gl(wsrc3 + off8);
         if (load_sh) {
-            const uint16_t *sp = w_sh + step * 32 + h * 8;
-            sh0 = __builtin_bit_cast(q4_rt_f16x8, *gl(reinterpret_cast<const u32x4 *>(sp)));
-            sh1 = __builtin_bit_cast(q4_rt_f16x8, *gl(reinterpret_cast<const u32x4 *>(sp + 16)));
+            const uint16_t *sp = w_sh + k64 * 64 + sh_ks * 16 + h * 8;
+            sh_w0 = __builtin_bit_cast(q4_rt_f16x8, *gl(reinterpret_cast<const u32x4 *>(sp)));
+            sh_w1 = __builtin_bit_cast(q4_rt_f16x8, *gl(reinterpret_cast<const u32x4 *>(sp + 32)));
         }
     };
-    const int x_swiz = q4_rt_swiz32_c8(r0, c8);
-    const int w1_swiz = q4_rt_swiz32_c8(r0 + 128, c8);
-    auto stash = [&](int buf) {
-        *reinterpret_cast<u32x4 *>(sm.k.xs[buf] + x_swiz) = q4_tp2_bf16x8_to_f16x8(rx);
-        *reinterpret_cast<u32x4 *>(sm.k.ws[buf] + x_swiz) = (r0 < a.experts) ? rw0 : u32x4{0, 0, 0, 0};
-        *reinterpret_cast<u32x4 *>(sm.k.ws[buf] + w1_swiz) = (r0 + 128 < a.experts) ? rw1 : u32x4{0, 0, 0, 0};
+    const int sw0 = q4_rt_swiz32_c8(r0, c8), sw1 = q4_rt_swiz32_c8(r0 + 64, c8);
+    const int sw2 = q4_rt_swiz32_c8(r0 + 128, c8), sw3 = q4_rt_swiz32_c8(r0 + 192, c8);
+    auto stash64 = [&]() {
+        *reinterpret_cast<u32x4 *>(sm.k.xs[is_hi] + sw0) = q4_tp2_bf16x8_to_f16x8(rx0);
+        *reinterpret_cast<u32x4 *>(sm.k.xs[is_hi] + sw1) = q4_tp2_bf16x8_to_f16x8(rx1);
+        *reinterpret_cast<u32x4 *>(sm.k.ws[is_hi] + sw0) = (r0 < a.experts) ? rw0 : u32x4{0, 0, 0, 0};
+        *reinterpret_cast<u32x4 *>(sm.k.ws[is_hi] + sw1) = (r0 + 64 < a.experts) ? rw1 : u32x4{0, 0, 0, 0};
+        *reinterpret_cast<u32x4 *>(sm.k.ws[is_hi] + sw2) = (r0 + 128 < a.experts) ? rw2 : u32x4{0, 0, 0, 0};
+        *reinterpret_cast<u32x4 *>(sm.k.ws[is_hi] + sw3) = (r0 + 192 < a.experts) ? rw3 : u32x4{0, 0, 0, 0};
     };
 
     const int arow = wr * 32 + c, bcol = wc * 64 + c;
-    fetch(0);
-    stash(0);
-    lds_barrier();
-    for (int step = 0; step < steps; ++step) {
-        const int cur = step & 1, nxt = cur ^ 1;
-        const q4_rt_f16x8 cur_sh0 = sh0, cur_sh1 = sh1;
-        if (step + 1 < steps) fetch(step + 1);
+    auto compute32 = [&](int sub, q4_rt_f16x8 cur_sh) {
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             const int kc = ks * 2 + h;
-            const q4_rt_f16x8 a0 = *reinterpret_cast<const q4_rt_f16x8 *>(sm.k.xs[cur] + q4_rt_swiz32_c8(arow, kc));
-            const q4_rt_f16x8 a1 = *reinterpret_cast<const q4_rt_f16x8 *>(sm.k.xs[cur] + q4_rt_swiz32_c8(arow + 16, kc));
+            const q4_rt_f16x8 a0 = *reinterpret_cast<const q4_rt_f16x8 *>(sm.k.xs[sub] + q4_rt_swiz32_c8(arow, kc));
+            const q4_rt_f16x8 a1 = *reinterpret_cast<const q4_rt_f16x8 *>(sm.k.xs[sub] + q4_rt_swiz32_c8(arow + 16, kc));
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const q4_rt_f16x8 b0 = *reinterpret_cast<const q4_rt_f16x8 *>(sm.k.ws[cur] + q4_rt_swiz32_c8(bcol + 16 * j, kc));
+                const q4_rt_f16x8 b0 = *reinterpret_cast<const q4_rt_f16x8 *>(sm.k.ws[sub] + q4_rt_swiz32_c8(bcol + 16 * j, kc));
                 acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, acc[0][j]);
                 acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][j]);
             }
-            if (wc == 0) {
-                const q4_rt_f16x8 sb = ks ? cur_sh1 : cur_sh0;
-                sh_acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, sb, sh_acc[0]);
-                sh_acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, sb, sh_acc[1]);
+            if (ks == sh_ks) {
+                sh_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(sh_mt ? a1 : a0, cur_sh, sh_acc);
             }
         }
-        if (step + 1 < steps) { stash(nxt); lds_barrier(); }
+    };
+
+    fetch64(0);
+    stash64();
+    lds_barrier();
+    for (int k64 = 0; k64 < steps64; ++k64) {
+        const q4_rt_f16x8 cur_sh0 = sh_w0, cur_sh1 = sh_w1;
+        if (k64 + 1 < steps64) fetch64(k64 + 1);
+        compute32(0, cur_sh0);
+        compute32(1, cur_sh1);
+        if (k64 + 1 < steps64) { lds_barrier(); stash64(); lds_barrier(); }
     }
     lds_barrier();
 
-    if (load_sh) {
+    if (load_sh && sh_ks == 0) {
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            sm.e.sh_log[wr * 32 + 8 * h + e] = sh_acc[0][e];
-            sm.e.sh_log[wr * 32 + 16 + 8 * h + e] = sh_acc[1][e];
-        }
+        for (int e = 0; e < 8; ++e) sm.e.sh_log[wr * 32 + sh_mt * 16 + 8 * h + e] = sh_acc[e];
+    }
+    lds_barrier();
+    if (load_sh && sh_ks == 1) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sm.e.sh_log[wr * 32 + sh_mt * 16 + 8 * h + e] += sh_acc[e];
     }
 
     auto select_32 = [&](int rp) {
@@ -425,7 +434,7 @@ void q4_tp2_moe_router_f16_wmma(
     a.experts = (int)experts;
     a.top_k = (int)top_k;
     a.wts_stride = (int)wts_stride;
-    if (M >= 4096u) {
+    if (M >= 4096u && (K & 63u) == 0u) {
         const dim3 grid(1u, (M + 127u) / 128u, 1u);
         q4_tp2_router16_f16_wmma_512_k<<<grid, 512u, 0, stream>>>(a);
     } else {

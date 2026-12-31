@@ -10,6 +10,7 @@
 #ifndef Q4_TP2_P6_PF_W128_RS_HPP
 #define Q4_TP2_P6_PF_W128_RS_HPP
 
+template <bool Aligned>
 __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_persist_k(
     const int8_t *__restrict__ x_q, const float *__restrict__ x_sc,
     const uint4 *__restrict__ w_tiled, const uint16_t *__restrict__ sc_chan,
@@ -31,33 +32,33 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_persist_k(
     const uint32_t by_g = __builtin_amdgcn_readfirstlane(blockIdx.y);
     const uint32_t gy = __builtin_amdgcn_readfirstlane(gridDim.y);
     const uint32_t half_M = M >> 1u;
-    const uint32_t half_y = half_M >> 8u;
-    const uint32_t n_pairs = half_y / gy;
+    const uint32_t half_y = Aligned ? (half_M >> 8u) : ((half_M + 255u) >> 8u);
+    const uint32_t n_pairs = Aligned ? (half_y / gy) : ((half_y > by_g) ? ((half_y - 1u - by_g) / gy + 1u) : 0u);
     const uint32_t peer_r0 = (1u - rs.rank) * half_M;
-    const uint32_t peer_y0 = peer_r0 >> 8u;
-    const uint32_t local_y0 = (rs.rank * half_M) >> 8u;
+    const uint32_t local_r0 = rs.rank * half_M;
     const uint32_t nb_m = N >> 7u, nb0 = bx * 2u;
     const bool has_nb1 = (nb0 + 1u < nb_m);
     const uint32_t nb1 = has_nb1 ? (nb0 + 1u) : nb0;
     const uint32_t n_k32 = K >> 5u;
 
-    /* Staggered CU group schedule:
-     *   grp 0,1 (32 WGs): P0..P_{n-1} -> L0..L_{n-1}
-     *   grp 2   (16 WGs): L0..L_{n-1} -> P0..P_{n-1} (K<=2048), or L0 -> P0..P_{n-1} -> L1.. (K>2048)
-     *   grp 3   (16 WGs): L0..L_{n-1} -> P0..P_{n-1} */
-    const uint32_t grp = by_g & 3u;
-    const uint32_t pre_l = (grp < 2u) ? 0u
-                         : ((grp == 2u && K > 2048u) ? ((n_pairs + 1u) >> 1u) : n_pairs);
+    /* Staggered peer-early schedule:
+     *   by_g < gy/2:  [P_0..P_{n-1}, L_0..L_{n-1}]
+     *   by_g >= gy/2: [L_0, P_0..P_{n-1}, L_1..L_{n-1}] (for n >= 2), else [P_0, L_0].
+     * Balances PCIe/HBM from step 0 AND guarantees every WG finishes with L_{n-1} after peer_flag. */
+    const bool lead_local = (n_pairs >= 2u) && (by_g >= (gy >> 1u));
     const uint32_t total_steps = 2u * n_pairs;
     const uint32_t total_wgs = gridDim.x * gridDim.y;
 
     for (uint32_t step = 0u; step < total_steps; ++step) {
         if (step > 0u) q4_lds_barrier();
-        const bool is_peer = (step >= pre_l) && (step < pre_l + n_pairs);
-        const uint32_t sub = is_peer ? (step - pre_l)
-                           : ((step < pre_l) ? step : (step - n_pairs));
-        const uint32_t by = (is_peer ? peer_y0 : local_y0) + by_g + sub * gy;
-        const uint32_t row0 = by * 256u;
+        const bool is_peer = lead_local ? (step >= 1u && step <= n_pairs) : (step < n_pairs);
+        const uint32_t sub = lead_local
+            ? ((step == 0u) ? 0u : (is_peer ? (step - 1u) : (step - n_pairs)))
+            : (is_peer ? step : (step - n_pairs));
+        const bool is_last_peer = lead_local ? (step == n_pairs) : (step + 1u == n_pairs);
+        const uint32_t r_in_half = (by_g + sub * gy) * 256u;
+        const uint32_t row0 = (is_peer ? peer_r0 : local_r0) + r_in_half;
+        const uint32_t cnt = Aligned ? 256u : ((half_M - r_in_half < 256u) ? (half_M - r_in_half) : 256u);
 
         const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
         const int lane = tid & 31, h = lane >> 4, l15 = lane & 15;
@@ -77,7 +78,8 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_persist_k(
             const uint32_t w_grp = __builtin_amdgcn_readfirstlane(
                 (b_nb_sel ? nb1 : nb0) * 8u + (uint32_t)(b_t >> 5));
             const int8_t *x_tile = x_q + (size_t)row0 * K;
-            const uint32_t x_off_u32 = (uint32_t)a_row * K + (uint32_t)(a_half * 16);
+            const uint32_t a_row_s = Aligned ? (uint32_t)a_row : (((uint32_t)a_row < cnt) ? (uint32_t)a_row : (cnt - 1u));
+            const uint32_t x_off_u32 = a_row_s * K + (uint32_t)(a_half * 16);
             const uint32_t w_lane_off = (uint32_t)(b_t & 31);
             const uint4 *w_wave = w_tiled + ((size_t)w_grp * n_k32) * 32u;
             const int a_lane = q4_tp2_w128_a_off(wm * 64 + l15, h);
@@ -118,7 +120,7 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_persist_k(
         }
         q4_lds_barrier();
 
-        if (tid < 256) sm.e.xsc[tid] = x_sc[row0 + (uint32_t)tid];
+        if (tid < 256) sm.e.xsc[tid] = (Aligned || (uint32_t)tid < cnt) ? x_sc[row0 + (uint32_t)tid] : 0.f;
         float wsc[4];
         const uint32_t wsc_base = ((b_nb_w ? nb1 : nb0) * 128u) + (uint32_t)((wn & 1) * 64 + l15);
 #pragma unroll
@@ -156,10 +158,11 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_persist_k(
                     for (int p = 0; p < 4; ++p) {
                         const int rloc = e_w8 + 8 * p;
                         const uint32_t row = (uint32_t)((half_wm * 2 + (rloc >> 4)) * 64 + 16 * ti + (rloc & 15));
+                        if constexpr (!Aligned) { if (row >= cnt) continue; }
                         const q4_tp2_p128_f32x4 u4 =
                             *reinterpret_cast<const q4_tp2_p128_f32x4 *>(&sm.e.epi[e_nb_sel][rloc][4 * lane]);
                         if (is_peer) {
-                            const uint32_t pr = (row0 - peer_r0) + row;
+                            const uint32_t pr = r_in_half + row;
                             const size_t elem_base = (size_t)pr * N + (size_t)nb_cur * 128u;
                             float am = fmaxf(fmaxf(fabsf(u4[0]), fabsf(u4[1])), fmaxf(fabsf(u4[2]), fabsf(u4[3])));
                             am = fmaxf(am, __shfl_xor(am, 1, 32));
@@ -193,7 +196,7 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_persist_k(
             }
         }
 
-        if (is_peer && (step == pre_l + n_pairs - 1u)) {
+        if (is_last_peer) {
             __threadfence_system();
             __syncthreads();
             if (tid == 0) {

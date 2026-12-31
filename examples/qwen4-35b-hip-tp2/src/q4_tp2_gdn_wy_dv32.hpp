@@ -302,6 +302,92 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_gnorm_quant_w128_k(
 #endif
 }
 
+/*
+ * Zero-barrier, zero-LDS 1-wave-per-row GDN gated RMSNorm + direct W128 INT8 quantizer.
+ * Grid = dim3((sub_len + 7) / 8), Block = 256T (8 rows/WG, 100% coalesced 128B loads/stores).
+ */
+__global__ void __launch_bounds__(256) q4_tp2_gdn_gnorm_quant_w128_1w_k(
+    const float    *__restrict__ oo_f32,    /* [sub_len, 2048] FP32 MALL-hot */
+    const float    *__restrict__ part_ss,   /* [sub_len, 16, 8] FP32 */
+    const float    *__restrict__ norm_w,    /* [128] FP32 */
+    const uint16_t *__restrict__ z_bf16,    /* [sub_len, 2048] BF16 */
+    int8_t         *__restrict__ out_xq,    /* [sub_len, 2048] INT8 */
+    float          *__restrict__ out_xsc,   /* [sub_len] FP32 per-row scale */
+    uint32_t        sub_len,
+    int             sigmoid_gate,
+    float           eps
+) {
+#if TF_DEVICE_WMMA_GFX12
+    using namespace tf::rocm;
+    const uint32_t wave = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x * 8u + wave;
+    if (r >= sub_len) return;
+    const uint32_t half_w = lane >> 4u, d0 = (lane & 15u) * 8u;
+    const float4 nw0 = *reinterpret_cast<const float4 *>(norm_w + d0);
+    const float4 nw1 = *reinterpret_cast<const float4 *>(norm_w + d0 + 4u);
+    const float nw_v[8] = { nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w };
+
+    u32x4 bf_buf[8];
+    float am = 0.0f;
+#pragma unroll
+    for (uint32_t h = 0u; h < 8u; ++h) {
+        const uint32_t hv = half_w * 8u + h;
+        const size_t rh = (size_t)r * 16u + hv;
+        const size_t at = rh * 128u + d0;
+        const float4 o0 = *reinterpret_cast<const float4 *>(oo_f32 + at);
+        const float4 o1 = *reinterpret_cast<const float4 *>(oo_f32 + at + 4u);
+        const float4 s0 = *reinterpret_cast<const float4 *>(part_ss + rh * 8u);
+        const float4 s1 = *reinterpret_cast<const float4 *>(part_ss + rh * 8u + 4u);
+        const float ss = (s0.x + s0.y) + (s0.z + s0.w) + (s1.x + s1.y) + (s1.z + s1.w);
+        const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        const u32x4 zraw = __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(z_bf16 + at));
+        const f32x8 zv = wy_unpack8_act(zraw, 2);
+        const float oo_v[8] = { o0.x, o0.y, o0.z, o0.w, o1.x, o1.y, o1.z, o1.w };
+        f32x8 ov;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float g = wy_round_act(sigmoid_gate ? wy_sig2(zv[j]) : wy_silu2(zv[j]), 2);
+            ov[j] = oo_v[j] * inv_rms * nw_v[j] * g;
+        }
+        const u32x4 bf = wy_pack8_act(ov, 2);
+        bf_buf[h] = bf;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            am = fmaxf(am, fmaxf(fabsf(__uint_as_float(bf[i] << 16u)), fabsf(__uint_as_float(bf[i] & 0xFFFF0000u))));
+        }
+    }
+    am = fmaxf(am, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(am), 0xb1, 0xf, 0xf, true)));
+    am = fmaxf(am, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(am), 0x4e, 0xf, 0xf, true)));
+    am = fmaxf(am, __shfl_xor(am, 4, 32));
+    am = fmaxf(am, __shfl_xor(am, 8, 32));
+    am = fmaxf(am, __shfl_xor(am, 16, 32));
+    if (lane == 0u) out_xsc[r] = am * (1.0f / 127.0f);
+    const float inv = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+    auto pack4 = [&](float a, float b, float c, float d) -> uint32_t {
+        const uint32_t b0 = (uint32_t)(__float2int_rn(fminf(fmaxf(a * inv, -127.0f), 127.0f)) & 0xFF);
+        const uint32_t b1 = (uint32_t)(__float2int_rn(fminf(fmaxf(b * inv, -127.0f), 127.0f)) & 0xFF);
+        const uint32_t b2 = (uint32_t)(__float2int_rn(fminf(fmaxf(c * inv, -127.0f), 127.0f)) & 0xFF);
+        const uint32_t b3 = (uint32_t)(__float2int_rn(fminf(fmaxf(d * inv, -127.0f), 127.0f)) & 0xFF);
+        return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    };
+#pragma unroll
+    for (uint32_t h = 0u; h < 8u; ++h) {
+        const u32x4 bf = bf_buf[h];
+        const size_t at = ((size_t)r * 16u + (half_w * 8u + h)) * 128u + d0;
+        *reinterpret_cast<uint2 *>(out_xq + at) = make_uint2(
+            pack4(__uint_as_float(bf[0] << 16u), __uint_as_float(bf[0] & 0xFFFF0000u),
+                  __uint_as_float(bf[1] << 16u), __uint_as_float(bf[1] & 0xFFFF0000u)),
+            pack4(__uint_as_float(bf[2] << 16u), __uint_as_float(bf[2] & 0xFFFF0000u),
+                  __uint_as_float(bf[3] << 16u), __uint_as_float(bf[3] & 0xFFFF0000u))
+        );
+    }
+#else
+    (void)oo_f32; (void)part_ss; (void)norm_w; (void)z_bf16;
+    (void)out_xq; (void)out_xsc; (void)sub_len; (void)sigmoid_gate; (void)eps;
+    __builtin_trap();
+#endif
+}
+
 } /* anonymous namespace */
 
 #endif /* Q4_TP2_GDN_WY_DV32_HPP */

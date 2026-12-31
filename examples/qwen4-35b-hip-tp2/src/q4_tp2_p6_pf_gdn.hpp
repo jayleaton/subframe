@@ -53,22 +53,25 @@ __global__ void __launch_bounds__(64)
 q4_tp2_p6_gdn_wy_conv_k(Q4Tp2P6WyConvArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     using namespace tf::rocm;
-    constexpr int BT = kWyBt, D = kWyD, SEG = 64;
+    constexpr int BT = kWyBt, D = kWyD, SEG = 32;
     const int kw = a.key_heads * D, vw = a.value_heads * D, ch = 2 * kw + vw;
     const int chunks = (a.sub_len + BT - 1) / BT;
     const int total_heads = 2 * a.key_heads + a.value_heads;
     const int wgs_h = (total_heads + 3) / 4;
-    const int nMain = chunks * wgs_h;
+    const int nMain = chunks * 2 * wgs_h;
     const int nG = (chunks * a.value_heads + 1) / 2;
     int blk = blockIdx.x;
     const int tid = threadIdx.x;
     const int hw = tid >> 4, l16 = tid & 15;
 
     if (blk < nMain) {
-        const int c_idx = blk / wgs_h;
+        const int seg_idx = blk / wgs_h;
+        const int c_idx = seg_idx >> 1;
+        const int half_c = seg_idx & 1;
         const int hd = (blk % wgs_h) * 4 + hw;
         if (hd >= total_heads) return;
-        const int r0_sub = c_idx * BT;
+        const int dr_base = half_c * SEG;
+        const int r0_sub = c_idx * BT + dr_base;
         const int c0 = hd * D + l16 * 8;
         const bool is_v = (hd >= 2 * a.key_heads);
         const bool is_q = (hd < a.key_heads);
@@ -89,7 +92,7 @@ q4_tp2_p6_gdn_wy_conv_k(Q4Tp2P6WyConvArgs a) {
         if (!is_v) {
             const int hk = is_q ? hd : (hd - a.key_heads);
             const float nw_s = is_q ? (1.0f / 128.0f) : 0.08838834764831845f;
-            uint16_t *dst = (is_q ? a.q_sub : a.k_sub) + (static_cast<size_t>(c_idx) * a.key_heads + hk) * (BT * D);
+            uint16_t *dst = (is_q ? a.q_sub : a.k_sub) + (static_cast<size_t>(c_idx) * a.key_heads + hk) * (BT * D) + dr_base * D;
             u32x4 pf0 = (r0_sub < a.sub_len)
                 ? __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(a.qkv + static_cast<size_t>(a.sub_off + r0_sub) * ch + c0))
                 : u32x4{0, 0, 0, 0};
@@ -125,7 +128,7 @@ q4_tp2_p6_gdn_wy_conv_k(Q4Tp2P6WyConvArgs a) {
             }
         } else {
             const int hv = hd - 2 * a.key_heads;
-            uint16_t *dst = a.vb_sub + (static_cast<size_t>(c_idx) * a.value_heads + hv) * (BT * D);
+            uint16_t *dst = a.vb_sub + (static_cast<size_t>(c_idx) * a.value_heads + hv) * (BT * D) + dr_base * D;
             u32x4 pf0 = (r0_sub < a.sub_len)
                 ? __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(a.qkv + static_cast<size_t>(a.sub_off + r0_sub) * ch + c0))
                 : u32x4{0, 0, 0, 0};

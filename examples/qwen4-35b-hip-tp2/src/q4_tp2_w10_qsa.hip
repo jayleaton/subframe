@@ -462,21 +462,27 @@ void q4_tp2_w10_qsa_prefill_v2(
         const int compact = (active_blk <= 65535u) ? 2 : 1;
         const long long id_stride = (compact == 2) ? (long long)((kTop + 1) / 2 + 4) : (long long)(kTop + 4);
         const size_t q16_d_b = (dense_n > 0u) ? q4_qsa_align256((size_t)dense_n * heads * 256u * sizeof(uint16_t)) : 0u;
-        const size_t sp_iq_b = (sp_n > 0u) ? q4_qsa_align256((size_t)sp_n * idx_heads * 128u * sizeof(uint16_t)) : 0u;
         const size_t sp_sc_b = (sp_n > 0u) ? q4_qsa_align256((size_t)sp_n * stride_u * sizeof(uint16_t)) : 0u;
+        const uint32_t idx_sub = (sp_n > 0u && stride_u > 0u)
+            ? ((sp_sc_b <= 32u * 1024u * 1024u) ? sp_n
+               : ((32u * 1024u * 1024u / ((size_t)stride_u * sizeof(uint16_t))) & ~63u))
+            : 0u;
+        const uint32_t idx_sub_c = (idx_sub >= 256u) ? ((idx_sub < sp_n) ? idx_sub : sp_n) : sp_n;
+        const size_t iq_alloc_b = (sp_n > 0u) ? q4_qsa_align256((size_t)idx_sub_c * idx_heads * 128u * sizeof(uint16_t)) : 0u;
+        const size_t sc_alloc_b = (sp_n > 0u) ? q4_qsa_align256((size_t)idx_sub_c * stride_u * sizeof(uint16_t)) : 0u;
         const size_t sp_id_b = (sp_n > 0u) ? q4_qsa_align256((size_t)sp_n * (size_t)id_stride * sizeof(int)) : 0u;
-        const bool overlap_idx = (dense_n > 0u && sp_n > 0u && sc->aux_stream != nullptr
+        const bool overlap_idx = (dense_n > 0u && sp_n > 0u && idx_sub_c == sp_n && sc->aux_stream != nullptr
                                   && sc->aux_stream != stream && sc->wy_ready[0] != nullptr
                                   && sc->wy_free[0] != nullptr
-                                  && off + q16_d_b + sp_iq_b + sp_sc_b + sp_id_b <= sc->arena_bytes);
+                                  && off + q16_d_b + iq_alloc_b + sc_alloc_b + sp_id_b <= sc->arena_bytes);
         uint16_t *q16_d = (dense_n > 0u) ? (uint16_t *)(sc->arena + off) : nullptr;
         const size_t sp_off0 = overlap_idx ? (off + q16_d_b) : off;
         uint16_t *iq16 = nullptr, *scores_u16 = nullptr;
         int *ids = nullptr;
         if (sp_n > 0u) {
             size_t so = sp_off0;
-            iq16 = (uint16_t *)(sc->arena + so); so += sp_iq_b;
-            scores_u16 = (uint16_t *)(sc->arena + so); so += sp_sc_b;
+            iq16 = (uint16_t *)(sc->arena + so); so += iq_alloc_b;
+            scores_u16 = (uint16_t *)(sc->arena + so); so += sc_alloc_b;
             ids = (int *)(sc->arena + so);
         }
         auto launch_idx_sub = [&](uint32_t sub_off, uint32_t sub_n, uint16_t *s_iq, uint16_t *s_sc, int *s_id, hipStream_t idx_s) {
@@ -493,7 +499,8 @@ void q4_tp2_w10_qsa_prefill_v2(
             if (segs > max_segs) segs = max_segs;
             if (segs == 0u) segs = 1u;
             const uint32_t seg_blocks = (((stride_u + segs - 1u) / segs) + 63u) & ~63u;
-            if (sp_sc_b <= 32u * 1024u * 1024u) {
+            const size_t sub_sc_b = (size_t)sub_n * stride_u * sizeof(uint16_t);
+            if (sub_sc_b <= 32u * 1024u * 1024u) {
                 q4_tp2_p6_idx_keys_wmma12_bf16_k<false><<<dim3(tiles, segs, 1u), 256u, 0, idx_s>>>(
                     s_iq, idx_pool_cache_bf16, complete + sub_off, s_sc, (long long)stride_u, (int)sub_n, kTop, (int)seg_blocks);
             } else {
@@ -530,8 +537,14 @@ void q4_tp2_w10_qsa_prefill_v2(
                 (int)dense_n, (int)heads, (int)kv_heads, (long long)max_seq, scale);
         }
         if (sp_n > 0u) {
-            if (overlap_idx) (void)hipStreamWaitEvent(stream, sc->wy_free[0], 0);
-            else             launch_idx_sub(dense_n, sp_n, iq16, scores_u16, ids, stream);
+            if (overlap_idx) {
+                (void)hipStreamWaitEvent(stream, sc->wy_free[0], 0);
+            } else {
+                for (uint32_t s0 = 0u; s0 < sp_n; s0 += idx_sub_c) {
+                    const uint32_t sn = (sp_n - s0 < idx_sub_c) ? (sp_n - s0) : idx_sub_c;
+                    launch_idx_sub(dense_n + s0, sn, iq16, scores_u16, ids + (size_t)s0 * (size_t)id_stride, stream);
+                }
+            }
             launch_sp_sub(dense_n, sp_n, ids);
         }
     }

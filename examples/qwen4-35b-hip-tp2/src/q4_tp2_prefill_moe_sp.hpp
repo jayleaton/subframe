@@ -433,7 +433,7 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     da.K = (int)inter_local; da.D = (int)D; da.M = (int)M; da.item_start = 0;
 
     const uint32_t half_M = (M + 1u) >> 1u;
-    const uint32_t pipe_cap = (M <= 2048u) ? 32u : 20u;
+    const uint32_t pipe_cap = (M <= 2048u) ? 32u : 24u;
     const uint32_t rs_wgs_pipe = (half_M < pipe_cap) ? half_M : pipe_cap;
     const uint32_t rs_wgs_last = (half_M < 64u) ? half_M : 64u;
     const uint32_t rs_wgs_seq  = (half_M < 32u) ? half_M : 32u;
@@ -442,7 +442,7 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
         const uint32_t cur_nb = (nb_d - nb0 < nb_slice) ? (nb_d - nb0) : nb_slice;
         const uint32_t b = use_pipe ? (sidx & 1u) : 0u;
         const int is_last = (sidx + 1u == num_slices) ? 1 : 0;
-        const int zero_reuse = (sidx + active_slabs < num_slices) ? 1 : 0;
+        const uint32_t zero_nb = (sidx + active_slabs < num_slices) ? cur_nb : 0u;
 
         if (use_pipe && sidx >= n_slabs) {
             (void)hipStreamWaitEvent(stream, ev_free[b], 0);
@@ -470,7 +470,7 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
                 q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs_pipe, 256u, 0, aux_stream>>>(
                     acc_p[b], ovf_log_p[b], ovf_row_p[b], ovf_cnt_p[b], y_shared, sh_gate,
                     local_out_f32, peer_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
-                    rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_reuse, 0
+                    rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_nb, 0
                 );
                 (void)hipEventRecord(ev_free[b], aux_stream);
             } else {
@@ -478,7 +478,7 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
                 q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs_last, 256u, 0, stream>>>(
                     acc_p[b], ovf_log_p[b], ovf_row_p[b], ovf_cnt_p[b], y_shared, sh_gate,
                     local_out_f32, peer_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
-                    rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_reuse, 1
+                    rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_nb, 1
                 );
             }
         } else {
@@ -489,7 +489,7 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
             q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs_seq, 256u, 0, stream>>>(
                 acc_p[0], ovf_log_p[0], ovf_row_p[0], ovf_cnt_p[0], y_shared, sh_gate,
                 local_out_f32, peer_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
-                rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_reuse, is_last
+                rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_nb, is_last
             );
         }
     }

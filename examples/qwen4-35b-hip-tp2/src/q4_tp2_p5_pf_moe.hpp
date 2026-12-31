@@ -411,7 +411,7 @@ __global__ void __launch_bounds__(256) q4_tp2_p5_moe_combine_rs_i8g16_k(
     uint32_t                   *__restrict__ dev_epoch,
     uint32_t                   *__restrict__ dev_block_done,
     uint32_t rank, size_t slot_u16, uint32_t M, uint32_t D,
-    uint32_t nb0, uint32_t cur_nb, uint32_t slice_idx, int zero_reuse, int is_last_slice
+    uint32_t nb0, uint32_t cur_nb, uint32_t slice_idx, uint32_t zero_nb, int is_last_slice
 ) {
 #if TF_DEVICE_WMMA_GFX12
     __shared__ uint32_t s_ep;
@@ -426,7 +426,6 @@ __global__ void __launch_bounds__(256) q4_tp2_p5_moe_combine_rs_i8g16_k(
     const uint32_t my_r0 = rank * half_M;
     const uint32_t peer_r0 = (1u - rank) * half_M;
     const uint32_t n_ovf = ovf_count[slice_idx];
-    const bool do_zero = (zero_reuse != 0);
     const uint32_t r_per_wg = (cur_nb <= 2u) ? 4u : ((cur_nb <= 4u) ? 2u : 1u);
     const uint32_t nb_step = (r_per_wg == 4u) ? 2u : ((r_per_wg == 2u) ? 4u : 8u);
     const uint32_t wave_r = (r_per_wg == 4u) ? (wave >> 1u) : ((r_per_wg == 2u) ? (wave >> 2u) : 0u);
@@ -435,6 +434,44 @@ __global__ void __launch_bounds__(256) q4_tp2_p5_moe_combine_rs_i8g16_k(
     uint8_t *__restrict__ slot_u8 = reinterpret_cast<uint8_t *>(peer_recv_base + (size_t)(ep & 1u) * slot_u16);
     uint4 *__restrict__ dst_q = reinterpret_cast<uint4 *>(slot_u8);
     uint4 *__restrict__ dst_sc = reinterpret_cast<uint4 *>(slot_u8 + slot_u16);
+
+    auto emit_peer = [&](uint32_t r, uint32_t mp, bool p_valid, float p_sg, uint32_t nb_loc, uint32_t nb, bool do_zero) {
+        const size_t elem_base = (size_t)r * D + (size_t)nb * 128u;
+        if (!p_valid) {
+            if ((lane & 3u) == 0u) dst_q[(elem_base >> 4u) + (lane >> 2u)] = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0u) dst_sc[elem_base >> 7u] = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            float v[4];
+            q4_tp2_p5_combine_i32_4(acc, ovf_log, ovf_row, n_ovf, y_shared, p_sg, nb_loc, nb, mp, M, D, lane, do_zero, v);
+            float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            am = fmaxf(am, __shfl_xor(am, 1, 32));
+            am = fmaxf(am, __shfl_xor(am, 2, 32));
+            const uint16_t sc_b = float_to_bf16(am * (1.0f / 127.0f) * 1.004f);
+            const float sc_q = bf16_to_float(sc_b);
+            const float inv = (sc_q > 0.0f) ? __builtin_amdgcn_rcpf(sc_q) : 0.0f;
+            const uint32_t q0 = hc_sp_pack4(v[0], v[1], v[2], v[3], inv);
+            const uint32_t q1 = __shfl_down(q0, 1, 32);
+            const uint32_t q2 = __shfl_down(q0, 2, 32);
+            const uint32_t q3 = __shfl_down(q0, 3, 32);
+            if ((lane & 3u) == 0u) {
+                dst_q[(elem_base >> 4u) + (lane >> 2u)] = make_uint4(q0, q1, q2, q3);
+            }
+            const uint32_t s32 = (uint32_t)sc_b;
+            const uint32_t p0 = s32 | (__shfl_down(s32, 4, 32) << 16u);
+            const uint32_t p1 = __shfl_down(p0, 8, 32);
+            const uint32_t p2 = __shfl_down(p0, 16, 32);
+            const uint32_t p3 = __shfl_down(p1, 16, 32);
+            if (lane == 0u) dst_sc[elem_base >> 7u] = make_uint4(p0, p1, p2, p3);
+        }
+    };
+    auto emit_local = [&](uint32_t ml, float l_sg, uint32_t nb_loc, uint32_t nb, bool do_zero) {
+        const uint32_t col = nb * 128u + lane * 4u;
+        float vl[4];
+        q4_tp2_p5_combine_i32_4(acc, ovf_log, ovf_row, n_ovf, y_shared, l_sg, nb_loc, nb, ml, M, D, lane, do_zero, vl);
+        const tf::exl3::f32x4 out4 = {vl[0], vl[1], vl[2], vl[3]};
+        __builtin_nontemporal_store(
+            out4, reinterpret_cast<tf::exl3::f32x4 *>(local_out_f32 + (size_t)ml * D + col));
+    };
 
     for (uint32_t r = blockIdx.x * r_per_wg + wave_r; r < half_M; r += gridDim.x * r_per_wg) {
         const uint32_t mp = peer_r0 + r;
@@ -445,57 +482,22 @@ __global__ void __launch_bounds__(256) q4_tp2_p5_moe_combine_rs_i8g16_k(
         const float l_sg = l_valid ? __builtin_amdgcn_rcpf(1.0f + __expf(-sh_gate[ml])) : 0.0f;
         for (uint32_t nb_loc = nb_w0; nb_loc < cur_nb; nb_loc += nb_step) {
             const uint32_t nb = nb0 + nb_loc;
-            const size_t elem_base = (size_t)r * D + (size_t)nb * 128u;
-            if (!p_valid) {
-                if ((lane & 3u) == 0u) dst_q[(elem_base >> 4u) + (lane >> 2u)] = make_uint4(0u, 0u, 0u, 0u);
-                if (lane == 0u) dst_sc[elem_base >> 7u] = make_uint4(0u, 0u, 0u, 0u);
-            } else {
-                float v[4];
-                q4_tp2_p5_combine_i32_4(acc, ovf_log, ovf_row, n_ovf, y_shared, p_sg, nb_loc, nb, mp, M, D, lane, do_zero, v);
-                float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-                am = fmaxf(am, __shfl_xor(am, 1, 32));
-                am = fmaxf(am, __shfl_xor(am, 2, 32));
-                const uint16_t sc_b = float_to_bf16(am * (1.0f / 127.0f) * 1.004f);
-                const float sc_q = bf16_to_float(sc_b);
-                const float inv = (sc_q > 0.0f) ? __builtin_amdgcn_rcpf(sc_q) : 0.0f;
-                const uint32_t q0 = hc_sp_pack4(v[0], v[1], v[2], v[3], inv);
-                const uint32_t q1 = __shfl_down(q0, 1, 32);
-                const uint32_t q2 = __shfl_down(q0, 2, 32);
-                const uint32_t q3 = __shfl_down(q0, 3, 32);
-                if ((lane & 3u) == 0u) {
-                    dst_q[(elem_base >> 4u) + (lane >> 2u)] = make_uint4(q0, q1, q2, q3);
-                }
-                const uint32_t s32 = (uint32_t)sc_b;
-                const uint32_t p0 = s32 | (__shfl_down(s32, 4, 32) << 16u);
-                const uint32_t p1 = __shfl_down(p0, 8, 32);
-                const uint32_t p2 = __shfl_down(p0, 16, 32);
-                const uint32_t p3 = __shfl_down(p1, 16, 32);
-                if (lane == 0u) dst_sc[elem_base >> 7u] = make_uint4(p0, p1, p2, p3);
-            }
-            if (l_valid) {
-                const uint32_t col = nb * 128u + lane * 4u;
-                float vl[4];
-                q4_tp2_p5_combine_i32_4(acc, ovf_log, ovf_row, n_ovf, y_shared, l_sg, nb_loc, nb, ml, M, D, lane, do_zero, vl);
-                const tf::exl3::f32x4 out4 = {vl[0], vl[1], vl[2], vl[3]};
-                __builtin_nontemporal_store(
-                    out4, reinterpret_cast<tf::exl3::f32x4 *>(local_out_f32 + (size_t)ml * D + col));
-            }
+            const bool do_zero = (nb_loc < zero_nb);
+            emit_peer(r, mp, p_valid, p_sg, nb_loc, nb, do_zero);
+            if (l_valid) emit_local(ml, l_sg, nb_loc, nb, do_zero);
         }
     }
-
+    if (!is_last_slice) return;
     __threadfence_system();
-    if (is_last_slice) {
-        __syncthreads();
-        if (threadIdx.x == 0u) {
-            const uint32_t prev = __scoped_atomic_fetch_add(
-                dev_block_done + 2u, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-            if (prev == gridDim.x - 1u) {
-                __scoped_atomic_store_n(dev_block_done + 2u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                __scoped_atomic_store_n(dev_epoch, ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-                __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
-                while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {
-                    __builtin_amdgcn_s_sleep(1);
-                }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        if (__scoped_atomic_fetch_add(dev_block_done + 2u, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE)
+            == gridDim.x - 1u) {
+            __scoped_atomic_store_n(dev_block_done + 2u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_store_n(dev_epoch, ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
+            while (__atomic_load_n(local_flag, __ATOMIC_ACQUIRE) < ep) {
+                __builtin_amdgcn_s_sleep(1);
             }
         }
     }
@@ -503,7 +505,7 @@ __global__ void __launch_bounds__(256) q4_tp2_p5_moe_combine_rs_i8g16_k(
     (void)acc; (void)ovf_log; (void)ovf_row; (void)ovf_count; (void)y_shared; (void)sh_gate;
     (void)local_out_f32; (void)peer_recv_base; (void)peer_flag; (void)local_flag;
     (void)dev_epoch; (void)dev_block_done; (void)rank; (void)slot_u16; (void)M; (void)D;
-    (void)nb0; (void)cur_nb; (void)slice_idx; (void)zero_reuse; (void)is_last_slice;
+    (void)nb0; (void)cur_nb; (void)slice_idx; (void)zero_nb; (void)is_last_slice;
     __builtin_trap();
 #endif
 }

@@ -403,11 +403,15 @@ static inline int q4_tp2_w128_prefill_rs_dispatch(
         x_q = aq; x_sc = asc;
     }
     const uint32_t nb_m = N >> 7u, pairs = (nb_m + 1u) >> 1u, my = (M + 255u) >> 8u;
-    const uint32_t half_M = M >> 1u, half_y = half_M >> 8u;
-    if ((half_M & 255u) == 0u && pairs * half_y >= 64u && (half_y & 7u) == 0u)
-        q4_tp2_w128_rs_256x256_persist_k<<<dim3(pairs, 8u), 512, 0, stream>>>(
-            x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
-    else if (M >= 512u && pairs * my >= 64u)
+    const uint32_t half_M = M >> 1u, half_y = (half_M + 255u) >> 8u;
+    if (half_y >= 8u && pairs * 8u >= 64u) {
+        if ((half_M & 255u) == 0u)
+            q4_tp2_w128_rs_256x256_persist_k<true><<<dim3(pairs, 8u), 512, 0, stream>>>(
+                x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
+        else
+            q4_tp2_w128_rs_256x256_persist_k<false><<<dim3(pairs, 8u), 512, 0, stream>>>(
+                x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
+    } else if (M >= 512u && pairs * my >= 64u)
         q4_tp2_w128_rs_256x256_k<<<dim3(pairs, my), 512, 0, stream>>>(
             x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
     else
@@ -549,7 +553,7 @@ void q4_tp2_w128_shared_expert_prefill(
     gu.nb_off[0] = 0u; gu.nb_off[1] = nb_i; gu.nb_off[2] = 2u * nb_i;
     const uint32_t p_i = (nb_i + 1u) >> 1u;
     gu.pair_off[0] = 0u; gu.pair_off[1] = p_i; gu.pair_off[2] = 2u * p_i;
-    q4_tp2_w128_group_256x128_k<0><<<dim3(2u * nb_i, my), 256u, 0, stream>>>(x_q, x_sc, gu, M, D);
+    q4_tp2_w128_group_256x128_k<0, false><<<dim3(2u * nb_i, my), 256u, 0, stream>>>(x_q, x_sc, gu, M, D);
 
     q4_tp2_w128_sh_swiglu_quant_k<<<(M + 7u) >> 3u, 256u, 0, stream>>>(g_out, u_out, xd_q, xd_sc, M, inter_local);
 
@@ -559,7 +563,6 @@ void q4_tp2_w128_shared_expert_prefill(
     dn.w[0] = (const uint4 *)sh_w128[4]; dn.sc[0] = (const uint16_t *)sh_w128[5]; dn.y[0] = y_shared; dn.N[0] = D;
     dn.nb_off[0] = 0u; dn.nb_off[1] = nb_d;
     dn.pair_off[0] = 0u; dn.pair_off[1] = p_d;
-    /* Use 256x128 (24 KiB LDS) instead of 256x256 (64 KiB LDS) so Q2 sh_down co-schedules with Q1 MoE. */
     q4_tp2_w128_group_256x128_k<0><<<dim3(nb_d, my), 256u, 0, stream>>>(xd_q, xd_sc, dn, M, inter_local);
 }
 

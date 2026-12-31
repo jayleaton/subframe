@@ -105,7 +105,8 @@ static inline int q4_tp2_try_dense_exl3_same(
 template <int OUT_F32>
 static inline int q4_tp2_try_dense_exl3(
     const uint16_t *x_bf16, const Q4DevProj *const *ps, void *const *outs,
-    uint32_t count, uint32_t M, Q4W10Scratch *sc, hipStream_t stream
+    uint32_t count, uint32_t M, Q4W10Scratch *sc, hipStream_t stream,
+    const uint32_t *d_actual_M = nullptr
 ) {
     if (M == 0u || count == 0u || count > 4u || sc == nullptr || sc->arena == nullptr) return 0;
     if (M >= 256u) q4_tp2_sp_bind_aux(sc);
@@ -117,7 +118,7 @@ static inline int q4_tp2_try_dense_exl3(
         else if (ps[i]->kind == Q4_PROJ_EXL3) { ep[ne] = ps[i]; eo[ne++] = outs[i]; }
         else return 0;
     }
-    if (nw > 0u && !q4_tp2_w128_dispatch<OUT_F32>(x_bf16, wp, wo, nw, M, sc, stream)) return 0;
+    if (nw > 0u && !q4_tp2_w128_dispatch<OUT_F32>(x_bf16, wp, wo, nw, M, sc, stream, nullptr, d_actual_M)) return 0;
     if (ne == 0u) return 1;
     uint32_t done_mask = 0u;
     for (uint32_t i = 0u; i < ne; ++i) {

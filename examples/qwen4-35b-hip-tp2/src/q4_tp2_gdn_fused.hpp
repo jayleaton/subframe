@@ -96,37 +96,38 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
     if (wave < 2) {
         const bool is_q = (wave == 0);
         const uint32_t base_ch = (is_q ? 0u : kw) + kh * 128u;
+        const uint32_t d0 = (uint32_t)lane * 4u;
+        const uint32_t c0 = base_ch + d0;
         const float inv_dk = is_q ? rsqrtf(128.0f) : 1.0f;
+        auto unpack4 = [](uint2 u, float (&out)[4]) {
+            out[0] = __uint_as_float((u.x & 0xFFFFu) << 16u);
+            out[1] = __uint_as_float(u.x & 0xFFFF0000u);
+            out[2] = __uint_as_float((u.y & 0xFFFFu) << 16u);
+            out[3] = __uint_as_float(u.y & 0xFFFF0000u);
+        };
         float h0[4], h1[4], h2[4];
         float4 tw[4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t c = base_ch + (uint32_t)(lane + j * 32);
-            tw[j] = *reinterpret_cast<const float4 *>(conv_w + (size_t)c * 4u);
-            h0[j] = q4_bf16_to_f32(conv_state[0u * ch + c]);
-            h1[j] = q4_bf16_to_f32(conv_state[1u * ch + c]);
-            h2[j] = q4_bf16_to_f32(conv_state[2u * ch + c]);
-        }
+        for (int j = 0; j < 4; ++j) tw[j] = *reinterpret_cast<const float4 *>(conv_w + (size_t)(c0 + (uint32_t)j) * 4u);
+        unpack4(*reinterpret_cast<const uint2 *>(conv_state + 0u * ch + c0), h0);
+        unpack4(*reinterpret_cast<const uint2 *>(conv_state + 1u * ch + c0), h1);
+        unpack4(*reinterpret_cast<const uint2 *>(conv_state + 2u * ch + c0), h2);
         for (uint32_t r = 0u; r < rc; ++r) {
             const uint32_t gr = ro + r;
-            float yv[4];
+            float xv[4], yv[4];
+            unpack4(*reinterpret_cast<const uint2 *>(qkv_in + (size_t)gr * ch + c0), xv);
             float ss = 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint32_t c = base_ch + (uint32_t)(lane + j * 32);
-                const float x = q4_bf16_to_f32(qkv_in[(size_t)gr * ch + c]);
-                const float y = q4_silu(h0[j] * tw[j].x + h1[j] * tw[j].y + h2[j] * tw[j].z + x * tw[j].w);
+                const float y = q4_silu(h0[j] * tw[j].x + h1[j] * tw[j].y + h2[j] * tw[j].z + xv[j] * tw[j].w);
                 yv[j] = y;
                 ss = fmaf(y, y, ss);
-                h0[j] = h1[j]; h1[j] = h2[j]; h2[j] = x;
+                h0[j] = h1[j]; h1[j] = h2[j]; h2[j] = xv[j];
             }
             const float inv = rsqrtf(q4_wave_sum(ss) + eps) * inv_dk;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int d = lane + j * 32;
-                if (is_q) sq[r][d] = yv[j] * inv;
-                else sk[r][d] = yv[j] * inv;
-            }
+            const float4 out4 = make_float4(yv[0] * inv, yv[1] * inv, yv[2] * inv, yv[3] * inv);
+            if (is_q) *reinterpret_cast<float4 *>(&sq[r][d0]) = out4;
+            else *reinterpret_cast<float4 *>(&sk[r][d0]) = out4;
         }
     } else if (wave == 2) {
         const uint32_t c_v = 2u * kw + vh * 128u + row_base + (uint32_t)lane;
@@ -217,15 +218,14 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
     }
     __syncthreads();
 
-    /* Phase 0 + 0b: Load 4 state rows/wave + fused lazy GDN commit directly from L1-cached prev_rp (0 extra barriers!). */
-    float s[RPW][4];
+    /* Phase 0 + 0b: Vectorized 128-bit float4 load of 4 state rows/wave + fused lazy GDN commit from prev_rp. */
+    using gdn_f32x4 = float __attribute__((ext_vector_type(4)));
+    const uint32_t d0 = (uint32_t)lane * 4u;
+    gdn_f32x4 s[RPW];
 #pragma unroll
     for (int p = 0; p < RPW; ++p) {
         const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            s[p][i] = __builtin_nontemporal_load(state + sr + (uint32_t)(lane + i * 32));
-        }
+        s[p] = __builtin_nontemporal_load(reinterpret_cast<const gdn_f32x4 *>(state + sr + d0));
     }
 
     if constexpr (IS_VERIFY) {
@@ -236,9 +236,12 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
                 const float *rp = prev_rp_layer + (size_t)t * step_f;
                 const float g = rp[kw + vw + vh];
                 const float bt = rp[kw + vw + v_heads + vh];
-                float held[4], rem[RPW], pv[RPW];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) held[i] = rp[(size_t)kh * 128u + (uint32_t)(lane + i * 32)];
+                const float *rk = rp + (size_t)kh * 128u + d0;
+                const float4 h4 = ((step_f & 3u) == 0u)
+                    ? *reinterpret_cast<const float4 *>(rk)
+                    : make_float4(rk[0], rk[1], rk[2], rk[3]);
+                const float held[4] = { h4.x, h4.y, h4.z, h4.w };
+                float rem[RPW], pv[RPW];
 #pragma unroll
                 for (int p = 0; p < RPW; ++p) {
                     pv[p] = rp[kw + (size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)];
@@ -267,23 +270,19 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
 #pragma unroll
             for (int p = 0; p < RPW; ++p) {
                 const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    __builtin_nontemporal_store(s[p][i], state + sr + (uint32_t)(lane + i * 32));
-                }
+                __builtin_nontemporal_store(s[p], reinterpret_cast<gdn_f32x4 *>(state + sr + d0));
             }
         }
     }
 
-    /* Phase 2: 4-row/wave interleaved recurrence; stash outputs into sv[] for coalesced store. */
+    /* Phase 2: 4-row/wave interleaved recurrence with 128-bit LDS reads; stash outputs into sv[]. */
     for (uint32_t t = 0u; t < rc; ++t) {
         const float g = sg[t], bt = sb[t];
-        float kv[4], qv[4], rem[RPW];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            kv[i] = sk[t][lane + i * 32];
-            qv[i] = sq[t][lane + i * 32];
-        }
+        const float4 k4 = *reinterpret_cast<const float4 *>(&sk[t][d0]);
+        const float4 q4 = *reinterpret_cast<const float4 *>(&sq[t][d0]);
+        const float kv[4] = { k4.x, k4.y, k4.z, k4.w };
+        const float qv[4] = { q4.x, q4.y, q4.z, q4.w };
+        float rem[RPW];
 #pragma unroll
         for (int p = 0; p < RPW; ++p) rem[p] = 0.0f;
 #pragma unroll
@@ -322,10 +321,7 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
 #pragma unroll
         for (int p = 0; p < RPW; ++p) {
             const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                __builtin_nontemporal_store(s[p][i], state + sr + (uint32_t)(lane + i * 32));
-            }
+            __builtin_nontemporal_store(s[p], reinterpret_cast<gdn_f32x4 *>(state + sr + d0));
         }
     }
 

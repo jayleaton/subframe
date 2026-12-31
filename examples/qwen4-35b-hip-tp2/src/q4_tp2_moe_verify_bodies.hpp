@@ -408,7 +408,8 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
                 __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                 lds_barrier();
                 if (threadIdx.x == 0) {
-                    const uint32_t target = (uint32_t)(a.p2p_rows * (a.D >> 8));
+                    const int p2p_r = (a.d_p2p_rows != nullptr) ? (int)(*a.d_p2p_rows) : a.p2p_rows;
+                    const uint32_t target = (uint32_t)(p2p_r * (a.D >> 8));
                     const uint32_t prev = __scoped_atomic_fetch_add(
                         a.p2p_block_done + 4u, (uint32_t)n_done, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                     if (prev + (uint32_t)n_done == target) {

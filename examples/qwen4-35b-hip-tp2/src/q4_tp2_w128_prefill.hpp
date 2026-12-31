@@ -36,9 +36,14 @@ __global__ void __launch_bounds__(256) q4_tp2_quant_x_w128_perrow_k(
     const uint16_t *__restrict__ x_bf16,
     int8_t         *__restrict__ x_q,
     float          *__restrict__ x_sc,
-    uint32_t        K
+    uint32_t        K,
+    const uint32_t *__restrict__ d_actual_M = nullptr
 ) {
     const uint32_t r = blockIdx.x, tid = threadIdx.x, n8 = K >> 3u;
+    if (d_actual_M != nullptr) {
+        const uint32_t am = *d_actual_M;
+        if (am > 0u && r >= am) return;
+    }
     const uint16_t *row = x_bf16 + (size_t)r * K;
     int8_t *qrow = x_q + (size_t)r * K;
 

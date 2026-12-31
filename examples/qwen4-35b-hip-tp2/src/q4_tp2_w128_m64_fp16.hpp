@@ -12,9 +12,14 @@ template <int OUT_F32, int NW_K, int MT>
 __global__ void __launch_bounds__(NW_K * 64) q4_tp2_w128_m64_nt2_iu8_k(
     const int8_t *__restrict__ x_q,
     const float  *__restrict__ x_sc,
-    Q4TiledI8MultiArgs args, uint32_t M, uint32_t K, Q4Tp2W128P2p p2p = {}
+    Q4TiledI8MultiArgs args, uint32_t M, uint32_t K, Q4Tp2W128P2p p2p = {},
+    const uint32_t *__restrict__ d_actual_M = nullptr
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
+    if (d_actual_M != nullptr) {
+        const uint32_t am = *d_actual_M;
+        if (am > 0u && am < M) M = am;
+    }
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int wave_n = wave & 1, wave_k = wave >> 1;
     const int lane16 = lane & 15, khalf = lane >> 4;
@@ -122,16 +127,21 @@ __global__ void __launch_bounds__(NW_K * 64) q4_tp2_w128_m64_nt2_iu8_k(
         }
     }
 #else
-    (void)x_q; (void)x_sc; (void)args; (void)M; (void)K; (void)p2p;
+    (void)x_q; (void)x_sc; (void)args; (void)M; (void)K; (void)p2p; (void)d_actual_M;
 #endif
 }
 
 template <int OUT_F32, int NW_K>
 __global__ void __launch_bounds__(NW_K * 64) q4_tp2_w128_m64_bf16_k(
     const uint16_t *__restrict__ x_bf16,
-    Q4TiledI8MultiArgs args, uint32_t M, uint32_t K, Q4Tp2W128P2p p2p = {}
+    Q4TiledI8MultiArgs args, uint32_t M, uint32_t K, Q4Tp2W128P2p p2p = {},
+    const uint32_t *__restrict__ d_actual_M = nullptr
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
+    if (d_actual_M != nullptr) {
+        const uint32_t am = *d_actual_M;
+        if (am > 0u && am < M) M = am;
+    }
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int wave_m = wave & 1, wave_k = wave >> 1;
     const int lane16 = lane & 15, khalf = lane >> 4;
@@ -238,7 +248,7 @@ __global__ void __launch_bounds__(NW_K * 64) q4_tp2_w128_m64_bf16_k(
         }
     }
 #else
-    (void)x_bf16; (void)args; (void)M; (void)K; (void)p2p;
+    (void)x_bf16; (void)args; (void)M; (void)K; (void)p2p; (void)d_actual_M;
 #endif
 }
 
@@ -246,9 +256,14 @@ __global__ void __launch_bounds__(NW_K * 64) q4_tp2_w128_m64_bf16_k(
 template <int OUT_F32, int NW_K, int MT>
 __global__ void __launch_bounds__(NW_K * 64) q4_tp2_w128_m64_nt2_bf16_k(
     const uint16_t *__restrict__ x_bf16,
-    Q4TiledI8MultiArgs args, uint32_t M, uint32_t K, Q4Tp2W128P2p p2p = {}
+    Q4TiledI8MultiArgs args, uint32_t M, uint32_t K, Q4Tp2W128P2p p2p = {},
+    const uint32_t *__restrict__ d_actual_M = nullptr
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
+    if (d_actual_M != nullptr) {
+        const uint32_t am = *d_actual_M;
+        if (am > 0u && am < M) M = am;
+    }
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int wave_n = wave & 1, wave_k = wave >> 1;
     const int lane16 = lane & 15, khalf = lane >> 4;
@@ -356,7 +371,7 @@ __global__ void __launch_bounds__(NW_K * 64) q4_tp2_w128_m64_nt2_bf16_k(
         }
     }
 #else
-    (void)x_bf16; (void)args; (void)M; (void)K; (void)p2p;
+    (void)x_bf16; (void)args; (void)M; (void)K; (void)p2p; (void)d_actual_M;
 #endif
 }
 

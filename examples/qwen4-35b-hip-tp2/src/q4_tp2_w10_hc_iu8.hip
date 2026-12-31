@@ -17,6 +17,7 @@ struct Tp2HcWaitIu8Args {
     const int8_t *dn_q; const float *dn_sc; const int8_t *up_q; const float *up_sc;
     uint16_t *act; uint16_t *inj_out; uint16_t *mixed; void *work;
     const uint16_t *local_recv_base; uint32_t *local_flag; uint32_t *dev_epoch;
+    const uint32_t *d_actual_M;
     uint32_t rank; size_t slot_u16; float eps; int rows; int n_down;
 };
 
@@ -39,7 +40,8 @@ __global__ void __launch_bounds__(256) q4_tp2_hc_push_f16_k(
     uint32_t *__restrict__ dev_epoch,
     uint32_t *__restrict__ dev_block_done,
     size_t slot_u16,
-    uint32_t rows
+    uint32_t rows,
+    const uint32_t *__restrict__ d_actual_M
 ) {
     __shared__ uint32_t sh_ep;
     const uint32_t tid = threadIdx.x;
@@ -49,11 +51,18 @@ __global__ void __launch_bounds__(256) q4_tp2_hc_push_f16_k(
     }
     __syncthreads();
     const uint32_t ep = sh_ep;
-    const size_t p2p_off = (size_t)(ep & 1u) * slot_u16 + (slot_u16 - 262144u);
-    const size_t i = (size_t)r * 256u + (size_t)tid;
-    const float4 *src = reinterpret_cast<const float4 *>(local_branch_f32);
-    uint4 *dst = reinterpret_cast<uint4 *>(peer_recv_base + p2p_off);
-    dst[i] = hc_pack_f32x8_to_f16_u4(src[2u * i], src[2u * i + 1u]);
+    uint32_t act_r = rows;
+    if (d_actual_M != nullptr) {
+        const uint32_t am = *d_actual_M;
+        if (am > 0u && am < act_r) act_r = am;
+    }
+    if (r < act_r) {
+        const size_t p2p_off = (size_t)(ep & 1u) * slot_u16 + (slot_u16 - 262144u);
+        const size_t i = (size_t)r * 256u + (size_t)tid;
+        const float4 *src = reinterpret_cast<const float4 *>(local_branch_f32);
+        uint4 *dst = reinterpret_cast<uint4 *>(peer_recv_base + p2p_off);
+        dst[i] = hc_pack_f32x8_to_f16_u4(src[2u * i], src[2u * i + 1u]);
+    }
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (tid == 0u) {
@@ -156,7 +165,11 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
     const int tid = static_cast<int>(threadIdx.x);
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int lane = tid & 31;
-    const int R = a.rows;
+    int R = a.rows;
+    if (a.d_actual_M != nullptr) {
+        const int am = static_cast<int>(*a.d_actual_M);
+        if (am > 0 && am < R) R = am;
+    }
 
     __shared__ union {
         float norm[NW];
@@ -169,7 +182,7 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
         __attribute__((aligned(16))) float g[STREAMS][4][M_G][32];
     } sm;
     __shared__ float sh_act_sc[HALF_ROWS][2];
-    __shared__ uint32_t sh_ep;
+    __shared__ uint32_t sh_ep, sh_slot;
     __shared__ int sh_last;
 
     /* ===== OVERLAP: Pre-issue ALL 4 dn_q HBM loads + 1-u32 w_inj immediately while PCIe RTT lands! ===== */
@@ -193,15 +206,16 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
         ? __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(gl(a.dn_q + (long long)(LOW + nt) * K + k_wave)) + lane)
         : 0u;
 
+    unsigned int *flags = static_cast<unsigned int *>(a.work);
+    float *part = reinterpret_cast<float *>(static_cast<uint8_t *>(a.work) + 512);
     if (tid == 0) {
         sh_ep = __scoped_atomic_load_n(a.dev_epoch + 40u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
+        sh_slot = __scoped_atomic_load_n(flags + 68, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) & 1u;
     }
     __syncthreads();
     const uint32_t ep = sh_ep;
+    const uint32_t slot = sh_slot;
     const size_t p2p_off = (size_t)(ep & 1u) * a.slot_u16 + (a.slot_u16 - 262144u);
-
-    unsigned int *flags = static_cast<unsigned int *>(a.work);
-    float *part = reinterpret_cast<float *>(static_cast<uint8_t *>(a.work) + 512);
 
     /* ===== Phase 0b+0c: Tight-poll peer FP16 -> fused reduce + inject + RMSNorm + per-128 INT8 quant ===== */
     constexpr int SPW = (M_CAP <= 16) ? 1 : ((M_CAP <= 32) ? 2 : 4);
@@ -241,13 +255,13 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
         if (tid == 0) {
-            __scoped_atomic_fetch_add(flags + 16, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_fetch_add(flags + 64 + slot, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         }
     }
     const float wsc = a.dn_sc[(long long)(col0 + wm_c) * N_KB + kb_g];
     const float isc = do_inj ? a.dn_sc[(long long)(LOW + nt) * N_KB + kb_g] : 0.f;
     if (tid == 0) {
-        while (__scoped_atomic_load_n(flags + 16, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < (unsigned int)n_norm_wgs) {
+        while (__scoped_atomic_load_n(flags + 64 + slot, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < (unsigned int)n_norm_wgs) {
             __builtin_amdgcn_s_sleep(1);
         }
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
@@ -342,6 +356,19 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             if (mh + 1 < N_MH && (mh + 1) * 16 < R) __syncthreads();
         }
 
+        /* Pre-issue all 4 Phase-2 up_q HBM loads as soon as w0..w3 are dead (overlaps flags+nt, sh_last & barrier!). */
+        {
+            const int q_p = wg >> 5;
+            const int dp_p = wg & 31;
+            const int s_p = wave >> 2;
+            const int sub_p = wave & 3;
+            const long long up_off_p = ((long long)s_p * 32 + dp_p) * 512;
+            const int bp_p = q_p * 16 + sub_p * 4;
+            uw[0] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4 *>(a.up_q + (long long)(bp_p + 0) * 65536 + up_off_p) + lane));
+            uw[1] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4 *>(a.up_q + (long long)(bp_p + 1) * 65536 + up_off_p) + lane));
+            uw[2] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4 *>(a.up_q + (long long)(bp_p + 2) * 65536 + up_off_p) + lane));
+            uw[3] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4 *>(a.up_q + (long long)(bp_p + 3) * 65536 + up_off_p) + lane));
+        }
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
         if (tid == 0) {
@@ -374,31 +401,19 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             __syncthreads();
             if (tid == 0) {
-                __scoped_atomic_fetch_add(flags + 17, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                __scoped_atomic_fetch_add(flags + 66 + slot, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             }
         }
-        /* Pre-issue all 4 Phase-2 up_q HBM loads BEFORE waiting on Phase 1 device barrier! */
-        {
-            const int q_p = wg >> 5;
-            const int dp_p = wg & 31;
-            const int s_p = wave >> 2;
-            const int sub_p = wave & 3;
-            const long long up_off_p = ((long long)s_p * 32 + dp_p) * 512;
-            const int bp_p = q_p * 16 + sub_p * 4;
-            uw[0] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4 *>(a.up_q + (long long)(bp_p + 0) * 65536 + up_off_p) + lane));
-            uw[1] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4 *>(a.up_q + (long long)(bp_p + 1) * 65536 + up_off_p) + lane));
-            uw[2] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4 *>(a.up_q + (long long)(bp_p + 2) * 65536 + up_off_p) + lane));
-            uw[3] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4 *>(a.up_q + (long long)(bp_p + 3) * 65536 + up_off_p) + lane));
-        }
         if (tid == 0) {
-            while (__scoped_atomic_load_n(flags + 17, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < 16u) {
+            while (__scoped_atomic_load_n(flags + 66 + slot, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < 16u) {
                 __builtin_amdgcn_s_sleep(1);
             }
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-            if (__scoped_atomic_fetch_add(flags + 18, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) == 63u) {
-                __scoped_atomic_store_n(flags + 16, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                __scoped_atomic_store_n(flags + 17, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                __scoped_atomic_store_n(flags + 18, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            if (wg == 0) {
+                const uint32_t nslot = slot ^ 1u;
+                __scoped_atomic_store_n(flags + 64 + nslot, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                __scoped_atomic_store_n(flags + 66 + nslot, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                __scoped_atomic_store_n(flags + 68, nslot, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                 __scoped_atomic_store_n(a.dev_epoch + 40u, ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             }
         }
@@ -512,11 +527,11 @@ static void q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
     void *act, void *inj_out, void *mixed, void *hc_work, float eps,
     uint16_t *peer_recv_base, const uint16_t *local_recv_base,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, hipStream_t stream
+    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M, hipStream_t stream
 ) {
     if (!already_pushed) {
         q4_tp2_hc_push_f16_k<<<rows, 256u, 0, stream>>>(
-            local_branch_f32, peer_recv_base, peer_flag, dev_epoch, dev_block_done, slot_u16, rows);
+            local_branch_f32, peer_recv_base, peer_flag, dev_epoch, dev_block_done, slot_u16, rows, d_actual_M);
     }
     Tp2HcWaitIu8Args a{};
     a.h = static_cast<uint16_t *>(h_inout); a.local_branch_f32 = local_branch_f32;
@@ -526,6 +541,7 @@ static void q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
     a.act = static_cast<uint16_t *>(act); a.inj_out = static_cast<uint16_t *>(inj_out);
     a.mixed = static_cast<uint16_t *>(mixed); a.work = hc_work;
     a.local_recv_base = local_recv_base; a.local_flag = local_flag; a.dev_epoch = dev_epoch;
+    a.d_actual_M = d_actual_M;
     a.rank = rank; a.slot_u16 = slot_u16; a.eps = eps; a.rows = (int)rows; a.n_down = (int)w->n_down;
     if (rows <= 8u)       q4_tp2_hc_wait_iu8_m8_k<<<64u, 512u, 0, stream>>>(a);
     else if (rows <= 16u) q4_tp2_hc_wait_iu8_m16_k<<<64u, 512u, 0, stream>>>(a);
@@ -544,7 +560,7 @@ void q4_tp2_hc_ar_norm_gates_mix_iu8(
     q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
         h_inout, local_branch_f32, inj_in, x_out, x_q, x_sc, scale, w, act, inj_out, mixed, hc_work,
         eps, peer_recv_base, local_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
-        rank, slot_u16, rows, 0, stream);
+        rank, slot_u16, rows, 0, nullptr, stream);
 }
 
 void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(
@@ -553,10 +569,10 @@ void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(
     void *act, void *inj_out, void *mixed, void *hc_work, float eps,
     uint16_t *peer_recv_base, const uint16_t *local_recv_base,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, hipStream_t stream
+    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M, hipStream_t stream
 ) {
     q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
         h_inout, local_branch_f32, inj_in, x_out, x_q, x_sc, scale, w, act, inj_out, mixed, hc_work,
         eps, peer_recv_base, local_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
-        rank, slot_u16, rows, already_pushed, stream);
+        rank, slot_u16, rows, already_pushed, d_actual_M, stream);
 }

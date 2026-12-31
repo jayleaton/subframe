@@ -234,9 +234,9 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_down_kslice_f32_m16_k(
 #endif
 }
 
-/* Fused gate_proj + up_proj -> SwiGLU (BF16 out, M = 17..32, 32 rows/block.y). */
+/* Fused gate_proj + up_proj -> SwiGLU (BF16 out, M = 17..32, 2 M-waves x NW_K K-waves: 2x occupancy, 1-barrier epilogue). */
 template <int NW_K>
-__global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_gate_up_swiglu_m32_k(
+__global__ void __launch_bounds__(NW_K * 64) q4_tp2_a4_gate_up_swiglu_m32_2m_k(
     const uint16_t *__restrict__ x_bf16,
     const uint32_t *__restrict__ wg, const uint32_t *__restrict__ scg,
     const uint32_t *__restrict__ wu, const uint32_t *__restrict__ scu,
@@ -244,102 +244,69 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_gate_up_swiglu_m32_k(
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int wave_m = wave & 1, wave_k = wave >> 1;
     const int lane16 = lane & 15, khalf = lane >> 4;
     const uint32_t nt = blockIdx.x, m0 = blockIdx.y * 32u, ng = K >> 5u;
     if (m0 >= M) return;
+    const uint32_t m_tile = m0 + (uint32_t)(wave_m * 16);
+    const bool m_valid = (m_tile + (uint32_t)lane16) < M;
     const uint32_t *scg_b = scg + ((size_t)nt * ng) * 16u;
     const uint32_t *scu_b = scu + ((size_t)nt * ng) * 16u;
     const uint32_t *wg_b = wg + ((size_t)nt * ng) * 64u;
     const uint32_t *wu_b = wu + ((size_t)nt * ng) * 64u;
-    const bool m0_ok = (m0 + (uint32_t)lane16) < M;
-    const bool m1_ok = (m0 + 16u + (uint32_t)lane16) < M;
-    q4_f32x8 ag0 = {}, ag1 = {}, au0 = {}, au1 = {};
+    q4_f32x8 acc_g = {}, acc_u = {};
 
-    if ((uint32_t)wave < ng) {
-        uint32_t scg_c = __builtin_nontemporal_load(scg_b + (size_t)wave * 16u + (uint32_t)lane16);
-        uint32_t rg0_c = __builtin_nontemporal_load(wg_b + (size_t)wave * 64u + lane);
-        uint32_t rg1_c = __builtin_nontemporal_load(wg_b + (size_t)wave * 64u + 32u + lane);
-        for (uint32_t kg = (uint32_t)wave; kg < ng; kg += (uint32_t)NW_K) {
+    if ((uint32_t)wave_k < ng) {
+        uint32_t scg_c = scg_b[(size_t)wave_k * 16u + (uint32_t)lane16];
+        uint32_t rg0_c = wg_b[(size_t)wave_k * 64u + lane];
+        uint32_t rg1_c = wg_b[(size_t)wave_k * 64u + 32u + lane];
+        for (uint32_t kg = (uint32_t)wave_k; kg < ng; kg += (uint32_t)NW_K) {
             const uint32_t kgn = kg + (uint32_t)NW_K;
-            const uint32_t scu_c = __builtin_nontemporal_load(scu_b + (size_t)kg * 16u + (uint32_t)lane16);
-            const uint32_t ru0_c = __builtin_nontemporal_load(wu_b + (size_t)kg * 64u + lane);
-            const uint32_t ru1_c = __builtin_nontemporal_load(wu_b + (size_t)kg * 64u + 32u + lane);
-            const uint32_t k_grp = (kg << 5u) + (uint32_t)(khalf * 8);
-            const uint16_t *xp0 = x_bf16 + (size_t)(m0 + (uint32_t)lane16) * K + k_grp;
-            const uint16_t *xp1 = x_bf16 + (size_t)(m0 + 16u + (uint32_t)lane16) * K + k_grp;
-            {
-                const q4_dense_f16x8 bg = q4_tp2_dequant_a4x8(rg0_c, scg_c);
-                const q4_dense_f16x8 bu = q4_tp2_dequant_a4x8(ru0_c, scu_c);
-                if (m0_ok) {
-                    const q4_dense_f16x8 a0 = q4_load_bf16x8_as_f16x8(xp0);
-                    ag0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg, ag0);
-                    au0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu, au0);
-                }
-                if (m1_ok) {
-                    const q4_dense_f16x8 a1 = q4_load_bf16x8_as_f16x8(xp1);
-                    ag1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg, ag1);
-                    au1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu, au1);
-                }
+            const uint32_t scu_c = scu_b[(size_t)kg * 16u + (uint32_t)lane16];
+            const uint32_t ru0_c = wu_b[(size_t)kg * 64u + lane];
+            const uint32_t ru1_c = wu_b[(size_t)kg * 64u + 32u + lane];
+            q4_dense_f16x8 av0 = {}, av1 = {};
+            if (m_valid) {
+                const uint16_t *xp = x_bf16 + (size_t)(m_tile + (uint32_t)lane16) * K + (kg << 5u) + (uint32_t)(khalf * 8);
+                av0 = q4_load_bf16x8_as_f16x8(xp);
+                av1 = q4_load_bf16x8_as_f16x8(xp + 16u);
             }
-            {
-                const q4_dense_f16x8 bg = q4_tp2_dequant_a4x8(rg1_c, scg_c);
-                if (kgn < ng) {
-                    scg_c = __builtin_nontemporal_load(scg_b + (size_t)kgn * 16u + (uint32_t)lane16);
-                    rg0_c = __builtin_nontemporal_load(wg_b + (size_t)kgn * 64u + lane);
-                    rg1_c = __builtin_nontemporal_load(wg_b + (size_t)kgn * 64u + 32u + lane);
-                }
-                const q4_dense_f16x8 bu = q4_tp2_dequant_a4x8(ru1_c, scu_c);
-                if (m0_ok) {
-                    const q4_dense_f16x8 a0 = q4_load_bf16x8_as_f16x8(xp0 + 16u);
-                    ag0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg, ag0);
-                    au0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu, au0);
-                }
-                if (m1_ok) {
-                    const q4_dense_f16x8 a1 = q4_load_bf16x8_as_f16x8(xp1 + 16u);
-                    ag1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg, ag1);
-                    au1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu, au1);
-                }
+            acc_g = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_tp2_dequant_a4x8(rg0_c, scg_c), acc_g);
+            acc_g = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_tp2_dequant_a4x8(rg1_c, scg_c), acc_g);
+            if (kgn < ng) {
+                scg_c = scg_b[(size_t)kgn * 16u + (uint32_t)lane16];
+                rg0_c = wg_b[(size_t)kgn * 64u + lane];
+                rg1_c = wg_b[(size_t)kgn * 64u + 32u + lane];
             }
+            acc_u = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_tp2_dequant_a4x8(ru0_c, scu_c), acc_u);
+            acc_u = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_tp2_dequant_a4x8(ru1_c, scu_c), acc_u);
         }
     }
 
-    __shared__ float s_red[NW_K][16][16];
+    __shared__ float s_red[NW_K][2][2][16][16];
     const int r0 = khalf * 8;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        s_red[wave_k][wave_m][0][r0 + e][lane16] = acc_g[e];
+        s_red[wave_k][wave_m][1][r0 + e][lane16] = acc_u[e];
+    }
+    __syncthreads();
+
     const uint32_t col = (nt << 4u) + (uint32_t)lane16;
-    for (int half = 0; half < 2; ++half) {
-        const q4_f32x8 &ag = (half == 0) ? ag0 : ag1;
-        const q4_f32x8 &au = (half == 0) ? au0 : au1;
-        const uint32_t m_off = m0 + (uint32_t)(half * 16);
+    constexpr int kStep = 16 / (2 * NW_K);
 #pragma unroll
-        for (int e = 0; e < 8; ++e) s_red[wave][r0 + e][lane16] = ag[e];
-        __syncthreads();
-        float tg_reg[8];
-        if (wave == 0) {
+    for (int j = 0; j < kStep; ++j) {
+        const uint32_t lr = (uint32_t)((wave_k * 2 + khalf) * kStep + j);
+        const uint32_t rg = m_tile + lr;
+        if (rg < M) {
+            float tg = s_red[0][wave_m][0][lr][lane16], tu = s_red[0][wave_m][1][lr][lane16];
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                float tg = s_red[0][r0 + e][lane16];
-#pragma unroll
-                for (int w = 1; w < NW_K; ++w) tg += s_red[w][r0 + e][lane16];
-                tg_reg[e] = tg;
+            for (int w = 1; w < NW_K; ++w) {
+                tg += s_red[w][wave_m][0][lr][lane16];
+                tu += s_red[w][wave_m][1][lr][lane16];
             }
+            y_bf16[(size_t)rg * N + col] = q4_f32_to_bf16(q4_silu(tg) * tu);
         }
-        __syncthreads();
-#pragma unroll
-        for (int e = 0; e < 8; ++e) s_red[wave][r0 + e][lane16] = au[e];
-        __syncthreads();
-        if (wave == 0) {
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const uint32_t rg = m_off + (uint32_t)(r0 + e);
-                if (rg < M) {
-                    float tu = s_red[0][r0 + e][lane16];
-#pragma unroll
-                    for (int w = 1; w < NW_K; ++w) tu += s_red[w][r0 + e][lane16];
-                    y_bf16[(size_t)rg * N + col] = q4_f32_to_bf16(q4_silu(tg_reg[e]) * tu);
-                }
-            }
-        }
-        if (half == 0) __syncthreads();
     }
 #else
     (void)x_bf16; (void)wg; (void)scg; (void)wu; (void)scu; (void)y_bf16; (void)M; (void)K; (void)N;
@@ -418,7 +385,7 @@ static inline void q4_tp2_df_gate_up_swiglu(
                 x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
                 (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N, 0u);
         } else {
-            q4_tp2_a4_gate_up_swiglu_m32_k<4><<<dim3(nt, (M + 31u) >> 5u), 128, 0, stream>>>(
+            q4_tp2_a4_gate_up_swiglu_m32_2m_k<4><<<dim3(nt, (M + 31u) >> 5u), 256, 0, stream>>>(
                 x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
                 (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N);
         }

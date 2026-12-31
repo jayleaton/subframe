@@ -313,6 +313,7 @@ struct DownVerifyArgs {
     uint32_t *p2p_block_done;
     size_t    p2p_slot_u16;
     int       p2p_rows;
+    const uint32_t *d_p2p_rows;
 };
 
 /* Load lane's pair index `p` for work item `it` (0 DRAM reads for shared & sub==1!). */

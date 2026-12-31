@@ -19,7 +19,7 @@
 
 static constexpr uint32_t Q4_TP2_SHARD_PF_THREADS = 8u;
 static constexpr size_t   Q4_TP2_SHARD_PF_CHUNK   = 4u * 1024u * 1024u;
-static constexpr uint64_t Q4_TP2_SHARD_PF_WIN     = 640ull; /* 2.5 GiB sliding prefetch window */
+static constexpr uint64_t Q4_TP2_SHARD_PF_WIN     = 384ull; /* 1.5 GiB sliding prefetch window */
 
 struct Q4Tp2ShardPfState {
     const Q4StIndex      *st;
@@ -192,9 +192,9 @@ static inline void q4_tp2_shard_pf_start(
 static inline void q4_tp2_shard_pf_step(Q4Tp2ShardPfState *pf, uint32_t layer_done, int is_rank0) {
     if (pf == nullptr || pf->st == nullptr || pf->evicted_off == nullptr || pf->after_min.empty()) return;
     const uint32_t ns = pf->st->num_shards;
-    /* 1. Progressive byte-range eviction with 3-layer lag so both ranks stay well ahead. */
-    if (layer_done >= 3u) {
-        const uint32_t ev_l = layer_done - 3u;
+    /* 1. Progressive byte-range eviction with 2-layer lag so both ranks stay ahead with minimal RAM pressure. */
+    if (layer_done >= 2u) {
+        const uint32_t ev_l = layer_done - 2u;
         for (uint32_t si = 0u; si < ns; ++si) {
             if (pf->shard_chunks[si] == 0ull || pf->st->shards[si].mmap.data == nullptr) continue;
             const uint64_t safe_end = pf->after_min[(size_t)si * pf->num_layers + ev_l] & ~4095ull;
@@ -210,11 +210,11 @@ static inline void q4_tp2_shard_pf_step(Q4Tp2ShardPfState *pf, uint32_t layer_do
             }
         }
     }
-    /* 2. Advance sliding prefetch window ~4 layers (~2 GiB) ahead of current layer. */
+    /* 2. Advance sliding prefetch window ~3 layers (~1.5 GiB) ahead of current layer. */
     if (is_rank0 && !pf->layer_pf_end.empty()) {
-        uint64_t target = (layer_done + 5u >= pf->num_layers)
+        uint64_t target = (layer_done + 4u >= pf->num_layers)
             ? pf->total_chunks
-            : (pf->layer_pf_end[layer_done + 4u] + 64ull);
+            : (pf->layer_pf_end[layer_done + 3u] + 32ull);
         if (target > pf->total_chunks) target = pf->total_chunks;
         if (target > pf->chunk_limit.load(std::memory_order_relaxed))
             pf->chunk_limit.store(target, std::memory_order_release);

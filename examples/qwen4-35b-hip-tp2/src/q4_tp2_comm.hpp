@@ -487,7 +487,7 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
                                                : (p_max > l_max || (p_max == l_max && p_tok < l_tok));
                 if (p_wins) out_tok[r] = p_tok;
             }
-            if (out_lse != nullptr) {
+            if (out_lse != nullptr && (d_top_k == nullptr || eff_k > 0u)) {
                 const double a = (double)out_lse[r], b = (double)__uint_as_float(rcv[2]);
                 const double hi = (a >= b) ? a : b, lo = (a >= b) ? b : a;
                 out_lse[r] = (float)(hi + log1p(exp(lo - hi)));

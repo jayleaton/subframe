@@ -179,6 +179,7 @@ q4_tp2_logits_p1_topk_k(
     q4_tk_block_argmax<512>(best_v, best_i, s_val, s_id, &bmax, &bidx);
     const size_t p_at = (size_t)row * Q4_TK_FSPLITS + sp;
     if (tid == 0u) { part_max[p_at] = bmax; part_idx[p_at] = bidx; }
+    if (K == 0u) return;
 
     if (part_sum != nullptr) {
         float lsum_f = 0.0f;
@@ -283,15 +284,18 @@ q4_tp2_logits_p2_topk_k(
             if (out_tok != nullptr) out_tok[row] = mi;
             if (out_max != nullptr) out_max[row] = mv;
         }
-        if (part_sum != nullptr && out_lse != nullptr) {
+        if (K > 0u && part_sum != nullptr && out_lse != nullptr) {
             double term = (in_sp && lv > -INFINITY) ? (part_sum[p_base + tid] * exp((double)lv - (double)mv)) : 0.0;
 #pragma unroll
             for (int m = 8; m > 0; m >>= 1) term += __shfl_xor(term, m, 32);
             if (tid == 0u) out_lse[row] = (float)((double)mv + log(term));
         }
-        const uint32_t ok_mask = (uint32_t)__ballot(in_sp && part_ok[p_base + tid] != 0u);
-        if (tid == 0u) s_all_ok = (ok_mask == 0xFFFFu) ? 1u : 0u;
+        if (K > 0u) {
+            const uint32_t ok_mask = (uint32_t)__ballot(in_sp && part_ok[p_base + tid] != 0u);
+            if (tid == 0u) s_all_ok = (ok_mask == 0xFFFFu) ? 1u : 0u;
+        }
     }
+    if (K == 0u) return;
     __syncthreads();
 
     if (s_all_ok != 0u) {
@@ -439,6 +443,7 @@ q4_tp2_logits_topk_radix_k(
     __shared__ uint32_t s_cnt, s_bthr, s_strict;
     const uint32_t row = blockIdx.x;
     const uint32_t eff_k = (d_top_k != nullptr) ? *d_top_k : top_k;
+    if (eff_k == 0u) return;
     q4_tk_radix_fallback_256(logits + (size_t)row * vocab_local, vocab_local, vocab_offset, eff_k,
         out_ids, out_vals, row, s_vals, s_ids, s_hist, s_cnt, s_bthr, s_strict, s_wcnt);
 }

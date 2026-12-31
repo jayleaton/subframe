@@ -188,59 +188,10 @@ static SfStatus q4_tp2_post_alloc_scratch(
     Q4Backend *be, Q4StIndex *st, const char *model_dir, char *err, size_t err_cap
 ) {
     (void)st; (void)model_dir;
-    SfStatus s = q4_hip_alloc_scratch(be, err, err_cap);
+    SfStatus s = be->comm.enabled
+        ? q4_tp2_alloc_scratch_8k(be, sizeof(Q4Tp2StepHostBuf), err, err_cap)
+        : q4_hip_alloc_scratch(be, err, err_cap);
     if (s != SF_OK) return s;
-
-    /* Upgrade TP=2 scratch + W10 arena to 8192-token chunk capacity (4x fewer MoE weight reads). */
-    if (be->comm.enabled) {
-        const uint32_t M = Q4_TP2_PREFILL_CHUNK;
-        const uint32_t D = be->cfg.hidden_size;
-        auto re = [&](auto **ptr, size_t count) -> SfStatus {
-            if (*ptr != nullptr) { (void)hipFree(*ptr); *ptr = nullptr; }
-            Q4_HIP_CK(hipMalloc((void **)ptr, count * sizeof(**ptr)), err, err_cap);
-            return SF_OK;
-        };
-        if (be->w10.arena != nullptr) { (void)hipFree(be->w10.arena); be->w10.arena = nullptr; }
-        const size_t arena_b = 512u * 1024u * 1024u;
-        Q4_HIP_CK(hipMalloc((void **)&be->w10.arena, arena_b), err, err_cap);
-        be->w10.arena_bytes = arena_b;
-        if (be->h_ple_pinned != nullptr) { (void)hipHostFree(be->h_ple_pinned); be->h_ple_pinned = nullptr; be->h_ple_pinned_buf[0] = nullptr; }
-        Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned, (size_t)M * D * 2u, 0), err, err_cap);
-        be->h_ple_pinned_buf[0] = be->h_ple_pinned;
-        if (be->d_ple_emb != nullptr) { (void)hipFree(be->d_ple_emb); be->d_ple_emb = nullptr; be->d_ple_emb_buf[0] = nullptr; }
-        Q4_HIP_CK(hipMalloc((void **)&be->d_ple_emb, (size_t)M * D * sizeof(*be->d_ple_emb)), err, err_cap);
-        be->d_ple_emb_buf[0] = be->d_ple_emb;
-        Q4_HIP_CK(hipHostMalloc(&be->comm.step_host_8k, sizeof(Q4Tp2StepHostBuf), 0), err, err_cap);
-        if ((s = re(&be->d_token_ids, M)) != SF_OK
-            || (s = re(&be->d_pos, M)) != SF_OK
-            || (s = re(&be->d_slot_rings, M)) != SF_OK
-            || (s = re(&be->d_h, (size_t)M * 4u * D)) != SF_OK
-            || (s = re(&be->d_x_norm, (size_t)M * 4u * D)) != SF_OK
-            || (s = re(&be->d_hc_down, (size_t)M * 256u)) != SF_OK
-            || (s = re(&be->d_hc_inj_f32, (size_t)M * 4u * 8u)) != SF_OK
-            || (s = re(&be->d_hc_act, (size_t)M * 256u)) != SF_OK
-            || (s = re(&be->d_hc_inj, (size_t)2u * M * 4u)) != SF_OK
-            || (s = re(&be->d_mixed, (size_t)M * D)) != SF_OK
-            || (s = re(&be->d_branch_bf16, (size_t)M * D)) != SF_OK
-            || (s = re(&be->d_branch_f32, (size_t)M * D)) != SF_OK
-            || (s = re(&be->d_ple_kv, (size_t)M * 5u * D)) != SF_OK
-            || (s = re(&be->d_ple_gated, (size_t)M * 4u * D)) != SF_OK
-            || (s = re(&be->d_ple_normed, (size_t)M * 4u * D)) != SF_OK
-            || (s = re(&be->d_ple_conv_in, (size_t)(M + 9u) * 4u * D)) != SF_OK
-            || (s = re(&be->d_qkv, (size_t)M * 8192u)) != SF_OK
-            || (s = re(&be->d_z, (size_t)M * 4096u)) != SF_OK
-            || (s = re(&be->d_a, (size_t)M * 32u)) != SF_OK
-            || (s = re(&be->d_b, (size_t)M * 32u)) != SF_OK
-            || (s = re(&be->d_attn_out, (size_t)M * 4096u)) != SF_OK
-            || (s = re(&be->d_idx_qkv, (size_t)M * 640u)) != SF_OK
-            || (s = re(&be->d_router_logits, (size_t)M * 288u)) != SF_OK
-            || (s = re(&be->d_top_ids, (size_t)M * 8u)) != SF_OK
-            || (s = re(&be->d_top_w, (size_t)M * 8u)) != SF_OK
-            || (s = re(&be->d_sh_gate, M)) != SF_OK) return s;
-        Q4_HIP_CK(hipMemset(be->d_ple_emb, 0, (size_t)M * D * 2u), err, err_cap);
-        be->scratch_cap = M;
-    }
-
     if (be->has_real_weights) s = q4_tp2_init_w128_and_p4(be, err, err_cap);
     return s;
 }
@@ -356,6 +307,9 @@ extern "C" SfStatus q4_backend_step(
         const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 8u
                                && (in->mode != SF_STEP_PREFILL || M == 1u)
                                && (!c_want_logits || M <= be->max_logit_rows));
+        const bool unify_m16 = (use_in64 && can_graph && is_verify && M > 16u && !c_all_logits
+                                && c_want_logits && c_topk <= 64u && p4->d_out64 != nullptr);
+        const uint32_t M_run = unify_m16 ? ((M + 7u) & ~7u) : M;
         const int do_ple = (need_ple_io && !skip_r1_ple);
         const bool use_ple_map = (use_in64 && be->topo.tp_rank == 0u && p4->d_ple_mapped != nullptr);
         const bool defer_ple = (use_ple_map && do_ple && can_graph && p4->d_ple_ready != nullptr);
@@ -366,7 +320,14 @@ extern "C" SfStatus q4_backend_step(
         if (use_in64) {
             if (!is_verify) q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
             q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, is_verify ? 1 : 0, &h_in->slot_meta);
+            if (M < 64u) memset(h_in->slot_meta.slot_of_row + M, 0xFF, 64u - M);
+            if (M_run > M) {
+                memset(h_tok_dst + M, 0, (size_t)(M_run - M) * sizeof(uint32_t));
+                memset(h_pos_dst + M, 0, (size_t)(M_run - M) * sizeof(uint32_t));
+                memset(h_rng_dst + M, 0, (size_t)(M_run - M) * sizeof(uint16_t *));
+            }
             h_in->req_top_k = c_topk;
+            h_in->actual_M = M;
             uint32_t snap_m = 0u;
             if (is_verify) {
                 for (uint32_t b = 0u; b < c_nslots; ++b) {
@@ -383,12 +344,13 @@ extern "C" SfStatus q4_backend_step(
             h_in->ple_epoch = defer_ple ? (++p4->ple_ep_host) : 0u;
             if (p4->pending_snap_mask != 0u) q4_tp2_flush_pending_snaps(be, p4->pending_snap_mask);
             if (do_ple && !defer_ple) {
-                q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, M * Q4_NGRAM_HEADS,
-                                      use_ple_map ? p4->h_ple_mapped : h_in->ple_emb);
+                uint16_t *ple_dst = use_ple_map ? p4->h_ple_mapped : h_in->ple_emb;
+                q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, M * Q4_NGRAM_HEADS, ple_dst);
+                if (M_run > M) memset(ple_dst + (size_t)M * be->cfg.hidden_size, 0, (size_t)(M_run - M) * be->cfg.hidden_size * 2u);
                 if (use_ple_map) __atomic_thread_fence(__ATOMIC_RELEASE);
             }
             const size_t h2d_b = offsetof(Q4Tp2StepIn64, ple_emb)
-                               + ((do_ple && !defer_ple && !use_ple_map) ? (size_t)M * be->cfg.hidden_size * 2u : 0u);
+                               + ((do_ple && !defer_ple && !use_ple_map) ? (size_t)M_run * be->cfg.hidden_size * 2u : 0u);
             Q4_HIP_CK(hipMemcpyAsync(p4->d_in64, h_in, h2d_b, hipMemcpyHostToDevice, be->stream), err, err_cap);
         } else {
             if (p4 != nullptr && p4->r1_async_pending) { (void)hipStreamSynchronize(be->stream); p4->r1_async_pending = 0u; }
@@ -417,11 +379,12 @@ extern "C" SfStatus q4_backend_step(
         Q4Tp2GraphCache *gc = can_graph ? q4_tp2_get_graph_cache(be) : nullptr;
         if (can_graph && gc != nullptr) {
             const uint32_t key_ns = (is_verify && c_nslots >= 3u) ? 8u : c_nslots;
-            const uint32_t key_tk = (use_in64 && c_topk > 0u && c_topk <= 64u) ? 1u : c_topk;
+            const uint32_t key_tk = (unify_m16 || (use_in64 && c_topk > 0u && c_topk <= 64u)) ? 1u : c_topk;
             Q4GraphKey key{};
             key.mode = (in->mode == SF_STEP_PREFILL) ? SF_STEP_DECODE : in->mode;
-            key.num_slots = key_ns; key.total_tokens = M;
-            key.flags = in->flags & Q4_TP2_GRAPH_FLAG_MASK; key.top_k = key_tk;
+            key.num_slots = key_ns; key.total_tokens = M_run;
+            key.flags = (in->flags & Q4_TP2_GRAPH_FLAG_MASK) | (unify_m16 ? SF_STEP_FLAG_RETURN_TOPK : 0u);
+            key.top_k = key_tk;
             key.is_sparse = (uint8_t)is_sparse; key.valid = 1u;
             int found = -1, free_idx = -1;
             for (uint32_t g = 0u; g < Q4_TP2_GRAPH_CACHE_CAP; ++g) {
@@ -442,7 +405,7 @@ extern "C" SfStatus q4_backend_step(
                 if (ent->graph != nullptr) (void)hipGraphDestroy(ent->graph);
                 memset(ent, 0, sizeof(*ent));
                 Q4_HIP_CK(hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal), err, err_cap);
-                q4_launch_forward_chunk(be, c_sids, c_pos0, c_rc, key_ns, M, is_verify, is_sparse,
+                q4_launch_forward_chunk(be, c_sids, c_pos0, c_rc, key_ns, M_run, is_verify, is_sparse,
                                         c_want_logits, c_all_logits, c_topk, nullptr, be->stream);
                 Q4_HIP_CK(hipStreamEndCapture(be->stream, &ent->graph), err, err_cap);
                 Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
@@ -494,6 +457,7 @@ extern "C" SfStatus q4_backend_step(
         }
         if (defer_ple) {
             q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, M * Q4_NGRAM_HEADS, p4->h_ple_mapped);
+            if (M_run > M) memset(p4->h_ple_mapped + (size_t)M * be->cfg.hidden_size, 0, (size_t)(M_run - M) * be->cfg.hidden_size * 2u);
             __atomic_store_n(p4->h_ple_ready, p4->ple_ep_host, __ATOMIC_RELEASE);
         }
         if (r1_async) {

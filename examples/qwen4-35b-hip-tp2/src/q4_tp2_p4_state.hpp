@@ -21,6 +21,7 @@ struct Q4Tp2StepIn64 {
     uint16_t      *gdn_conv_snap[8];
     uint16_t      *ple_tail_snap[8];
     uint32_t       ple_epoch;
+    uint32_t       actual_M;
     uint16_t       ple_emb[64u * 2048u];
 };
 

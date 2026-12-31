@@ -53,40 +53,6 @@ q4_tp2_quant_bf16_to_a4_k(
     }
 }
 
-static SfStatus q4_tp2_df_upload_affine4(
-    const Q4StIndex *st, const char *name, Q4DevProj *out_p,
-    uint16_t **d_tmp, size_t *d_tmp_cap, hipStream_t stream,
-    size_t *total_bytes, char *err, size_t err_cap
-) {
-    memset(out_p, 0, sizeof(*out_p));
-    Q4TensorView tv{};
-    if (!q4_st_find(st, name, &tv) || tv.ndim != 2u || tv.dtype != Q4_DTYPE_BF16) {
-        snprintf(err, err_cap, "DFlash2 missing/invalid BF16 tensor: %s", name);
-        return SF_ERR_WEIGHTS;
-    }
-    const uint32_t N = (uint32_t)tv.shape[0], K = (uint32_t)tv.shape[1];
-    if ((N & 15u) != 0u || (K & 31u) != 0u) return q4_df_upload_int8(st, name, out_p, total_bytes, err, err_cap);
-    const uint32_t nt_cnt = N >> 4u, ng = K >> 5u;
-    const size_t src_bytes = (size_t)N * K * 2u;
-    if (*d_tmp_cap < src_bytes) {
-        if (*d_tmp != nullptr) { (void)hipStreamSynchronize(stream); (void)hipFree(*d_tmp); *d_tmp = nullptr; }
-        Q4_HIP_CK(hipMalloc((void **)d_tmp, src_bytes), err, err_cap);
-        *d_tmp_cap = src_bytes;
-    }
-    const size_t w_bytes = (size_t)nt_cnt * ng * 64u * 4u, sc_bytes = (size_t)nt_cnt * ng * 16u * 4u;
-    void *dw = nullptr, *ds = nullptr;
-    Q4_HIP_CK(hipMalloc(&dw, w_bytes), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&ds, sc_bytes), err, err_cap);
-    Q4_HIP_CK(hipMemcpyAsync(*d_tmp, tv.data, src_bytes, hipMemcpyHostToDevice, stream), err, err_cap);
-    const uint32_t total_t = nt_cnt * ng * 16u;
-    q4_tp2_quant_bf16_to_a4_k<<<(total_t + 127u) / 128u, 128u, 0, stream>>>(
-        *d_tmp, (uint32_t *)dw, (uint32_t *)ds, nt_cnt, ng, K);
-    out_p->kind = Q4_TP2_PROJ_AFFINE4; out_p->K = K; out_p->N = N;
-    out_p->w = dw; out_p->suh = ds;
-    *total_bytes += w_bytes + sc_bytes;
-    return SF_OK;
-}
-
 static __device__ __forceinline__ q4_dense_f16x8 q4_tp2_dequant_a4x8(uint32_t raw, uint32_t sc_bi) {
     const uint32_t u_lo = raw & 0x0F0F0F0Fu;
     const uint32_t u_hi = (raw >> 4u) & 0x0F0F0F0Fu;

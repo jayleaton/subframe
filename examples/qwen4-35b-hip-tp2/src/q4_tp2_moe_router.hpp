@@ -115,12 +115,14 @@ q4_tp2_router257_select_k(
     uint32_t       *__restrict__ work_items,
     int            *__restrict__ work_meta,
     unsigned int   *__restrict__ done_flag,
-    uint32_t M, uint32_t E, uint32_t top_k, int chunk
+    uint32_t M, uint32_t E, uint32_t top_k, int chunk,
+    const uint32_t *__restrict__ d_actual_M = nullptr
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     constexpr int NW = THREADS / 32;
     constexpr int K_STEP = 2048 / NW;
     constexpr int N_IT = K_STEP / 16;
+    const uint32_t M_act = (d_actual_M != nullptr) ? *d_actual_M : M;
     const uint32_t N = E + 1u;
     const uint32_t nt = blockIdx.x;
     const uint32_t row_base = blockIdx.y * (uint32_t)(MT * 16);
@@ -140,7 +142,7 @@ q4_tp2_router257_select_k(
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
         const uint32_t row = row_base + (uint32_t)(mt * 16) + lane16;
-        valid_m[mt] = (row < M);
+        valid_m[mt] = (row < M_act);
         xp[mt] = x_bf16 + (size_t)(valid_m[mt] ? row : 0u) * 2048u + k_start;
         acc[mt] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         av0[mt] = valid_m[mt] ? r257_load_bf16x8_as_f16x8(xp[mt]) : r257_f16x8{0, 0, 0, 0, 0, 0, 0, 0};
@@ -179,7 +181,7 @@ q4_tp2_router257_select_k(
             if (wave < 16u && valid_n) {
                 const uint32_t lr = wave;
                 const uint32_t gr = row_base + (uint32_t)(mt * 16) + lr;
-                if (gr < M) {
+                if (gr < M_act) {
                     const int w0 = (int)khalf * (NW / 2);
                     float v = sm.s_red[w0][lr][lane16];
 #pragma unroll
@@ -192,7 +194,7 @@ q4_tp2_router257_select_k(
             if (wave < 8u && valid_n) {
                 const uint32_t lr = wave * 2u + khalf;
                 const uint32_t gr = row_base + (uint32_t)(mt * 16) + lr;
-                if (gr < M) {
+                if (gr < M_act) {
                     float v = sm.s_red[0][lr][lane16];
 #pragma unroll
                     for (int w = 1; w < NW; ++w) v += sm.s_red[w][lr][lane16];
@@ -215,11 +217,11 @@ q4_tp2_router257_select_k(
     if (s_is_last) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         router_select_group_compact<THREADS, NWORDS, 1>(
-            sm.rc, y_out, wts, members, work_items, work_meta, (int)M, (int)E, (int)top_k, 1, chunk);
+            sm.rc, y_out, wts, members, work_items, work_meta, (int)M_act, (int)E, (int)top_k, 1, chunk);
     }
 #else
     (void)x_bf16; (void)w_f16; (void)y_out; (void)wts; (void)members;
-    (void)work_items; (void)work_meta; (void)done_flag; (void)M; (void)E; (void)top_k; (void)chunk;
+    (void)work_items; (void)work_meta; (void)done_flag; (void)M; (void)E; (void)top_k; (void)chunk; (void)d_actual_M;
     __builtin_trap();
 #endif
 }

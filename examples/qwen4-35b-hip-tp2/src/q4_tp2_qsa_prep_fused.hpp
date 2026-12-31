@@ -19,7 +19,14 @@ __global__ void __launch_bounds__(256) q4_tp2_qsa_prep_meta_fused_k(
 ) {
     __shared__ float s_v[256], smem[8];
     const uint32_t blk = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
-    const uint32_t b = meta->slot_of_row[r], p = pos[r], half = rotary >> 1u;
+    const uint32_t b = meta->slot_of_row[r];
+    if (b >= meta->num_slots) {
+        if (blk == q_heads + 2u * kv_heads && d == 0u) {
+            complete[r] = 0; ends[r] = 0; sparse[r] = 0; count[r] = 0;
+        }
+        return;
+    }
+    const uint32_t p = pos[r], half = rotary >> 1u;
 
     if (blk < q_heads + kv_heads) {
         const bool is_q = (blk < q_heads);

@@ -69,7 +69,9 @@ extern "C" __global__ void __launch_bounds__(64) q4_w10_idx_scores_meta_k(
     }
 
     const float norm = sqrtf(static_cast<float>(kDims));
-    const uint16_t *pooled = meta->qsa_idx_pool[meta->slot_of_row[r]] + idx_pl;
+    const uint8_t sb = meta->slot_of_row[r];
+    if (sb >= meta->num_slots) return;
+    const uint16_t *pooled = meta->qsa_idx_pool[sb] + idx_pl;
     const __attribute__((address_space(1))) uint16_t *gp =
         (const __attribute__((address_space(1))) uint16_t *)pooled;
 
@@ -115,6 +117,7 @@ q4_w10_sparse_vreg1_gate_meta_k(Q4W10VregMetaArgs ma) {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
     const int r = blockIdx.y;
     const uint8_t s = ma.meta->slot_of_row[r];
+    if (s >= ma.meta->num_slots) return;
     FnSparseVreg1GateArgs a = ma.base;
     a.k = ma.meta->qsa_k[s] + ma.kv_l;
     a.v = ma.meta->qsa_v[s] + ma.kv_l;

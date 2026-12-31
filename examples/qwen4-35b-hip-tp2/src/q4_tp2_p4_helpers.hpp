@@ -130,7 +130,8 @@ static inline const void *const *q4_tp2_get_sh_w128(const Q4Tp2Comm *, uint32_t)
 
 static inline int q4_tp2_launch_attn_out(
     Q4Backend *be, const Q4DevProj *op, const Q4DevHc &next_hc, uint32_t M,
-    int is_tp2, int sp_active, int sp_planar, int8_t *pre_xq, float *pre_xsc, hipStream_t stream
+    int is_tp2, int sp_active, int sp_planar, int8_t *pre_xq, float *pre_xsc, hipStream_t stream,
+    const uint32_t *d_actual_M = nullptr
 ) {
     void *oo = is_tp2 ? (void *)be->d_branch_f32 : (void *)be->d_branch_bf16;
     if (is_tp2) {
@@ -156,14 +157,14 @@ static inline int q4_tp2_launch_attn_out(
             && next_hc.w10.dn_q != nullptr && be->w10.hc_work != nullptr
             && be->cfg.hc_count == 4u && be->cfg.hidden_size == 2048u) {
             const Q4Tp2W128P2p p2p{ (uint16_t *)be->comm.peer_recv, be->comm.peer_flag, be->comm.dev_epoch, be->comm.dev_block_done, be->comm.slot_bytes / sizeof(uint16_t) };
-            if (q4_tp2_w128_dispatch<1>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream, &p2p)) return 1;
+            if (q4_tp2_w128_dispatch<1>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream, &p2p, d_actual_M)) return 1;
         }
 #else
         (void)next_hc; (void)sp_active; (void)sp_planar; (void)pre_xq; (void)pre_xsc;
 #endif
-        if (!q4_tp2_try_dense_exl3<1>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream))
+        if (!q4_tp2_try_dense_exl3<1>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream, d_actual_M))
             q4_project_exl3_multi<1>(be->d_attn_out, &op, &oo, 1u, be->d_xh, M, stream, be->d_moe_down_tmp);
-    } else if (!q4_tp2_try_dense_exl3<0>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream)) {
+    } else if (!q4_tp2_try_dense_exl3<0>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream, d_actual_M)) {
         q4_project_exl3_multi<0>(be->d_attn_out, &op, &oo, 1u, be->d_xh, M, stream, be->d_moe_down_tmp);
     }
     return 0;
@@ -373,11 +374,16 @@ static SfStatus q4_tp2_init_w128_and_p4(Q4Backend *be, char *err, size_t err_cap
         s = q4_tp2_convert_half_to_tiled_i8(&be->ple.kv_proj, &be->weight_vram_bytes, be->stream, err, err_cap);
     }
     if (s == SF_OK && be->comm.enabled && be->cfg.num_layers <= 64u) {
-        Q4Tp2P4State *p4 = (Q4Tp2P4State *)calloc(1u, sizeof(Q4Tp2P4State));
+        Q4Tp2P4State *p4 = q4_tp2_get_p4(&be->comm);
+        if (p4 == nullptr) {
+            p4 = (Q4Tp2P4State *)calloc(1u, sizeof(Q4Tp2P4State));
+            if (p4 != nullptr) {
+                p4->num_layers = be->cfg.num_layers;
+                be->comm.p4_state = p4;
+                be->comm.p4_cleanup = q4_tp2_p4_state_destroy;
+            }
+        }
         if (p4 != nullptr) {
-            p4->num_layers = be->cfg.num_layers;
-            be->comm.p4_state = p4;
-            be->comm.p4_cleanup = q4_tp2_p4_state_destroy;
             auto p4_ck = [&](hipError_t e) {
                 if (s == SF_OK && e != hipSuccess) {
                     if (err != nullptr && err_cap > 0u)
@@ -391,7 +397,7 @@ static SfStatus q4_tp2_init_w128_and_p4(Q4Backend *be, char *err, size_t err_cap
             if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_out64, sizeof(Q4Tp2StepOut64), 0));
             if (s == SF_OK) p4_ck(hipMalloc((void **)&p4->d_df_out, sizeof(Q4Tp2DfOut64)));
             if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_df_out, sizeof(Q4Tp2DfOut64), 0));
-            if (s == SF_OK) p4_ck(hipMemset(p4->d_in64, 0, sizeof(Q4Tp2StepIn64)));
+            if (s == SF_OK) p4_ck(hipMemsetAsync(p4->d_in64, 0, sizeof(Q4Tp2StepIn64), be->stream));
             if (s == SF_OK && be->comm.rank == 0u) {
                 if (hipHostMalloc((void **)&p4->h_ple_ready, 64u, hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess) {
                     *p4->h_ple_ready = 0u;
@@ -409,6 +415,7 @@ static SfStatus q4_tp2_init_w128_and_p4(Q4Backend *be, char *err, size_t err_cap
                 (void)hipHostMalloc(&p4->h_cm_r1_ring, 4u * sizeof(Q4SlotCommitMeta), 0);
             }
             for (uint32_t i = 0u; i < be->cfg.num_layers && s == SF_OK; ++i) {
+                if (p4->sh_w128[i][0] != nullptr) continue;
                 const Q4DevMoe &m = be->layers[i].moe;
                 if (m.sh_gate_proj.kind == Q4_PROJ_EXL3 && m.sh_gate_proj.k_bits == 8u
                     && m.sh_up_proj.kind == Q4_PROJ_EXL3 && m.sh_up_proj.k_bits == 8u
@@ -430,7 +437,7 @@ static SfStatus q4_tp2_init_w128_and_p4(Q4Backend *be, char *err, size_t err_cap
             }
         }
     }
-    if (s == SF_OK && d_wtmp != nullptr) Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
+    if (s == SF_OK) Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
     if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     return s;
 }

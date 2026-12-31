@@ -5,6 +5,11 @@
 #ifndef Q4_TP2_AFFINE4_PREFILL_HPP
 #define Q4_TP2_AFFINE4_PREFILL_HPP
 
+#include <atomic>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+
 /* 64M x 64N x 32K double-buffered LDS A, L2-cached AFFINE-4b B WMMA (256T = 4M x 2N waves). */
 template <int OUT_F32>
 __global__ void __launch_bounds__(256) q4_tp2_a4_multi_m64_k(
@@ -131,56 +136,250 @@ __global__ void __launch_bounds__(256) q4_tp2_swiglu_bf16_vec_k(
     reinterpret_cast<uint4 *>(out)[i] = *reinterpret_cast<const uint4 *>(yo);
 }
 
-/* GPU BF16 [N, K] -> INT8_W32 (replaces slow CPU scalar quantization in draft_load!). */
-__global__ void __launch_bounds__(128) q4_tp2_quant_bf16_to_i8_w32_k(
-    const uint16_t *__restrict__ src, int8_t *__restrict__ q_out,
-    uint16_t *__restrict__ sc_out, uint32_t N, uint32_t ng
+/* Direct GPU BF16 [N, K] -> Q4_PROJ_INT8_W32_TILED (skips second convert_proj_to_tiled_i8 pass!). */
+__global__ void __launch_bounds__(128) q4_tp2_df_bf16_to_tiled_i8_k(
+    const uint16_t *__restrict__ w_bf16, uint64_t *__restrict__ dst_w,
+    uint16_t *__restrict__ dst_sc, uint32_t K
 ) {
-    const uint32_t idx = blockIdx.x * 128u + threadIdx.x;
-    if (idx >= N * ng) return;
-    const uint32_t r = idx / ng, g = idx - r * ng;
-    const uint16_t *sr = src + ((size_t)r * ng + g) * 32u;
-    int8_t *qr = q_out + ((size_t)r * ng + g) * 32u;
-    float vals[32], amax = 0.0f;
+    const uint32_t nt = blockIdx.x, kb = blockIdx.y, ng = K >> 5u;
+    const uint32_t lane = threadIdx.x & 31u, wave = threadIdx.x >> 5u;
+    const uint32_t lane16 = lane & 15u, khalf = lane >> 4u;
+    const uint32_t kg = kb * 4u + wave, row = nt * 16u + lane16;
+    const size_t tg = (size_t)nt * ng + kg;
+    const uint16_t *rp = w_bf16 + (size_t)row * K + (size_t)kg * 32u + (size_t)khalf * 8u;
+    float v0[8], v1[8], amax = 0.0f;
 #pragma unroll
-    for (uint32_t j = 0u; j < 32u; ++j) {
-        const float fv = __uint_as_float((uint32_t)sr[j] << 16u);
-        vals[j] = fv; amax = fmaxf(amax, fabsf(fv));
+    for (int i = 0; i < 8; ++i) {
+        v0[i] = __uint_as_float((uint32_t)rp[i] << 16u);
+        v1[i] = __uint_as_float((uint32_t)rp[16 + i] << 16u);
+        amax = fmaxf(amax, fmaxf(fabsf(v0[i]), fabsf(v1[i])));
     }
-    const __half hs = __float2half((amax > 0.0f) ? (amax / 127.0f) : 1.0f);
-    sc_out[idx] = __half_as_ushort(hs);
-    const float inv = (amax > 0.0f) ? (1.0f / __half2float(hs)) : 0.0f;
-#pragma unroll
-    for (uint32_t j = 0u; j < 32u; ++j) {
-        int qi = __float2int_rn(vals[j] * inv);
-        qr[j] = (int8_t)((qi > 127) ? 127 : ((qi < -127) ? -127 : qi));
-    }
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    const _Float16 hs = (amax > 0.0f) ? (_Float16)(amax / 127.0f) : (_Float16)1.0f;
+    const float sc_f = (float)hs;
+    const float inv = (amax > 0.0f && sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+    if (khalf == 0u) dst_sc[tg * 16u + lane16] = __builtin_bit_cast(uint16_t, hs);
+    auto pk4 = [&](float a, float b, float c, float d) -> uint32_t {
+        auto cl = [](float x) -> uint8_t {
+            int q = __float2int_rn(x);
+            return (uint8_t)(int8_t)((q > 127) ? 127 : ((q < -127) ? -127 : q));
+        };
+        return (uint32_t)cl(a * inv) | ((uint32_t)cl(b * inv) << 8u)
+             | ((uint32_t)cl(c * inv) << 16u) | ((uint32_t)cl(d * inv) << 24u);
+    };
+    dst_w[(tg * 2u + 0u) * 32u + lane] = (uint64_t)pk4(v0[0], v0[1], v0[2], v0[3])
+                                       | ((uint64_t)pk4(v0[4], v0[5], v0[6], v0[7]) << 32u);
+    dst_w[(tg * 2u + 1u) * 32u + lane] = (uint64_t)pk4(v1[0], v1[1], v1[2], v1[3])
+                                       | ((uint64_t)pk4(v1[4], v1[5], v1[6], v1[7]) << 32u);
 }
 
-static SfStatus q4_tp2_df_upload_i8_gpu(
-    const Q4StIndex *st, const char *name, Q4DevProj *out_p,
-    uint16_t **d_tmp, size_t *d_tmp_cap, hipStream_t stream,
-    size_t *total_bytes, char *err, size_t err_cap
+/* Double-buffered pinned staging + parallel strided pread prefetcher for fast cold DFlash2 boot. */
+struct Q4Tp2DfStage {
+    static constexpr size_t kSlabCap = 64u * 1024u * 1024u;
+    static constexpr size_t kPfChunk = 4u * 1024u * 1024u;
+    uint8_t   *buf[2];
+    hipEvent_t ev[2];
+    uint8_t    armed[2];
+    uint32_t   cur;
+    size_t     used;
+    uint16_t  *d_tmp;
+    size_t     d_tmp_cap;
+    pthread_t  pf_thr[4];
+    uint32_t   pf_started;
+    int        pf_fd;
+    size_t     pf_size;
+    uint64_t   pf_chunks;
+    uint32_t   pf_stride;
+    std::atomic<uint64_t> pf_next;
+    std::atomic<int>      pf_stop;
+
+    static void *pf_worker(void *arg) {
+        Q4Tp2DfStage *s = static_cast<Q4Tp2DfStage *>(arg);
+        void *tmp = malloc(kPfChunk);
+        if (tmp == nullptr) return nullptr;
+        for (;;) {
+            if (s->pf_stop.load(std::memory_order_relaxed) != 0) break;
+            const uint64_t c = s->pf_next.fetch_add((uint64_t)s->pf_stride, std::memory_order_relaxed);
+            if (c >= s->pf_chunks) break;
+            const size_t off = (size_t)(c * kPfChunk);
+            const size_t take = (s->pf_size - off > kPfChunk) ? kPfChunk : (s->pf_size - off);
+            size_t done = 0u;
+            while (done < take && s->pf_stop.load(std::memory_order_relaxed) == 0) {
+                ssize_t r = pread(s->pf_fd, tmp, take - done, (off_t)(off + done));
+                if (r <= 0) break;
+                done += (size_t)r;
+            }
+        }
+        free(tmp);
+        return nullptr;
+    }
+
+    SfStatus init(const char *dir, const Q4StIndex *st, uint32_t tp_rank, uint32_t tp_size, char *err, size_t err_cap) {
+        buf[0] = buf[1] = nullptr; ev[0] = ev[1] = nullptr; armed[0] = armed[1] = 0u;
+        cur = 0u; used = 0u; d_tmp = nullptr; d_tmp_cap = 0u; pf_started = 0u;
+        pf_fd = -1; pf_size = 0u; pf_chunks = 0u; pf_stride = 1u;
+        pf_next.store(0u, std::memory_order_relaxed); pf_stop.store(0, std::memory_order_relaxed);
+        for (int b = 0; b < 2; ++b) {
+            Q4_HIP_CK(hipHostMalloc((void **)&buf[b], kSlabCap, 0), err, err_cap);
+            Q4_HIP_CK(hipEventCreateWithFlags(&ev[b], hipEventDisableTiming), err, err_cap);
+        }
+        if (st != nullptr && st->num_shards > 0u && st->shards[0].filename != nullptr && dir != nullptr) {
+            char spath[1024];
+            int n = snprintf(spath, sizeof(spath), "%s/%s", dir, st->shards[0].filename);
+            if (n > 0 && (size_t)n < sizeof(spath)) {
+                pf_fd = open(spath, O_RDONLY);
+                if (pf_fd >= 0) {
+#ifdef POSIX_FADV_SEQUENTIAL
+                    (void)posix_fadvise(pf_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+                    pf_size = st->shards[0].mmap.size;
+                    pf_chunks = (pf_size + kPfChunk - 1u) / kPfChunk;
+                    pf_stride = (tp_size > 1u) ? tp_size : 1u;
+                    pf_next.store((uint64_t)(tp_rank % pf_stride), std::memory_order_relaxed);
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        if (pthread_create(&pf_thr[i], nullptr, pf_worker, this) != 0) break;
+                        ++pf_started;
+                    }
+                }
+            }
+        }
+        return SF_OK;
+    }
+
+    SfStatus acquire(size_t nb, hipStream_t stream, uint8_t **out_ptr, char *err, size_t err_cap) {
+        const size_t al = (nb + 63u) & ~size_t(63u);
+        if (al > kSlabCap) return SF_ERR_OUT_OF_MEMORY;
+        if (used + al > kSlabCap) {
+            Q4_HIP_CK(hipEventRecord(ev[cur], stream), err, err_cap);
+            armed[cur] = 1u;
+            cur ^= 1u;
+            if (armed[cur]) { Q4_HIP_CK(hipEventSynchronize(ev[cur]), err, err_cap); armed[cur] = 0u; }
+            used = 0u;
+        }
+        *out_ptr = buf[cur] + used;
+        used += al;
+        return SF_OK;
+    }
+
+    SfStatus stage_h2d(const void *src, size_t nb, void *dst_dev, hipStream_t stream, char *err, size_t err_cap) {
+        for (size_t off = 0u; off < nb; ) {
+            const size_t tk = ((nb - off) < kSlabCap) ? (nb - off) : kSlabCap;
+            uint8_t *stg = nullptr;
+            SfStatus s = acquire(tk, stream, &stg, err, err_cap);
+            if (s != SF_OK) return s;
+            memcpy(stg, (const uint8_t *)src + off, tk);
+            Q4_HIP_CK(hipMemcpyAsync((uint8_t *)dst_dev + off, stg, tk, hipMemcpyHostToDevice, stream), err, err_cap);
+            off += tk;
+        }
+        return SF_OK;
+    }
+
+    SfStatus upload_raw(const void *src, size_t nb, void **out_dev, size_t *vb, hipStream_t stream, char *err, size_t err_cap) {
+        void *d = nullptr;
+        Q4_HIP_CK(hipMalloc(&d, nb), err, err_cap);
+        SfStatus s = stage_h2d(src, nb, d, stream, err, err_cap);
+        if (s != SF_OK) { (void)hipFree(d); return s; }
+        *out_dev = d;
+        if (vb != nullptr) *vb += nb;
+        return SF_OK;
+    }
+
+    SfStatus upload_norm(const Q4StIndex *st, const char *name, uint32_t n, float **out_dev, size_t *vb, hipStream_t stream, char *err, size_t err_cap) {
+        Q4TensorView tv{};
+        if (!q4_st_find(st, name, &tv)) { snprintf(err, err_cap, "DFlash2 missing norm: %s", name); return SF_ERR_WEIGHTS; }
+        const size_t nb = (size_t)n * sizeof(float);
+        uint8_t *stg = nullptr;
+        SfStatus s = acquire(nb, stream, &stg, err, err_cap);
+        if (s != SF_OK) return s;
+        s = q4_st_read_f32(&tv, reinterpret_cast<float *>(stg), n, 0);
+        if (s != SF_OK) return s;
+        void *d = nullptr;
+        Q4_HIP_CK(hipMalloc(&d, nb), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(d, stg, nb, hipMemcpyHostToDevice, stream), err, err_cap);
+        *out_dev = (float *)d;
+        if (vb != nullptr) *vb += nb;
+        return SF_OK;
+    }
+
+    SfStatus ensure_dtmp(size_t nb, hipStream_t stream, char *err, size_t err_cap) {
+        if (d_tmp_cap >= nb) return SF_OK;
+        if (d_tmp != nullptr) { (void)hipStreamSynchronize(stream); (void)hipFree(d_tmp); d_tmp = nullptr; }
+        Q4_HIP_CK(hipMalloc((void **)&d_tmp, nb), err, err_cap);
+        d_tmp_cap = nb;
+        return SF_OK;
+    }
+
+    void destroy(hipStream_t stream) {
+        pf_stop.store(1, std::memory_order_relaxed);
+        for (uint32_t i = 0u; i < pf_started; ++i) pthread_join(pf_thr[i], nullptr);
+        pf_started = 0u;
+        if (stream != nullptr) (void)hipStreamSynchronize(stream);
+        if (d_tmp != nullptr) { (void)hipFree(d_tmp); d_tmp = nullptr; }
+        for (int b = 0; b < 2; ++b) {
+            if (ev[b] != nullptr) { (void)hipEventDestroy(ev[b]); ev[b] = nullptr; }
+            if (buf[b] != nullptr) { (void)hipHostFree(buf[b]); buf[b] = nullptr; }
+            armed[b] = 0u;
+        }
+        if (pf_fd >= 0) { close(pf_fd); pf_fd = -1; }
+    }
+};
+
+static SfStatus q4_tp2_df_upload_affine4_staged(
+    Q4Tp2DfStage *stg, const Q4StIndex *st, const char *name, Q4DevProj *out_p,
+    hipStream_t stream, size_t *total_bytes, char *err, size_t err_cap
 ) {
     memset(out_p, 0, sizeof(*out_p));
     Q4TensorView tv{};
-    if (!q4_st_find(st, name, &tv) || tv.ndim != 2u || tv.dtype != Q4_DTYPE_BF16 || (tv.shape[1] & 31u) != 0u)
+    if (!q4_st_find(st, name, &tv) || tv.ndim != 2u || tv.dtype != Q4_DTYPE_BF16) {
+        snprintf(err, err_cap, "DFlash2 missing/invalid BF16 tensor: %s", name);
+        return SF_ERR_WEIGHTS;
+    }
+    const uint32_t N = (uint32_t)tv.shape[0], K = (uint32_t)tv.shape[1];
+    if ((N & 15u) != 0u || (K & 31u) != 0u) return q4_df_upload_int8(st, name, out_p, total_bytes, err, err_cap);
+    const uint32_t nt_cnt = N >> 4u, ng = K >> 5u;
+    const size_t src_bytes = (size_t)N * K * 2u;
+    SfStatus s = stg->ensure_dtmp(src_bytes, stream, err, err_cap);
+    if (s != SF_OK) return s;
+    const size_t w_bytes = (size_t)nt_cnt * ng * 64u * 4u, sc_bytes = (size_t)nt_cnt * ng * 16u * 4u;
+    void *dw = nullptr, *ds = nullptr;
+    Q4_HIP_CK(hipMalloc(&dw, w_bytes), err, err_cap);
+    Q4_HIP_CK(hipMalloc(&ds, sc_bytes), err, err_cap);
+    if ((s = stg->stage_h2d(tv.data, src_bytes, stg->d_tmp, stream, err, err_cap)) != SF_OK) {
+        (void)hipFree(dw); (void)hipFree(ds); return s;
+    }
+    const uint32_t total_t = nt_cnt * ng * 16u;
+    q4_tp2_quant_bf16_to_a4_k<<<(total_t + 127u) / 128u, 128u, 0, stream>>>(
+        stg->d_tmp, (uint32_t *)dw, (uint32_t *)ds, nt_cnt, ng, K);
+    out_p->kind = Q4_TP2_PROJ_AFFINE4; out_p->K = K; out_p->N = N;
+    out_p->w = dw; out_p->suh = ds;
+    *total_bytes += w_bytes + sc_bytes;
+    return SF_OK;
+}
+
+static SfStatus q4_tp2_df_upload_tiled_i8_staged(
+    Q4Tp2DfStage *stg, const Q4StIndex *st, const char *name, Q4DevProj *out_p,
+    hipStream_t stream, size_t *total_bytes, char *err, size_t err_cap
+) {
+    memset(out_p, 0, sizeof(*out_p));
+    Q4TensorView tv{};
+    if (!q4_st_find(st, name, &tv) || tv.ndim != 2u || tv.dtype != Q4_DTYPE_BF16
+        || (tv.shape[0] & 15u) != 0u || (tv.shape[1] & 127u) != 0u)
         return q4_df_upload_int8(st, name, out_p, total_bytes, err, err_cap);
     const uint32_t N = (uint32_t)tv.shape[0], K = (uint32_t)tv.shape[1], ng = K >> 5u;
     const size_t src_b = (size_t)N * K * 2u;
-    if (*d_tmp_cap < src_b) {
-        if (*d_tmp != nullptr) { (void)hipStreamSynchronize(stream); (void)hipFree(*d_tmp); *d_tmp = nullptr; }
-        Q4_HIP_CK(hipMalloc((void **)d_tmp, src_b), err, err_cap);
-        *d_tmp_cap = src_b;
-    }
+    SfStatus s = stg->ensure_dtmp(src_b, stream, err, err_cap);
+    if (s != SF_OK) return s;
+    const size_t wb = (size_t)N * K, sb = (size_t)N * ng * 2u;
     void *dq = nullptr, *ds = nullptr;
-    Q4_HIP_CK(hipMalloc(&dq, (size_t)N * K), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&ds, (size_t)N * ng * 2u), err, err_cap);
-    Q4_HIP_CK(hipMemcpyAsync(*d_tmp, tv.data, src_b, hipMemcpyHostToDevice, stream), err, err_cap);
-    const uint32_t tot = N * ng;
-    q4_tp2_quant_bf16_to_i8_w32_k<<<(tot + 127u) / 128u, 128u, 0, stream>>>(*d_tmp, (int8_t *)dq, (uint16_t *)ds, N, ng);
-    out_p->kind = Q4_PROJ_INT8_W32; out_p->K = K; out_p->N = N; out_p->w = dq; out_p->suh = ds;
-    *total_bytes += (size_t)N * K + (size_t)N * ng * 2u;
+    Q4_HIP_CK(hipMalloc(&dq, wb), err, err_cap);
+    Q4_HIP_CK(hipMalloc(&ds, sb), err, err_cap);
+    if ((s = stg->stage_h2d(tv.data, src_b, stg->d_tmp, stream, err, err_cap)) != SF_OK) {
+        (void)hipFree(dq); (void)hipFree(ds); return s;
+    }
+    q4_tp2_df_bf16_to_tiled_i8_k<<<dim3(N >> 4u, K >> 7u), 128u, 0, stream>>>(
+        stg->d_tmp, (uint64_t *)dq, (uint16_t *)ds, K);
+    out_p->kind = Q4_PROJ_INT8_W32_TILED; out_p->K = K; out_p->N = N; out_p->w = dq; out_p->suh = ds;
+    *total_bytes += wb + sb;
     return SF_OK;
 }
 

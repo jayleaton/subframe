@@ -163,7 +163,7 @@ static void q4_tp2_moe_decode_verify_impl(
     void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k,
     Q4W10Scratch *sc,
     uint16_t *p2p_peer_recv, uint32_t *p2p_peer_flag, uint32_t *p2p_dev_epoch,
-    uint32_t *p2p_block_done, size_t p2p_slot_u16, hipStream_t stream
+    uint32_t *p2p_block_done, size_t p2p_slot_u16, const uint32_t *d_actual_M, hipStream_t stream
 ) {
     const uint32_t inter = tbl->inter_local;
     const uint32_t slots = top_k + 1u;
@@ -192,16 +192,16 @@ static void q4_tp2_moe_decode_verify_impl(
         const uint16_t *xb = static_cast<const uint16_t *>(x_bf16);
         if (rows <= 8u) {
             q4_tp2_moe::q4_tp2_router257_select_k<1024, 1, 2><<<dim3(gx, 1u, 1u), 1024u, 0, stream>>>(
-                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
+                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk, d_actual_M);
         } else if (rows <= 16u) {
             q4_tp2_moe::q4_tp2_router257_select_k<1024, 1, 4><<<dim3(gx, 1u, 1u), 1024u, 0, stream>>>(
-                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
+                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk, d_actual_M);
         } else if (rows <= 32u) {
             q4_tp2_moe::q4_tp2_router257_select_k<1024, 2, 8><<<dim3(gx, 1u, 1u), 1024u, 0, stream>>>(
-                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
+                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk, d_actual_M);
         } else {
             q4_tp2_moe::q4_tp2_router257_select_k<1024, 2, 16><<<dim3(gx, 2u, 1u), 1024u, 0, stream>>>(
-                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
+                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk, d_actual_M);
         }
     } else {
         if (w_router_f16 != nullptr && router_out_f32 != nullptr) {
@@ -281,6 +281,7 @@ static void q4_tp2_moe_decode_verify_impl(
     da.p2p_block_done = p2p_block_done;
     da.p2p_slot_u16 = p2p_slot_u16;
     da.p2p_rows = (int)rows;
+    da.d_p2p_rows = d_actual_M;
 
     if (inter != 256u || (d & 255u) != 0u) {
         std::fprintf(stderr, "q4_tp2_moe_verify: unsupported inter=%u d=%u\n", inter, d);
@@ -321,7 +322,7 @@ void q4_w10_moe_decode_verify(
 ) {
     q4_tp2_moe_decode_verify_impl(
         logits257, nullptr, nullptr, x_bf16, tbl, out, out_is_f32, rows, d, experts, top_k, sc,
-        nullptr, nullptr, nullptr, nullptr, 0u, stream);
+        nullptr, nullptr, nullptr, nullptr, 0u, nullptr, stream);
 }
 
 void q4_tp2_w10_moe_decode_verify_p2p(
@@ -333,7 +334,7 @@ void q4_tp2_w10_moe_decode_verify_p2p(
 ) {
     q4_tp2_moe_decode_verify_impl(
         logits257, nullptr, nullptr, x_bf16, tbl, out, out_is_f32, rows, d, experts, top_k, sc,
-        p2p_peer_recv, p2p_peer_flag, p2p_dev_epoch, p2p_block_done, p2p_slot_u16, stream);
+        p2p_peer_recv, p2p_peer_flag, p2p_dev_epoch, p2p_block_done, p2p_slot_u16, nullptr, stream);
 }
 
 void q4_tp2_w10_moe_router_verify(
@@ -341,9 +342,9 @@ void q4_tp2_w10_moe_router_verify(
     void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k,
     Q4W10Scratch *sc,
     uint16_t *p2p_peer_recv, uint32_t *p2p_peer_flag, uint32_t *p2p_dev_epoch,
-    uint32_t *p2p_block_done, size_t p2p_slot_u16, hipStream_t stream
+    uint32_t *p2p_block_done, size_t p2p_slot_u16, const uint32_t *d_actual_M, hipStream_t stream
 ) {
     q4_tp2_moe_decode_verify_impl(
         router_out_f32, w_router_f16, router_out_f32, x_bf16, tbl, out, out_is_f32, rows, d, experts, top_k, sc,
-        p2p_peer_recv, p2p_peer_flag, p2p_dev_epoch, p2p_block_done, p2p_slot_u16, stream);
+        p2p_peer_recv, p2p_peer_flag, p2p_dev_epoch, p2p_block_done, p2p_slot_u16, d_actual_M, stream);
 }

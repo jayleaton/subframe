@@ -522,13 +522,14 @@ static inline void q4_project(
     void           *y_out,
     _Float16       *xh_scratch,
     uint32_t        M,
-    hipStream_t     stream
+    hipStream_t     stream,
+    int             pre_quant = 0
 ) {
     if (p.kind == Q4_PROJ_INT8_W32_TILED || p.kind == Q4_PROJ_INT4_W32_TILED
         || p.kind == Q4_PROJ_AFFINE4_W32_TILED || p.kind == Q4_PROJ_INT8_W128_TILED) {
         const Q4DevProj *pp = &p;
         void *yo = y_out;
-        q4_project_tiled_i8_multi<OUT_F32>(x_bf16, &pp, &yo, 1u, M, stream, xh_scratch);
+        q4_project_tiled_i8_multi<OUT_F32>(x_bf16, &pp, &yo, 1u, M, stream, xh_scratch, pre_quant);
         return;
     }
     if (p.kind == Q4_PROJ_EXL3) {

@@ -29,6 +29,11 @@ struct Hc1LaunchIu8Args {
     float eps;
     int rows;
     int n_down;
+    uint16_t* const* tap_slot_rings;
+    const uint32_t* tap_pos;
+    int tap_slot;
+    uint32_t tap_n_taps;
+    uint32_t tap_ring_rows;
 };
 
 #if TF_DEVICE_WMMA_GFX12
@@ -433,8 +438,15 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                         const float g1 = (sm.g[1][0][wave][d] + sm.g[1][1][wave][d]) + (sm.g[1][2][wave][d] + sm.g[1][3][wave][d]);
                         const float g2 = (sm.g[2][0][wave][d] + sm.g[2][1][wave][d]) + (sm.g[2][2][wave][d] + sm.g[2][3][wave][d]);
                         const float g3 = (sm.g[3][0][wave][d] + sm.g[3][1][wave][d]) + (sm.g[3][2][wave][d] + sm.g[3][3][wave][d]);
-                        a.mixed[(long long)r * DIMS + d0 + d] =
-                            hc_fuse_mix_one<2>(g0, g1, g2, g3, xr[0 * DIMS], xr[1 * DIMS], xr[2 * DIMS], xr[3 * DIMS]);
+                        const uint16_t mv = hc_fuse_mix_one<2>(g0, g1, g2, g3, xr[0 * DIMS], xr[1 * DIMS], xr[2 * DIMS], xr[3 * DIMS]);
+                        a.mixed[(long long)r * DIMS + d0 + d] = mv;
+                        if (a.tap_slot >= 0 && a.tap_slot_rings != nullptr) {
+                            uint16_t* ring = a.tap_slot_rings[r];
+                            if (ring != nullptr) {
+                                const uint32_t slot_r = a.tap_pos[r] % a.tap_ring_rows;
+                                ring[((size_t)slot_r * a.tap_n_taps + (uint32_t)a.tap_slot) * DIMS + d0 + d] = mv;
+                            }
+                        }
                     }
                 }
             }

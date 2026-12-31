@@ -164,6 +164,7 @@ struct Q4Backend {
     Q4GraphEntry   graphs[Q4_GRAPH_CACHE_CAP];
     uint32_t       graph_evict_next;
     uint8_t        warmup_capture_only;
+    uint8_t        warmup_defer_instantiate;
     uint64_t       total_graphs_replayed;
     uint64_t       total_steps;
 };
@@ -327,7 +328,9 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     Q4_HIP_CK(hipMemsetAsync(be->d_hc_done, 0, 32u * sizeof(uint32_t), be->stream), err, err_cap);
     Q4_HIP_CK(hipHostMalloc((void **)&be->h_step_pinned, sizeof(Q4StepHostBuf), 0), err, err_cap);
     for (int bi = 0; bi < 2; ++bi) {
-        Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned_buf[bi], (size_t)M * D * 2u, 0), err, err_cap);
+        if (be->h_ple_pinned_buf[bi] == nullptr) {
+            Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned_buf[bi], (size_t)M * D * 2u, 0), err, err_cap);
+        }
         Q4_HIP_CK(hipMemsetAsync(be->d_ple_emb_buf[bi], 0, (size_t)M * D * 2u, be->stream), err, err_cap);
     }
     be->h_ple_pinned = be->h_ple_pinned_buf[0]; be->d_ple_emb = be->d_ple_emb_buf[0];
@@ -361,8 +364,15 @@ static SfStatus q4_hip_load_all_weights(
 #else
     warmer.start(model_dir, st, 3072ULL * 1024ULL * 1024ULL, 1);
 #endif
+    const size_t ple_pin_b = (size_t)Q4_PREFILL_CHUNK * be->cfg.hidden_size * 2u;
+    for (int bi = 0; bi < 2; ++bi) {
+        if (be->h_ple_pinned_buf[bi] == nullptr) {
+            Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned_buf[bi], ple_pin_b, 0), err, err_cap);
+        }
+    }
     Q4FastLoadCtx fl;
-    fl.init();
+    fl.init(4u * 1024u * 1024u, 16u);
+    fl.borrow_pin(be->h_ple_pinned_buf[0], be->h_ple_pinned_buf[1], ple_pin_b);
 #if defined(__linux__) && !defined(Q4_ENABLE_TP2)
     fl.read_bytes = &warmer.loader_done;
 #endif

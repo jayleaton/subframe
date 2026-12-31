@@ -255,11 +255,11 @@ static inline void q4_launch_moe_layer(
         if (M <= 64u && moe.router257.w != nullptr) {
 #ifdef Q4_ENABLE_TP2
             q4_project<1>(x_bf16, moe.router257, router_logits, xh_scratch, M, stream);
-#else
-            q4_w10_router257_wmma(x_bf16, moe.router257.w, moe.router257.kind == Q4_PROJ_F16,
-                                  router_logits, M, D, w10, stream);
-#endif
             q4_w10_moe_decode_verify(router_logits, x_bf16, &moe.w10, y_out, is_tp2, M, D, num_experts, 8u, w10, stream);
+#else
+            q4_w10_moe_router_verify(moe.router257.w, moe.router257.kind == Q4_PROJ_F16, router_logits,
+                                     x_bf16, &moe.w10, y_out, is_tp2, M, D, num_experts, 8u, w10, stream);
+#endif
             return;
         }
         uint32_t wts_stride = 8u;

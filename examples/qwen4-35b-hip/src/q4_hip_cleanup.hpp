@@ -19,24 +19,30 @@ static inline SfStatus q4_ensure_slot_buffers(Q4Backend *be, Q4HipSlot *s, char 
     const size_t tap_b = (size_t)Q4_TAP_RING_ROWS * Q4_DFLASH_TAPS * be->cfg.hidden_size * sizeof(uint16_t);
 
     const size_t qkv_rep_b = n_gdn * Q4_MAX_VERIFY_ROWS * (be->gdn_kw + be->gdn_vw + 2u * be->gdn_v_heads) * sizeof(float);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_ssm, ssm_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv, conv_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv_snap, conv_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_qkv_replay, qkv_rep_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_qkv_replay_alt, qkv_rep_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->gdn_conv_replay, conv_b * Q4_MAX_VERIFY_ROWS), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->qsa_k, kv_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->qsa_v, kv_b), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->qsa_idx_raw, idx_r), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&s->qsa_idx_pooled, idx_p), err, err_cap);
-    if (be->ple.enabled || be->topo.pp_rank == 0u) {
-        Q4_HIP_CK(hipMalloc((void **)&s->ple_tail, ple_b), err, err_cap);
-        Q4_HIP_CK(hipMalloc((void **)&s->ple_tail_snap, ple_b), err, err_cap);
-        Q4_HIP_CK(hipMalloc((void **)&s->ple_tail_replay, (size_t)(Q4_MAX_VERIFY_ROWS + 9u) * 8192u * 2u), err, err_cap);
+    const bool has_ple = (be->ple.enabled || be->topo.pp_rank == 0u);
+    const size_t ple_rep_b = (size_t)(Q4_MAX_VERIFY_ROWS + 9u) * 8192u * 2u;
+    auto al256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+    size_t off = 0u;
+    auto res = [&](size_t nb) { size_t o = off; off += al256(nb); return o; };
+    const size_t o_ssm = res(ssm_b), o_conv = res(conv_b), o_csnap = res(conv_b);
+    const size_t o_qrep = res(qkv_rep_b), o_qrepa = res(qkv_rep_b), o_crep = res(conv_b * Q4_MAX_VERIFY_ROWS);
+    const size_t o_qk = res(kv_b), o_qv = res(kv_b), o_ir = res(idx_r), o_ip = res(idx_p);
+    const size_t o_pt = has_ple ? res(ple_b) : 0u;
+    const size_t o_ps = has_ple ? res(ple_b) : 0u;
+    const size_t o_pr = has_ple ? res(ple_rep_b) : 0u;
+    const size_t o_tap = be->has_lm_head ? res(tap_b) : 0u;
+    Q4_HIP_CK(hipMalloc((void **)&s->slot_slab, off), err, err_cap);
+    uint8_t *b = s->slot_slab;
+    s->gdn_ssm = (float *)(b + o_ssm); s->gdn_conv = (uint16_t *)(b + o_conv);
+    s->gdn_conv_snap = (uint16_t *)(b + o_csnap); s->gdn_qkv_replay = (float *)(b + o_qrep);
+    s->gdn_qkv_replay_alt = (float *)(b + o_qrepa); s->gdn_conv_replay = (uint16_t *)(b + o_crep);
+    s->qsa_k = (uint16_t *)(b + o_qk); s->qsa_v = (uint16_t *)(b + o_qv);
+    s->qsa_idx_raw = (uint16_t *)(b + o_ir); s->qsa_idx_pooled = (uint16_t *)(b + o_ip);
+    if (has_ple) {
+        s->ple_tail = (uint16_t *)(b + o_pt); s->ple_tail_snap = (uint16_t *)(b + o_ps);
+        s->ple_tail_replay = (uint16_t *)(b + o_pr);
     }
-    if (be->has_lm_head) {
-        Q4_HIP_CK(hipMalloc((void **)&s->tap_ring, tap_b), err, err_cap);
-    }
+    if (be->has_lm_head) s->tap_ring = (uint16_t *)(b + o_tap);
     return SF_OK;
 }
 
@@ -72,11 +78,16 @@ static inline void q4_hip_free_slots_and_weights(Q4Backend *be) {
     auto df = [](void *p) { if (p != nullptr) (void)hipFree(p); };
     for (uint32_t s = 0u; s < Q4_MAX_SLOTS; ++s) {
         Q4HipSlot *sl = &be->slots[s];
-        df(sl->gdn_ssm);         df(sl->gdn_conv);        df(sl->gdn_conv_snap);
-        df(sl->gdn_qkv_replay);  df(sl->gdn_qkv_replay_alt); df(sl->gdn_conv_replay); df(sl->qsa_k);
-        df(sl->qsa_v);           df(sl->qsa_idx_raw);     df(sl->qsa_idx_pooled);
-        df(sl->ple_tail);        df(sl->ple_tail_snap);   df(sl->ple_tail_replay);
-        df(sl->tap_ring);
+        if (sl->slot_slab != nullptr) {
+            df(sl->slot_slab);
+            sl->slot_slab = nullptr;
+        } else {
+            df(sl->gdn_ssm);         df(sl->gdn_conv);        df(sl->gdn_conv_snap);
+            df(sl->gdn_qkv_replay);  df(sl->gdn_qkv_replay_alt); df(sl->gdn_conv_replay); df(sl->qsa_k);
+            df(sl->qsa_v);           df(sl->qsa_idx_raw);     df(sl->qsa_idx_pooled);
+            df(sl->ple_tail);        df(sl->ple_tail_snap);   df(sl->ple_tail_replay);
+            df(sl->tap_ring);
+        }
     }
 
     df(be->embed_w);      be->embed_w = nullptr;

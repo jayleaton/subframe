@@ -15,19 +15,27 @@
 #include <vector>
 
 static inline void q4_w10_free_hc(Q4W10HcWeights *w) {
-    if (w->dn_q)  (void)hipFree(w->dn_q);
-    if (w->dn_sc) (void)hipFree(w->dn_sc);
-    if (w->up_q)  (void)hipFree(w->up_q);
-    if (w->up_sc) (void)hipFree(w->up_sc);
+    if (w->slab) {
+        (void)hipFree(w->slab);
+    } else {
+        if (w->dn_q)  (void)hipFree(w->dn_q);
+        if (w->dn_sc) (void)hipFree(w->dn_sc);
+        if (w->up_q)  (void)hipFree(w->up_q);
+        if (w->up_sc) (void)hipFree(w->up_sc);
+    }
     memset(w, 0, sizeof(*w));
 }
 
 static inline void q4_w10_free_moe_table(Q4W10MoeTable *t) {
-    auto df = [](void *p) { if (p) (void)hipFree(p); };
-    df(t->tp_g); df(t->tp_u); df(t->tp_d);
-    df(t->k2_g); df(t->k2_u); df(t->k2_d);
-    df(t->suh_g); df(t->suh_u); df(t->svh_g); df(t->svh_u);
-    df(t->suh_d); df(t->svh_d);
+    if (t->slab) {
+        (void)hipFree(t->slab);
+    } else {
+        auto df = [](void *p) { if (p) (void)hipFree(p); };
+        df(t->tp_g); df(t->tp_u); df(t->tp_d);
+        df(t->k2_g); df(t->k2_u); df(t->k2_d);
+        df(t->suh_g); df(t->suh_u); df(t->svh_g); df(t->svh_u);
+        df(t->suh_d); df(t->svh_d);
+    }
     memset(t, 0, sizeof(*t));
 }
 
@@ -173,10 +181,28 @@ static SfStatus q4_w10_build_moe_table(
 
     Q4W10MoeTable *t = &moe->w10;
     memset(t, 0, sizeof(*t));
-    auto cat_f16 = [&](const void *routed_dev, const void *shared_dev, size_t row_elems, void **out_dev) -> SfStatus {
+    auto al256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+    const size_t sz_tp = (size_t)N257 * 8u, sz_k2 = (size_t)N257 * 4u;
+    const size_t sz_d = (size_t)N257 * D * 2u, sz_i = (size_t)N257 * inter_local * 2u;
+    size_t off = 0u;
+    auto res = [&](size_t nb) { size_t o = off; off += al256(nb); return o; };
+    const size_t o_tpg = res(sz_tp), o_tpu = res(sz_tp), o_tpd = res(sz_tp);
+    const size_t o_k2g = res(sz_k2), o_k2u = res(sz_k2), o_k2d = res(sz_k2);
+    const size_t o_sg  = res(sz_d),  o_su  = res(sz_d),  o_vg  = res(sz_i);
+    const size_t o_vu  = res(sz_i),  o_sd  = res(sz_i),  o_vd  = res(sz_d);
+    Q4_HIP_CK(hipMalloc((void **)&t->slab, off), err, err_cap);
+    if (bytes) *bytes += off;
+    t->tp_g = (uint64_t *)(t->slab + o_tpg); t->tp_u = (uint64_t *)(t->slab + o_tpu); t->tp_d = (uint64_t *)(t->slab + o_tpd);
+    t->k2_g = (int32_t *)(t->slab + o_k2g);  t->k2_u = (int32_t *)(t->slab + o_k2u);  t->k2_d = (int32_t *)(t->slab + o_k2d);
+    t->suh_g = t->slab + o_sg; t->suh_u = t->slab + o_su; t->svh_g = t->slab + o_vg;
+    t->svh_u = t->slab + o_vu; t->suh_d = t->slab + o_sd; t->svh_d = t->slab + o_vd;
+    auto st_host = [&](const void *src, size_t nb, void *dst) -> SfStatus {
+        if (fl != nullptr && stream != nullptr) return fl->stage_to_dev_async(src, nb, dst, stream, err, err_cap);
+        Q4_HIP_CK(hipMemcpy(dst, src, nb, hipMemcpyHostToDevice), err, err_cap);
+        return SF_OK;
+    };
+    auto cat_f16 = [&](const void *routed_dev, const void *shared_dev, size_t row_elems, void *d) -> SfStatus {
         const size_t rb = row_elems * 2u;
-        void *d = nullptr;
-        Q4_HIP_CK(hipMalloc(&d, (size_t)N257 * rb), err, err_cap);
         if (stream != nullptr) {
             Q4_HIP_CK(hipMemcpyAsync(d, routed_dev, (size_t)E * rb, hipMemcpyDeviceToDevice, stream), err, err_cap);
             Q4_HIP_CK(hipMemcpyAsync((uint8_t *)d + (size_t)E * rb, shared_dev, rb, hipMemcpyDeviceToDevice, stream), err, err_cap);
@@ -184,24 +210,21 @@ static SfStatus q4_w10_build_moe_table(
             Q4_HIP_CK(hipMemcpy(d, routed_dev, (size_t)E * rb, hipMemcpyDeviceToDevice), err, err_cap);
             Q4_HIP_CK(hipMemcpy((uint8_t *)d + (size_t)E * rb, shared_dev, rb, hipMemcpyDeviceToDevice), err, err_cap);
         }
-        *out_dev = d;
-        if (bytes) *bytes += (size_t)N257 * rb;
         return SF_OK;
     };
     SfStatus s;
-    void *p = nullptr;
-    if ((s = up_tbl(tp_g.data(), N257 * 8u, &p)) != SF_OK) return s; t->tp_g = (uint64_t *)p;
-    if ((s = up_tbl(tp_u.data(), N257 * 8u, &p)) != SF_OK) return s; t->tp_u = (uint64_t *)p;
-    if ((s = up_tbl(tp_d.data(), N257 * 8u, &p)) != SF_OK) return s; t->tp_d = (uint64_t *)p;
-    if ((s = up_tbl(k2_g.data(), N257 * 4u, &p)) != SF_OK) return s; t->k2_g = (int32_t *)p;
-    if ((s = up_tbl(k2_u.data(), N257 * 4u, &p)) != SF_OK) return s; t->k2_u = (int32_t *)p;
-    if ((s = up_tbl(k2_d.data(), N257 * 4u, &p)) != SF_OK) return s; t->k2_d = (int32_t *)p;
-    if ((s = cat_f16(moe->exp_gate_suh, moe->sh_gate_proj.suh, D, &t->suh_g)) != SF_OK) return s;
-    if ((s = cat_f16(moe->exp_up_suh,   moe->sh_up_proj.suh,   D, &t->suh_u)) != SF_OK) return s;
-    if ((s = cat_f16(moe->exp_gate_svh, moe->sh_gate_proj.svh, inter_local, &t->svh_g)) != SF_OK) return s;
-    if ((s = cat_f16(moe->exp_up_svh,   moe->sh_up_proj.svh,   inter_local, &t->svh_u)) != SF_OK) return s;
-    if ((s = cat_f16(moe->exp_dn_suh,   moe->sh_down_proj.suh, inter_local, &t->suh_d)) != SF_OK) return s;
-    if ((s = cat_f16(moe->exp_dn_svh,   moe->sh_down_proj.svh, D, &t->svh_d)) != SF_OK) return s;
+    if ((s = st_host(tp_g.data(), sz_tp, t->tp_g)) != SF_OK) return s;
+    if ((s = st_host(tp_u.data(), sz_tp, t->tp_u)) != SF_OK) return s;
+    if ((s = st_host(tp_d.data(), sz_tp, t->tp_d)) != SF_OK) return s;
+    if ((s = st_host(k2_g.data(), sz_k2, t->k2_g)) != SF_OK) return s;
+    if ((s = st_host(k2_u.data(), sz_k2, t->k2_u)) != SF_OK) return s;
+    if ((s = st_host(k2_d.data(), sz_k2, t->k2_d)) != SF_OK) return s;
+    if ((s = cat_f16(moe->exp_gate_suh, moe->sh_gate_proj.suh, D, t->suh_g)) != SF_OK) return s;
+    if ((s = cat_f16(moe->exp_up_suh,   moe->sh_up_proj.suh,   D, t->suh_u)) != SF_OK) return s;
+    if ((s = cat_f16(moe->exp_gate_svh, moe->sh_gate_proj.svh, inter_local, t->svh_g)) != SF_OK) return s;
+    if ((s = cat_f16(moe->exp_up_svh,   moe->sh_up_proj.svh,   inter_local, t->svh_u)) != SF_OK) return s;
+    if ((s = cat_f16(moe->exp_dn_suh,   moe->sh_down_proj.suh, inter_local, t->suh_d)) != SF_OK) return s;
+    if ((s = cat_f16(moe->exp_dn_svh,   moe->sh_down_proj.svh, D, t->svh_d)) != SF_OK) return s;
     t->inter_local = inter_local;
     t->gu_halves = moe->gu_k_bits * 2u;
     t->dn_halves = moe->dn_k_bits * 2u;

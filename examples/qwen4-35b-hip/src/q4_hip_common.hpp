@@ -264,6 +264,7 @@ struct Q4HipSlot {
     /* DFlash2 target hidden-state tap ring: [tap_ring_rows, 5 * 2048] BF16 */
     uint16_t *tap_ring;
     uint32_t  tap_written;
+    uint8_t  *slot_slab;        /* single contiguous slab backing all per-slot GPU arrays */
 };
 
 #endif /* Q4_HIP_COMMON_HPP */

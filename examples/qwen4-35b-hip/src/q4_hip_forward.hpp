@@ -17,7 +17,8 @@
 static int q4_launch_hc_step(Q4Backend *be, const Q4DevHc &hc, const uint16_t *branch,
     uint16_t **h_cur, uint16_t **h_alt, uint16_t **inj_cur, uint16_t **inj_alt,
     uint32_t M, int skip_norm_inject, int fuse_tp2_peer, hipStream_t stream,
-    const float *part_sq = nullptr, void *mixed_xh = nullptr) {
+    const float *part_sq = nullptr, void *mixed_xh = nullptr, int tap_slot = -1) {
+    (void)mixed_xh;
     const uint32_t D = be->cfg.hidden_size;
     if (hc.w10.dn_q != nullptr && be->w10.hc_work != nullptr && be->cfg.hc_count == 4u && D == 2048u) {
         uint16_t *inj_out = hc.has_inject ? *inj_alt : nullptr;
@@ -46,17 +47,18 @@ static int q4_launch_hc_step(Q4Backend *be, const Q4DevHc &hc, const uint16_t *b
             if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
             return 0;
         }
-        (void)mixed_xh;
+        int ret_flags = 0;
         if (!skip_norm_inject && M <= 64u) {
             int8_t *xq = (int8_t *)be->d_xh;
-            q4_w10_hc_norm_gates_mix_iu8(*h_cur, branch, (branch != nullptr) ? *inj_cur : nullptr, be->d_x_norm,
-                xq, (float *)(xq + (size_t)M * 8192u), hc.hc_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, be->w10.hc_work, M, be->cfg.rms_norm_eps, stream);
+            ret_flags = q4_w10_hc_norm_gates_mix_iu8_ext(*h_cur, branch, (branch != nullptr) ? *inj_cur : nullptr, be->d_x_norm,
+                xq, (float *)(xq + (size_t)M * 8192u), hc.hc_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, be->w10.hc_work,
+                M, be->cfg.rms_norm_eps, (tap_slot >= 0) ? be->d_slot_rings : nullptr, be->d_pos, tap_slot, Q4_DFLASH_TAPS, Q4_TAP_RING_ROWS, stream);
         } else {
             if (!skip_norm_inject) q4_hc_norm_inject_kernel<0><<<dim3(be->cfg.hc_count, M), 256, 0, stream>>>(*h_cur, branch, (branch != nullptr) ? *inj_cur : nullptr, be->d_x_norm, hc.hc_norm, be->cfg.hc_count, D, be->cfg.rms_norm_eps);
             q4_w10_hc_gates_mix_wmma(be->d_x_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, be->w10.hc_work, M, stream);
         }
         if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
-        return 0;
+        return ret_flags;
     }
     const uint16_t *prev_inj = (branch != nullptr) ? *inj_cur : nullptr;
     const bool i8_hc = (hc.down.kind == Q4_PROJ_INT8_W32_TILED && hc.up.kind == Q4_PROJ_INT8_W32_TILED
@@ -110,17 +112,12 @@ static inline void q4_launch_attn_out(
 ) {
     if (use_planar) {
         if (op->kind == Q4_PROJ_EXL3) {
-            (void)q4_w10_w4a8_dense_hc(
-                be->d_attn_out, op->w, op->suh, op->svh,
-                h_cur, inj_cur, be->d_part_sq, op->k_bits * 2u,
-                M, op->K, op->N, h_rs, h_ss, &be->w10, stream);
+            (void)q4_w10_w4a8_dense_hc(be->d_attn_out, op->w, op->suh, op->svh, h_cur, inj_cur, be->d_part_sq,
+                op->k_bits * 2u, M, op->K, op->N, h_rs, h_ss, &be->w10, stream);
             return;
         }
         if (op->kind == Q4_PROJ_INT8_W128_TILED
-            && q4_project_tiled_i8_w128_hc(be->d_attn_out, op, h_cur, inj_cur, be->d_part_sq,
-                                           M, h_rs, h_ss, &be->w10, stream)) {
-            return;
-        }
+            && q4_project_tiled_i8_w128_hc(be->d_attn_out, op, h_cur, inj_cur, be->d_part_sq, M, h_rs, h_ss, &be->w10, stream)) return;
     }
     if (tp2_f32) {
         void *oo = be->d_branch_f32;
@@ -221,7 +218,8 @@ static void q4_launch_forward_chunk(
         }
 
         /* 2a. Attention Hyper-Connection */
-        int ahc_preq = 0;
+        int ahc_flags = 0;
+        const int tap_slot = (be->tap_layer_map[li] > 0u) ? ((int)be->tap_layer_map[li] - 1) : -1;
         if (use_planar) {
             q4_w10_hc_gates_mix_planar(
                 h_cur, be->d_part_sq, be->d_hc_rinv, L.ahc.hc_norm, &L.ahc.w10,
@@ -236,15 +234,16 @@ static void q4_launch_forward_chunk(
                 ep.mark(Q4_PH_TP2_AR, stream);
             }
             const bool ahc_want_q = (!L.is_full_attn ? (L.gdn.in_qkv.kind == Q4_PROJ_INT8_W32_TILED) : (L.qsa.q_proj.kind == Q4_PROJ_INT8_W32_TILED));
-            ahc_preq = q4_launch_hc_step(be, L.ahc, have_pending_branch ? be->d_branch_bf16 : nullptr,
-                &h_cur, &h_alt, &inj_cur, &inj_alt, M, skip_norm, fuse_peer, stream, nullptr, ahc_want_q ? (void *)be->d_xh : nullptr);
+            ahc_flags = q4_launch_hc_step(be, L.ahc, have_pending_branch ? be->d_branch_bf16 : nullptr,
+                &h_cur, &h_alt, &inj_cur, &inj_alt, M, skip_norm, fuse_peer, stream, nullptr, ahc_want_q ? (void *)be->d_xh : nullptr, tap_slot);
             have_pending_branch = 1;
         }
+        const int ahc_preq = ahc_flags & 1;
         ep.mark(Q4_PH_HC, stream);
 
-        if (be->tap_layer_map[li] > 0u) {
+        if (tap_slot >= 0 && !(ahc_flags & 2)) {
             q4_capture_tap_kernel<<<M, 256, 0, stream>>>(
-                be->d_mixed, be->d_slot_rings, be->d_pos, M, D, be->tap_layer_map[li] - 1u, Q4_DFLASH_TAPS, Q4_TAP_RING_ROWS);
+                be->d_mixed, be->d_slot_rings, be->d_pos, M, D, (uint32_t)tap_slot, Q4_DFLASH_TAPS, Q4_TAP_RING_ROWS);
         }
 
         /* 2b. Attention (GDN or QSA) */
@@ -263,14 +262,8 @@ static void q4_launch_forward_chunk(
                     && L.gdn.in_b.kind == L.gdn.in_a.kind && L.gdn.in_a.N == L.gdn.in_b.N
                     && L.gdn.in_a.N <= 32u && (D & 15u) == 0u) {
                     dim3 gp(1u, (M + 31u) / 32u);
-                    if (L.gdn.in_a.kind == Q4_PROJ_F16)
-                        q4_dense_wmma_pair_kernel<1><<<gp, 256u, 0, stream>>>(
-                            be->d_mixed, (const uint16_t *)L.gdn.in_a.w, (const uint16_t *)L.gdn.in_b.w,
-                            be->d_a, be->d_b, M, D, L.gdn.in_a.N);
-                    else
-                        q4_dense_wmma_pair_kernel<0><<<gp, 256u, 0, stream>>>(
-                            be->d_mixed, (const uint16_t *)L.gdn.in_a.w, (const uint16_t *)L.gdn.in_b.w,
-                            be->d_a, be->d_b, M, D, L.gdn.in_a.N);
+                    if (L.gdn.in_a.kind == Q4_PROJ_F16) q4_dense_wmma_pair_kernel<1><<<gp, 256u, 0, stream>>>(be->d_mixed, (const uint16_t *)L.gdn.in_a.w, (const uint16_t *)L.gdn.in_b.w, be->d_a, be->d_b, M, D, L.gdn.in_a.N);
+                    else q4_dense_wmma_pair_kernel<0><<<gp, 256u, 0, stream>>>(be->d_mixed, (const uint16_t *)L.gdn.in_a.w, (const uint16_t *)L.gdn.in_b.w, be->d_a, be->d_b, M, D, L.gdn.in_a.N);
                 } else {
                     q4_project<0>(be->d_mixed, L.gdn.in_a, be->d_a, be->d_xh, M, stream);
                     q4_project<0>(be->d_mixed, L.gdn.in_b, be->d_b, be->d_xh, M, stream);
@@ -300,6 +293,7 @@ static void q4_launch_forward_chunk(
             const size_t ssm_l = (size_t)L.type_index * be->gdn_v_heads * 128u * 128u;
             const size_t conv_l = (size_t)L.type_index * 3u * be->gdn_conv_ch;
             const size_t qkv_rep_step = (size_t)(be->gdn_kw + be->gdn_vw + 2u * be->gdn_v_heads);
+            int gdn_preq = 0;
             if (use_wy_w10) {
                 uint32_t ro = 0u;
                 for (uint32_t b = 0u; b < num_slots; ++b) {
@@ -345,7 +339,6 @@ static void q4_launch_forward_chunk(
                     ro += rc;
                 }
             }
-            int gdn_preq = 0;
             if (!use_wy_w10 && !use_fused_gdn) {
                 const uint32_t th = M * be->gdn_v_heads;
                 if (M > 16u && M <= 64u && L.gdn.out_proj.kind == Q4_PROJ_INT8_W32_TILED) {
@@ -387,56 +380,46 @@ static void q4_launch_forward_chunk(
             const size_t idx_rl = (size_t)L.type_index * Q4_IDX_RAW_RING * 128u;
             const size_t idx_pl = (size_t)L.type_index * ((be->max_seq_len + 3u) / 4u) * 128u;
             const float attn_scale = 0.0625f;
+            int qsa_preq = 0;
             if (use_meta) {
                 dim3 pg(be->qsa_q_heads + 2u * be->qsa_kv_heads + 1u, M);
-                if (M == num_slots)
-                    q4_qsa_prep_meta_kernel<1><<<pg, 256, 0, stream>>>(
-                        be->d_qkv, be->d_z, qsa_v_buf, be->d_idx_qkv,
-                        L.qsa.q_norm, L.qsa.k_norm, L.qsa.ik_norm, be->d_pos, be->d_q_f32,
-                        be->d_slot_meta, kv_l, idx_rl, idx_pl, be->qsa_q_heads, be->qsa_kv_heads,
-                        be->cfg.indexer_n_heads, be->cfg.rotary_dim, be->max_seq_len, be->cfg.rope_theta, be->cfg.rms_norm_eps);
-                else {
-                    q4_qsa_prep_meta_kernel<0><<<pg, 256, 0, stream>>>(
-                        be->d_qkv, be->d_z, qsa_v_buf, be->d_idx_qkv,
-                        L.qsa.q_norm, L.qsa.k_norm, L.qsa.ik_norm, be->d_pos, be->d_q_f32,
-                        be->d_slot_meta, kv_l, idx_rl, idx_pl, be->qsa_q_heads, be->qsa_kv_heads,
-                        be->cfg.indexer_n_heads, be->cfg.rotary_dim, be->max_seq_len, be->cfg.rope_theta, be->cfg.rms_norm_eps);
-                    q4_qsa_idx_pool_meta_kernel<<<M, 128, 0, stream>>>(
-                        be->d_slot_meta, idx_rl, idx_pl, L.qsa.ik_norm, be->d_pos,
-                        be->cfg.rotary_dim, be->cfg.rope_theta, be->cfg.rms_norm_eps);
-                }
+                const int prep_inline = (!is_tp2 && be->w10.arena != nullptr) ? 1 : 0;
+                q4_qsa_prep_meta_kernel<1><<<pg, 256, 0, stream>>>(
+                    be->d_qkv, be->d_z, qsa_v_buf, be->d_idx_qkv,
+                    L.qsa.q_norm, L.qsa.k_norm, L.qsa.ik_norm, be->d_pos, be->d_q_f32,
+                    be->d_slot_meta, kv_l, idx_rl, idx_pl, be->qsa_q_heads, be->qsa_kv_heads,
+                    be->cfg.indexer_n_heads, be->cfg.rotary_dim, be->max_seq_len, be->cfg.rope_theta, be->cfg.rms_norm_eps,
+                    prep_inline ? (int *)be->w10.arena : nullptr, is_sparse);
                 if (is_sparse) {
                     q4_qsa_idx_q_kernel<<<M * be->cfg.indexer_n_heads, 128, 0, stream>>>(
                         be->d_idx_qkv, L.qsa.iq_norm, be->d_pos, be->d_idx_q_f32, M,
                         be->cfg.indexer_n_heads, be->cfg.rotary_dim, be->cfg.rope_theta, be->cfg.rms_norm_eps);
                 }
-                q4_w10_qsa_decode_meta(
-                    be->d_q_f32, be->d_qkv, is_sparse ? be->d_idx_q_f32 : nullptr,
-                    be->d_slot_meta, kv_l, idx_pl, be->d_pos, be->d_attn_out,
-                    M, be->qsa_q_heads, be->qsa_kv_heads, be->max_seq_len,
-                    is_sparse, attn_scale, &be->w10, stream);
+                if (!is_tp2) {
+                    q4_w10_qsa_decode_meta_v2(be->d_q_f32, be->d_qkv, is_sparse ? be->d_idx_q_f32 : nullptr, be->d_slot_meta,
+                        kv_l, idx_pl, be->d_pos, be->d_attn_out, M, be->qsa_q_heads, be->qsa_kv_heads, be->max_seq_len, is_sparse,
+                        attn_scale, &be->w10, stream, prep_inline);
+                } else {
+                    q4_w10_qsa_decode_meta(be->d_q_f32, be->d_qkv, is_sparse ? be->d_idx_q_f32 : nullptr, be->d_slot_meta,
+                        kv_l, idx_pl, be->d_pos, be->d_attn_out, M, be->qsa_q_heads, be->qsa_kv_heads, be->max_seq_len, is_sparse, attn_scale, &be->w10, stream);
+                }
             } else {
                 q4_launch_qsa_prefill_slots(be, L, qsa_v_buf, slot_ids, pos_offsets, row_counts, num_slots,
                                             kv_l, idx_rl, idx_pl, is_sparse, attn_scale, stream);
             }
             ep.mark(Q4_PH_QSA_ATTN, stream);
-            q4_launch_attn_out(be, &L.qsa.o_proj, h_cur, inj_cur, M, use_planar, h_rs, h_ss, tp2_f32, stream);
+            q4_launch_attn_out(be, &L.qsa.o_proj, h_cur, inj_cur, M, use_planar, h_rs, h_ss, tp2_f32, stream, qsa_preq);
             ep.mark(Q4_PH_QSA_PROJ, stream);
         }
 
         /* 2c. MoE Hyper-Connection + MoE */
         if (use_planar) {
-            q4_w10_hc_gates_mix_planar(
-                h_cur, be->d_part_sq, be->d_hc_rinv, L.mhc.hc_norm, &L.mhc.w10,
+            q4_w10_hc_gates_mix_planar(h_cur, be->d_part_sq, be->d_hc_rinv, L.mhc.hc_norm, &L.mhc.w10,
                 be->d_hc_act, inj_cur, be->d_mixed, M, h_rs, h_ss, be->cfg.rms_norm_eps, stream);
             ep.mark(Q4_PH_HC, stream);
-            q4_launch_moe_layer(
-                L.moe, be->moe_pb, &be->w10, be->d_mixed, be->d_router_logits, be->d_top_ids, be->d_top_w,
-                be->d_moe_mid_xh, be->d_xh, be->d_sh_g, be->d_sh_u, be->d_sh_gate,
-                be->d_sh_out, be->d_moe_down_tmp, nullptr,
-                M, D, be->sh_inter_local, be->cfg.num_experts, 0, stream,
-                h_cur, inj_cur, be->d_part_sq, h_rs, h_ss
-            );
+            q4_launch_moe_layer(L.moe, be->moe_pb, &be->w10, be->d_mixed, be->d_router_logits, be->d_top_ids, be->d_top_w,
+                be->d_moe_mid_xh, be->d_xh, be->d_sh_g, be->d_sh_u, be->d_sh_gate, be->d_sh_out, be->d_moe_down_tmp, nullptr,
+                M, D, be->sh_inter_local, be->cfg.num_experts, 0, stream, h_cur, inj_cur, be->d_part_sq, h_rs, h_ss);
             ep.mark(Q4_PH_MOE_EXP, stream);
         } else {
             int mhc_skip = 0, mhc_peer = 0;
@@ -454,13 +437,10 @@ static void q4_launch_forward_chunk(
                 && next_hc->down.kind == Q4_PROJ_INT8_W32_TILED && next_hc->up.kind == Q4_PROJ_INT8_W32_TILED
                 && next_hc->up.K == 256u
                 && (!next_hc->has_inject || next_hc->inject.kind == Q4_PROJ_F16 || next_hc->inject.kind == Q4_PROJ_BF16));
-            q4_launch_moe_layer(
-                L.moe, be->moe_pb, &be->w10, be->d_mixed, be->d_router_logits, be->d_top_ids, be->d_top_w,
-                be->d_moe_mid_xh, be->d_xh, be->d_sh_g, be->d_sh_u, be->d_sh_gate,
-                be->d_sh_out, be->d_moe_down_tmp,
+            q4_launch_moe_layer(L.moe, be->moe_pb, &be->w10, be->d_mixed, be->d_router_logits, be->d_top_ids, be->d_top_w,
+                be->d_moe_mid_xh, be->d_xh, be->d_sh_g, be->d_sh_u, be->d_sh_gate, be->d_sh_out, be->d_moe_down_tmp,
                 can_fuse_tp1_hc ? nullptr : (tp2_f32 ? (void *)be->d_branch_f32 : (void *)be->d_branch_bf16),
-                M, D, be->sh_inter_local, be->cfg.num_experts, tp2_f32, stream
-            );
+                M, D, be->sh_inter_local, be->cfg.num_experts, tp2_f32, stream);
             if (can_fuse_tp1_hc) {
                 q4_moe_reduce_hc_norm_inject_kernel<<<dim3(4u, M), 256, 0, stream>>>(
                     be->d_moe_down_tmp, be->d_top_ids, be->d_sh_out, be->d_sh_gate,

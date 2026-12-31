@@ -161,21 +161,31 @@ static void *q4_ple_prefetch_main(void *arg) {
     return NULL;
 }
 
+static inline uint64_t q4_ple_row_offset(const Q4StIndex *idx, uint64_t row, uint64_t row_bytes) {
+    const uint32_t ns = idx->ple_num_shards;
+    uint32_t sid = 0u;
+    if (ns > 1u) {
+        uint32_t lo = 0u, hi = ns - 1u;
+        while (lo < hi) {
+            uint32_t mid = (lo + hi + 1u) >> 1u;
+            if (row >= idx->ple_shards[mid].row_start) lo = mid;
+            else hi = mid - 1u;
+        }
+        sid = lo;
+    }
+    const uint64_t local = row - idx->ple_shards[sid].row_start;
+    if (local < idx->ple_shards[sid].num_rows) {
+        return idx->ple_shards[sid].file_offset + local * row_bytes;
+    }
+    return UINT64_MAX;
+}
+
 static inline void q4_ple_read_one(
     const Q4StIndex *idx, uint64_t row, uint32_t dim, uint16_t *dst
 ) {
     const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
-    uint64_t per_shard = idx->ple_shards[0].num_rows;
-    uint32_t sid = (per_shard > 0ull) ? (uint32_t)(row / per_shard) : 0u;
-    if (sid >= idx->ple_num_shards) sid = idx->ple_num_shards - 1u;
-    while (sid > 0u && row < idx->ple_shards[sid].row_start) --sid;
-    while (sid + 1u < idx->ple_num_shards
-           && row >= idx->ple_shards[sid].row_start + idx->ple_shards[sid].num_rows) {
-        ++sid;
-    }
-    uint64_t local = row - idx->ple_shards[sid].row_start;
-    if (local < idx->ple_shards[sid].num_rows) {
-        uint64_t off = idx->ple_shards[sid].file_offset + local * (uint64_t)row_bytes;
+    const uint64_t off = q4_ple_row_offset(idx, row, (uint64_t)row_bytes);
+    if (off != UINT64_MAX) {
         if (idx->ple_mmap != NULL && off + (uint64_t)row_bytes <= idx->ple_file_size) {
             memcpy(dst, idx->ple_mmap + off, row_bytes);
             return;
@@ -195,6 +205,37 @@ static inline void q4_ple_read_one(
         }
     }
     memset(dst, 0, row_bytes);
+}
+
+static inline void q4_ple_read_range(
+    const Q4StIndex *idx, const uint32_t *row_ids, uint32_t i0, uint32_t i1,
+    uint32_t dim, uint16_t *dst
+) {
+    const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
+    if (idx->ple_mmap != NULL) {
+        const uint8_t *base = idx->ple_mmap;
+        const uint64_t fsz = idx->ple_file_size;
+        const uint32_t pf_dist = 8u;
+        for (uint32_t i = i0; i < i1; ++i) {
+            if (i + pf_dist < i1) {
+                const uint64_t poff = q4_ple_row_offset(idx, (uint64_t)row_ids[i + pf_dist], (uint64_t)row_bytes);
+                if (poff != UINT64_MAX && poff + (uint64_t)row_bytes <= fsz) {
+                    __builtin_prefetch(base + poff, 0, 0);
+                    __builtin_prefetch(base + poff + 128u, 0, 0);
+                }
+            }
+            const uint64_t off = q4_ple_row_offset(idx, (uint64_t)row_ids[i], (uint64_t)row_bytes);
+            if (off != UINT64_MAX && off + (uint64_t)row_bytes <= fsz) {
+                memcpy(dst + (size_t)i * dim, base + off, row_bytes);
+            } else {
+                memset(dst + (size_t)i * dim, 0, row_bytes);
+            }
+        }
+        return;
+    }
+    for (uint32_t i = i0; i < i1; ++i) {
+        q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
+    }
 }
 
 static void *q4_ple_worker_main(void *arg) {
@@ -222,9 +263,7 @@ static void *q4_ple_worker_main(void *arg) {
             if (i0 >= total) break;
             uint32_t i1 = i0 + Q4_PLE_BLOCK;
             if (i1 > total) i1 = total;
-            for (uint32_t i = i0; i < i1; ++i) {
-                q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
-            }
+            q4_ple_read_range(idx, row_ids, i0, i1, dim, dst);
         }
 
         pthread_mutex_lock(&p->mu);
@@ -424,10 +463,8 @@ void q4_st_gather_ple_start(
         return;
     }
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
-    if (p == NULL || total_heads < 16u) {
-        for (uint32_t i = 0u; i < total_heads; ++i) {
-            q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst_bf16 + (size_t)i * dim);
-        }
+    if (p == NULL || total_heads <= 128u) {
+        q4_ple_read_range(idx, row_ids, 0u, total_heads, dim, dst_bf16);
         return;
     }
     pthread_mutex_lock(&p->mu);

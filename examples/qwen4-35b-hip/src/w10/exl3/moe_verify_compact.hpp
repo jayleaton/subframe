@@ -23,7 +23,8 @@ struct RouterCompactSm {
     uint16_t exp_mbase[256];
     uint32_t sh_items[8];
     int w_sg[8];
-    int w_hv[8];
+    int w_hvb[8];
+    int w_hvm[8];
     int w_mem[8];
     int n_sh;
     int n_heavy;
@@ -71,6 +72,17 @@ __device__ __forceinline__ void router_select_group_compact(
         sm.n_sh = 0;
         sm.n_heavy = 0;
         sm.n_single = 0;
+        if (include_shared && M > 0) {
+            const int ch = (chunk > 0) ? chunk : M;
+            const int snch = (M + ch - 1) / ch;
+            const int per = (M + snch - 1) / snch;
+            sm.n_sh = snch;
+            for (int c = 0; c < snch; ++c) {
+                const int lo = c * per;
+                const int sub = (M - lo < per) ? (M - lo) : per;
+                sm.sh_items[c] = pack_work_item(E, lo, sub, 1);
+            }
+        }
     }
     __syncthreads();
 
@@ -155,10 +167,11 @@ __device__ __forceinline__ void router_select_group_compact(
     }
     __syncthreads();
 
-    /* Zero-atomic Phase 2: wave-scan prefix sums across E <= 256 experts (8 waves). */
+    /* Zero-atomic Phase 2: wave-scan prefix sums across E <= 256 experts (8 waves),
+     * splitting heavy into big (cnt >= 5) -> med (2..4) -> single (1) to kill tail stragglers. */
     uint32_t m0 = 0u, m1 = 0u;
-    int cnt = 0, is_sg = 0, nch = 0, mcnt = 0;
-    int sg_inc = 0, hv_inc = 0, mem_inc = 0;
+    int cnt = 0, is_sg = 0, nch_b = 0, nch_m = 0, mcnt = 0;
+    int sg_inc = 0, hvb_inc = 0, hvm_inc = 0, mem_inc = 0;
     if (tid < 256) {
         if (tid < E) {
             m0 = sm.row_mask_lo[tid];
@@ -168,62 +181,65 @@ __device__ __forceinline__ void router_select_group_compact(
                 is_sg = 1;
             } else if (cnt > 1) {
                 const int ch = (chunk > 0) ? chunk : cnt;
-                nch = (cnt + ch - 1) / ch;
+                const int nch = (cnt + ch - 1) / ch;
+                if (cnt >= 5) nch_b = nch;
+                else          nch_m = nch;
                 mcnt = cnt;
             }
         }
-        uint32_t pk_inc = (uint32_t)is_sg | ((uint32_t)nch << 8) | ((uint32_t)mcnt << 18);
+        uint32_t pk0 = (uint32_t)is_sg | ((uint32_t)nch_b << 8) | ((uint32_t)nch_m << 20);
+        uint32_t pk1 = (uint32_t)mcnt;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const uint32_t pp = __shfl_up(pk_inc, o, 32);
-            if (lane >= o) pk_inc += pp;
+            const uint32_t p0 = __shfl_up(pk0, o, 32);
+            const uint32_t p1 = __shfl_up(pk1, o, 32);
+            if (lane >= o) { pk0 += p0; pk1 += p1; }
         }
-        sg_inc = (int)(pk_inc & 0xffu);
-        hv_inc = (int)((pk_inc >> 8) & 0x3ffu);
-        mem_inc = (int)(pk_inc >> 18);
+        sg_inc = (int)(pk0 & 0xffu);
+        hvb_inc = (int)((pk0 >> 8) & 0xfffu);
+        hvm_inc = (int)(pk0 >> 20);
+        mem_inc = (int)pk1;
         if (lane == 31) {
             sm.w_sg[wave] = sg_inc;
-            sm.w_hv[wave] = hv_inc;
+            sm.w_hvb[wave] = hvb_inc;
+            sm.w_hvm[wave] = hvm_inc;
             sm.w_mem[wave] = mem_inc;
-        }
-    } else if (tid == 256 && include_shared && M > 0) {
-        const int ch = (chunk > 0) ? chunk : M;
-        const int snch = (M + ch - 1) / ch;
-        const int per = (M + snch - 1) / snch;
-        sm.n_sh = snch;
-        for (int c = 0; c < snch; ++c) {
-            const int lo = c * per;
-            const int sub = (M - lo < per) ? (M - lo) : per;
-            sm.sh_items[c] = pack_work_item(E, lo, sub, 1);
         }
     }
     __syncthreads();
 
     const int n_sh = sm.n_sh;
+    int tot_hvb = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot_hvb += sm.w_hvb[w];
     if (tid < E && cnt > 0) {
-        int sg_off = sg_inc - is_sg, hv_off = hv_inc - nch, mem_off = mem_inc - mcnt;
+        int sg_off = sg_inc - is_sg, hvb_off = hvb_inc - nch_b, hvm_off = hvm_inc - nch_m, mem_off = mem_inc - mcnt;
         for (int w = 0; w < wave; ++w) {
             sg_off += sm.w_sg[w];
-            hv_off += sm.w_hv[w];
+            hvb_off += sm.w_hvb[w];
+            hvm_off += sm.w_hvm[w];
             mem_off += sm.w_mem[w];
         }
         if (cnt == 1) {
             sm.exp_mbase[tid] = static_cast<uint16_t>(0x8000u | (uint32_t)sg_off);
         } else {
             sm.exp_mbase[tid] = static_cast<uint16_t>(mem_off);
+            const int nch = (cnt >= 5) ? nch_b : nch_m;
+            const int dst0 = (cnt >= 5) ? (n_sh + hvb_off) : (n_sh + tot_hvb + hvm_off);
             const int per = (cnt + nch - 1) / nch;
             for (int c = 0; c < nch; ++c) {
                 const int lo = c * per;
                 const int sub = (cnt - lo < per) ? (cnt - lo) : per;
-                work_items[n_sh + hv_off + c] = pack_work_item(tid, mem_off + lo, sub, 0);
+                work_items[dst0 + c] = pack_work_item(tid, mem_off + lo, sub, 0);
             }
         }
     }
     if (tid < n_sh) work_items[tid] = sm.sh_items[tid];
     if (tid == 0) {
-        int tot_sg = 0, tot_hv = 0;
+        int tot_sg = 0, tot_hvm = 0;
 #pragma unroll
-        for (int w = 0; w < 8; ++w) { tot_sg += sm.w_sg[w]; tot_hv += sm.w_hv[w]; }
+        for (int w = 0; w < 8; ++w) { tot_sg += sm.w_sg[w]; tot_hvm += sm.w_hvm[w]; }
+        const int tot_hv = tot_hvb + tot_hvm;
         sm.n_single = tot_sg;
         sm.n_heavy = tot_hv;
         work_meta[0] = n_sh + tot_hv + tot_sg;
@@ -446,7 +462,7 @@ __device__ __forceinline__ tf::exl3::f16x8 r257_bf16x8_to_f16x8(uint4 u) {
 
 /* Low-VGPR 16x16 GFX12 FP16 WMMA router257 GEMM (M=2..64, K=2048): 8 waves split K=2048. */
 __device__ __forceinline__ void router257_k2048_f16_body(
-    const uint16_t *x_bf16, const uint16_t *w_f16, float *out_257, uint32_t M
+    float (&s_red)[8][16][16], const uint16_t *x_bf16, const uint16_t *w_f16, float *out_257, uint32_t M
 ) {
     const uint32_t nt = blockIdx.x;
     const uint32_t m0 = blockIdx.y * 16u;
@@ -479,7 +495,6 @@ __device__ __forceinline__ void router257_k2048_f16_body(
         bv0 = bvn;
     }
 
-    __shared__ float s_red[8][16][16];
     const uint32_t r0 = khalf * 8u;
 #pragma unroll
     for (int e = 0; e < 8; ++e) s_red[wave][r0 + (uint32_t)e][lane16] = acc[e];

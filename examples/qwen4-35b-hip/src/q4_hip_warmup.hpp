@@ -66,8 +66,10 @@ extern "C" SfStatus q4_backend_warmup(
                 out.out_topk_rows_cap = 64u;
             }
             be->warmup_capture_only = cap_only;
+            be->warmup_defer_instantiate = cap_only;
             SfStatus st = q4_backend_step(be, &in, &out, nullptr, err, err_cap);
             be->warmup_capture_only = 0u;
+            be->warmup_defer_instantiate = 0u;
             if (st == SF_OK && !cap_only && mode == SF_STEP_VERIFY_REPLAY) {
                 uint32_t zeros[8] = {0};
                 (void)q4_backend_slot_commit_batch(be, sids, zeros, nb);
@@ -75,8 +77,8 @@ extern "C" SfStatus q4_backend_warmup(
             return st;
         };
 
-        /* Execute c=1 greedy once to warm GPU shader/driver state, then capture+instantiate-only
-         * across all c=1..n_warm greedy + sampled shapes (0 wasted GPU launches, 0 mid-flight stalls). */
+        /* Execute c=1 greedy once to warm GPU shader/driver state, then capture all remaining
+         * c=1..n_warm greedy + sampled + drafter graphs and instantiate them in parallel! */
         for (uint32_t nb = 1u; nb <= n_alloc; ++nb) {
             if (nb * v_rows > 64u) continue;
             const uint8_t co0 = (nb == 1u) ? 0u : 1u;
@@ -105,16 +107,73 @@ extern "C" SfStatus q4_backend_warmup(
                 dout.out_confidences = confs;
                 dout.out_widths = out_w;
                 dout.out_tokens_cap = 64u;
-                be->warmup_capture_only = (nb == 1u) ? 0u : 1u;
+                const uint8_t co = (nb == 1u) ? 0u : 1u;
+                be->warmup_capture_only = co;
+                be->warmup_defer_instantiate = co;
                 s = q4_backend_draft_propose(be, opt_dr, &din, &dout, err, err_cap);
                 be->warmup_capture_only = 0u;
+                be->warmup_defer_instantiate = 0u;
                 if (s != SF_OK) goto cleanup;
+            }
+        }
+
+        struct GraphInstJob { hipGraph_t g; hipGraphExec_t *dst; };
+        std::vector<GraphInstJob> jobs;
+        jobs.reserve(64u);
+        for (uint32_t i = 0u; i < Q4_GRAPH_CACHE_CAP; ++i) {
+            if (be->graphs[i].key.valid) {
+                if (be->graphs[i].graph != nullptr && be->graphs[i].exec == nullptr)
+                    jobs.push_back({ be->graphs[i].graph, &be->graphs[i].exec });
+                if (be->graphs[i].graph_b != nullptr && be->graphs[i].exec_b == nullptr)
+                    jobs.push_back({ be->graphs[i].graph_b, &be->graphs[i].exec_b });
+            }
+        }
+        if (opt_dr != nullptr) {
+            for (uint32_t i = 0u; i < Q4_DF_GRAPH_CAP; ++i) {
+                if (opt_dr->graphs[i].key.valid && opt_dr->graphs[i].graph != nullptr && opt_dr->graphs[i].exec == nullptr)
+                    jobs.push_back({ opt_dr->graphs[i].graph, &opt_dr->graphs[i].exec });
+            }
+        }
+        if (!jobs.empty()) {
+            std::atomic<size_t> next_j{ 0u };
+            std::atomic<int> first_err{ (int)hipSuccess };
+            unsigned hw = std::thread::hardware_concurrency();
+            uint32_t nt = (hw > 0u) ? ((hw < 8u) ? hw : 8u) : 4u;
+            if (jobs.size() < nt) nt = (uint32_t)jobs.size();
+            const int dev = (int)be->device_index;
+            auto worker = [&]() {
+                (void)hipSetDevice(dev);
+                for (;;) {
+                    const size_t idx = next_j.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= jobs.size()) break;
+                    hipError_t e = hipGraphInstantiate(jobs[idx].dst, jobs[idx].g, nullptr, nullptr, 0);
+                    if (e != hipSuccess) {
+                        int exp = (int)hipSuccess;
+                        (void)first_err.compare_exchange_strong(exp, (int)e, std::memory_order_relaxed);
+                    }
+                }
+            };
+            std::vector<std::thread> ths;
+            ths.reserve(nt > 1u ? nt - 1u : 0u);
+            for (uint32_t t = 1u; t < nt; ++t) ths.emplace_back(worker);
+            worker();
+            for (auto &th : ths) if (th.joinable()) th.join();
+            const hipError_t fe = (hipError_t)first_err.load(std::memory_order_relaxed);
+            if (fe != hipSuccess) {
+                snprintf(err, err_cap, "HIP error %d (%s) in parallel hipGraphInstantiate", (int)fe, hipGetErrorString(fe));
+                s = SF_ERR_BACKEND;
+                goto cleanup;
             }
         }
     }
 
 cleanup:
     be->warmup_capture_only = 0u;
+    be->warmup_defer_instantiate = 0u;
+    if (s != SF_OK) {
+        q4_hip_clear_graphs(be);
+        if (opt_dr != nullptr) q4_df_clear_graphs(opt_dr);
+    }
     for (uint32_t i = 0u; i < n_alloc; ++i) {
         if (opt_dr != nullptr) (void)q4_backend_draft_reset_slot(be, opt_dr, sids[i]);
         (void)q4_backend_slot_free(be, sids[i]);

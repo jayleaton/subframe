@@ -111,7 +111,9 @@ extern "C" SfStatus q4_backend_load_weights(
     if (s != SF_OK) return s;
     s = q4_hip_alloc_scratch(be, err, err_cap);
     if (s != SF_OK) return s;
+#ifdef Q4_ENABLE_TP2
     Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
+#endif
     return SF_OK;
 }
 
@@ -457,8 +459,10 @@ extern "C" SfStatus q4_backend_step(
                 q4_launch_forward_chunk(be, c_sids, c_pos0, c_rc, c_nslots, M, is_verify, is_sparse,
                                         c_want_logits, c_all_logits, c_topk, nullptr, split_ple ? ent : nullptr, be->stream);
                 Q4_HIP_CK(hipStreamEndCapture(be->stream, split_ple ? &ent->graph_b : &ent->graph), err, err_cap);
-                Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
-                if (split_ple) Q4_HIP_CK(hipGraphInstantiate(&ent->exec_b, ent->graph_b, nullptr, nullptr, 0), err, err_cap);
+                if (!be->warmup_defer_instantiate) {
+                    Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
+                    if (split_ple) Q4_HIP_CK(hipGraphInstantiate(&ent->exec_b, ent->graph_b, nullptr, nullptr, 0), err, err_cap);
+                }
                 ent->key = gkey;
             } else {
                 graphs_replayed = 1u;

@@ -258,7 +258,7 @@ void q4_w10_w4a8_moe_prefill(
     rta.xu_q = xu_q; rta.xu_scale = xu_sc; rta.xu_sum = xu_sm;
     rta.M = (int)M; rta.K = (int)D; rta.experts = (int)experts;
     rta.pick_stride = 8; rta.top_k = 8; rta.m0 = 0;
-    tf_exl3_w4a8_moe_rot_in_tok<<<M, 64u, 0, stream>>>(rta);
+    tf_exl3_w4a8_moe_rot_in_tok_4w<<<M, 128u, 0, stream>>>(rta);
 
     /* 3. Routed W4A8 split Gate+Up -> FP16 */
     tf::exl3::Exl3W4A8MoeGateUpSplitArgs gua{};

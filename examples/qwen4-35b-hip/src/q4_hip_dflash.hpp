@@ -283,13 +283,34 @@ __global__ void __launch_bounds__(256) q4_df_gather_taps_kernel(
     }
 }
 
+static __device__ __forceinline__ void q4_df_emit_w32_i8(
+    const uint16_t (&yo)[8], uint32_t out_r, uint32_t D,
+    int8_t *out_xq, float *out_xsc
+) {
+    float f[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) f[j] = q4_bf16_to_f32(yo[j]);
+    float amax = fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3])));
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f[4]), fabsf(f[5])), fmaxf(fabsf(f[6]), fabsf(f[7]))));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    if ((threadIdx.x & 3u) == 0u) out_xsc[(size_t)out_r * (D >> 5u) + (threadIdx.x >> 2u)] = amax * (1.0f / 127.0f);
+    *reinterpret_cast<uint2 *>(out_xq + (size_t)out_r * D + (size_t)threadIdx.x * 8u) = make_uint2(
+        q4_iu8_pack_i8x4(f[0], f[1], f[2], f[3], inv),
+        q4_iu8_pack_i8x4(f[4], f[5], f[6], f[7], inv)
+    );
+}
+
 __global__ void __launch_bounds__(256) q4_df_rmsnorm_kernel(
     const uint16_t *__restrict__ x,
     const float    *__restrict__ w,
     uint16_t       *__restrict__ out,
     uint32_t        rows,
     uint32_t        D,
-    float           eps
+    float           eps,
+    int8_t         *__restrict__ out_xq = nullptr,
+    float          *__restrict__ out_xsc = nullptr
 ) {
     __shared__ float smem[8];
     const uint32_t r = blockIdx.x;
@@ -313,6 +334,7 @@ __global__ void __launch_bounds__(256) q4_df_rmsnorm_kernel(
         yo[4] = q4_f32_to_bf16((vf[4] * inv) * w1.x); yo[5] = q4_f32_to_bf16((vf[5] * inv) * w1.y);
         yo[6] = q4_f32_to_bf16((vf[6] * inv) * w1.z); yo[7] = q4_f32_to_bf16((vf[7] * inv) * w1.w);
         *reinterpret_cast<uint4 *>(yr + d0) = *reinterpret_cast<const uint4 *>(yo);
+        if (out_xq != nullptr) q4_df_emit_w32_i8(yo, r, D, out_xq, out_xsc);
         return;
     }
     float ss = 0.0f;

@@ -227,12 +227,17 @@ __global__ void __launch_bounds__(256) q4_df_bigram_decode_kernel(
             const uint32_t tok = cand_ids[(size_t)row * top_k + k];
             float prod = 0.0f;
             if (tok < vocab_size) {
-                const uint16_t *sc = succ_cb + (size_t)tok * 256u;
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    uint32_t idx = lane + j * 32u;
-                    prod = fmaf(s_wp[idx], q4_bf16_to_f32(sc[idx]), prod);
-                }
+                const uint4 rv = *reinterpret_cast<const uint4 *>(succ_cb + (size_t)tok * 256u + lane * 8u);
+                const float4 w0 = *reinterpret_cast<const float4 *>(s_wp + lane * 8u);
+                const float4 w1 = *reinterpret_cast<const float4 *>(s_wp + lane * 8u + 4u);
+                prod = fmaf(w0.x, __uint_as_float(rv.x << 16u), prod);
+                prod = fmaf(w0.y, __uint_as_float(rv.x & 0xFFFF0000u), prod);
+                prod = fmaf(w0.z, __uint_as_float(rv.y << 16u), prod);
+                prod = fmaf(w0.w, __uint_as_float(rv.y & 0xFFFF0000u), prod);
+                prod = fmaf(w1.x, __uint_as_float(rv.z << 16u), prod);
+                prod = fmaf(w1.y, __uint_as_float(rv.z & 0xFFFF0000u), prod);
+                prod = fmaf(w1.z, __uint_as_float(rv.w << 16u), prod);
+                prod = fmaf(w1.w, __uint_as_float(rv.w & 0xFFFF0000u), prod);
             }
             const float edge = q4_wave_sum(prod);
             if (lane == 0u) {
@@ -262,7 +267,7 @@ __global__ void __launch_bounds__(256) q4_df_bigram_decode_kernel(
             if (!sampled || K <= 1u) {
                 const float top0 = s_raw[ord[0]];
                 float sum_exp = 0.0f;
-                for (uint32_t i = 0u; i < K; ++i) sum_exp += expf(s_raw[ord[i]] - top0);
+                for (uint32_t i = 0u; i < K; ++i) sum_exp += __expf(s_raw[ord[i]] - top0);
                 conf = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
             } else {
                 /* Exact (top_k, min_p, top_p) nucleus matching rk-scheduler sampler.rs, then keyed Gumbel-Max! */
@@ -322,7 +327,7 @@ __global__ void __launch_bounds__(256) q4_df_bigram_decode_kernel(
     }
 }
 
-/* Fused branch-1 dyn_conv + residual update + next RMSNorm (1 launch instead of 2; D=2048). */
+/* Fused branch-1 dyn_conv + residual update + next RMSNorm (+ optional W32 INT8 pre-quant; D=2048). */
 __global__ void __launch_bounds__(256) q4_df_dyn_conv_rms_kernel(
     const uint16_t *__restrict__ x,
     const uint16_t *__restrict__ dyn,
@@ -334,7 +339,9 @@ __global__ void __launch_bounds__(256) q4_df_dyn_conv_rms_kernel(
     uint32_t        group_size,
     uint32_t        block_rows,
     float           eps,
-    uint32_t        drop_anchor
+    uint32_t        drop_anchor,
+    int8_t         *__restrict__ out_xq = nullptr,
+    float          *__restrict__ out_xsc = nullptr
 ) {
     __shared__ float smem[8];
     const uint32_t t = blockIdx.x;
@@ -388,6 +395,7 @@ __global__ void __launch_bounds__(256) q4_df_dyn_conv_rms_kernel(
     yo[6] = q4_f32_to_bf16((vf[6] * inv) * w1.z); yo[7] = q4_f32_to_bf16((vf[7] * inv) * w1.w);
     const uint32_t out_r = drop_anchor ? ((t / block_rows) * (block_rows - 1u) + (local_r - 1u)) : t;
     *reinterpret_cast<uint4 *>(out_xn + (size_t)out_r * D + c0) = *reinterpret_cast<const uint4 *>(yo);
+    if (out_xq != nullptr) q4_df_emit_w32_i8(yo, out_r, D, out_xq, out_xsc);
 }
 
 /* Joint Q (16 heads) + K (2 heads) RMSNorm + RoPE (0 LDS, 0 barriers, exp2f + sincosf). */

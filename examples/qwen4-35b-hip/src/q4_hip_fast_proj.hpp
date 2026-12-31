@@ -228,8 +228,8 @@ static inline SfStatus q4_upload_stacked_f16_proj_fast(
     const size_t tot_raw = va.nbytes + vb.nbytes;
     SfStatus s = fl->ensure_dev(tot_raw, err, err_cap);
     if (s != SF_OK) return s;
-    if ((s = fl->stage_tv_to_dev_async(&va, fl->d_raw, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = fl->stage_tv_to_dev_async(&vb, fl->d_raw + va.nbytes, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = fl->stage_tv_parallel_to_dev_async(&va, fl->d_raw, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = fl->stage_tv_parallel_to_dev_async(&vb, fl->d_raw + va.nbytes, stream, err, err_cap)) != SF_OK) return s;
 
     const uint32_t nt = N >> 4u, ng = K >> 5u;
     const size_t wb = (size_t)N * K;
@@ -363,7 +363,7 @@ struct Q4ShardWarmer {
                 }
             }
         }
-        const size_t kChunk = (evict_on == 2) ? (4u * 1024u * 1024u) : (16u * 1024u * 1024u);
+        const size_t kChunk = (evict_on == 2) ? (8u * 1024u * 1024u) : (16u * 1024u * 1024u);
         uint64_t goff = 0u;
         for (uint32_t si : order) {
             char p[1024];

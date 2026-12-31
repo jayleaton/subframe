@@ -74,7 +74,11 @@ extern "C" SfStatus q4_backend_draft_load(
         goto fail;
     }
     q4_fast_load_madvise(st);
-    fl.init(16u * 1024u * 1024u, 8u);
+    fl.init(2u * 1024u * 1024u, 8u);
+    if (be->h_ple_pinned_buf[0] != nullptr && be->h_ple_pinned_buf[1] != nullptr && be->scratch_cap > 0u) {
+        fl.borrow_pin(be->h_ple_pinned_buf[0], be->h_ple_pinned_buf[1],
+                      (size_t)be->scratch_cap * be->cfg.hidden_size * 2u);
+    }
     df_warmer.start(params->drafter_dir, st, 0u, 2);
 
     {
@@ -269,10 +273,19 @@ static void q4_df_launch_propose_body(
 
     const uint32_t elem_blks = (total_rows * (D >> 3u) + 255u) / 256u;
     const float neg_log2_theta = -log2f(dr->cfg.rope_theta);
-    q4_df_rmsnorm_kernel<<<total_rows, 256, 0, stream>>>(dr->d_h, dr->layers[0].in_norm, dr->d_xn, total_rows, D, dr->cfg.rms_norm_eps);
+    const int pq_tot = (D == 2048u && total_rows > 16u && total_rows <= 64u && be->d_xh != nullptr
+                        && dr->layers[0].attn_kp.kind == Q4_PROJ_INT8_W32_TILED) ? 1 : 0;
+    const int pq_dr  = (D == 2048u && draft_rows > 16u && draft_rows <= 64u && be->d_xh != nullptr
+                        && dr->sel_proj.kind == Q4_PROJ_INT8_W32_TILED) ? 1 : 0;
+    int8_t *xq_tot = pq_tot ? reinterpret_cast<int8_t *>(be->d_xh) : nullptr;
+    float *xsc_tot = pq_tot ? reinterpret_cast<float *>(xq_tot + (((size_t)total_rows * D + 255u) & ~size_t(255u))) : nullptr;
+    int8_t *xq_dr  = pq_dr ? reinterpret_cast<int8_t *>(be->d_xh) : nullptr;
+    float *xsc_dr  = pq_dr ? reinterpret_cast<float *>(xq_dr + (((size_t)draft_rows * D + 255u) & ~size_t(255u))) : nullptr;
+    q4_df_rmsnorm_kernel<<<total_rows, 256, 0, stream>>>(
+        dr->d_h, dr->layers[0].in_norm, dr->d_xn, total_rows, D, dr->cfg.rms_norm_eps, xq_tot, xsc_tot);
     for (uint32_t l = 0u; l < dr->cfg.num_layers; ++l) {
         const Q4DfDevLayer &L = dr->layers[l];
-        q4_project<0>(dr->d_xn, L.attn_kp, dr->d_dyn, be->d_xh, total_rows, stream);
+        q4_project<0>(dr->d_xn, L.attn_kp, dr->d_dyn, be->d_xh, total_rows, stream, pq_tot);
         q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
             dr->d_xn, dr->d_dyn, L.attn_base_k, nullptr, dr->d_conv_out,
             total_rows, D, dr->cfg.conv_group_size, block_rows, 0u
@@ -302,7 +315,7 @@ static void q4_df_launch_propose_body(
         if (D == 2048u) {
             q4_df_dyn_conv_rms_kernel<<<total_rows, 256, 0, stream>>>(
                 dr->d_conv_out, dr->d_dyn, L.attn_base_k, dr->d_h, L.post_norm, dr->d_xn,
-                D, dr->cfg.conv_group_size, block_rows, dr->cfg.rms_norm_eps, 0u);
+                D, dr->cfg.conv_group_size, block_rows, dr->cfg.rms_norm_eps, 0u, xq_tot, xsc_tot);
         } else {
             q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
                 dr->d_conv_out, dr->d_dyn, L.attn_base_k, dr->d_h, dr->d_h,
@@ -310,7 +323,7 @@ static void q4_df_launch_propose_body(
             q4_df_rmsnorm_kernel<<<total_rows, 256, 0, stream>>>(dr->d_h, L.post_norm, dr->d_xn, total_rows, D, dr->cfg.rms_norm_eps);
         }
 
-        q4_project<0>(dr->d_xn, L.mlp_kp, dr->d_dyn, be->d_xh, total_rows, stream);
+        q4_project<0>(dr->d_xn, L.mlp_kp, dr->d_dyn, be->d_xh, total_rows, stream, pq_tot);
         q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
             dr->d_xn, dr->d_dyn, L.mlp_base_k, nullptr, dr->d_conv_out,
             total_rows, D, dr->cfg.conv_group_size, block_rows, 0u
@@ -349,7 +362,8 @@ static void q4_df_launch_propose_body(
                 dr->d_conv_out, dr->d_dyn, L.mlp_base_k, dr->d_h,
                 is_last ? dr->final_norm : dr->layers[l + 1u].in_norm,
                 dr->d_xn,
-                D, dr->cfg.conv_group_size, block_rows, dr->cfg.rms_norm_eps, is_last ? 1u : 0u);
+                D, dr->cfg.conv_group_size, block_rows, dr->cfg.rms_norm_eps, is_last ? 1u : 0u,
+                is_last ? xq_dr : xq_tot, is_last ? xsc_dr : xsc_tot);
         } else {
             q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
                 dr->d_conv_out, dr->d_dyn, L.mlp_base_k, dr->d_h, dr->d_h,
@@ -369,7 +383,7 @@ static void q4_df_launch_propose_body(
     if (be->comm.enabled) {
         q4_tp2_bcast_bf16(&be->comm, df_out, nullptr, (size_t)draft_rows * D, stream);
     }
-    q4_project<1>(df_out, dr->sel_proj, dr->d_sel, nullptr, draft_rows, stream);
+    q4_project<1>(df_out, dr->sel_proj, dr->d_sel, pq_dr ? be->d_xh : nullptr, draft_rows, stream, pq_dr);
     if (!q4_w10_head_screen_draft_topk(&be->head_screen, df_out, be->d_logits, be->d_out_max,
                                        be->d_out_top_ids, be->d_out_top_vals, draft_rows, tk, be->vocab_start, (int)narrow, stream)) {
         void *lmo = be->d_logits;
@@ -422,7 +436,9 @@ static SfStatus q4_df_run_graphed(
     Q4_HIP_CK(hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal), err, err_cap);
     q4_df_launch_propose_body(be, dr, num_slots, batch_w, narrow, be->stream);
     Q4_HIP_CK(hipStreamEndCapture(be->stream, &ent->graph), err, err_cap);
-    Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
+    if (!be->warmup_defer_instantiate) {
+        Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
+    }
     ent->key = key;
     if (!be->warmup_capture_only) Q4_HIP_CK(hipGraphLaunch(ent->exec, be->stream), err, err_cap);
     return SF_OK;

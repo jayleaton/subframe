@@ -127,12 +127,13 @@ q4_w10_sparse_vreg1_gate_meta_k(Q4W10VregMetaArgs ma) {
 #endif
 }
 
-void q4_w10_qsa_decode_meta(
+void q4_w10_qsa_decode_meta_v2(
     const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
     const void *slot_meta_ptr, size_t kv_l, size_t idx_pl,
     const uint32_t *pos, void *out_bf16,
     uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
-    int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream
+    int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream,
+    int skip_prep_pos
 ) {
     constexpr uint32_t kParts = 16u;
     constexpr long long kIdStride = 2052;
@@ -150,8 +151,10 @@ void q4_w10_qsa_decode_meta(
     off += q4_qsa_align256((size_t)M * heads * kParts * 256u * sizeof(float));
     float *parts_ms = (float *)(sc->arena + off);
 
-    q4_w10_qsa_prep_pos_k<<<(M + 255u) / 256u, 256u, 0, stream>>>(
-        pos, complete, ends, count, sparse, M, is_sparse);
+    if (!skip_prep_pos) {
+        q4_w10_qsa_prep_pos_k<<<(M + 255u) / 256u, 256u, 0, stream>>>(
+            pos, complete, ends, count, sparse, M, is_sparse);
+    }
 
     const Q4SlotExecMeta *meta = reinterpret_cast<const Q4SlotExecMeta *>(slot_meta_ptr);
     if (is_sparse && idx_q_f32 != nullptr) {
@@ -173,24 +176,25 @@ void q4_w10_qsa_decode_meta(
     }
 
     Q4W10VregMetaArgs ma{};
-    ma.base.q = q_f32;
-    ma.base.ids = is_sparse ? ids : nullptr;
-    ma.base.id_stride = kIdStride;
-    ma.base.count = count;
-    ma.base.sparse = is_sparse ? sparse : nullptr;
-    ma.base.parts_o = parts_o;
-    ma.base.parts_ms = parts_ms;
-    ma.base.qg = qg_bf16;
-    ma.base.out = out_bf16;
-    ma.base.flags = sc->exl3_flags;
-    ma.base.heads = (int)heads;
-    ma.base.kv_heads = (int)kv_heads;
-    ma.base.cap = (long long)max_seq;
-    ma.base.scale = scale;
-    ma.base.parts = (int)kParts;
-    ma.meta = meta;
-    ma.kv_l = kv_l;
+    ma.base.q = q_f32; ma.base.ids = is_sparse ? ids : nullptr; ma.base.id_stride = kIdStride;
+    ma.base.count = count; ma.base.sparse = is_sparse ? sparse : nullptr;
+    ma.base.parts_o = parts_o; ma.base.parts_ms = parts_ms; ma.base.qg = qg_bf16;
+    ma.base.out = out_bf16; ma.base.flags = sc->exl3_flags;
+    ma.base.heads = (int)heads; ma.base.kv_heads = (int)kv_heads;
+    ma.base.cap = (long long)max_seq; ma.base.scale = scale; ma.base.parts = (int)kParts;
+    ma.meta = meta; ma.kv_l = kv_l;
     q4_w10_sparse_vreg1_gate_meta_k<<<dim3(kv_heads, M, kParts), 256u, 0, stream>>>(ma);
+}
+
+void q4_w10_qsa_decode_meta(
+    const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
+    const void *slot_meta_ptr, size_t kv_l, size_t idx_pl,
+    const uint32_t *pos, void *out_bf16,
+    uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
+    int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream
+) {
+    q4_w10_qsa_decode_meta_v2(q_f32, qg_bf16, idx_q_f32, slot_meta_ptr, kv_l, idx_pl,
+        pos, out_bf16, M, heads, kv_heads, max_seq, is_sparse, scale, sc, stream, 0);
 }
 
 void q4_w10_qsa_prefill(

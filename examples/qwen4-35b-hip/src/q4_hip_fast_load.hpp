@@ -40,16 +40,23 @@ struct Q4FastLoadCtx {
     uint8_t *h_pin[2], *h_stage[2], *d_raw;
     size_t pin_cap[2], stage_cap[2], stage_off, d_raw_cap;
     hipEvent_t pin_ev[2], stage_ev[2];
-    uint8_t pin_armed[2], stage_armed[2];
+    uint8_t pin_armed[2], stage_armed[2], pin_borrowed[2];
     uint32_t next_bi, stage_bi, pool_threads;
     size_t stage_min_bytes;
     Q4LoadPool *pool;
     std::atomic<uint64_t> *read_bytes;
 
-    void init(size_t stage_min = 16u * 1024u * 1024u, uint32_t n_thr = 16u) {
+    void init(size_t stage_min = 4u * 1024u * 1024u, uint32_t n_thr = 16u) {
         memset(this, 0, sizeof(*this));
         stage_min_bytes = stage_min;
         pool_threads = n_thr;
+    }
+    void borrow_pin(void *p0, void *p1, size_t cap) {
+        if (p0 && p1 && cap > 0u) {
+            h_pin[0] = (uint8_t *)p0; h_pin[1] = (uint8_t *)p1;
+            pin_cap[0] = pin_cap[1] = cap;
+            pin_borrowed[0] = pin_borrowed[1] = 1u;
+        }
     }
     Q4LoadPool *get_pool() {
         if (!pool) { pool = new Q4LoadPool(); pool->init(pool_threads ? pool_threads : 16u); }
@@ -59,7 +66,7 @@ struct Q4FastLoadCtx {
         if (stream != nullptr) (void)hipStreamSynchronize(stream);
         for (int i = 0; i < 2; ++i) {
             if (pin_ev[i]) (void)hipEventDestroy(pin_ev[i]);
-            if (h_pin[i]) (void)hipHostFree(h_pin[i]);
+            if (h_pin[i] && !pin_borrowed[i]) (void)hipHostFree(h_pin[i]);
             if (stage_ev[i]) (void)hipEventDestroy(stage_ev[i]);
             if (h_stage[i]) (void)hipHostFree(h_stage[i]);
         }
@@ -71,7 +78,8 @@ struct Q4FastLoadCtx {
         if (!pin_ev[bi]) Q4_HIP_CK(hipEventCreateWithFlags(&pin_ev[bi], hipEventDisableTiming), err, err_cap);
         if (pin_armed[bi]) { Q4_HIP_CK(hipEventSynchronize(pin_ev[bi]), err, err_cap); pin_armed[bi] = 0u; }
         if (pin_cap[bi] < need) {
-            if (h_pin[bi]) { (void)hipHostFree(h_pin[bi]); h_pin[bi] = nullptr; pin_cap[bi] = 0u; }
+            if (h_pin[bi] && !pin_borrowed[bi]) (void)hipHostFree(h_pin[bi]);
+            h_pin[bi] = nullptr; pin_cap[bi] = 0u; pin_borrowed[bi] = 0u;
             const size_t alloc_b = (need < 32u * 1024u * 1024u) ? (32u * 1024u * 1024u) : need;
             Q4_HIP_CK(hipHostMalloc((void **)&h_pin[bi], alloc_b, hipHostMallocNonCoherent), err, err_cap);
             pin_cap[bi] = alloc_b;
@@ -128,33 +136,33 @@ struct Q4FastLoadCtx {
         *out_dev = d; if (bytes) *bytes += nbytes;
         return SF_OK;
     }
-    SfStatus upload_tv_parallel_async(const Q4TensorView *tv, void **out_dev, hipStream_t stream, size_t *bytes, char *err, size_t err_cap) {
+    SfStatus stage_tv_parallel_to_dev_async(const Q4TensorView *tv, void *d_dst, hipStream_t stream, char *err, size_t err_cap) {
         const size_t nbytes = tv->nbytes;
-        void *d = nullptr; Q4_HIP_CK(hipMalloc(&d, nbytes), err, err_cap);
-        if (nbytes <= 2u * 1024u * 1024u) {
-            SfStatus s = stage_tv_to_dev_async(tv, d, stream, err, err_cap);
-            if (s != SF_OK) { (void)hipFree(d); return s; }
-            *out_dev = d; if (bytes) *bytes += nbytes;
-            return SF_OK;
-        }
+        if (nbytes <= 1u * 1024u * 1024u) return stage_tv_to_dev_async(tv, d_dst, stream, err, err_cap);
         constexpr size_t kChunk = 32u * 1024u * 1024u;
         Q4LoadPool *lp = get_pool();
         for (size_t off = 0u; off < nbytes; off += kChunk) {
             const size_t clen = (nbytes - off < kChunk) ? (nbytes - off) : kChunk;
             const uint32_t bi = next_bi & 1u; next_bi ^= 1u;
             SfStatus s = ensure_pin(bi, clen, err, err_cap);
-            if (s != SF_OK) { (void)hipFree(d); return s; }
+            if (s != SF_OK) return s;
             uint8_t *dp = h_pin[bi];
             lp->run(lp->n_threads, [=](uint32_t t, uint32_t nt) {
                 const size_t b0 = (clen * t) / nt, b1 = (clen * (t + 1u)) / nt;
                 q4_tv_copy_bytes(tv, off + b0, b1 - b0, dp + b0);
             });
             if (read_bytes != nullptr) read_bytes->fetch_add((uint64_t)clen, std::memory_order_release);
-            Q4_HIP_CK(hipMemcpyAsync((uint8_t *)d + off, dp, clen, hipMemcpyHostToDevice, stream), err, err_cap);
+            Q4_HIP_CK(hipMemcpyAsync((uint8_t *)d_dst + off, dp, clen, hipMemcpyHostToDevice, stream), err, err_cap);
             Q4_HIP_CK(hipEventRecord(pin_ev[bi], stream), err, err_cap);
             pin_armed[bi] = 1u;
         }
-        *out_dev = d; if (bytes) *bytes += nbytes;
+        return SF_OK;
+    }
+    SfStatus upload_tv_parallel_async(const Q4TensorView *tv, void **out_dev, hipStream_t stream, size_t *bytes, char *err, size_t err_cap) {
+        void *d = nullptr; Q4_HIP_CK(hipMalloc(&d, tv->nbytes), err, err_cap);
+        SfStatus s = stage_tv_parallel_to_dev_async(tv, d, stream, err, err_cap);
+        if (s != SF_OK) { (void)hipFree(d); return s; }
+        *out_dev = d; if (bytes) *bytes += tv->nbytes;
         return SF_OK;
     }
     SfStatus upload_parallel_async(const void *src, size_t nbytes, void **out_dev, hipStream_t stream, size_t *bytes, char *err, size_t err_cap) {
@@ -318,21 +326,19 @@ static SfStatus q4_w10_load_hc_weights_gpu(
     SfStatus s = ctx->ensure_dev(raw_tot, err, err_cap);
     if (s != SF_OK) return s;
 
-    void *p0 = nullptr, *p1 = nullptr, *p2 = nullptr, *p3 = nullptr;
-    const size_t b0 = n_down * 8192u;
-    const size_t b1 = n_down * 64u * sizeof(float);
-    const size_t b2 = 8192u * 256u;
-    const size_t b3 = 8192u * 2u * sizeof(float);
-    Q4_HIP_CK(hipMalloc(&p0, b0), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&p1, b1), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&p2, b2), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&p3, b3), err, err_cap);
+    auto al256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+    const size_t b0 = n_down * 8192u, b1 = n_down * 64u * sizeof(float);
+    const size_t b2 = 8192u * 256u, b3 = 8192u * 2u * sizeof(float);
+    const size_t o1 = al256(b0), o2 = o1 + al256(b1), o3 = o2 + al256(b2), tot_b = o3 + al256(b3);
+    uint8_t *slab = nullptr;
+    Q4_HIP_CK(hipMalloc((void **)&slab, tot_b), err, err_cap);
+    void *p0 = slab, *p1 = slab + o1, *p2 = slab + o2, *p3 = slab + o3;
 
-    if ((s = ctx->stage_tv_to_dev_async(&tv_dn, ctx->d_raw + dn_off, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = ctx->stage_tv_parallel_to_dev_async(&tv_dn, ctx->d_raw + dn_off, stream, err, err_cap)) != SF_OK) { (void)hipFree(slab); return s; }
     if (has_inject) {
-        if ((s = ctx->stage_tv_to_dev_async(&tv_inj, ctx->d_raw + inj_off, stream, err, err_cap)) != SF_OK) return s;
+        if ((s = ctx->stage_tv_to_dev_async(&tv_inj, ctx->d_raw + inj_off, stream, err, err_cap)) != SF_OK) { (void)hipFree(slab); return s; }
     }
-    if ((s = ctx->stage_tv_to_dev_async(&tv_up, ctx->d_raw + up_off, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = ctx->stage_tv_parallel_to_dev_async(&tv_up, ctx->d_raw + up_off, stream, err, err_cap)) != SF_OK) { (void)hipFree(slab); return s; }
 
     q4_w10_hc_quant_pack_dn_kernel<<<dim3(64u, (uint32_t)n_down), 32u, 0, stream>>>(
         ctx->d_raw + dn_off, tv_dn.dtype,
@@ -343,10 +349,11 @@ static SfStatus q4_w10_load_hc_weights_gpu(
         ctx->d_raw + up_off, tv_up.dtype, (uint32_t *)p2, (float *)p3
     );
 
+    w->slab = slab;
     w->dn_q = (int8_t *)p0; w->dn_sc = (float *)p1;
     w->up_q = (int8_t *)p2; w->up_sc = (float *)p3;
     w->n_down = (uint32_t)n_down;
-    if (bytes != nullptr) *bytes += b0 + b1 + b2 + b3;
+    if (bytes != nullptr) *bytes += tot_b;
     return SF_OK;
 }
 
@@ -410,7 +417,10 @@ static SfStatus q4_load_moe_experts_fast(
     char epfx[128];
     const int epfx_len = snprintf(epfx, sizeof(epfx), "%slayers.%u.mlp.experts.", st->lm_prefix, layer_id);
     Q4LoadPool *lp = ctx->get_pool();
-    constexpr uint32_t kExpBlk = 64u;
+    const size_t per_e = gu_stride * 2u + dn_stride + k_f16 * 3u + i_f16 * 3u + 256u;
+    uint32_t kExpBlk = (uint32_t)((32u * 1024u * 1024u - 4096u) / per_e);
+    if (kExpBlk < 1u) kExpBlk = 1u;
+    if (kExpBlk > 16u) kExpBlk = 16u;
     for (uint32_t c0 = 0u; c0 < e_count; c0 += kExpBlk) {
         const uint32_t c_cnt = (e_count - c0 < kExpBlk) ? (e_count - c0) : kExpBlk;
         const size_t c_gt = gu_stride * c_cnt, c_ut = gu_stride * c_cnt, c_dt = dn_stride * c_cnt;
@@ -560,7 +570,7 @@ static inline SfStatus q4_df_upload_quant_gpu(
     void *dw = nullptr, *ds = nullptr;
     Q4_HIP_CK(hipMalloc(&dw, wb), err, err_cap);
     Q4_HIP_CK(hipMalloc(&ds, sb), err, err_cap);
-    if ((s = ctx->stage_tv_to_dev_async(&tv, ctx->d_raw, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = ctx->stage_tv_parallel_to_dev_async(&tv, ctx->d_raw, stream, err, err_cap)) != SF_OK) return s;
     if (is_affine4) {
         q4_df_quant_affine4_kernel<<<dim3(nt_cnt, ng), 32u, 0, stream>>>((const uint16_t *)ctx->d_raw, (uint32_t *)dw, (uint32_t *)ds, K, ng);
         out_p->kind = Q4_PROJ_AFFINE4_W32_TILED;

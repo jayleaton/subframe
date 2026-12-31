@@ -17,6 +17,7 @@
 #include <cstring>
 
 struct Q4W10HcWeights {
+    uint8_t *slab;    /* optional single contiguous slab backing dn_q/dn_sc/up_q/up_sc */
     int8_t  *dn_q;    /* packed W12 [n_down, 8192] int8 */
     float   *dn_sc;   /* [n_down, 64] f32 per-128 block scales */
     int8_t  *up_q;    /* packed W12 [8192, 256] int8 */
@@ -25,6 +26,7 @@ struct Q4W10HcWeights {
 };
 
 struct Q4W10MoeTable {
+    uint8_t  *slab;   /* optional single contiguous slab backing all 12 table arrays */
     uint64_t *tp_g;   /* [257] device pointers to gate trellis */
     uint64_t *tp_u;   /* [257] device pointers to up trellis */
     uint64_t *tp_d;   /* [257] device pointers to down trellis */
@@ -190,6 +192,16 @@ void q4_w10_hc_norm_gates_mix_iu8(
     uint32_t rows, float eps, hipStream_t stream
 );
 
+int q4_w10_hc_norm_gates_mix_iu8_ext(
+    void *h_cur, const void *branch, const void *inj_in, void *x_out,
+    int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w,
+    void *act, void *inj_out, void *mixed, void *hc_work,
+    uint32_t rows, float eps,
+    uint16_t *const *tap_slot_rings, const uint32_t *tap_pos,
+    int tap_slot, uint32_t tap_n_taps, uint32_t tap_ring_rows,
+    hipStream_t stream
+);
+
 struct Q4W10HcTp2Peer {
     const void     *local_recv;
     const uint32_t *dev_epoch;
@@ -235,6 +247,13 @@ void q4_w10_moe_decode_m1(
 
 void q4_w10_moe_decode_verify(
     const float *logits257, const void *x_bf16, const Q4W10MoeTable *tbl,
+    void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k,
+    Q4W10Scratch *sc, hipStream_t stream
+);
+
+void q4_w10_moe_router_verify(
+    const void *router257_w, int router_is_f16, float *logits257,
+    const void *x_bf16, const Q4W10MoeTable *tbl,
     void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k,
     Q4W10Scratch *sc, hipStream_t stream
 );
@@ -289,6 +308,15 @@ void q4_w10_qsa_decode_meta(
     const uint32_t *pos, void *out_bf16,
     uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
     int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream
+);
+
+void q4_w10_qsa_decode_meta_v2(
+    const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
+    const void *slot_meta_ptr, size_t kv_l, size_t idx_pl,
+    const uint32_t *pos, void *out_bf16,
+    uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
+    int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream,
+    int skip_prep_pos
 );
 
 void q4_w10_qsa_prefill(

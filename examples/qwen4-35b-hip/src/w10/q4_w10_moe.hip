@@ -251,9 +251,43 @@ q4_w10_router257_k2048_f16_k(
     uint32_t        M
 ) {
 #if TF_DEVICE_WMMA_GFX12
-    tf_exl3::router257_k2048_f16_body(x_bf16, w_f16, out_257, M);
+    __shared__ float s_red[8][16][16];
+    tf_exl3::router257_k2048_f16_body(s_red, x_bf16, w_f16, out_257, M);
 #else
     (void)x_bf16; (void)w_f16; (void)out_257; (void)M;
+    __builtin_trap();
+#endif
+}
+
+template <int NWORDS>
+__global__ void __launch_bounds__(256)
+q4_w10_router257_select_compact_k(
+    const uint16_t *__restrict__ x_bf16, const uint16_t *__restrict__ w_f16,
+    float *__restrict__ out_257, uint32_t *__restrict__ flags,
+    float *__restrict__ wts, int *__restrict__ members,
+    uint32_t *__restrict__ work_items, int *__restrict__ work_meta,
+    uint32_t M, int E, int top_k, int include_shared, int chunk
+) {
+#if TF_DEVICE_WMMA_GFX12
+    __shared__ union { float s_red[8][16][16]; tf_exl3::RouterCompactSm<NWORDS> sm; } u;
+    __shared__ int is_last;
+    tf_exl3::router257_k2048_f16_body(u.s_red, x_bf16, w_f16, out_257, M);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    tf_exl3::lds_barrier();
+    if (threadIdx.x == 0u) {
+        const uint32_t total_wgs = 17u * ((M + 15u) >> 4u);
+        const uint32_t prev = __scoped_atomic_fetch_add(flags, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        is_last = (prev == total_wgs - 1u) ? 1 : 0;
+        if (is_last) __scoped_atomic_store_n(flags, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    }
+    tf_exl3::lds_barrier();
+    if (!is_last) return;
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+    tf_exl3::router_select_group_compact<256, NWORDS>(
+        u.sm, out_257, wts, members, work_items, work_meta, (int)M, E, top_k, include_shared, chunk);
+#else
+    (void)x_bf16; (void)w_f16; (void)out_257; (void)flags; (void)wts; (void)members;
+    (void)work_items; (void)work_meta; (void)M; (void)E; (void)top_k; (void)include_shared; (void)chunk;
     __builtin_trap();
 #endif
 }
@@ -326,48 +360,21 @@ void q4_w10_moe_decode_m1(
     float *z_down = (float *)(sc->arena + off);
 
     tf_exl3::Exl3FusedGateUpM1Args ga{};
-    ga.logits = logits257;
-    ga.x = x_bf16;
-    ga.suh_g = (const __half *)tbl->suh_g;
-    ga.suh_u = (const __half *)tbl->suh_u;
-    ga.tp_g = tbl->tp_g;
-    ga.tp_u = tbl->tp_u;
-    ga.k2_g = tbl->k2_g;
-    ga.k2_u = tbl->k2_u;
-    ga.pick = pick;
-    ga.wts = wts;
-    ga.z_gu = z_gu;
-    ga.svh_g = (const __half *)tbl->svh_g;
-    ga.svh_u = (const __half *)tbl->svh_u;
-    ga.suh_d = (const __half *)tbl->suh_d;
-    ga.xd = xd;
-    ga.flags = sc->exl3_flags;
-    ga.x_kind = 2; /* BF16 */
-    ga.E = (int)experts;
-    ga.top_k = (int)top_k;
-    ga.include_shared = 1;
-    ga.K = (int)d;
-    ga.N = (int)inter;
-    ga.SK = (int)sk_gu;
-    ga.strips = 0;
-    ga.limit = 0.0f;
+    ga.logits = logits257; ga.x = x_bf16;
+    ga.suh_g = (const __half *)tbl->suh_g; ga.suh_u = (const __half *)tbl->suh_u;
+    ga.tp_g = tbl->tp_g; ga.tp_u = tbl->tp_u; ga.k2_g = tbl->k2_g; ga.k2_u = tbl->k2_u;
+    ga.pick = pick; ga.wts = wts; ga.z_gu = z_gu;
+    ga.svh_g = (const __half *)tbl->svh_g; ga.svh_u = (const __half *)tbl->svh_u;
+    ga.suh_d = (const __half *)tbl->suh_d; ga.xd = xd; ga.flags = sc->exl3_flags;
+    ga.x_kind = 2; ga.E = (int)experts; ga.top_k = (int)top_k; ga.include_shared = 1;
+    ga.K = (int)d; ga.N = (int)inter; ga.SK = (int)sk_gu; ga.strips = 0; ga.limit = 0.0f;
     q4_w10_moe_gateup_fused_m1_k<<<dim3(inter / 128u, slots, sk_gu * 2u), 256u, 0, stream>>>(ga);
 
     tf_exl3::Exl3DownSk2CombineM1Args da{};
-    da.xd = xd;
-    da.tp_d = tbl->tp_d;
-    da.k2_d = tbl->k2_d;
-    da.svh_d = (const __half *)tbl->svh_d;
-    da.pick = pick;
-    da.wts = wts;
-    da.z_down = z_down;
-    da.flags = sc->exl3_flags;
-    da.out = out;
-    da.y_kind = out_is_f32 ? 0 : 2;
-    da.I = (int)inter;
-    da.D = (int)d;
-    da.slots = (int)slots;
-    da.strips = 0;
+    da.xd = xd; da.tp_d = tbl->tp_d; da.k2_d = tbl->k2_d; da.svh_d = (const __half *)tbl->svh_d;
+    da.pick = pick; da.wts = wts; da.z_down = z_down; da.flags = sc->exl3_flags;
+    da.out = out; da.y_kind = out_is_f32 ? 0 : 2;
+    da.I = (int)inter; da.D = (int)d; da.slots = (int)slots; da.strips = 0;
     q4_w10_moe_down_sk2_combine_m1_k<<<dim3(d / 128u, slots, 2u), 128u, 0, stream>>>(da);
 }
 
@@ -377,11 +384,13 @@ static inline bool q4_moe_v2_pair_ok(uint32_t kr, uint32_t ks) {
         || (kr == 8u && ks == 8u);
 }
 
-void q4_w10_moe_decode_verify(
-    const float *logits257, const void *x_bf16, const Q4W10MoeTable *tbl,
+static void q4_w10_moe_verify_impl(
+    const void *router257_w, int router_is_f16, float *logits257_mut, const float *logits257_in,
+    const void *x_bf16, const Q4W10MoeTable *tbl,
     void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k,
     Q4W10Scratch *sc, hipStream_t stream
 ) {
+    const float *logits257 = (router257_w != nullptr) ? logits257_mut : logits257_in;
     const uint32_t inter = tbl->inter_local;
     const uint32_t slots = top_k + 1u;
     const uint32_t pairs = rows * slots;
@@ -409,18 +418,19 @@ void q4_w10_moe_decode_verify(
         __half *xd = (__half *)(sc->arena + off); off += q4_w10_align256((size_t)pairs * inter * sizeof(__half));
         float *y_out = (float *)(sc->arena + off);
 
-        if (pairs <= 64u) {
-            q4_w10_moe_select_compact_k<512, 2><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
-                logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
-        } else if (pairs <= 160u) {
-            q4_w10_moe_select_compact_k<512, 5><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
-                logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
-        } else if (pairs <= 320u) {
-            q4_w10_moe_select_compact_k<1024, 10><<<dim3(1u, 1u, 1u), 1024u, 0, stream>>>(
-                logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
+        if (router257_w != nullptr && router_is_f16 && d == 2048u && rows >= 2u && rows <= 16u) {
+            const dim3 rg(17u, (rows + 15u) >> 4u, 1u);
+            const uint16_t *x16 = (const uint16_t *)x_bf16, *w16 = (const uint16_t *)router257_w;
+            if (pairs <= 64u)       q4_w10_router257_select_compact_k<2><<<rg, 256u, 0, stream>>>(x16, w16, logits257_mut, sc->exl3_flags, wts, members, work_items, work_meta, rows, (int)experts, (int)top_k, 1, (int)chunk);
+            else if (pairs <= 160u) q4_w10_router257_select_compact_k<5><<<rg, 256u, 0, stream>>>(x16, w16, logits257_mut, sc->exl3_flags, wts, members, work_items, work_meta, rows, (int)experts, (int)top_k, 1, (int)chunk);
+            else if (pairs <= 320u) q4_w10_router257_select_compact_k<10><<<rg, 256u, 0, stream>>>(x16, w16, logits257_mut, sc->exl3_flags, wts, members, work_items, work_meta, rows, (int)experts, (int)top_k, 1, (int)chunk);
+            else                    q4_w10_router257_select_compact_k<18><<<rg, 256u, 0, stream>>>(x16, w16, logits257_mut, sc->exl3_flags, wts, members, work_items, work_meta, rows, (int)experts, (int)top_k, 1, (int)chunk);
         } else {
-            q4_w10_moe_select_compact_k<1024, 18><<<dim3(1u, 1u, 1u), 1024u, 0, stream>>>(
-                logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
+            if (router257_w != nullptr) q4_w10_router257_wmma(x_bf16, router257_w, router_is_f16, logits257_mut, rows, d, sc, stream);
+            if (pairs <= 64u)       q4_w10_moe_select_compact_k<512, 2><<<1u, 512u, 0, stream>>>(logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
+            else if (pairs <= 160u) q4_w10_moe_select_compact_k<512, 5><<<1u, 512u, 0, stream>>>(logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
+            else if (pairs <= 320u) q4_w10_moe_select_compact_k<1024, 10><<<1u, 1024u, 0, stream>>>(logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
+            else                    q4_w10_moe_select_compact_k<1024, 18><<<1u, 1024u, 0, stream>>>(logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
         }
 
         tf_exl3::GateUpVerifyArgs ga{};
@@ -461,6 +471,9 @@ void q4_w10_moe_decode_verify(
         return;
     }
 
+    if (router257_w != nullptr) {
+        q4_w10_router257_wmma(x_bf16, router257_w, router_is_f16, logits257_mut, rows, d, sc, stream);
+    }
     const uint32_t chunk = (rows > 8u) ? 8u : 0u;
     const uint32_t xcap = (chunk != 0u) ? (pairs / chunk + 1u) : 0u;
     const uint32_t sk_gu = (rows <= 8u)
@@ -501,64 +514,24 @@ void q4_w10_moe_decode_verify(
     }
 
     tf_exl3::Exl3FusedGateUpVerifyArgs ga{};
-    ga.x = x_bf16;
-    ga.suh_g = (const __half *)tbl->suh_g;
-    ga.suh_u = (const __half *)tbl->suh_u;
-    ga.tp_g = tbl->tp_g;
-    ga.tp_u = tbl->tp_u;
-    ga.k2_g = tbl->k2_g;
-    ga.k2_u = tbl->k2_u;
-    ga.uids = uids;
-    ga.ucount = ucount;
-    ga.members = members;
-    ga.z_gu = z_gu;
-    ga.x_kind = 2;
-    ga.K = (int)d;
-    ga.N = (int)inter;
-    ga.P = (int)pairs;
-    ga.SK = (int)sk_gu;
-    ga.maxm = (int)rows;
-    ga.slots = (int)slots;
-    ga.strips = 0;
-    ga.svh_g = (const __half *)tbl->svh_g;
-    ga.svh_u = (const __half *)tbl->svh_u;
-    ga.suh_d = (const __half *)tbl->suh_d;
-    ga.xd = xd;
-    ga.flags = sc->exl3_flags;
-    ga.limit = 0.0f;
-    ga.xitems = xitems;
-    ga.xcap = (int)xcap;
-    ga.chunk = (int)chunk;
+    ga.x = x_bf16; ga.suh_g = (const __half *)tbl->suh_g; ga.suh_u = (const __half *)tbl->suh_u;
+    ga.tp_g = tbl->tp_g; ga.tp_u = tbl->tp_u; ga.k2_g = tbl->k2_g; ga.k2_u = tbl->k2_u;
+    ga.uids = uids; ga.ucount = ucount; ga.members = members; ga.z_gu = z_gu;
+    ga.x_kind = 2; ga.K = (int)d; ga.N = (int)inter; ga.P = (int)pairs;
+    ga.SK = (int)sk_gu; ga.maxm = (int)rows; ga.slots = (int)slots; ga.strips = 0;
+    ga.svh_g = (const __half *)tbl->svh_g; ga.svh_u = (const __half *)tbl->svh_u;
+    ga.suh_d = (const __half *)tbl->suh_d; ga.xd = xd; ga.flags = sc->exl3_flags;
+    ga.limit = 0.0f; ga.xitems = xitems; ga.xcap = (int)xcap; ga.chunk = (int)chunk;
 
     tf_exl3::Exl3FusedDownVerifyArgs da{};
-    da.z_gu = z_gu;
-    da.svh_g = (const __half *)tbl->svh_g;
-    da.svh_u = (const __half *)tbl->svh_u;
-    da.suh_d = (const __half *)tbl->suh_d;
-    da.tp_d = tbl->tp_d;
-    da.k2_d = tbl->k2_d;
-    da.svh_d = (const __half *)tbl->svh_d;
-    da.wts = nullptr;
-    da.uids = uids;
-    da.ucount = ucount;
-    da.members = members;
-    da.y_out = y_out;
-    da.I = (int)inter;
-    da.D = (int)d;
-    da.P = (int)pairs;
-    da.SK_gu = (int)sk_gu;
-    da.maxm = (int)rows;
-    da.strips = 0;
-    da.limit = 0.0f;
-    da.xd = xd;
-    da.out = out;
-    da.flags = sc->exl3_flags;
-    da.comb_wts = wts;
-    da.out_kind = out_is_f32 ? 0 : 2;
-    da.slots = (int)slots;
-    da.xitems = xitems;
-    da.xcap = (int)xcap;
-    da.chunk = (int)chunk;
+    da.z_gu = z_gu; da.svh_g = (const __half *)tbl->svh_g; da.svh_u = (const __half *)tbl->svh_u;
+    da.suh_d = (const __half *)tbl->suh_d; da.tp_d = tbl->tp_d; da.k2_d = tbl->k2_d;
+    da.svh_d = (const __half *)tbl->svh_d; da.wts = nullptr; da.uids = uids;
+    da.ucount = ucount; da.members = members; da.y_out = y_out;
+    da.I = (int)inter; da.D = (int)d; da.P = (int)pairs; da.SK_gu = (int)sk_gu;
+    da.maxm = (int)rows; da.strips = 0; da.limit = 0.0f; da.xd = xd; da.out = out;
+    da.flags = sc->exl3_flags; da.comb_wts = wts; da.out_kind = out_is_f32 ? 0 : 2;
+    da.slots = (int)slots; da.xitems = xitems; da.xcap = (int)xcap; da.chunk = (int)chunk;
 
     const uint32_t grid_y = max_u + xcap;
     if (rows <= 8u || chunk != 0u) {
@@ -572,4 +545,21 @@ void q4_w10_moe_decode_verify(
         q4_w10_moe_gateup_fused_m16_k<<<dim3(inter / 128u, grid_y, sk_gu * 2u), 512u, lds_gu, stream>>>(ga);
         q4_w10_moe_down_fused_m16_k<<<dim3(d / 128u, grid_y, 1u), 512u, lds_dn, stream>>>(da);
     }
+}
+
+void q4_w10_moe_decode_verify(
+    const float *logits257, const void *x_bf16, const Q4W10MoeTable *tbl,
+    void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k,
+    Q4W10Scratch *sc, hipStream_t stream
+) {
+    q4_w10_moe_verify_impl(nullptr, 0, nullptr, logits257, x_bf16, tbl, out, out_is_f32, rows, d, experts, top_k, sc, stream);
+}
+
+void q4_w10_moe_router_verify(
+    const void *router257_w, int router_is_f16, float *logits257,
+    const void *x_bf16, const Q4W10MoeTable *tbl,
+    void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k,
+    Q4W10Scratch *sc, hipStream_t stream
+) {
+    q4_w10_moe_verify_impl(router257_w, router_is_f16, logits257, logits257, x_bf16, tbl, out, out_is_f32, rows, d, experts, top_k, sc, stream);
 }

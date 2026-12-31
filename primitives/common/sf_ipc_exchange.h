@@ -11,8 +11,8 @@
  *   - Seeded deterministically from SfTopologyConfig::rendezvous_port + tag.
  *   - Uses Linux abstract namespace sockets by default (no leftover files on
  *     crash) and supports portable filesystem sockets via flag or on non-Linux.
- *   - Bounded by a monotonic poll() timeout so a failed rank never hangs startup.
- *   - World size 1 is a direct memcpy fast path (zero syscalls).
+ *   - Bounded by non-blocking sockets + monotonic poll() timeout so stalled peers never hang.
+ *   - World size 1 is an alias-safe memmove fast path (zero syscalls).
  */
 #ifndef SF_IPC_EXCHANGE_H
 #define SF_IPC_EXCHANGE_H
@@ -24,6 +24,7 @@
 #include "subframe_core.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -160,13 +161,16 @@ static inline SfStatus sf_ipc_build_addr_(
     return SF_OK;
 }
 
-static inline void sf_ipc_configure_socket_(int fd) {
+static inline SfStatus sf_ipc_configure_socket_(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+        return SF_ERR_IO;
+    }
 #if defined(SO_NOSIGPIPE)
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
-#else
-    (void)fd;
 #endif
+    return SF_OK;
 }
 
 static inline SfStatus sf_ipc_wait_fd_(int fd, short events, uint64_t deadline_ms) {
@@ -198,12 +202,7 @@ static inline SfStatus sf_ipc_wait_fd_(int fd, short events, uint64_t deadline_m
     }
 }
 
-static inline SfStatus sf_ipc_send_all_(
-    int fd,
-    const void *buf,
-    size_t len,
-    uint64_t deadline_ms
-) {
+static inline SfStatus sf_ipc_send_all_(int fd, const void *buf, size_t len, uint64_t deadline_ms) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0u;
     int send_flags = 0;
@@ -218,7 +217,7 @@ static inline SfStatus sf_ipc_send_all_(
         ssize_t n = send(fd, p + off, len - off, send_flags);
         if (n > 0) {
             off += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             continue;
         } else {
             return SF_ERR_IO;
@@ -227,12 +226,7 @@ static inline SfStatus sf_ipc_send_all_(
     return SF_OK;
 }
 
-static inline SfStatus sf_ipc_recv_all_(
-    int fd,
-    void *buf,
-    size_t len,
-    uint64_t deadline_ms
-) {
+static inline SfStatus sf_ipc_recv_all_(int fd, void *buf, size_t len, uint64_t deadline_ms) {
     uint8_t *p = (uint8_t *)buf;
     size_t off = 0u;
     while (off < len) {
@@ -243,7 +237,7 @@ static inline SfStatus sf_ipc_recv_all_(
         ssize_t n = recv(fd, p + off, len - off, 0);
         if (n > 0) {
             off += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             continue;
         } else {
             return SF_ERR_IO;
@@ -275,7 +269,6 @@ static inline SfStatus sf_ipc_allgather_rank0_(
     if (listen_fd < 0) {
         return SF_ERR_IO;
     }
-    sf_ipc_configure_socket_(listen_fd);
 
     SfStatus result = SF_ERR_IO;
     uint8_t *out_bytes = (uint8_t *)all_blobs_out;
@@ -284,6 +277,9 @@ static inline SfStatus sf_ipc_allgather_rank0_(
     SfIpcExchangeMsgHeader bcast;
     memset(&bcast, 0, sizeof(bcast));
 
+    if (sf_ipc_configure_socket_(listen_fd) != SF_OK) {
+        goto cleanup;
+    }
     if (bind(listen_fd, (const struct sockaddr *)addr, addr_len) != 0) {
         goto cleanup;
     }
@@ -291,7 +287,7 @@ static inline SfStatus sf_ipc_allgather_rank0_(
         goto cleanup;
     }
 
-    memcpy(out_bytes, local_blob, blob_bytes);
+    memmove(out_bytes, local_blob, blob_bytes);
 
     while (received < world_size) {
         SfStatus wst = sf_ipc_wait_fd_(listen_fd, POLLIN, deadline_ms);
@@ -301,13 +297,17 @@ static inline SfStatus sf_ipc_allgather_rank0_(
         }
         int cfd = accept(listen_fd, NULL, NULL);
         if (cfd < 0) {
-            if (errno == EINTR) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             result = SF_ERR_IO;
             goto cleanup;
         }
-        sf_ipc_configure_socket_(cfd);
+        if (sf_ipc_configure_socket_(cfd) != SF_OK) {
+            close(cfd);
+            result = SF_ERR_IO;
+            goto cleanup;
+        }
 
         SfIpcExchangeMsgHeader hdr;
         memset(&hdr, 0, sizeof(hdr));
@@ -388,16 +388,37 @@ static inline SfStatus sf_ipc_allgather_follower_(
         if (fd < 0) {
             return SF_ERR_IO;
         }
-        sf_ipc_configure_socket_(fd);
-
+        if (sf_ipc_configure_socket_(fd) != SF_OK) {
+            close(fd);
+            return SF_ERR_IO;
+        }
         if (connect(fd, (const struct sockaddr *)addr, addr_len) == 0) {
             break;
         }
         int err = errno;
+        if (err == EINPROGRESS) {
+            SfStatus wst = sf_ipc_wait_fd_(fd, POLLOUT, deadline_ms);
+            int so_err = 0;
+            socklen_t so_len = (socklen_t)sizeof(so_err);
+            if (wst == SF_OK
+                && getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0
+                && so_err == 0) {
+                break;
+            }
+            if (wst != SF_OK && sf_ipc_remaining_ms_(deadline_ms) <= 0) {
+                close(fd);
+                return SF_ERR_IO;
+            }
+            if (so_err == 0) {
+                (void)getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len);
+            }
+            err = (so_err != 0) ? so_err : ECONNREFUSED;
+        }
         close(fd);
         fd = -1;
 
-        if (err != ENOENT && err != ECONNREFUSED && err != EAGAIN && err != EINTR) {
+        if (err != ENOENT && err != ECONNREFUSED && err != EAGAIN
+            && err != EWOULDBLOCK && err != EINTR) {
             return SF_ERR_IO;
         }
         int rem = sf_ipc_remaining_ms_(deadline_ms);
@@ -473,7 +494,7 @@ static inline SfStatus sf_ipc_allgather_blobs_ex(
     }
 
     if (world_size == 1u) {
-        memcpy(all_blobs_out, local_blob, blob_bytes);
+        memmove(all_blobs_out, local_blob, blob_bytes);
         return SF_OK;
     }
 
@@ -487,13 +508,7 @@ static inline SfStatus sf_ipc_allgather_blobs_ex(
     unlink_path[0] = '\0';
 
     SfStatus st = sf_ipc_build_addr_(
-        rendezvous_port,
-        tag,
-        flags,
-        &addr,
-        &addr_len,
-        unlink_path,
-        sizeof(unlink_path)
+        rendezvous_port, tag, flags, &addr, &addr_len, unlink_path, sizeof(unlink_path)
     );
     if (st != SF_OK) {
         return st;
@@ -504,72 +519,36 @@ static inline SfStatus sf_ipc_allgather_blobs_ex(
 
     if (rank == 0u) {
         return sf_ipc_allgather_rank0_(
-            world_size,
-            &addr,
-            addr_len,
-            unlink_path,
-            local_blob,
-            blob_bytes,
-            all_blobs_out,
+            world_size, &addr, addr_len, unlink_path, local_blob, blob_bytes, all_blobs_out,
             deadline_ms
         );
     }
     return sf_ipc_allgather_follower_(
-        world_size,
-        rank,
-        &addr,
-        addr_len,
-        local_blob,
-        blob_bytes,
-        all_blobs_out,
-        deadline_ms
+        world_size, rank, &addr, addr_len, local_blob, blob_bytes, all_blobs_out, deadline_ms
     );
 }
 
 static inline SfStatus sf_ipc_allgather_blobs(
-    uint32_t world_size,
-    uint32_t rank,
-    uint32_t rendezvous_port,
-    const char *tag,
-    const void *local_blob,
-    size_t blob_bytes,
-    void *all_blobs_out,
-    uint32_t timeout_ms
+    uint32_t world_size, uint32_t rank, uint32_t rendezvous_port, const char *tag,
+    const void *local_blob, size_t blob_bytes, void *all_blobs_out, uint32_t timeout_ms
 ) {
     return sf_ipc_allgather_blobs_ex(
-        world_size,
-        rank,
-        rendezvous_port,
-        tag,
-        local_blob,
-        blob_bytes,
-        all_blobs_out,
-        timeout_ms,
-        0u
+        world_size, rank, rendezvous_port, tag, local_blob, blob_bytes, all_blobs_out,
+        timeout_ms, 0u
     );
 }
 
 /* Convenience wrapper seeded directly from SfTopologyConfig. */
 static inline SfStatus sf_ipc_allgather_blobs_topo(
-    const SfTopologyConfig *topo,
-    const char *tag,
-    const void *local_blob,
-    size_t blob_bytes,
-    void *all_blobs_out,
-    uint32_t timeout_ms
+    const SfTopologyConfig *topo, const char *tag, const void *local_blob,
+    size_t blob_bytes, void *all_blobs_out, uint32_t timeout_ms
 ) {
     if (topo == NULL || topo->struct_size < (uint32_t)sizeof(SfTopologyConfig)) {
         return SF_ERR_INVALID_ARG;
     }
     return sf_ipc_allgather_blobs(
-        topo->world_size,
-        topo->global_rank,
-        topo->rendezvous_port,
-        tag,
-        local_blob,
-        blob_bytes,
-        all_blobs_out,
-        timeout_ms
+        topo->world_size, topo->global_rank, topo->rendezvous_port, tag,
+        local_blob, blob_bytes, all_blobs_out, timeout_ms
     );
 }
 

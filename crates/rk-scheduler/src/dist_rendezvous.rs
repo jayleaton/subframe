@@ -109,15 +109,19 @@ impl CoordinatorRendezvous {
     }
 
     /// Accept all `world_size - 1` followers, validate their rank coordinates, and broadcast
-    /// `Welcome` so followers begin `core_create` + `core_load_weights` + `core_warmup`
-    /// concurrently with Rank 0.
+    /// `Welcome` (with `WELCOME_FLAG_SKIP_WARMUP` set) so followers begin `core_create` +
+    /// `core_load_weights` concurrently with Rank 0 without executing a collective
+    /// `subframe.warmup.v1`.
+    ///
+    /// Callers that execute `core_warmup()` on Rank 0 in lockstep with followers (such as
+    /// `EngineHandle::spawn_distributed`) opt in via [`Self::accept_all_with_warmup`].
     pub fn accept_all(
         self,
         has_drafter: bool,
         max_batch_slots: u32,
         max_seq_len: u32,
     ) -> Result<AcceptedFollowers, EngineError> {
-        self.accept_all_with_warmup(has_drafter, max_batch_slots, max_seq_len, true)
+        self.accept_all_with_warmup(has_drafter, max_batch_slots, max_seq_len, false)
     }
 
     /// Accept all `world_size - 1` followers with explicit lockstep `subframe.warmup.v1` control.

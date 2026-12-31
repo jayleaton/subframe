@@ -175,6 +175,12 @@ static inline SfStatus sf_hip_p2p_barrier_init(
  * stores over PCIe or xGMI are globally ordered before peers observe the signal.
  * On CPU host builds (zero ROCm SDK dependency), they map to C11/GCC atomics.
  */
+#if defined(__HIPCC__)
+#define SF_HIP_HOST_DEVICE __host__ __device__
+#else
+#define SF_HIP_HOST_DEVICE
+#endif
+
 #if defined(__HIP_DEVICE_COMPILE__)
 #define SF_HIP_P2P_FENCE_SYSTEM() __threadfence_system()
 #define SF_HIP_P2P_STORE_RELEASE_U32(ptr, val) \
@@ -203,29 +209,42 @@ static inline SfStatus sf_hip_p2p_barrier_init(
 #define SF_HIP_P2P_LOAD_ACQUIRE_U64(ptr) (*(ptr))
 #endif
 
-static inline void sf_hip_p2p_fence_system(void) {
+SF_HIP_HOST_DEVICE static inline void sf_hip_p2p_fence_system(void) {
     SF_HIP_P2P_FENCE_SYSTEM();
 }
 
-static inline void sf_hip_p2p_signal_release_u32(volatile uint32_t *flag, uint32_t value) {
+SF_HIP_HOST_DEVICE static inline void sf_hip_p2p_signal_release_u32(
+    volatile uint32_t *flag,
+    uint32_t value
+) {
     SF_HIP_P2P_FENCE_SYSTEM();
     SF_HIP_P2P_STORE_RELEASE_U32(flag, value);
 }
 
-static inline uint32_t sf_hip_p2p_signal_acquire_u32(const volatile uint32_t *flag) {
+SF_HIP_HOST_DEVICE static inline uint32_t sf_hip_p2p_signal_acquire_u32(
+    const volatile uint32_t *flag
+) {
     return SF_HIP_P2P_LOAD_ACQUIRE_U32(flag);
 }
 
-static inline void sf_hip_p2p_signal_release_u64(volatile uint64_t *flag, uint64_t value) {
+SF_HIP_HOST_DEVICE static inline void sf_hip_p2p_signal_release_u64(
+    volatile uint64_t *flag,
+    uint64_t value
+) {
     SF_HIP_P2P_FENCE_SYSTEM();
     SF_HIP_P2P_STORE_RELEASE_U64(flag, value);
 }
 
-static inline uint64_t sf_hip_p2p_signal_acquire_u64(const volatile uint64_t *flag) {
+SF_HIP_HOST_DEVICE static inline uint64_t sf_hip_p2p_signal_acquire_u64(
+    const volatile uint64_t *flag
+) {
     return SF_HIP_P2P_LOAD_ACQUIRE_U64(flag);
 }
 
-static inline int sf_hip_p2p_signal_reached_u32(const volatile uint32_t *flag, uint32_t target_epoch) {
+SF_HIP_HOST_DEVICE static inline int sf_hip_p2p_signal_reached_u32(
+    const volatile uint32_t *flag,
+    uint32_t target_epoch
+) {
     if (flag == NULL) {
         return 0;
     }
@@ -234,14 +253,17 @@ static inline int sf_hip_p2p_signal_reached_u32(const volatile uint32_t *flag, u
 }
 
 /* Signal local arrival at the next epoch; returns the new target epoch. */
-static inline uint32_t sf_hip_p2p_barrier_arrive(SfHipP2pBarrier *bar) {
+SF_HIP_HOST_DEVICE static inline uint32_t sf_hip_p2p_barrier_arrive(SfHipP2pBarrier *bar) {
     bar->epoch += 1u;
     sf_hip_p2p_signal_release_u32(bar->peer_flags[bar->local_rank], bar->epoch);
     return bar->epoch;
 }
 
 /* Non-blocking check whether all peers have reached `target_epoch`. */
-static inline int sf_hip_p2p_barrier_all_reached(const SfHipP2pBarrier *bar, uint32_t target_epoch) {
+SF_HIP_HOST_DEVICE static inline int sf_hip_p2p_barrier_all_reached(
+    const SfHipP2pBarrier *bar,
+    uint32_t target_epoch
+) {
     if (bar == NULL) {
         return 0;
     }

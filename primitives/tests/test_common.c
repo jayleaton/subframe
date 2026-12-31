@@ -12,6 +12,7 @@
 #include "sf_phase_timer.h"
 #include "sf_pinned_ring.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -435,6 +436,10 @@ static void test_ipc_exchange(void) {
     SF_ASSERT(sf_ipc_allgather_blobs_topo(&topo1, "single", in1, sizeof(in1), out1, 100u) == SF_OK);
     SF_ASSERT(memcmp(in1, out1, sizeof(in1)) == 0);
 
+    /* Alias-safe in-place world_size == 1 fast path (all_blobs_out == local_blob). */
+    SF_ASSERT(sf_ipc_allgather_blobs_topo(&topo1, "single_inplace", in1, sizeof(in1), in1, 100u) == SF_OK);
+    SF_ASSERT(memcmp(in1, out1, sizeof(in1)) == 0);
+
     /* Validation checks. */
     SF_ASSERT(sf_ipc_allgather_blobs(0u, 0u, 40000u, "bad", in1, sizeof(in1), out1, 100u) == SF_ERR_INVALID_ARG);
     SF_ASSERT(sf_ipc_allgather_blobs(2u, 2u, 40000u, "bad", in1, sizeof(in1), out1, 100u) == SF_ERR_INVALID_ARG);
@@ -459,6 +464,48 @@ static void test_ipc_exchange(void) {
         sf_ipc_allgather_blobs(2u, 1u, base_port + 4u, "timeout_r1", in1, sizeof(in1), timeout_out, 50u)
         == SF_ERR_IO
     );
+
+    /* Half-open / stalled peer test: non-blocking recv must honor deadline_ms even after partial write. */
+    uint32_t stall_port = base_port + 5u;
+    const char *stall_tag = "stalled_peer";
+    pid_t stall_pid = fork();
+    SF_ASSERT(stall_pid >= 0);
+    if (stall_pid == 0) {
+        struct sockaddr_un addr;
+        socklen_t addr_len = 0;
+        char unlink_path[sizeof(addr.sun_path)];
+        if (sf_ipc_build_addr_(stall_port, stall_tag, 0u, &addr, &addr_len, unlink_path, sizeof(unlink_path)) != SF_OK) {
+            _exit(2);
+        }
+        int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (sfd < 0) {
+            _exit(3);
+        }
+        for (int tries = 0; tries < 200; ++tries) {
+            if (connect(sfd, (const struct sockaddr *)&addr, addr_len) == 0) {
+                uint8_t partial[4] = {0x50u, 0x49u, 0x46u, 0x53u};
+                (void)send(sfd, partial, sizeof(partial), 0);
+                struct timespec ts = {2, 0};
+                (void)nanosleep(&ts, NULL);
+                close(sfd);
+                _exit(0);
+            }
+            struct timespec ts = {0, 2000000L};
+            (void)nanosleep(&ts, NULL);
+        }
+        close(sfd);
+        _exit(4);
+    }
+    uint64_t stall_t0 = sf_ipc_now_ms_();
+    SfStatus stall_st = sf_ipc_allgather_blobs(
+        2u, 0u, stall_port, stall_tag, in1, sizeof(in1), timeout_out, 80u
+    );
+    uint64_t stall_elapsed = sf_ipc_now_ms_() - stall_t0;
+    (void)kill(stall_pid, SIGKILL);
+    int stall_ws = 0;
+    SF_ASSERT(waitpid(stall_pid, &stall_ws, 0) == stall_pid);
+    SF_ASSERT(stall_st == SF_ERR_IO);
+    SF_ASSERT(stall_elapsed < 1000u);
 
     g_tests_run += 1;
 }

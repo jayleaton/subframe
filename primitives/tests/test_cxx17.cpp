@@ -123,6 +123,27 @@ int main() {
     sf_hip_frame_graphs_destroy(&inline_cache);
     SF_ASSERT(gctx.destroys == 256u);
 
+    /* Relocating an inline cache via memcpy/move must not retain a self-referential pointer. */
+    SfHipFrameGraphCache src_cache{};
+    SF_ASSERT(sf_hip_frame_graphs_init(&src_cache, 8u, &gops) == SF_OK);
+    SF_ASSERT(src_cache.slot_storage == nullptr);
+    SfHipGraphKey reloc_k0{SF_STEP_DECODE, 1u, 64u, 0u};
+    SfHipGraphKey reloc_k1{SF_STEP_DECODE, 2u, 64u, 0u};
+    SF_ASSERT(sf_hip_frame_graphs_launch(&src_cache, &reloc_k0, nullptr) == SF_OK);
+    SF_ASSERT(sf_hip_frame_graphs_launch(&src_cache, &reloc_k1, nullptr) == SF_OK);
+
+    SfHipFrameGraphCache dst_cache{};
+    std::memcpy(&dst_cache, &src_cache, sizeof(dst_cache));
+    std::memset(&src_cache, 0xDD, sizeof(src_cache));
+    SF_ASSERT(sf_hip_frame_graphs_lookup(&dst_cache, &reloc_k0) != nullptr);
+    SF_ASSERT(sf_hip_frame_graphs_lookup(&dst_cache, &reloc_k1) != nullptr);
+    SfHipGraphKey reloc_k2{SF_STEP_DECODE, 4u, 64u, 0u};
+    SF_ASSERT(sf_hip_frame_graphs_launch(&dst_cache, &reloc_k2, nullptr) == SF_OK);
+    SF_ASSERT(dst_cache.count == 3u && dst_cache.hits == 2u);
+    uint32_t destroys_before_reloc = gctx.destroys;
+    sf_hip_frame_graphs_destroy(&dst_cache);
+    SF_ASSERT(gctx.destroys == destroys_before_reloc + 3u);
+
     SfHipGraphSlot ext_slots[300];
     SfHipFrameGraphCache ext_cache{};
     SF_ASSERT(sf_hip_frame_graphs_init_with_storage(&ext_cache, ext_slots, 300u, &gops) == SF_OK);

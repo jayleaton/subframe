@@ -442,3 +442,70 @@ fn distributed_tp2_aborts_cleanly_when_one_rank_fails_warmup() {
     let _ = follower_handle.join();
     assert!(!err.to_string().is_empty());
 }
+
+#[test]
+fn accept_all_skips_follower_warmup_when_rank0_does_not_warmup() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_intercepts();
+
+    // A 2-party collective barrier inside core_warmup would deadlock if the follower ran
+    // warmup while a Rank-0 caller using CoordinatorRendezvous::accept_all() (such as
+    // `subframe bench-decode`) did not execute Rank-0 core_warmup().
+    *INTERCEPT_BARRIER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap() = Some(Arc::new(Barrier::new(2)));
+
+    let r0_topo = TopologyConfig::from_dims(
+        2,
+        1,
+        1,
+        0,
+        SF_COMM_PCIE_P2P,
+        Some("127.0.0.1".to_string()),
+        0,
+    )
+    .expect("topo r0");
+    let rdv = CoordinatorRendezvous::bind(r0_topo, None, Duration::from_secs(5))
+        .expect("bind rendezvous");
+    let addr = rdv.local_addr().to_string();
+    let port = u32::from(rdv.local_addr().port());
+
+    let r1_topo = TopologyConfig::from_dims(
+        2,
+        1,
+        1,
+        1,
+        SF_COMM_PCIE_P2P,
+        Some("127.0.0.1".to_string()),
+        port,
+    )
+    .expect("topo r1");
+
+    let follower_handle = thread::spawn(move || {
+        let fcfg = FollowerConfig::new(
+            intercept_lib(),
+            CoreCreateConfig {
+                device_index: 1,
+                max_batch_slots: 4,
+                max_seq_len: 512,
+                topology: Some(r1_topo),
+                ..Default::default()
+            },
+            weight_cfg("mock/model"),
+            addr,
+        );
+        run_follower(fcfg)
+    });
+
+    let accepted = rdv.accept_all(false, 4, 512).expect("accept_all");
+    let mut cluster = accepted
+        .wait_all_ready()
+        .expect("wait_all_ready must succeed without follower warmup deadlock");
+    assert_eq!(INTERCEPT_WARMUP_CALLS.load(Ordering::SeqCst), 0);
+    cluster.shutdown();
+    follower_handle
+        .join()
+        .expect("join follower")
+        .expect("follower exit clean");
+}

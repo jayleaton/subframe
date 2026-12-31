@@ -24,12 +24,12 @@ pub(crate) fn run_post_load_warmup(
     }
     let desc = core.describe()?;
     let max_batch_slots = if create_cfg.max_batch_slots > 0 {
-        create_cfg.max_batch_slots
+        create_cfg.max_batch_slots.min(desc.max_batch_slots)
     } else {
         desc.max_batch_slots
     };
     let max_seq_len = if create_cfg.max_seq_len > 0 {
-        create_cfg.max_seq_len
+        create_cfg.max_seq_len.min(desc.max_seq_len)
     } else {
         desc.max_seq_len
     };

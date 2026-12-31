@@ -69,7 +69,7 @@ typedef struct SfHipFrameGraphCache {
     uint64_t        hits;
     uint64_t        misses;
     uint64_t        evictions;
-    SfHipGraphSlot *slot_storage; /* inline `slots` or caller-supplied backing array */
+    SfHipGraphSlot *slot_storage; /* NULL => inline `slots`; non-NULL => caller-supplied backing array */
     SfHipGraphSlot  slots[SF_HIP_FRAME_GRAPH_MAX_CAP];
 } SfHipFrameGraphCache;
 
@@ -98,7 +98,7 @@ static inline SfStatus sf_hip_frame_graphs_init(
     memset(cache, 0, sizeof(*cache));
     cache->ops = *ops;
     cache->capacity = capacity;
-    cache->slot_storage = cache->slots;
+    /* Keep slot_storage NULL so inline caches remain trivially relocatable on copy/move. */
     return SF_OK;
 }
 

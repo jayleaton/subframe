@@ -306,6 +306,7 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_gnorm_quant_w128_k(
  * Zero-barrier, zero-LDS 1-wave-per-row GDN gated RMSNorm + direct W128 INT8 quantizer.
  * Grid = dim3((sub_len + 7) / 8), Block = 256T (8 rows/WG, 100% coalesced 128B loads/stores).
  */
+template <bool NT_IN = true>
 __global__ void __launch_bounds__(256) q4_tp2_gdn_gnorm_quant_w128_1w_k(
     const float    *__restrict__ oo_f32,    /* [sub_len, 2048] FP32 MALL-hot */
     const float    *__restrict__ part_ss,   /* [sub_len, 16, 8] FP32 */
@@ -340,7 +341,8 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_gnorm_quant_w128_1w_k(
         const float4 s1 = *reinterpret_cast<const float4 *>(part_ss + rh * 8u + 4u);
         const float ss = (s0.x + s0.y) + (s0.z + s0.w) + (s1.x + s1.y) + (s1.z + s1.w);
         const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
-        const u32x4 zraw = __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(z_bf16 + at));
+        const u32x4 *zp = reinterpret_cast<const u32x4 *>(z_bf16 + at);
+        const u32x4 zraw = NT_IN ? __builtin_nontemporal_load(zp) : *zp;
         const f32x8 zv = wy_unpack8_act(zraw, 2);
         const float oo_v[8] = { o0.x, o0.y, o0.z, o0.w, o1.x, o1.y, o1.z, o1.w };
         f32x8 ov;

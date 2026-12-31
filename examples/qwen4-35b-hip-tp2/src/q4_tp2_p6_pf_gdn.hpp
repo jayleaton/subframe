@@ -49,6 +49,7 @@ __device__ __forceinline__ tf::rocm::f32x8 q4_p6_wy_load8_win_bf16(
     return wy_unpack8_act(raw, 2);
 }
 
+template <bool NT_IN = true>
 __global__ void __launch_bounds__(64)
 q4_tp2_p6_gdn_wy_conv_k(Q4Tp2P6WyConvArgs a) {
 #if TF_DEVICE_WMMA_GFX12
@@ -89,24 +90,23 @@ q4_tp2_p6_gdn_wy_conv_k(Q4Tp2P6WyConvArgs a) {
             win2 = q4_p6_wy_load8_win_bf16(a.qkv, a.cst_bf16, ch, a.sub_off + r0_sub + 2, c0);
         }
 
+        auto ld_qkv = [&](int row_idx) __attribute__((always_inline)) -> u32x4 {
+            const u32x4 *p = reinterpret_cast<const u32x4 *>(a.qkv + static_cast<size_t>(row_idx) * ch + c0);
+            return NT_IN ? __builtin_nontemporal_load(p) : *p;
+        };
+
         if (!is_v) {
             const int hk = is_q ? hd : (hd - a.key_heads);
             const float nw_s = is_q ? (1.0f / 128.0f) : 0.08838834764831845f;
             uint16_t *dst = (is_q ? a.q_sub : a.k_sub) + (static_cast<size_t>(c_idx) * a.key_heads + hk) * (BT * D) + dr_base * D;
-            u32x4 pf0 = (r0_sub < a.sub_len)
-                ? __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(a.qkv + static_cast<size_t>(a.sub_off + r0_sub) * ch + c0))
-                : u32x4{0, 0, 0, 0};
-            u32x4 pf1 = (r0_sub + 1 < a.sub_len)
-                ? __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(a.qkv + static_cast<size_t>(a.sub_off + r0_sub + 1) * ch + c0))
-                : u32x4{0, 0, 0, 0};
+            u32x4 pf0 = (r0_sub < a.sub_len) ? ld_qkv(a.sub_off + r0_sub) : u32x4{0, 0, 0, 0};
+            u32x4 pf1 = (r0_sub + 1 < a.sub_len) ? ld_qkv(a.sub_off + r0_sub + 1) : u32x4{0, 0, 0, 0};
 #pragma nounroll
             for (int dr = 0; dr < SEG; ++dr) {
                 const int r_sub = r0_sub + dr;
                 const u32x4 cur_raw = pf0;
                 pf0 = pf1;
-                if (dr + 2 < SEG && r_sub + 2 < a.sub_len) {
-                    pf1 = __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(a.qkv + static_cast<size_t>(a.sub_off + r_sub + 2) * ch + c0));
-                }
+                if (dr + 2 < SEG && r_sub + 2 < a.sub_len) pf1 = ld_qkv(a.sub_off + r_sub + 2);
                 u32x4 out8 = u32x4{0, 0, 0, 0};
                 if (r_sub < a.sub_len) {
                     const f32x8 win3 = wy_unpack8_act(cur_raw, 2);
@@ -129,12 +129,8 @@ q4_tp2_p6_gdn_wy_conv_k(Q4Tp2P6WyConvArgs a) {
         } else {
             const int hv = hd - 2 * a.key_heads;
             uint16_t *dst = a.vb_sub + (static_cast<size_t>(c_idx) * a.value_heads + hv) * (BT * D) + dr_base * D;
-            u32x4 pf0 = (r0_sub < a.sub_len)
-                ? __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(a.qkv + static_cast<size_t>(a.sub_off + r0_sub) * ch + c0))
-                : u32x4{0, 0, 0, 0};
-            u32x4 pf1 = (r0_sub + 1 < a.sub_len)
-                ? __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(a.qkv + static_cast<size_t>(a.sub_off + r0_sub + 1) * ch + c0))
-                : u32x4{0, 0, 0, 0};
+            u32x4 pf0 = (r0_sub < a.sub_len) ? ld_qkv(a.sub_off + r0_sub) : u32x4{0, 0, 0, 0};
+            u32x4 pf1 = (r0_sub + 1 < a.sub_len) ? ld_qkv(a.sub_off + r0_sub + 1) : u32x4{0, 0, 0, 0};
             uint16_t next_b = (l16 == 0 && r0_sub < a.sub_len)
                 ? a.b_in[static_cast<size_t>(a.sub_off + r0_sub) * a.value_heads + hv] : 0;
 #pragma nounroll
@@ -143,9 +139,7 @@ q4_tp2_p6_gdn_wy_conv_k(Q4Tp2P6WyConvArgs a) {
                 const u32x4 cur_raw = pf0;
                 const uint16_t cur_b = next_b;
                 pf0 = pf1;
-                if (dr + 2 < SEG && r_sub + 2 < a.sub_len) {
-                    pf1 = __builtin_nontemporal_load(reinterpret_cast<const u32x4 *>(a.qkv + static_cast<size_t>(a.sub_off + r_sub + 2) * ch + c0));
-                }
+                if (dr + 2 < SEG && r_sub + 2 < a.sub_len) pf1 = ld_qkv(a.sub_off + r_sub + 2);
                 if (dr + 1 < SEG && r_sub + 1 < a.sub_len && l16 == 0) {
                     next_b = a.b_in[static_cast<size_t>(a.sub_off + r_sub + 1) * a.value_heads + hv];
                 }

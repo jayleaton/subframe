@@ -51,7 +51,7 @@ void q4_tp2_w10_gdn_wy_prefill_q(
     const size_t ps_b = q4_wy_align256((size_t)kPipeSub * value_heads * 8u * sizeof(float));
     const size_t pipe_need = 2u * slot_b + oo_b + ps_b;
 
-    const bool can_pipe = (use_dv32 != 0) && (rows > 2048u) && (sc != nullptr)
+    const bool can_pipe = (use_dv32 != 0) && (rows > 2560u) && (sc != nullptr)
         && (sc->aux_stream != nullptr) && (sc->aux_stream != stream)
         && (sc->wy_ready[0] != nullptr) && (sc->wy_ready[1] != nullptr)
         && (sc->wy_free[0] != nullptr) && (sc->wy_free[1] != nullptr)
@@ -94,7 +94,7 @@ void q4_tp2_w10_gdn_wy_prefill_q(
             const uint32_t n_main = chunks * 2u * wgs_h;
             const uint32_t n_g = (chunks * value_heads + 1u) / 2u;
             const uint32_t n_st = write_nst ? ((n_conv + 63u) / 64u) : 0u;
-            q4_tp2_p6_gdn_wy_conv_k<<<n_main + n_g + n_st, 64u, 0, sc->aux_stream>>>(ca);
+            q4_tp2_p6_gdn_wy_conv_k<true><<<n_main + n_g + n_st, 64u, 0, sc->aux_stream>>>(ca);
             tf_gdn_wy_prep<<<dim3(chunks, key_heads, 1u), 256u, 0, sc->aux_stream>>>(
                 sl[slot_idx].q, sl[slot_idx].k_kt, sl[slot_idx].vb,
                 sl[slot_idx].g2, sl[slot_idx].b, sl[slot_idx].bg, sl[slot_idx].lw,
@@ -126,7 +126,7 @@ void q4_tp2_w10_gdn_wy_prefill_q(
             q4_tp2_gdn_wy_rec_dv32_k<<<dim3(value_heads, 4u, 1u), 256u, 0, stream>>>(da);
             if (si + 2u < n_sub) (void)hipEventRecord(sc->wy_free[b], stream);
             if (out_xq != nullptr) {
-                q4_tp2_gdn_gnorm_quant_w128_1w_k<<<(sub_len + 7u) >> 3u, 256u, 0, stream>>>(
+                q4_tp2_gdn_gnorm_quant_w128_1w_k<true><<<(sub_len + 7u) >> 3u, 256u, 0, stream>>>(
                     oo_f32, part_ss, norm_w, z16 + (size_t)sub_off * vw,
                     out_xq + (size_t)sub_off * vw, out_xsc + sub_off,
                     sub_len, sigmoid_gate, eps
@@ -142,7 +142,7 @@ void q4_tp2_w10_gdn_wy_prefill_q(
         return;
     }
 
-    const uint32_t kSubMax = (value_heads <= 16u) ? 2048u : 768u;
+    const uint32_t kSubMax = (value_heads <= 16u) ? 2560u : 768u;
     const uint32_t sub_cap = (rows < kSubMax) ? rows : kSubMax;
     const uint32_t chunks_cap = (sub_cap + kBt - 1u) / kBt;
 
@@ -189,7 +189,8 @@ void q4_tp2_w10_gdn_wy_prefill_q(
         const uint32_t n_main = chunks * 2u * wgs_h;
         const uint32_t n_g = (chunks * value_heads + 1u) / 2u;
         const uint32_t n_st = write_nst ? ((n_conv + 63u) / 64u) : 0u;
-        q4_tp2_p6_gdn_wy_conv_k<<<n_main + n_g + n_st, 64u, 0, stream>>>(ca);
+        if (rows <= 2560u) q4_tp2_p6_gdn_wy_conv_k<false><<<n_main + n_g + n_st, 64u, 0, stream>>>(ca);
+        else               q4_tp2_p6_gdn_wy_conv_k<true><<<n_main + n_g + n_st, 64u, 0, stream>>>(ca);
 
         tf_gdn_wy_prep<<<dim3(chunks, key_heads, 1u), 256u, 0, stream>>>(
             q_sub, k_kt_sub, vb_sub, g2_sub, b_sub, bg_sub, lw_buf,
@@ -203,11 +204,19 @@ void q4_tp2_w10_gdn_wy_prefill_q(
             da.sub_len = (int)sub_len; da.key_heads = (int)key_heads; da.value_heads = (int)value_heads;
             q4_tp2_gdn_wy_rec_dv32_k<<<dim3(value_heads, 4u, 1u), 256u, 0, stream>>>(da);
             if (out_xq != nullptr) {
-                q4_tp2_gdn_gnorm_quant_w128_1w_k<<<(sub_len + 7u) >> 3u, 256u, 0, stream>>>(
-                    oo_f32, part_ss, norm_w, z16 + (size_t)sub_off * vw,
-                    out_xq + (size_t)sub_off * vw, out_xsc + sub_off,
-                    sub_len, sigmoid_gate, eps
-                );
+                if (rows <= 2560u) {
+                    q4_tp2_gdn_gnorm_quant_w128_1w_k<false><<<(sub_len + 7u) >> 3u, 256u, 0, stream>>>(
+                        oo_f32, part_ss, norm_w, z16 + (size_t)sub_off * vw,
+                        out_xq + (size_t)sub_off * vw, out_xsc + sub_off,
+                        sub_len, sigmoid_gate, eps
+                    );
+                } else {
+                    q4_tp2_gdn_gnorm_quant_w128_1w_k<true><<<(sub_len + 7u) >> 3u, 256u, 0, stream>>>(
+                        oo_f32, part_ss, norm_w, z16 + (size_t)sub_off * vw,
+                        out_xq + (size_t)sub_off * vw, out_xsc + sub_off,
+                        sub_len, sigmoid_gate, eps
+                    );
+                }
             } else {
                 q4_tp2_gdn_gnorm_quant_w128_k<<<sub_len, 256u, 0, stream>>>(
                     oo_f32, part_ss, norm_w, z16 + (size_t)sub_off * vw,

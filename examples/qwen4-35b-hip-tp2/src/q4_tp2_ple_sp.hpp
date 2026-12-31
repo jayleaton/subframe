@@ -233,7 +233,7 @@ void q4_tp2_sp_ple_inject_gate_conv(
     const long long h_ss = (long long)half_M * Q4_TP2_HCP_RS + 256;
     const uint32_t tail_off = (rank == 1u && is_odd != 0) ? (half_M - 10u) : (half_M - 9u);
     if (do_inject) {
-        q4_tp2_rs_inject_planar_rinv_k<<<dim3(1u, half_M, 1u), 256u, 0, stream>>>(
+        q4_tp2_p13_rs_inject_planar_rinv_k<true><<<dim3(1u, half_M, 1u), 256u, 0, stream>>>(
             local_my_half, local_recv_base, dev_epoch, slot_u16,
             h_planar, inj_in, rinv, rank, 0u, half_M, h_ss, eps);
     }

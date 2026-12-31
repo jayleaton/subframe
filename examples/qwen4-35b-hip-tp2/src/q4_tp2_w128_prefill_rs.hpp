@@ -27,6 +27,7 @@ static __device__ __forceinline__ uint32_t q4_tp2_w128_rs_pack4(
     return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
 }
 
+template <bool NT_LOCAL = true>
 static __device__ __forceinline__ void q4_tp2_w128_rs_emit_row(
     q4_tp2_p128_f32x4 u4, uint32_t g_row, uint32_t nb_cur, uint32_t N,
     uint32_t peer_r0, uint32_t half_M, float *local_out_f32,
@@ -55,12 +56,11 @@ static __device__ __forceinline__ void q4_tp2_w128_rs_emit_row(
         const uint32_t p3 = __shfl_down(p1, 16, 32);
         if (lane == 0) dst_sc[elem_base >> 7u] = make_uint4(p0, p1, p2, p3);
     } else {
-        __builtin_nontemporal_store(
-            u4,
-            reinterpret_cast<q4_tp2_p128_f32x4 *>(
-                local_out_f32 + (size_t)g_row * N + (size_t)nb_cur * 128u + (uint32_t)(4 * lane)
-            )
+        q4_tp2_p128_f32x4 *lp = reinterpret_cast<q4_tp2_p128_f32x4 *>(
+            local_out_f32 + (size_t)g_row * N + (size_t)nb_cur * 128u + (uint32_t)(4 * lane)
         );
+        if constexpr (NT_LOCAL) __builtin_nontemporal_store(u4, lp);
+        else *lp = u4;
     }
 }
 
@@ -120,145 +120,8 @@ static __device__ __forceinline__ void q4_tp2_w128_rs_sync(
     }
 }
 
-/* Fused 256x256 BK=64 W128 iu8 WMMA + INT8-g16 PCIe RS push (peer-half tiles scheduled first!). */
-__global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_k(
-    const int8_t *__restrict__ x_q, const float *__restrict__ x_sc,
-    const uint4 *__restrict__ w_tiled, const uint16_t *__restrict__ sc_chan,
-    float *__restrict__ local_out_f32, Q4Tp2W128PrefillRs rs,
-    uint32_t M, uint32_t K, uint32_t N
-) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    union StageMem {
-        struct { int8_t xs[2][2][256 * 32]; uint32_t ws[2][2][2][1024]; } k;
-        struct { float epi[2][32][132]; float xsc[256]; } e;
-    };
-    __shared__ __attribute__((aligned(16))) StageMem sm;
-
-    const int tid = (int)threadIdx.x;
-    const uint32_t ep = __builtin_amdgcn_readfirstlane(
-        __scoped_atomic_load_n(rs.dev_epoch, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u);
-
-    uint32_t bx, by_raw;
-    q4_band_tile(bx, by_raw);
-    const uint32_t half_M = M >> 1u;
-    const uint32_t peer_r0 = (1u - rs.rank) * half_M;
-    const uint32_t by = q4_tp2_w128_rs_map_by(by_raw, rs.rank, half_M, gridDim.y);
-    const uint32_t nb_m = N >> 7u, nb0 = bx * 2u;
-    const bool has_nb1 = (nb0 + 1u < nb_m);
-    const uint32_t nb1 = has_nb1 ? (nb0 + 1u) : nb0;
-    const uint32_t row0 = by * 256u;
-    const uint32_t cnt = (M - row0 < 256u) ? (M - row0) : 256u;
-
-    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int lane = tid & 31, h = lane >> 4, l15 = lane & 15;
-    const int wm = wave >> 2, wn = wave & 3;
-    const uint32_t n_k32 = K >> 5u;
-
-    const int a_row = tid >> 1, a_half = tid & 1;
-    const int8_t *x_tile = x_q + (size_t)row0 * K;
-    const size_t x_off = (size_t)((a_row < (int)cnt) ? (uint32_t)a_row : (cnt - 1u)) * K + (size_t)(a_half * 16);
-    const int b_nb_sel = tid >> 8, b_t = tid & 255;
-    const uint4 *w_base = w_tiled + ((size_t)((b_nb_sel ? nb1 : nb0) * 8u + (uint32_t)(b_t >> 5)) * n_k32) * 32u + (b_t & 31);
-
-    uint4 rx{}, rw{};
-    auto fetch32 = [&](uint32_t k32) __attribute__((always_inline)) {
-        rx = *reinterpret_cast<const uint4 *>(x_tile + x_off + (size_t)k32 * 32u);
-        rw = w_base[(size_t)k32 * 32u];
-    };
-    auto stash32 = [&](int buf, int s) __attribute__((always_inline)) {
-        *reinterpret_cast<uint2 *>(sm.k.xs[buf][s] + q4_tp2_w128_a_off(a_row, 0) + a_half * 8) = make_uint2(rx.x, rx.y);
-        *reinterpret_cast<uint2 *>(sm.k.xs[buf][s] + q4_tp2_w128_a_off(a_row, 1) + a_half * 8) = make_uint2(rx.z, rx.w);
-        *reinterpret_cast<uint4 *>(sm.k.ws[buf][s][b_nb_sel] + b_t * 4) = rw;
-    };
-
-    q4_tp2_p128_i32x8 acc[4][4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-#pragma unroll
-        for (int j = 0; j < 4; ++j) acc[i][j] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-    const int a_lane = q4_tp2_w128_a_off(wm * 64 + l15, h);
-    const int b_nb_w = wn >> 1, b_lane_lds = (((wn & 1) * 4) * 32 + lane) * 4;
-    auto compute_sub = [&](int buf, int s) __attribute__((always_inline)) {
-        q4_tp2_w128_wmma_4x4(sm.k.xs[buf][s] + a_lane, sm.k.ws[buf][s][b_nb_w] + b_lane_lds, acc);
-    };
-
-    fetch32(0u); stash32(0, 0);
-    fetch32(1u); stash32(0, 1);
-    q4_lds_barrier();
-    for (uint32_t k32 = 0u; k32 < n_k32; k32 += 4u) {
-        if (k32 + 2u < n_k32) fetch32(k32 + 2u);
-        compute_sub(0, 0);
-        if (k32 + 2u < n_k32) { stash32(1, 0); fetch32(k32 + 3u); }
-        compute_sub(0, 1);
-        if (k32 + 2u < n_k32) {
-            stash32(1, 1); q4_lds_barrier();
-            if (k32 + 4u < n_k32) fetch32(k32 + 4u);
-            compute_sub(1, 0);
-            if (k32 + 4u < n_k32) { stash32(0, 0); fetch32(k32 + 5u); }
-            compute_sub(1, 1);
-            if (k32 + 4u < n_k32) { stash32(0, 1); q4_lds_barrier(); }
-        }
-    }
-    q4_lds_barrier();
-
-    if (tid < 256) sm.e.xsc[tid] = ((uint32_t)tid < cnt) ? x_sc[row0 + (uint32_t)tid] : 0.f;
-    float wsc[4];
-    const uint32_t wsc_base = ((b_nb_w ? nb1 : nb0) * 128u) + (uint32_t)((wn & 1) * 64 + l15);
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-        wsc[j] = (float)__builtin_bit_cast(_Float16, sc_chan[wsc_base + (uint32_t)(j * 16)]);
-    q4_lds_barrier();
-
-    uint8_t *__restrict__ slot_u8 = reinterpret_cast<uint8_t *>(rs.peer_recv_base + (size_t)(ep & 1u) * rs.slot_u16);
-    uint4 *__restrict__ dst_q = reinterpret_cast<uint4 *>(slot_u8);
-    uint4 *__restrict__ dst_sc = reinterpret_cast<uint4 *>(slot_u8 + rs.slot_u16);
-
-    const int e_nb_sel = wave >> 3, e_w8 = wave & 7;
-    const uint32_t nb_cur = e_nb_sel ? nb1 : nb0;
-#pragma unroll
-    for (int half_wm = 0; half_wm < 2; ++half_wm) {
-        if ((uint32_t)(half_wm * 128) >= cnt) break;
-#pragma unroll
-        for (int ti = 0; ti < 4; ++ti) {
-            if ((uint32_t)(half_wm * 128 + 16 * ti) >= cnt) break;
-            if (half_wm > 0 || ti > 0) q4_lds_barrier();
-            if ((wm >> 1) == half_wm) {
-                const int rbase = (wm & 1) * 16 + 8 * h;
-#pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    const float xs = sm.e.xsc[wm * 64 + 16 * ti + 8 * h + r];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int col = (wn & 1) * 64 + j * 16 + l15;
-                        sm.e.epi[b_nb_w][rbase + r][col] = (float)acc[ti][j][r] * (xs * wsc[j]);
-                    }
-                }
-            }
-            q4_lds_barrier();
-            if (e_nb_sel == 0 || has_nb1) {
-#pragma clang loop unroll(disable)
-                for (int p = 0; p < 4; ++p) {
-                    const int rloc = e_w8 + 8 * p;
-                    const uint32_t row = (uint32_t)((half_wm * 2 + (rloc >> 4)) * 64 + 16 * ti + (rloc & 15));
-                    if (row < cnt) {
-                        const q4_tp2_p128_f32x4 u4 =
-                            *reinterpret_cast<const q4_tp2_p128_f32x4 *>(&sm.e.epi[e_nb_sel][rloc][4 * lane]);
-                        q4_tp2_w128_rs_emit_row(
-                            u4, row0 + row, nb_cur, N, peer_r0, half_M, local_out_f32, dst_q, dst_sc, lane
-                        );
-                    }
-                }
-            }
-        }
-    }
-    q4_tp2_w128_rs_sync(rs, ep, row0, cnt, peer_r0, half_M, gridDim.x * gridDim.y);
-#else
-    (void)x_q; (void)x_sc; (void)w_tiled; (void)sc_chan; (void)local_out_f32; (void)rs; (void)M; (void)K; (void)N;
-#endif
-}
-
 /* Fused 256x128 BK=32 W128 iu8 WMMA + INT8-g16 PCIe RS push (for M=256..511 even). */
+template <bool NT_LOCAL = true>
 __global__ void Q4_TP2_W128_LB256 q4_tp2_w128_rs_256x128_k(
     const int8_t *__restrict__ x_q, const float *__restrict__ x_sc,
     const uint4 *__restrict__ w_tiled, const uint16_t *__restrict__ sc_chan,
@@ -368,7 +231,7 @@ __global__ void Q4_TP2_W128_LB256 q4_tp2_w128_rs_256x128_k(
                 if (row < cnt) {
                     const q4_tp2_p128_f32x4 u4 =
                         *reinterpret_cast<const q4_tp2_p128_f32x4 *>(&sm.e.epi[rloc][4 * lane]);
-                    q4_tp2_w128_rs_emit_row(
+                    q4_tp2_w128_rs_emit_row<NT_LOCAL>(
                         u4, row0 + row, nb, N, peer_r0, half_M, local_out_f32, dst_q, dst_sc, lane
                     );
                 }
@@ -411,12 +274,21 @@ static inline int q4_tp2_w128_prefill_rs_dispatch(
         else
             q4_tp2_w128_rs_256x256_persist_k<false><<<dim3(pairs, 8u), 512, 0, stream>>>(
                 x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
-    } else if (M >= 512u && pairs * my >= 64u)
-        q4_tp2_w128_rs_256x256_k<<<dim3(pairs, my), 512, 0, stream>>>(
-            x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
-    else
-        q4_tp2_w128_rs_256x128_k<<<dim3(nb_m, my), 256, 0, stream>>>(
-            x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
+    } else if (M >= 512u && pairs * my >= 64u) {
+        if (M <= 2560u)
+            q4_tp2_w128_rs_256x256_k<false><<<dim3(pairs, my), 512, 0, stream>>>(
+                x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
+        else
+            q4_tp2_w128_rs_256x256_k<true><<<dim3(pairs, my), 512, 0, stream>>>(
+                x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
+    } else {
+        if (M <= 2560u)
+            q4_tp2_w128_rs_256x128_k<false><<<dim3(nb_m, my), 256, 0, stream>>>(
+                x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
+        else
+            q4_tp2_w128_rs_256x128_k<true><<<dim3(nb_m, my), 256, 0, stream>>>(
+                x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
+    }
     return 1;
 }
 
@@ -563,7 +435,7 @@ void q4_tp2_w128_shared_expert_prefill(
     dn.w[0] = (const uint4 *)sh_w128[4]; dn.sc[0] = (const uint16_t *)sh_w128[5]; dn.y[0] = y_shared; dn.N[0] = D;
     dn.nb_off[0] = 0u; dn.nb_off[1] = nb_d;
     dn.pair_off[0] = 0u; dn.pair_off[1] = p_d;
-    q4_tp2_w128_group_256x128_k<0><<<dim3(nb_d, my), 256u, 0, stream>>>(xd_q, xd_sc, dn, M, inter_local);
+    q4_tp2_w128_group_256x128_k<0, true><<<dim3(nb_d, my), 256u, 0, stream>>>(xd_q, xd_sc, dn, M, inter_local);
 }
 
 #endif /* Q4_TP2_W128_PREFILL_RS_HPP */

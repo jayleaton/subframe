@@ -309,7 +309,7 @@ static __device__ __forceinline__ void q4_tp2_p5_moe_down_acc_i32_256x256_body(
                 const float ws = sm.e.wt[row];
                 const int tok = sm.e.tok[row];
                 const long long row_id = static_cast<long long>(nb_loc) * a.M + tok;
-                const long long off = row_id * 128 + 4 * lane;
+                const long long off = row_id * 128 + lane;
                 float sc[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) sc[j] = (v[j] * sv0[j]) * ws;
@@ -318,20 +318,20 @@ static __device__ __forceinline__ void q4_tp2_p5_moe_down_acc_i32_256x256_body(
                 if (__builtin_expect(__ballot(!(ssum <= kW8FastLim8)) == 0u, 1)) {
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        __hip_atomic_fetch_add(dst + j, __float2int_rn(sc[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        __hip_atomic_fetch_add(dst + j * 32, __float2int_rn(sc[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                     }
                 } else {
                     bool wrote_ovf = false;
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         if (fabsf(sc[j]) <= kW8FastLim8) {
-                            __hip_atomic_fetch_add(dst + j, __float2int_rn(sc[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                            __hip_atomic_fetch_add(dst + j * 32, __float2int_rn(sc[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                         } else {
                             const float cl = fminf(fmaxf(sc[j], -kW8AccClamp), kW8AccClamp);
                             const long long q = static_cast<long long>(rintf(cl));
                             const uint32_t idx = __hip_atomic_fetch_add(
                                 &a.ovf_count[a.slice_idx], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                            if (idx < kW8OvfCap) a.ovf_log[idx] = {q, static_cast<uint32_t>(off + j), 0u};
+                            if (idx < kW8OvfCap) a.ovf_log[idx] = {q, static_cast<uint32_t>(off + j * 32), 0u};
                             wrote_ovf = true;
                         }
                     }
@@ -356,6 +356,7 @@ __global__ void Q4_TP2_P5_M512_6 q4_tp2_p5_moe_down_acc_i32_256x256_k10(const Q4
 }
 
 /* 3. Fused int32 MALL-hot Combine + coalesced INT8-g16 BF16-scale PCIe RS push. */
+template <bool SOA_ACC, bool NT_LOCAL = true>
 static __device__ __forceinline__ void q4_tp2_p5_combine_i32_4(
     int *__restrict__ acc, const tf::exl3::W8OvfEntry *__restrict__ ovf_log,
     uint8_t *__restrict__ ovf_row, uint32_t n_ovf,
@@ -364,24 +365,42 @@ static __device__ __forceinline__ void q4_tp2_p5_combine_i32_4(
     uint32_t lane, bool zero_reuse, float (&v)[4]
 ) {
     const long long row_id = (long long)nb_loc * M + m;
-    const long long aoff = row_id * 128 + 4 * (long long)lane;
-    tf::exl3::u32x4 *ap = reinterpret_cast<tf::exl3::u32x4 *>(acc + aoff);
-    const tf::exl3::u32x4 av = *ap;
-    if (zero_reuse) *ap = tf::exl3::u32x4{0, 0, 0, 0};
+    int a0, a1, a2, a3;
+    uint32_t base_off;
+    if constexpr (SOA_ACC) {
+        const long long aoff = row_id * 128 + (long long)lane;
+        int *ap = acc + aoff;
+        a0 = ap[0]; a1 = ap[32]; a2 = ap[64]; a3 = ap[96];
+        if (zero_reuse) { ap[0] = 0; ap[32] = 0; ap[64] = 0; ap[96] = 0; }
+        base_off = (uint32_t)aoff;
+    } else {
+        const long long aoff = row_id * 128 + 4 * (long long)lane;
+        tf::exl3::u32x4 *ap = reinterpret_cast<tf::exl3::u32x4 *>(acc + aoff);
+        const tf::exl3::u32x4 av = *ap;
+        if (zero_reuse) *ap = tf::exl3::u32x4{0, 0, 0, 0};
+        a0 = (int)av[0]; a1 = (int)av[1]; a2 = (int)av[2]; a3 = (int)av[3];
+        base_off = (uint32_t)aoff;
+    }
     if (__builtin_expect(n_ovf == 0u || ovf_row[row_id] == 0u, 1)) {
-        v[0] = (float)(int)av[0] * tf::exl3::kW8AccInv;
-        v[1] = (float)(int)av[1] * tf::exl3::kW8AccInv;
-        v[2] = (float)(int)av[2] * tf::exl3::kW8AccInv;
-        v[3] = (float)(int)av[3] * tf::exl3::kW8AccInv;
+        v[0] = (float)a0 * tf::exl3::kW8AccInv;
+        v[1] = (float)a1 * tf::exl3::kW8AccInv;
+        v[2] = (float)a2 * tf::exl3::kW8AccInv;
+        v[3] = (float)a3 * tf::exl3::kW8AccInv;
     } else {
         if (zero_reuse && lane == 0u) ovf_row[row_id] = 0u;
-        long long s[4] = { (int)av[0], (int)av[1], (int)av[2], (int)av[3] };
-        const uint32_t base_off = (uint32_t)aoff;
+        long long s[4] = { a0, a1, a2, a3 };
         const uint32_t lim = (n_ovf < tf::exl3::kW8OvfCap) ? n_ovf : tf::exl3::kW8OvfCap;
         for (uint32_t i = 0u; i < lim; ++i) {
             const tf::exl3::W8OvfEntry e = ovf_log[i];
-            const uint32_t d = e.off - base_off;
-            if (d < 4u) s[d] += e.val;
+            if constexpr (SOA_ACC) {
+                if (e.off == base_off)            s[0] += e.val;
+                else if (e.off == base_off + 32u) s[1] += e.val;
+                else if (e.off == base_off + 64u) s[2] += e.val;
+                else if (e.off == base_off + 96u) s[3] += e.val;
+            } else {
+                const uint32_t d = e.off - base_off;
+                if (d < 4u) s[d] += e.val;
+            }
         }
         v[0] = (float)s[0] * tf::exl3::kW8AccInv;
         v[1] = (float)s[1] * tf::exl3::kW8AccInv;
@@ -389,14 +408,16 @@ static __device__ __forceinline__ void q4_tp2_p5_combine_i32_4(
         v[3] = (float)s[3] * tf::exl3::kW8AccInv;
     }
     const uint32_t col = nb * 128u + lane * 4u;
-    const tf::exl3::u32x2 sh_raw = __builtin_nontemporal_load(
-        reinterpret_cast<const tf::exl3::u32x2 *>(y_shared + (size_t)m * D + col));
+    const tf::exl3::u32x2 *sh_ptr =
+        reinterpret_cast<const tf::exl3::u32x2 *>(y_shared + (size_t)m * D + col);
+    const tf::exl3::u32x2 sh_raw = NT_LOCAL ? __builtin_nontemporal_load(sh_ptr) : *sh_ptr;
     v[0] = fmaf(sg, __uint_as_float((sh_raw[0] & 0xFFFFu) << 16u), v[0]);
     v[1] = fmaf(sg, __uint_as_float(sh_raw[0] & 0xFFFF0000u), v[1]);
     v[2] = fmaf(sg, __uint_as_float((sh_raw[1] & 0xFFFFu) << 16u), v[2]);
     v[3] = fmaf(sg, __uint_as_float(sh_raw[1] & 0xFFFF0000u), v[3]);
 }
 
+template <bool SOA_ACC, bool NT_LOCAL = true>
 __global__ void __launch_bounds__(256) q4_tp2_p5_moe_combine_rs_i8g16_k(
     int                        *__restrict__ acc,
     const tf::exl3::W8OvfEntry *__restrict__ ovf_log,
@@ -442,7 +463,7 @@ __global__ void __launch_bounds__(256) q4_tp2_p5_moe_combine_rs_i8g16_k(
             if (lane == 0u) dst_sc[elem_base >> 7u] = make_uint4(0u, 0u, 0u, 0u);
         } else {
             float v[4];
-            q4_tp2_p5_combine_i32_4(acc, ovf_log, ovf_row, n_ovf, y_shared, p_sg, nb_loc, nb, mp, M, D, lane, do_zero, v);
+            q4_tp2_p5_combine_i32_4<SOA_ACC, NT_LOCAL>(acc, ovf_log, ovf_row, n_ovf, y_shared, p_sg, nb_loc, nb, mp, M, D, lane, do_zero, v);
             float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
             am = fmaxf(am, __shfl_xor(am, 1, 32));
             am = fmaxf(am, __shfl_xor(am, 2, 32));
@@ -467,10 +488,11 @@ __global__ void __launch_bounds__(256) q4_tp2_p5_moe_combine_rs_i8g16_k(
     auto emit_local = [&](uint32_t ml, float l_sg, uint32_t nb_loc, uint32_t nb, bool do_zero) {
         const uint32_t col = nb * 128u + lane * 4u;
         float vl[4];
-        q4_tp2_p5_combine_i32_4(acc, ovf_log, ovf_row, n_ovf, y_shared, l_sg, nb_loc, nb, ml, M, D, lane, do_zero, vl);
+        q4_tp2_p5_combine_i32_4<SOA_ACC, NT_LOCAL>(acc, ovf_log, ovf_row, n_ovf, y_shared, l_sg, nb_loc, nb, ml, M, D, lane, do_zero, vl);
         const tf::exl3::f32x4 out4 = {vl[0], vl[1], vl[2], vl[3]};
-        __builtin_nontemporal_store(
-            out4, reinterpret_cast<tf::exl3::f32x4 *>(local_out_f32 + (size_t)ml * D + col));
+        tf::exl3::f32x4 *lp = reinterpret_cast<tf::exl3::f32x4 *>(local_out_f32 + (size_t)ml * D + col);
+        if constexpr (NT_LOCAL) __builtin_nontemporal_store(out4, lp);
+        else *lp = out4;
     };
 
     for (uint32_t r = blockIdx.x * r_per_wg + wave_r; r < half_M; r += gridDim.x * r_per_wg) {

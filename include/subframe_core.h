@@ -384,6 +384,7 @@ typedef struct SfStepTelemetry {
 #define SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT     (1u << 1)
 #define SF_DRAFTER_FLAG_EMITS_CONFIDENCES       (1u << 2)
 #define SF_DRAFTER_FLAG_SUPPORTS_SPILL          (1u << 3)
+#define SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB  (1u << 4)
 
 typedef struct SfDraftLoadParams {
     uint32_t struct_size;
@@ -507,39 +508,12 @@ typedef struct SfExtensionHeader {
     uint32_t abi_version;
 } SfExtensionHeader;
 
-/* Optional export symbol returning static extension tables without altering SfCoreVtableV1. */
+/* Optional export symbol returning static extension tables without altering SfCoreVtableV1.
+ * Additive v1.x extension tables live in subframe_ext.h (auto-included below when present). */
 const void *sf_core_query_extension_v1(const char *ext_id);
-
-/* Opt-in v1.x extension for per-slot stochastic sampling inside step() (including USE_MTP). */
-#define SF_EXT_SAMPLING_STEP_V1 "subframe.sampling_step.v1"
-/* Opt-in v1.x extension for per-slot keyed stochastic draft proposal. */
-#define SF_EXT_SAMPLED_DRAFT_V1 "subframe.sampled_draft.v1"
-
-typedef struct SfSlotSamplingParamsV1 {
-    float    temperature; /* <= 0.0f selects greedy argmax for this slot */
-    float    top_p;       /* nucleus threshold in (0, 1]; 1.0f disables */
-    float    min_p;       /* relative probability floor in [0, 1); 0.0f disables */
-    uint32_t top_k;       /* 0 means full vocab / core default */
-    uint64_t seed;        /* per-step deterministic PRNG seed */
-} SfSlotSamplingParamsV1;
-
-typedef struct SfSamplingStepExtV1 {
-    SfExtensionHeader header;
-    SfStatus (*step_sampled)(SfCore *core, const SfStepInput *in,
-                             const SfSlotSamplingParamsV1 *slot_sampling,
-                             SfStepOutput *out, SfStepTelemetry *opt_tel);
-} SfSamplingStepExtV1;
-
-typedef struct SfDraftProposeSampledExtV1 {
-    SfExtensionHeader header;
-    SfStatus (*draft_propose_sampled)(SfCore *core, SfDrafter *drafter, const SfDraftProposeInput *in,
-                                      const SfSlotSamplingParamsV1 *slot_sampling, SfDraftProposeOutput *out);
-} SfDraftProposeSampledExtV1;
 
 /* Compile-Time ABI Layout Assertions (mirrored in crates/rk-abi) */
 SF_STATIC_ASSERT(sizeof(SfExtensionHeader) == 8u, "SfExtensionHeader size");
-SF_STATIC_ASSERT(sizeof(SfSlotSamplingParamsV1) == 24u, "SfSlotSamplingParamsV1 size");
-SF_STATIC_ASSERT(offsetof(SfSlotSamplingParamsV1, seed) == 16u, "SfSlotSamplingParamsV1.seed offset");
 SF_STATIC_ASSERT(sizeof(SfIsaCaps) == 32u, "SfIsaCaps size");
 SF_STATIC_ASSERT(offsetof(SfIsaCaps, feature_flags) == 24u, "SfIsaCaps.feature_flags offset");
 SF_STATIC_ASSERT(sizeof(SfDeviceCaps) == 128u, "SfDeviceCaps size");
@@ -586,14 +560,19 @@ SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, slot_commit_batch) == 104u, "SfCoreVta
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, step) == 144u, "SfCoreVtableV1.step offset");
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, draft_clone_slot) == 176u, "SfCoreVtableV1.draft_clone_slot offset");
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, vision_encode) == 216u, "SfCoreVtableV1.vision_encode offset");
-SF_STATIC_ASSERT(sizeof(SfSamplingStepExtV1) == 16u, "SfSamplingStepExtV1 size");
-SF_STATIC_ASSERT(offsetof(SfSamplingStepExtV1, step_sampled) == 8u, "SfSamplingStepExtV1.step_sampled offset");
-SF_STATIC_ASSERT(sizeof(SfDraftProposeSampledExtV1) == 16u, "SfDraftProposeSampledExtV1 size");
-SF_STATIC_ASSERT(offsetof(SfDraftProposeSampledExtV1, draft_propose_sampled) == 8u, "SfDraftProposeSampledExtV1.draft_propose_sampled offset");
 #endif
 
 #ifdef __cplusplus
 }
+#endif
+
+/* Auto-include additive v1.x extensions when subframe_ext.h is alongside this header. */
+#if defined(__has_include)
+#if __has_include("subframe_ext.h")
+#include "subframe_ext.h"
+#endif
+#else
+#include "subframe_ext.h"
 #endif
 
 #endif /* SUBFRAME_CORE_H */

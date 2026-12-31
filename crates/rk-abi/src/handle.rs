@@ -244,11 +244,19 @@ impl CoreHandle {
     }
 
     /// Snapshot and validate immutable startup metadata (`SfIsaCaps`, `SfDeviceCaps`,
-    /// `SfModelDesc`, capabilities JSON, and shell-authoritative `ValidatedCoreFeatures`).
+    /// `SfModelDesc`, optional `SfCoreLimitsV1`, capabilities JSON, and shell-authoritative
+    /// `ValidatedCoreFeatures`).
     pub fn snapshot_metadata(&self) -> Result<CoreMetadata, AbiError> {
         let (isa, device) = self.inner.library.probe_caps(self.device_index)?;
         let model = self.describe()?;
-        let features = validate_core_metadata(&self.inner.library, &isa, &device, &model)?;
+        let mut features = validate_core_metadata(&self.inner.library, &isa, &device, &model)?;
+        if let Some(limits) = self.query_limits()? {
+            features.max_verify_tokens =
+                (limits.max_verify_tokens > 0).then_some(limits.max_verify_tokens);
+            features.max_logit_rows = (limits.max_logit_rows > 0).then_some(limits.max_logit_rows);
+            features.max_prefill_tokens =
+                (limits.max_prefill_tokens > 0).then_some(limits.max_prefill_tokens);
+        }
         let capabilities_json = self.capabilities_json()?;
         Ok(CoreMetadata {
             isa,

@@ -17,7 +17,8 @@ use crate::dist_proto::{
     OP_VISION_SPAN_FREE, OP_WELCOME, PROTO_MAGIC, PROTO_VERSION, begin_frame, encode_ready_frame,
     encode_status_frame, finish_frame, put_bytes_u32_len, put_u32, read_frame_into, write_frame,
 };
-use crate::dist_rendezvous::DEFAULT_RENDEZVOUS_TIMEOUT;
+use crate::dist_rendezvous::{DEFAULT_RENDEZVOUS_TIMEOUT, WELCOME_FLAG_SKIP_WARMUP};
+use crate::engine_reload::run_post_load_warmup;
 use rk_abi::{
     CoreCreateConfig, CoreHandle, CoreLibrary, DrafterHandle, SF_ERR_INTERNAL, SF_OK,
     VisionSpanHandle, WeightLoadConfig,
@@ -38,6 +39,7 @@ pub struct FollowerConfig {
     pub rendezvous_addr: String,
     pub rendezvous_token: Option<String>,
     pub connect_timeout: Duration,
+    pub enable_warmup: bool,
 }
 
 impl FollowerConfig {
@@ -57,6 +59,7 @@ impl FollowerConfig {
             rendezvous_addr,
             rendezvous_token: None,
             connect_timeout: DEFAULT_RENDEZVOUS_TIMEOUT,
+            enable_warmup: true,
         }
     }
 
@@ -108,14 +111,15 @@ pub fn run_follower(mut cfg: FollowerConfig) -> Result<(), EngineError> {
         EngineError::Execution(format!("follower failed to send Hello to coordinator: {e}"))
     })?;
 
-    // 2. Receive Welcome (triggers concurrent core creation across all ranks).
-    let (op, _) = read_frame_into(&mut stream, &mut scratch.rx_buf)
+    // 2. Receive Welcome (triggers concurrent core creation + warmup across all ranks).
+    let (op, welcome_flags) = read_frame_into(&mut stream, &mut scratch.rx_buf)
         .map_err(|e| EngineError::Execution(format!("follower failed to read Welcome: {e}")))?;
     if op != OP_WELCOME {
         return Err(EngineError::Execution(format!(
             "expected Welcome (0x{OP_WELCOME:02x}), got 0x{op:02x}"
         )));
     }
+    let effective_warmup = cfg.enable_warmup && (welcome_flags & WELCOME_FLAG_SKIP_WARMUP) == 0;
     let (welcome_status, welcome_has_drafter, welcome_slots, welcome_seq) = {
         let mut dec = Decoder::new(&scratch.rx_buf);
         let st = dec.read_i32().map_err(proto_err)?;
@@ -152,12 +156,13 @@ pub fn run_follower(mut cfg: FollowerConfig) -> Result<(), EngineError> {
         cfg.create_cfg.max_seq_len = welcome_seq;
     }
 
-    // 3. Create core + load weights + optional drafter, then report Ready (or failure) to Rank 0.
+    // 3. Create core + load weights + optional drafter + warmup, then report Ready to Rank 0.
     let init_res = init_local_core(
         Arc::clone(&cfg.library),
         &cfg.create_cfg,
         &cfg.weight_cfg,
         cfg.drafter_cfg.as_ref(),
+        effective_warmup,
     );
     let (mut core, mut drafter) = match init_res {
         Ok((c, d)) => {
@@ -428,6 +433,7 @@ pub fn run_follower(mut cfg: FollowerConfig) -> Result<(), EngineError> {
                     &cfg.create_cfg,
                     &cfg.weight_cfg,
                     cfg.drafter_cfg.as_ref(),
+                    effective_warmup,
                 ) {
                     Ok((c, d)) => {
                         core = c;
@@ -456,15 +462,17 @@ fn init_local_core(
     create_cfg: &CoreCreateConfig,
     weight_cfg: &WeightLoadConfig,
     drafter_cfg: Option<&DrafterLoadConfig>,
+    enable_warmup: bool,
 ) -> Result<(CoreHandle, Option<DrafterHandle>), EngineError> {
     let mut core = CoreHandle::create(library, create_cfg)?;
     core.load_weights(weight_cfg)?;
-    let drafter = match drafter_cfg {
+    let mut drafter = match drafter_cfg {
         Some(dcfg) => {
             Some(core.load_drafter(&dcfg.drafter_dir, dcfg.max_draft_width, dcfg.flags)?)
         }
         None => None,
     };
+    run_post_load_warmup(&mut core, drafter.as_mut(), create_cfg, enable_warmup)?;
     Ok((core, drafter))
 }
 

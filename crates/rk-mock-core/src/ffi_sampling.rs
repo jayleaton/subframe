@@ -2,14 +2,16 @@
 
 use crate::ffi_core::{check_header, core_mut, fail_core};
 use crate::ffi_step::{KNOWN_STEP_FLAGS, emit_topk_into, mock_step, write_step_telemetry};
+use crate::ffi_warmup::{MOCK_CORE_LIMITS_EXT_V1, MOCK_WARMUP_EXT_V1};
 use crate::state::{MOCK_VOCAB_SIZE, advance_state, argmax_token, write_topk_row};
 use core::ffi::{CStr, c_char, c_void};
 use core::mem::size_of;
 use rk_abi::{
     SF_ABI_VERSION, SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT,
-    SF_ERR_UNSUPPORTED, SF_EXT_SAMPLING_STEP_V1, SF_OK, SF_STEP_DECODE, SF_STEP_FLAG_RETURN_TOPK,
-    SF_STEP_FLAG_USE_MTP, SfCore, SfExtensionHeader, SfSamplingStepExtV1, SfSlotSamplingParamsV1,
-    SfStatus, SfStepInput, SfStepOutput, SfStepTelemetry,
+    SF_ERR_UNSUPPORTED, SF_EXT_CORE_LIMITS_V1, SF_EXT_SAMPLING_STEP_V1, SF_EXT_WARMUP_V1, SF_OK,
+    SF_STEP_DECODE, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, SfCore, SfExtensionHeader,
+    SfSamplingStepExtV1, SfSlotSamplingParamsV1, SfStatus, SfStepInput, SfStepOutput,
+    SfStepTelemetry,
 };
 use std::time::Instant;
 
@@ -348,9 +350,10 @@ pub unsafe extern "C" fn sf_core_query_extension_v1(ext_id: *const c_char) -> *c
     let Ok(name) = unsafe { CStr::from_ptr(ext_id) }.to_str() else {
         return core::ptr::null();
     };
-    if name == SF_EXT_SAMPLING_STEP_V1 {
-        core::ptr::from_ref(&MOCK_SAMPLING_STEP_EXT_V1).cast::<c_void>()
-    } else {
-        core::ptr::null()
+    match name {
+        SF_EXT_SAMPLING_STEP_V1 => core::ptr::from_ref(&MOCK_SAMPLING_STEP_EXT_V1).cast::<c_void>(),
+        SF_EXT_WARMUP_V1 => core::ptr::from_ref(&MOCK_WARMUP_EXT_V1).cast::<c_void>(),
+        SF_EXT_CORE_LIMITS_V1 => core::ptr::from_ref(&MOCK_CORE_LIMITS_EXT_V1).cast::<c_void>(),
+        _ => core::ptr::null(),
     }
 }

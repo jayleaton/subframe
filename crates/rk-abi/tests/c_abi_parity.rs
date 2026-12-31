@@ -78,6 +78,7 @@ macro_rules! parity_suite {
         rk_only_structs { $( $rt:ident { $( $rf:ident ),+ $(,)? } ),+ $(,)? }
         i64_consts { $( $ic:ident ),+ $(,)? }
         u64_consts { $( $uc:ident ),+ $(,)? }
+        rk_only_u64_consts { $( $ruc:ident ),+ $(,)? }
     ) => {{
         let mut probe_body = String::new();
         $(
@@ -90,6 +91,7 @@ macro_rules! parity_suite {
         )+
         $( let _ = writeln!(probe_body, "P_I64({});", stringify!($ic)); )+
         $( let _ = writeln!(probe_body, "P_U64({});", stringify!($uc)); )+
+        $( let _ = writeln!(probe_body, "P_U64({});", stringify!($ruc)); )+
 
         let c = run_c11_probe(&probe_body);
 
@@ -158,6 +160,10 @@ macro_rules! parity_suite {
                 stringify!($uc)
             );
         )+
+        $(
+            let expected = c[concat!("const.", stringify!($ruc))].as_str();
+            assert_eq!($ruc.to_string(), expected, "rk_abi const {}", stringify!($ruc));
+        )+
     }};
 }
 
@@ -215,6 +221,16 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
             SfExtensionHeader { struct_size, abi_version },
             SfSlotSamplingParamsV1 { temperature, top_p, min_p, top_k, seed },
             SfSamplingStepExtV1 { header, step_sampled },
+            SfDraftProposeSampledExtV1 { header, draft_propose_sampled },
+            SfWarmupParamsV1 {
+                struct_size, abi_version, max_batch_slots, max_seq_len, max_draft_width, flags,
+            },
+            SfWarmupExtV1 { header, core_warmup },
+            SfCoreLimitsV1 {
+                struct_size, abi_version, max_verify_tokens, max_logit_rows, max_prefill_tokens,
+                flags,
+            },
+            SfCoreLimitsExtV1 { header, core_query_limits },
             SfDraftLoadParams { max_draft_width, flags, drafter_dir },
             SfDrafterDesc { max_draft_width, step1_width, est_draft_us, drafter_flags },
             SfDraftProposeInput {
@@ -266,7 +282,11 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
             SF_STEP_FLAG_PREFILL_NO_LOGITS,
             SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
             SF_DRAFTER_FLAG_EMITS_CONFIDENCES, SF_DRAFTER_FLAG_SUPPORTS_SPILL,
+            SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB,
             SF_DTYPE_U8, SF_DTYPE_FP16, SF_DTYPE_BF16, SF_DTYPE_FP32,
+        }
+        rk_only_u64_consts {
+            SF_WARMUP_FLAG_DETERMINISTIC,
         }
     }
 }

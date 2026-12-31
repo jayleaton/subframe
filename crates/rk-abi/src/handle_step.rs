@@ -1,14 +1,15 @@
 //! Zero-allocation `CoreHandle::step` and `CoreHandle::step_raw` dispatch.
 
-use crate::config::{StepInputView, StepOutputView, StepTelemetryView};
+use crate::config::{StepInputView, StepOutputView, StepTelemetryView, validate_descriptor_header};
 use crate::consts::{
     SF_ABI_VERSION, SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP,
-    SfVisionSpan,
+    SF_WARMUP_FLAG_DETERMINISTIC, SfVisionSpan,
 };
 use crate::error::AbiError;
+use crate::ext_handles::DrafterHandle;
 use crate::handle::CoreHandle;
 use crate::types::{SfStepInput, SfStepOutput, SfStepTelemetry};
-use crate::vtable::SfSlotSamplingParamsV1;
+use crate::vtable::{SfCoreLimitsV1, SfSlotSamplingParamsV1, SfWarmupParamsV1};
 use core::mem::size_of;
 use core::ptr;
 use std::rc::Rc;
@@ -21,6 +22,82 @@ impl CoreHandle {
     #[must_use]
     pub fn supports_sampled_step(&self) -> bool {
         self.inner.library.has_sampling_step_ext()
+    }
+
+    /// Returns `true` when the loaded core exposes the `subframe.warmup.v1` extension.
+    #[inline]
+    #[must_use]
+    pub fn supports_warmup(&self) -> bool {
+        self.inner.library.has_warmup_ext()
+    }
+
+    /// Run opt-in post-load warmup (`subframe.warmup.v1`) on the calling engine thread.
+    ///
+    /// Returns `Ok(false)` when the loaded core does not expose `subframe.warmup.v1`,
+    /// `Ok(true)` when `core_warmup` succeeded, or `Err(...)` on invalid arguments or
+    /// non-OK core status.
+    pub fn warmup(
+        &mut self,
+        drafter: Option<&mut DrafterHandle>,
+        params: &SfWarmupParamsV1,
+    ) -> Result<bool, AbiError> {
+        validate_descriptor_header(
+            "SfWarmupParamsV1",
+            params.struct_size,
+            size_of::<SfWarmupParamsV1>(),
+            params.abi_version,
+        )?;
+        if (params.flags & !SF_WARMUP_FLAG_DETERMINISTIC) != 0 {
+            return Err(AbiError::InvalidConfig {
+                field: "warmup.flags",
+                reason: format!("unknown SfWarmupParamsV1.flags bits: {:#x}", params.flags),
+            });
+        }
+        let drafter_ptr = match drafter {
+            Some(d) => {
+                if !Rc::ptr_eq(&self.inner, &d.core) {
+                    return Err(AbiError::InvalidArgument(
+                        "drafter handle belongs to a different CoreHandle",
+                    ));
+                }
+                d.raw.as_ptr()
+            }
+            None => ptr::null_mut(),
+        };
+        let Some(warmup_fn) = self.inner.library.warmup_fn() else {
+            return Ok(false);
+        };
+        // SAFETY: `self.inner.raw` and optional `drafter_ptr` belong to this core and are live;
+        // `params` is a valid initialized `SfWarmupParamsV1`.
+        let status = unsafe { warmup_fn(self.inner.raw.as_ptr(), drafter_ptr, params) };
+        self.inner.check(status)?;
+        Ok(true)
+    }
+
+    /// Query opt-in hard per-step core limits (`subframe.core_limits.v1`).
+    ///
+    /// Returns `Ok(None)` when the loaded core does not expose `subframe.core_limits.v1`.
+    pub fn query_limits(&self) -> Result<Option<SfCoreLimitsV1>, AbiError> {
+        let Some(query_fn) = self.inner.library.core_limits_fn() else {
+            return Ok(None);
+        };
+        let mut limits = SfCoreLimitsV1::default();
+        // SAFETY: `self.inner.raw` is live and `limits` is initialized with header size/version.
+        let status = unsafe { query_fn(self.inner.raw.as_ptr(), &mut limits) };
+        self.inner.check(status)?;
+        validate_descriptor_header(
+            "SfCoreLimitsV1",
+            limits.struct_size,
+            size_of::<SfCoreLimitsV1>(),
+            limits.abi_version,
+        )?;
+        if limits.flags != 0 {
+            return Err(AbiError::InvalidDescriptor {
+                descriptor: "SfCoreLimitsV1",
+                reason: format!("reserved flags must be 0, got {:#x}", limits.flags),
+            });
+        }
+        Ok(Some(limits))
     }
 
     /// Execute one batch step from caller-owned slices with zero heap allocations.

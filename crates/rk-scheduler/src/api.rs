@@ -134,6 +134,7 @@ pub struct EngineConfig {
     pub spec_mode: SpecMode,
     pub enable_prefix_cache: bool,
     pub enable_copy_draft: bool,
+    pub enable_warmup: bool,
     pub sampling_top_k: u32,
     pub eos_token_ids: Vec<u32>,
     pub capture_phase: bool,
@@ -157,6 +158,7 @@ impl fmt::Debug for EngineConfig {
             .field("spec_mode", &self.spec_mode)
             .field("enable_prefix_cache", &self.enable_prefix_cache)
             .field("enable_copy_draft", &self.enable_copy_draft)
+            .field("enable_warmup", &self.enable_warmup)
             .field("sampling_top_k", &self.sampling_top_k)
             .field("eos_token_ids", &self.eos_token_ids)
             .field("capture_phase", &self.capture_phase)
@@ -191,6 +193,7 @@ impl EngineConfig {
             spec_mode: SpecMode::Auto,
             enable_prefix_cache: true,
             enable_copy_draft: true,
+            enable_warmup: true,
             sampling_top_k: DEFAULT_SAMPLING_TOP_K,
             eos_token_ids: Vec::new(),
             capture_phase: false,

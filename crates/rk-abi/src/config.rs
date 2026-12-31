@@ -32,6 +32,11 @@ pub struct ValidatedCoreFeatures {
     pub recurrent_ssm: bool,
     pub recurrent_replay: bool,
     pub sampled_step: bool,
+    pub sampled_draft: bool,
+    pub warmup: bool,
+    pub max_verify_tokens: Option<u32>,
+    pub max_logit_rows: Option<u32>,
+    pub max_prefill_tokens: Option<u32>,
 }
 
 /// Validate a C ABI descriptor's `(struct_size, abi_version)` header against v1.x rules.
@@ -142,6 +147,11 @@ pub fn validate_core_metadata(
         recurrent_ssm: (model.state_flags & SF_STATE_RECURRENT_SSM) != 0,
         recurrent_replay: (model.state_flags & SF_STATE_RECURRENT_REPLAY) != 0,
         sampled_step: library.has_sampling_step_ext(),
+        sampled_draft: library.has_sampled_draft_ext(),
+        warmup: library.has_warmup_ext(),
+        max_verify_tokens: None,
+        max_logit_rows: None,
+        max_prefill_tokens: None,
     })
 }
 
@@ -209,6 +219,31 @@ impl CoreMetadata {
     #[must_use]
     pub const fn supports_sampled_step(&self) -> bool {
         self.features.sampled_step
+    }
+
+    #[must_use]
+    pub const fn supports_sampled_draft(&self) -> bool {
+        self.features.sampled_draft
+    }
+
+    #[must_use]
+    pub const fn supports_warmup(&self) -> bool {
+        self.features.warmup
+    }
+
+    #[must_use]
+    pub const fn max_verify_tokens(&self) -> Option<u32> {
+        self.features.max_verify_tokens
+    }
+
+    #[must_use]
+    pub const fn max_logit_rows(&self) -> Option<u32> {
+        self.features.max_logit_rows
+    }
+
+    #[must_use]
+    pub const fn max_prefill_tokens(&self) -> Option<u32> {
+        self.features.max_prefill_tokens
     }
 
     #[must_use]

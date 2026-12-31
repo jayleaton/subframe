@@ -21,42 +21,142 @@ struct HeadScreen2bArgs {
 
 #if TF_DEVICE_WMMA_GFX12
 
-// A column's 128 weights of K group g (w [128, N], fp32) to symmetric 2-bit codes: level (c - 1.5) * step.
-__device__ __forceinline__ void screen_2b_pack_body(const float* w, u32x4* codes, __half* scales, int g, int N) {
-    const int j = blockIdx.x * 128 + threadIdx.x;
-    if (j >= N) return;
-    float ss = 0.f;
+// Fused 1-pass LDS-cached pack for 4b + 4b-residual + 2b head screens (reads d_w ONCE vs 19x HBM!).
+__device__ __forceinline__ void screen_pack_all_body(
+    const HeadScreenPackArgs& a, u32x4* codes2b, __half* scales2b
+) {
+    __shared__ union {
+        float w[128][128];
+        float sh_u[4];
+    } sm;
+    const int tid = threadIdx.x;
+    const int j = blockIdx.x * 128 + tid;
+    if (j >= a.N) return;
+    const int N = a.N, g = a.g;
+    const float sv = __half2float(a.svh[j]);
+    float ss = 0.f, u_ss = 0.f;
     for (int i = 0; i < 128; ++i) {
-        const float v = w[(long long)i * N + j];
+        const float u = a.w[(long long)i * N + j];
+        const float v = u * sv;
+        sm.w[i][tid] = v;
+        u_ss += u * u;
         ss += v * v;
     }
-    float s = 0.9957f * sqrtf(ss * (1.0f / 128.0f));
-    for (int it = 0; it < 4 && s > 0.f; ++it) {
-        const float inv = 1.0f / s;
+
+    /* Plane 1: 4-bit symmetric uniform */
+    float s4 = 0.3352f * sqrtf(ss * (1.0f / 128.0f));
+    for (int it = 0; it < 4 && s4 > 0.f; ++it) {
+        const float inv = 1.0f / s4;
         float num = 0.f, den = 0.f;
         for (int i = 0; i < 128; ++i) {
-            const float v = w[(long long)i * N + j];
+            const float v = sm.w[i][tid], l = screen_q4(v, inv) - 7.5f;
+            num += v * l;
+            den += l * l;
+        }
+        if (!(num > 0.f) || !(den > 0.f)) break;
+        s4 = num / den;
+    }
+    const __half s4h = __float2half_rn(s4);
+    const float s4q = __half2float(s4h), inv4 = s4q > 0.f ? 1.0f / s4q : 0.f;
+    a.scales4[(long long)g * N + j] = s4h;
+    float err4_ss = 0.f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        uint32_t word[4] = {0u, 0u, 0u, 0u};
+        for (int i = 0; i < 32; ++i) {
+            const float v = sm.w[h * 32 + i][tid], cf = screen_q4(v, inv4);
+            const int r = i & 7;
+            word[i >> 3] |= static_cast<uint32_t>(cf) << (4 * (r >> 1) + 16 * (r & 1));
+            const float e4 = v - (cf - 7.5f) * s4q;
+            err4_ss += e4 * e4;
+        }
+        a.codes4[(long long)(4 * g + h) * N + j] = u32x4{word[0], word[1], word[2], word[3]};
+    }
+
+    /* Plane 2: 4-bit column-major residual */
+    float s2 = 0.3352f * sqrtf(err4_ss * (1.0f / 128.0f));
+    for (int it = 0; it < 4 && s2 > 0.f; ++it) {
+        const float inv = 1.0f / s2;
+        float num = 0.f, den = 0.f;
+        for (int i = 0; i < 128; ++i) {
+            const float v = sm.w[i][tid];
+            const float r4 = v - (screen_q4(v, inv4) - 7.5f) * s4q, l = screen_q4(r4, inv) - 7.5f;
+            num += r4 * l;
+            den += l * l;
+        }
+        if (!(num > 0.f) || !(den > 0.f)) break;
+        s2 = num / den;
+    }
+    const __half s2h = __float2half_rn(s2);
+    const float s2q = __half2float(s2h), inv2 = s2q > 0.f ? 1.0f / s2q : 0.f;
+    a.scales2[(long long)j * a.n_groups + g] = s2h;
+    float err8_ss = 0.f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        uint32_t word[4] = {0u, 0u, 0u, 0u};
+        for (int i = 0; i < 32; ++i) {
+            const float v = sm.w[h * 32 + i][tid];
+            const float r4 = v - (screen_q4(v, inv4) - 7.5f) * s4q, cf = screen_q4(r4, inv2);
+            const int r = i & 7;
+            word[i >> 3] |= static_cast<uint32_t>(cf) << (4 * (r >> 1) + 16 * (r & 1));
+            const float e8 = r4 - (cf - 7.5f) * s2q;
+            err8_ss += e8 * e8;
+        }
+        a.codes2[(long long)j * (4 * a.n_groups) + 4 * g + h] = u32x4{word[0], word[1], word[2], word[3]};
+    }
+
+    /* Plane 3: 2-bit symmetric uniform drafter head screen */
+    float s2b = 0.9957f * sqrtf(ss * (1.0f / 128.0f));
+    for (int it = 0; it < 4 && s2b > 0.f; ++it) {
+        const float inv = 1.0f / s2b;
+        float num = 0.f, den = 0.f;
+        for (int i = 0; i < 128; ++i) {
+            const float v = sm.w[i][tid];
             const float l = fminf(fmaxf(rintf(v * inv + 1.5f), 0.f), 3.f) - 1.5f;
             num += v * l;
             den += l * l;
         }
         if (!(num > 0.f) || !(den > 0.f)) break;
-        s = num / den;
+        s2b = num / den;
     }
-    const __half sh = __float2half_rn(s);
-    const float sq = __half2float(sh);
-    scales[(long long)g * N + j] = sh;
-    const float inv = sq > 0.f ? 1.0f / sq : 0.f;
+    const __half s2bh = __float2half_rn(s2b);
+    const float s2bq = __half2float(s2bh), inv2b = s2bq > 0.f ? 1.0f / s2bq : 0.f;
+    scales2b[(long long)g * N + j] = s2bh;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
         uint32_t word[4] = {0u, 0u, 0u, 0u};
         for (int i = 0; i < 64; ++i) {
-            const float v = w[(long long)(h * 64 + i) * N + j];
-            const uint32_t c = static_cast<uint32_t>(fminf(fmaxf(rintf(v * inv + 1.5f), 0.f), 3.f));
+            const float v = sm.w[h * 64 + i][tid];
+            const uint32_t c = static_cast<uint32_t>(fminf(fmaxf(rintf(v * inv2b + 1.5f), 0.f), 3.f));
             const int r = i & 15;
             word[i >> 4] |= c << (2 * (r >> 1) + 16 * (r & 1));
         }
-        codes[(long long)(2 * g + h) * N + j] = u32x4{word[0], word[1], word[2], word[3]};
+        codes2b[(long long)(2 * g + h) * N + j] = u32x4{word[0], word[1], word[2], word[3]};
+    }
+
+    const float tot_u = (g == 0 ? 0.f : a.wsq[j]) + u_ss;
+    const float tot_s4 = (g == 0 ? 0.f : a.wsq[(long long)N + j]) + s4q * s4q;
+    const float tot_s2 = (g == 0 ? 0.f : a.wsq[(long long)2 * N + j]) + s2q * s2q;
+    const float tot_e4 = (g == 0 ? 0.f : a.enorm4[j]) + err4_ss;
+    const float tot_e8 = (g == 0 ? 0.f : a.enorm6[j]) + err8_ss;
+    a.wsq[j] = tot_u;
+    a.wsq[(long long)N + j] = tot_s4;
+    a.wsq[(long long)2 * N + j] = tot_s2;
+    if (g + 1 == a.n_groups) {
+        lds_barrier();
+        float blk_u = tot_u;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) blk_u += __shfl_xor(blk_u, o, 32);
+        if ((tid & 31) == 0) sm.sh_u[tid >> 5] = blk_u;
+        lds_barrier();
+        const float blk_usq = (sm.sh_u[0] + sm.sh_u[1]) + (sm.sh_u[2] + sm.sh_u[3]);
+        float e4_b = 0.f, e6_b = 0.f;
+        screen_enorm_bounds(tot_e4, tot_e8, blk_usq, tot_s4, tot_s2, sv, a.n_groups, e4_b, e6_b);
+        a.enorm4[j] = e4_b;
+        a.enorm6[j] = e6_b;
+    } else {
+        a.enorm4[j] = tot_e4;
+        a.enorm6[j] = tot_e8;
     }
 }
 
@@ -404,12 +504,12 @@ __device__ __forceinline__ void screen_2b_w12_m64_body(const HeadScreen2bArgs& a
 }  // namespace tf_exl3
 
 extern "C" __global__ void __launch_bounds__(128)
-    tf_exl3_head_screen_2b_pack(const float* __restrict__ w, tf_exl3::u32x4* __restrict__ codes,
-                                __half* __restrict__ scales, int g, int n) {
+    tf_exl3_head_screen_pack_all(const tf_exl3::HeadScreenPackArgs a, tf_exl3::u32x4* __restrict__ codes2b,
+                                 __half* __restrict__ scales2b) {
 #if TF_DEVICE_WMMA_GFX12
-    tf_exl3::screen_2b_pack_body(w, codes, scales, g, n);
+    tf_exl3::screen_pack_all_body(a, codes2b, scales2b);
 #else
-    (void)w, (void)codes, (void)scales, (void)g, (void)n;
+    (void)a, (void)codes2b, (void)scales2b;
     __builtin_trap();
 #endif
 }

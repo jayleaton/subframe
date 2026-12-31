@@ -104,6 +104,7 @@ struct Q4Backend {
 
     /* Reusable GPU scratch sized for Q4_PREFILL_CHUNK rows */
     uint32_t       scratch_cap;
+    uint8_t       *d_scratch_slab;
     uint32_t      *d_token_ids;
     uint32_t      *d_pos;
     uint16_t        **d_slot_rings;  /* [Q4_PREFILL_CHUNK] device array of tap_ring ptrs */
@@ -243,94 +244,104 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     be->scratch_cap = M;
     be->max_logit_rows = 64u;
 
-    auto am = [&](auto **ptr, size_t count) -> SfStatus {
-        Q4_HIP_CK(hipMalloc((void **)ptr, count * sizeof(**ptr)), err, err_cap);
-        return SF_OK;
-    };
-    SfStatus s = SF_OK;
-    if ((s = q4_w10_alloc_scratch(&be->w10, err, err_cap)) != SF_OK) return s;
+    SfStatus s = q4_w10_alloc_scratch(&be->w10, err, err_cap);
+    if (s != SF_OK) return s;
 #ifdef Q4_ENABLE_TP2
     const uint32_t M_dec = M, M_f32 = M;
 #else
     const bool has_planar = (be->topo.tp_size <= 1u && be->w10.arena != nullptr
-        && be->layers[be->layer_start].ahc.w10.dn_q != nullptr
-        && be->layers[be->layer_start].moe.w10.ready != 0u);
-    const uint32_t M_dec = has_planar ? 128u : M;
-    const uint32_t M_f32 = (be->topo.tp_size > 1u) ? M : 64u;
+        && be->layers[be->layer_start].ahc.w10.dn_q != nullptr && be->layers[be->layer_start].moe.w10.ready != 0u);
+    const uint32_t M_dec = has_planar ? 128u : M, M_f32 = (be->topo.tp_size > 1u) ? M : 64u;
 #endif
     const size_t h_elems = (size_t)4u * ((size_t)M * Q4_H_ROW_STRIDE + Q4_H_STREAM_PAD);
-
-    if ((s = am(&be->d_token_ids, M)) != SF_OK || (s = am(&be->d_pos, M)) != SF_OK
-        || (s = am(&be->d_slot_rings, M)) != SF_OK || (s = am(&be->d_slot_meta, 1u)) != SF_OK
-        || (s = am(&be->d_commit_meta, 1u)) != SF_OK || (s = am(&be->d_h, h_elems)) != SF_OK
-        || (s = am(&be->d_h_alt, (size_t)64u * 4u * D)) != SF_OK
-        || (s = am(&be->d_x_norm, (size_t)M_dec * 4u * D)) != SF_OK
-        || (s = am(&be->d_part_sq, (size_t)M * 4u * 16u)) != SF_OK
-        || (s = am(&be->d_hc_rinv, (size_t)M * 4u)) != SF_OK
-        || (s = am(&be->d_hc_down, (size_t)M_dec * 256u)) != SF_OK
-        || (s = am(&be->d_hc_inj_f32, (size_t)M_dec * 4u * 8u)) != SF_OK
-        || (s = am(&be->d_hc_act, (size_t)M * 256u)) != SF_OK
-        || (s = am(&be->d_hc_inj, (size_t)2u * M * 4u)) != SF_OK
-        || (s = am(&be->d_hc_done, 32u)) != SF_OK) return s;
+    auto am_all = [&](uint8_t *slab, size_t *out_off) -> SfStatus {
+        size_t off = 0u;
+        auto am = [&](auto **ptr, size_t count) -> SfStatus {
+            const size_t nb = count * sizeof(**ptr);
+#ifdef Q4_ENABLE_TP2
+            (void)slab; (void)off; Q4_HIP_CK(hipMalloc((void **)ptr, nb), err, err_cap);
+#else
+            auto *t = *ptr;
+            if (slab != nullptr) *ptr = reinterpret_cast<decltype(t)>(slab + off);
+            off = (off + nb + 255u) & ~size_t(255u);
+#endif
+            return SF_OK;
+        };
+        SfStatus st_a = SF_OK;
+        if ((st_a = am(&be->d_token_ids, M)) != SF_OK || (st_a = am(&be->d_pos, M)) != SF_OK
+            || (st_a = am(&be->d_slot_rings, M)) != SF_OK || (st_a = am(&be->d_slot_meta, 1u)) != SF_OK
+            || (st_a = am(&be->d_commit_meta, 1u)) != SF_OK || (st_a = am(&be->d_h, h_elems)) != SF_OK
+            || (st_a = am(&be->d_h_alt, (size_t)64u * 4u * D)) != SF_OK
+            || (st_a = am(&be->d_x_norm, (size_t)M_dec * 4u * D)) != SF_OK
+            || (st_a = am(&be->d_part_sq, (size_t)M * 4u * 16u)) != SF_OK
+            || (st_a = am(&be->d_hc_rinv, (size_t)M * 4u)) != SF_OK
+            || (st_a = am(&be->d_hc_down, (size_t)M_dec * 256u)) != SF_OK
+            || (st_a = am(&be->d_hc_inj_f32, (size_t)M_dec * 4u * 8u)) != SF_OK
+            || (st_a = am(&be->d_hc_act, (size_t)M * 256u)) != SF_OK
+            || (st_a = am(&be->d_hc_inj, (size_t)2u * M * 4u)) != SF_OK
+            || (st_a = am(&be->d_hc_done, 32u)) != SF_OK
+            || (st_a = am(&be->d_hc_up, (size_t)64u * 4u * D)) != SF_OK || (st_a = am(&be->d_mixed, (size_t)M * D)) != SF_OK
+            || (st_a = am(&be->d_branch_bf16, (size_t)M * D)) != SF_OK || (st_a = am(&be->d_branch_f32, (size_t)M_f32 * D)) != SF_OK
+            || (st_a = am(&be->d_xh, (size_t)64u * 8192u)) != SF_OK
+            || (st_a = am(&be->d_ple_emb_buf[0], (size_t)M * D)) != SF_OK
+            || (st_a = am(&be->d_ple_emb_buf[1], (size_t)M * D)) != SF_OK
+            || (st_a = am(&be->d_ple_kv, (size_t)M_dec * 5u * D)) != SF_OK
+            || (st_a = am(&be->d_ple_gated, (size_t)M_dec * 4u * D)) != SF_OK
+            || (st_a = am(&be->d_ple_normed, (size_t)M_dec * 4u * D)) != SF_OK || (st_a = am(&be->d_ple_conv_in, (size_t)(M_dec + 9u) * 4u * D)) != SF_OK
+            || (st_a = am(&be->d_qkv, (size_t)M * 8192u)) != SF_OK || (st_a = am(&be->d_z, (size_t)M * 4096u)) != SF_OK
+            || (st_a = am(&be->d_a, (size_t)M * 32u)) != SF_OK || (st_a = am(&be->d_b, (size_t)M * 32u)) != SF_OK
+            || (st_a = am(&be->d_q_f32, (size_t)M_dec * 4096u)) != SF_OK || (st_a = am(&be->d_k_f32, (size_t)M_dec * 2048u)) != SF_OK
+            || (st_a = am(&be->d_v_f32, (size_t)M_dec * 4096u)) != SF_OK || (st_a = am(&be->d_gate_f32, (size_t)M_dec * 32u)) != SF_OK
+            || (st_a = am(&be->d_beta_f32, (size_t)M_dec * 32u)) != SF_OK || (st_a = am(&be->d_gdn_y, (size_t)M_dec * 4096u)) != SF_OK
+            || (st_a = am(&be->d_attn_out, (size_t)M * 4096u)) != SF_OK || (st_a = am(&be->d_idx_qkv, (size_t)M * 640u)) != SF_OK
+            || (st_a = am(&be->d_idx_q_f32, (size_t)M_dec * 512u)) != SF_OK || (st_a = am(&be->d_idx_scores, (size_t)16u * max_blk)) != SF_OK
+            || (st_a = am(&be->d_sel_blocks, (size_t)16u * Q4_QSA_TOP_BLOCKS)) != SF_OK || (st_a = am(&be->d_sel_counts, 16u)) != SF_OK
+            || (st_a = am(&be->d_qsa_part_o, 1u)) != SF_OK || (st_a = am(&be->d_qsa_part_ml, 1u)) != SF_OK
+            || (st_a = am(&be->d_router_logits, (size_t)M_dec * 288u)) != SF_OK || (st_a = am(&be->d_top_ids, (size_t)M * 8u)) != SF_OK
+            || (st_a = am(&be->d_top_w, (size_t)M * 9u)) != SF_OK || (st_a = am(&be->d_moe_mid_xh, (size_t)64u * 8u * 512u)) != SF_OK
+            || (st_a = am(&be->d_sh_g, (size_t)64u * 512u)) != SF_OK || (st_a = am(&be->d_sh_u, (size_t)64u * 512u)) != SF_OK
+            || (st_a = am(&be->d_sh_gate, M)) != SF_OK || (st_a = am(&be->d_sh_out, (size_t)64u * D)) != SF_OK
+            || (st_a = am(&be->d_moe_down_tmp, (size_t)64u * 9u * D)) != SF_OK || (st_a = am(&be->moe_pb.sort_slots, (size_t)64u * 8u)) != SF_OK
+            || (st_a = am(&be->moe_pb.tile_le, 512u)) != SF_OK || (st_a = am(&be->moe_pb.tile_start, 512u)) != SF_OK
+            || (st_a = am(&be->moe_pb.tile_len, 512u)) != SF_OK || (st_a = am(&be->moe_pb.num_tiles, 1u)) != SF_OK) return st_a;
+        if (be->has_lm_head) {
+            const size_t lr = be->max_logit_rows;
+            if ((st_a = am(&be->d_logit_in, lr * D)) != SF_OK || (st_a = am(&be->d_logits, lr * be->vocab_local)) != SF_OK
+                || (st_a = am(&be->d_part_max, lr * Q4_LOGIT_SPLITS)) != SF_OK || (st_a = am(&be->d_part_idx, lr * Q4_LOGIT_SPLITS)) != SF_OK
+                || (st_a = am(&be->d_part_sum, lr * Q4_LOGIT_SPLITS)) != SF_OK || (st_a = am(&be->d_part_top_ids, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK
+                || (st_a = am(&be->d_part_top_vals, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK || (st_a = am(&be->d_out_tokens, lr)) != SF_OK
+                || (st_a = am(&be->d_out_max, lr)) != SF_OK || (st_a = am(&be->d_out_lse, lr)) != SF_OK
+                || (st_a = am(&be->d_out_top_ids, lr * 64u)) != SF_OK || (st_a = am(&be->d_out_top_vals, lr * 64u)) != SF_OK) return st_a;
+        }
+        if (out_off != nullptr) *out_off = off;
+        return SF_OK;
+    };
+#ifdef Q4_ENABLE_TP2
+    if ((s = am_all(nullptr, nullptr)) != SF_OK) return s;
+#else
+    size_t slab_bytes = 0u;
+    if ((s = am_all(nullptr, &slab_bytes)) != SF_OK) return s;
+    Q4_HIP_CK(hipMalloc((void **)&be->d_scratch_slab, slab_bytes), err, err_cap);
+    if ((s = am_all(be->d_scratch_slab, nullptr)) != SF_OK) return s;
+#endif
     Q4_HIP_CK(hipMemsetAsync(be->d_hc_done, 0, 32u * sizeof(uint32_t), be->stream), err, err_cap);
-    if ((s = am(&be->d_hc_up, (size_t)64u * 4u * D)) != SF_OK || (s = am(&be->d_mixed, (size_t)M * D)) != SF_OK
-        || (s = am(&be->d_branch_bf16, (size_t)M * D)) != SF_OK || (s = am(&be->d_branch_f32, (size_t)M_f32 * D)) != SF_OK
-        || (s = am(&be->d_xh, (size_t)64u * 8192u)) != SF_OK) return s;
-
     Q4_HIP_CK(hipHostMalloc((void **)&be->h_step_pinned, sizeof(Q4StepHostBuf), 0), err, err_cap);
     for (int bi = 0; bi < 2; ++bi) {
         Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned_buf[bi], (size_t)M * D * 2u, 0), err, err_cap);
-        if ((s = am(&be->d_ple_emb_buf[bi], (size_t)M * D)) != SF_OK) return s;
         Q4_HIP_CK(hipMemsetAsync(be->d_ple_emb_buf[bi], 0, (size_t)M * D * 2u, be->stream), err, err_cap);
     }
-    be->h_ple_pinned = be->h_ple_pinned_buf[0];
-    be->d_ple_emb = be->d_ple_emb_buf[0];
-    if ((s = am(&be->d_ple_kv, (size_t)M_dec * 5u * D)) != SF_OK
-        || (s = am(&be->d_ple_gated, (size_t)M_dec * 4u * D)) != SF_OK
-        || (s = am(&be->d_ple_normed, (size_t)M_dec * 4u * D)) != SF_OK) return s;
-    if ((s = am(&be->d_ple_conv_in, (size_t)(M_dec + 9u) * 4u * D)) != SF_OK) return s;
-
-    if ((s = am(&be->d_qkv, (size_t)M * 8192u)) != SF_OK || (s = am(&be->d_z, (size_t)M * 4096u)) != SF_OK
-        || (s = am(&be->d_a, (size_t)M * 32u)) != SF_OK || (s = am(&be->d_b, (size_t)M * 32u)) != SF_OK
-        || (s = am(&be->d_q_f32, (size_t)M_dec * 4096u)) != SF_OK || (s = am(&be->d_k_f32, (size_t)M_dec * 2048u)) != SF_OK
-        || (s = am(&be->d_v_f32, (size_t)M_dec * 4096u)) != SF_OK || (s = am(&be->d_gate_f32, (size_t)M_dec * 32u)) != SF_OK
-        || (s = am(&be->d_beta_f32, (size_t)M_dec * 32u)) != SF_OK || (s = am(&be->d_gdn_y, (size_t)M_dec * 4096u)) != SF_OK
-        || (s = am(&be->d_attn_out, (size_t)M * 4096u)) != SF_OK || (s = am(&be->d_idx_qkv, (size_t)M * 640u)) != SF_OK
-        || (s = am(&be->d_idx_q_f32, (size_t)M_dec * 512u)) != SF_OK || (s = am(&be->d_idx_scores, (size_t)16u * max_blk)) != SF_OK
-        || (s = am(&be->d_sel_blocks, (size_t)16u * Q4_QSA_TOP_BLOCKS)) != SF_OK || (s = am(&be->d_sel_counts, 16u)) != SF_OK
-        || (s = am(&be->d_qsa_part_o, 1u)) != SF_OK || (s = am(&be->d_qsa_part_ml, 1u)) != SF_OK) return s;
-    if (be->w10.arena == nullptr) {
-        if ((s = q4_gdn_wy_alloc(&be->gdn_wy, M, be->gdn_v_heads, err, err_cap)) != SF_OK) return s;
-    }
-
-    if ((s = am(&be->d_router_logits, (size_t)M_dec * 288u)) != SF_OK || (s = am(&be->d_top_ids, (size_t)M * 8u)) != SF_OK
-        || (s = am(&be->d_top_w, (size_t)M * 9u)) != SF_OK || (s = am(&be->d_moe_mid_xh, (size_t)64u * 8u * 512u)) != SF_OK
-        || (s = am(&be->d_sh_g, (size_t)64u * 512u)) != SF_OK || (s = am(&be->d_sh_u, (size_t)64u * 512u)) != SF_OK
-        || (s = am(&be->d_sh_gate, M)) != SF_OK || (s = am(&be->d_sh_out, (size_t)64u * D)) != SF_OK
-        || (s = am(&be->d_moe_down_tmp, (size_t)64u * 9u * D)) != SF_OK
-        || (s = am(&be->moe_pb.sort_slots, (size_t)64u * 8u)) != SF_OK || (s = am(&be->moe_pb.tile_le, 512u)) != SF_OK
-        || (s = am(&be->moe_pb.tile_start, 512u)) != SF_OK || (s = am(&be->moe_pb.tile_len, 512u)) != SF_OK
-        || (s = am(&be->moe_pb.num_tiles, 1u)) != SF_OK) return s;
-
-    if (be->has_lm_head) {
-        const size_t lr = be->max_logit_rows;
-        if ((s = am(&be->d_logit_in, lr * D)) != SF_OK || (s = am(&be->d_logits, lr * be->vocab_local)) != SF_OK
-            || (s = am(&be->d_part_max, lr * Q4_LOGIT_SPLITS)) != SF_OK || (s = am(&be->d_part_idx, lr * Q4_LOGIT_SPLITS)) != SF_OK
-            || (s = am(&be->d_part_sum, lr * Q4_LOGIT_SPLITS)) != SF_OK || (s = am(&be->d_part_top_ids, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK
-            || (s = am(&be->d_part_top_vals, lr * Q4_LOGIT_SPLITS * 64u)) != SF_OK || (s = am(&be->d_out_tokens, lr)) != SF_OK
-            || (s = am(&be->d_out_max, lr)) != SF_OK || (s = am(&be->d_out_lse, lr)) != SF_OK
-            || (s = am(&be->d_out_top_ids, lr * 64u)) != SF_OK || (s = am(&be->d_out_top_vals, lr * 64u)) != SF_OK) return s;
-        if (be->lm_head.kind == Q4_PROJ_EXL3) {
-            const uint32_t hl = be->lm_head.k_bits * 2u;
-            const bool sup = (be->lm_head.K > 0u && be->lm_head.K <= 4096u && (be->lm_head.K & 127u) == 0u
-                && be->lm_head.N > 0u && (be->lm_head.N & 127u) == 0u && (be->lm_head.N >> 7u) <= 2048u
-                && (hl == 8u || hl == 10u || hl == 12u || hl == 16u));
-            if (!q4_w10_head_screen_build(be->lm_head.w, be->lm_head.suh, be->lm_head.svh, hl, be->lm_head.K,
-                    be->lm_head.N, be->max_logit_rows, &be->head_screen, &be->weight_vram_bytes, be->stream)
-                && sup && be->topo.tp_size > 1u) {
-                snprintf(err, err_cap, "head_screen build failed on rank %u", be->topo.tp_rank);
-                return SF_ERR_OUT_OF_MEMORY;
-            }
+    be->h_ple_pinned = be->h_ple_pinned_buf[0]; be->d_ple_emb = be->d_ple_emb_buf[0];
+    if (be->w10.arena == nullptr && (s = q4_gdn_wy_alloc(&be->gdn_wy, M, be->gdn_v_heads, err, err_cap)) != SF_OK) return s;
+    if (be->has_lm_head && be->lm_head.kind == Q4_PROJ_EXL3) {
+        const uint32_t hl = be->lm_head.k_bits * 2u;
+        const bool sup = (be->lm_head.K > 0u && be->lm_head.K <= 4096u && (be->lm_head.K & 127u) == 0u
+            && be->lm_head.N > 0u && (be->lm_head.N & 127u) == 0u && (be->lm_head.N >> 7u) <= 2048u
+            && (hl == 8u || hl == 10u || hl == 12u || hl == 16u));
+        if (!q4_w10_head_screen_build(be->lm_head.w, be->lm_head.suh, be->lm_head.svh, hl, be->lm_head.K,
+                be->lm_head.N, be->max_logit_rows, &be->head_screen, &be->weight_vram_bytes, be->stream)
+            && sup && be->topo.tp_size > 1u) {
+            snprintf(err, err_cap, "head_screen build failed on rank %u", be->topo.tp_rank);
+            return SF_ERR_OUT_OF_MEMORY;
         }
     }
     return SF_OK;
@@ -345,9 +356,16 @@ static SfStatus q4_hip_load_all_weights(
     *vb = 0u;
     q4_fast_load_madvise(st);
     Q4ShardWarmer warmer;
-    warmer.start(model_dir, st);
+#ifdef Q4_ENABLE_TP2
+    warmer.start(model_dir, st, 0u, 0);
+#else
+    warmer.start(model_dir, st, 3072ULL * 1024ULL * 1024ULL, 1);
+#endif
     Q4FastLoadCtx fl;
     fl.init();
+#if defined(__linux__) && !defined(Q4_ENABLE_TP2)
+    fl.read_bytes = &warmer.loader_done;
+#endif
     struct Q4FlGuard {
         Q4FastLoadCtx *p; hipStream_t s;
         ~Q4FlGuard() { p->destroy(s); }
@@ -373,27 +391,43 @@ static SfStatus q4_hip_load_all_weights(
     size_t d_wtmp_cap = 0u;
     SfStatus s = SF_OK;
 #ifndef Q4_ENABLE_TP2
-    std::vector<void *> defer_free[2];
-    hipEvent_t defer_ev[2] = { nullptr, nullptr };
-    uint8_t defer_armed[2] = { 0u, 0u };
-    uint32_t defer_bi = 0u;
-    auto rotate_defer = [&]() -> SfStatus {
-        if (defer_free[defer_bi].empty()) return SF_OK;
-        if (!defer_ev[defer_bi]) Q4_HIP_CK(hipEventCreateWithFlags(&defer_ev[defer_bi], hipEventDisableTiming), err, err_cap);
-        Q4_HIP_CK(hipEventRecord(defer_ev[defer_bi], be->stream), err, err_cap);
-        defer_armed[defer_bi] = 1u;
-        defer_bi ^= 1u;
-        if (defer_armed[defer_bi]) {
-            Q4_HIP_CK(hipEventSynchronize(defer_ev[defer_bi]), err, err_cap);
-            defer_armed[defer_bi] = 0u;
+    std::vector<void *> defer_free;
+#endif
+    uint32_t ple_lid = be->cfg.ple.layer_id;
+    bool ple_wanted = false;
+    {
+        char pk[256]; Q4TensorView probe{};
+        snprintf(pk, sizeof(pk), "layers.%u.ple.key_proj.weight", ple_lid);
+        if (!q4_st_find_lm(st, pk, &probe) && ple_lid > 0u) {
+            snprintf(pk, sizeof(pk), "layers.%u.ple.key_proj.weight", ple_lid - 1u);
+            if (q4_st_find_lm(st, pk, &probe)) ple_lid -= 1u;
         }
-        for (void *ptr : defer_free[defer_bi]) (void)hipFree(ptr);
-        defer_free[defer_bi].clear();
+        ple_wanted = (be->topo.pp_rank == 0u && st->ple_num_shards > 0u && q4_st_find_lm(st, pk, &probe));
+    }
+    auto load_ple = [&]() -> SfStatus {
+        char k1[256], k2[256];
+        be->ple.enabled = 1u;
+        be->ple.layer_id = ple_lid;
+        snprintf(k1, sizeof(k1), "layers.%u.ple.key_proj.weight", ple_lid);
+        snprintf(k2, sizeof(k2), "layers.%u.ple.value_proj.weight", ple_lid);
+        SfStatus ps = q4_upload_stacked_f16_proj_fast(st, k1, k2, &be->ple.kv_proj, &fl, be->stream, vb, err, err_cap);
+        if (ps != SF_OK) return ps;
+        snprintf(k1, sizeof(k1), "layers.%u.ple.norm_key.weight", ple_lid);
+        if ((ps = q4_upload_f32_vec_fast(st, k1, 0u, 8192u, 1, &be->ple.key_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return ps;
+        snprintf(k1, sizeof(k1), "layers.%u.ple.norm_query.weight", ple_lid);
+        if ((ps = q4_upload_f32_vec_fast(st, k1, 0u, 8192u, 1, &be->ple.query_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return ps;
+        snprintf(k1, sizeof(k1), "layers.%u.ple.norm_conv.weight", ple_lid);
+        if ((ps = q4_upload_f32_vec_fast(st, k1, 0u, 8192u, 1, &be->ple.conv_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return ps;
+        snprintf(k1, sizeof(k1), "layers.%u.ple.conv1d.weight", ple_lid);
+        if ((ps = q4_upload_f32_vec_fast(st, k1, 0u, 8192u * 4u, 0, &be->ple.conv_w, &fl, be->stream, vb, err, err_cap)) != SF_OK) return ps;
+        be->st_ref = st;
         return SF_OK;
     };
-#endif
     uint32_t gdn_idx = 0u, qsa_idx = 0u;
     for (uint32_t i = be->layer_start; i < be->layer_end; ++i) {
+        if (ple_wanted && !be->ple.enabled && i == ple_lid) {
+            if ((s = load_ple()) != SF_OK) goto load_done;
+        }
         Q4DevLayer *L = &be->layers[i];
         L->is_full_attn = (be->cfg.layer_types[i] == Q4_LAYER_FULL_QSA) ? 1u : 0u;
         L->type_index = L->is_full_attn ? qsa_idx++ : gdn_idx++;
@@ -494,45 +528,25 @@ static SfStatus q4_hip_load_all_weights(
         Q4DevProj *p128[8]; int n128 = 0;
         if (!L->is_full_attn) { p128[n128++] = &L->gdn.in_qkv; p128[n128++] = &L->gdn.in_z; p128[n128++] = &L->gdn.out_proj; }
         else { p128[n128++] = &L->qsa.q_proj; p128[n128++] = &L->qsa.k_proj; p128[n128++] = &L->qsa.v_proj; p128[n128++] = &L->qsa.o_proj; p128[n128++] = &L->qsa.idx_qkv; }
-        for (int j = 0; j < n128; ++j) if ((s = q4_convert_proj_to_tiled_i8_w128(p128[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free[defer_bi])) != SF_OK) goto load_done;
+        for (int j = 0; j < n128; ++j) if ((s = q4_convert_proj_to_tiled_i8_w128(p128[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
         if (L->moe.w10.ready) {
-            if ((s = q4_build_tiled_i8_w128_copy(&L->moe.sh_gate_proj, &L->moe.sh_gate_w128, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free[defer_bi])) != SF_OK) goto load_done;
-            if ((s = q4_build_tiled_i8_w128_copy(&L->moe.sh_up_proj, &L->moe.sh_up_w128, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free[defer_bi])) != SF_OK) goto load_done;
-            if ((s = q4_build_tiled_i8_w128_copy(&L->moe.sh_down_proj, &L->moe.sh_down_w128, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free[defer_bi])) != SF_OK) goto load_done;
+            if ((s = q4_build_tiled_i8_w128_copy(&L->moe.sh_gate_proj, &L->moe.sh_gate_w128, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
+            if ((s = q4_build_tiled_i8_w128_copy(&L->moe.sh_up_proj, &L->moe.sh_up_w128, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
+            if ((s = q4_build_tiled_i8_w128_copy(&L->moe.sh_down_proj, &L->moe.sh_down_w128, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
         }
-        if (((i - be->layer_start) & 3u) == 3u && (s = rotate_defer()) != SF_OK) goto load_done;
 #endif
         if (!L->ahc.w10.dn_q) { ps[np++] = &L->ahc.down; ps[np++] = &L->ahc.up; }
         if (!L->mhc.w10.dn_q) { ps[np++] = &L->mhc.down; ps[np++] = &L->mhc.up; }
         if (!L->moe.w10.ready) { ps[np++] = &L->moe.sh_gate_proj; ps[np++] = &L->moe.sh_up_proj; ps[np++] = &L->moe.sh_down_proj; }
         for (int j = 0; j < np; ++j) if ((s = q4_convert_proj_to_tiled_i8(ps[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto load_done;
+#ifndef Q4_ENABLE_TP2
+        warmer.advance_layer(i);
+#endif
     }
 
-    /* 3. Tail shard weights: PLE (lives in last shard), final HC mixer, and lm_head. */
-    {
-        uint32_t ple_lid = be->cfg.ple.layer_id;
-        char k1[256], k2[256];
-        snprintf(k1, sizeof(k1), "layers.%u.ple.key_proj.weight", ple_lid);
-        Q4TensorView probe{};
-        if (!q4_st_find_lm(st, k1, &probe) && ple_lid > 0u) {
-            snprintf(k1, sizeof(k1), "layers.%u.ple.key_proj.weight", ple_lid - 1u);
-            if (q4_st_find_lm(st, k1, &probe)) ple_lid = ple_lid - 1u;
-        }
-        if (be->topo.pp_rank == 0u && st->ple_num_shards > 0u && q4_st_find_lm(st, k1, &probe)) {
-            be->ple.enabled = 1u;
-            be->ple.layer_id = ple_lid;
-            snprintf(k2, sizeof(k2), "layers.%u.ple.value_proj.weight", ple_lid);
-            if ((s = q4_upload_stacked_f16_proj_fast(st, k1, k2, &be->ple.kv_proj, &fl, be->stream, vb, err, err_cap)) != SF_OK) goto load_done;
-            snprintf(k1, sizeof(k1), "layers.%u.ple.norm_key.weight", ple_lid);
-            if ((s = q4_upload_f32_vec_fast(st, k1, 0u, 8192u, 1, &be->ple.key_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) goto load_done;
-            snprintf(k1, sizeof(k1), "layers.%u.ple.norm_query.weight", ple_lid);
-            if ((s = q4_upload_f32_vec_fast(st, k1, 0u, 8192u, 1, &be->ple.query_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) goto load_done;
-            snprintf(k1, sizeof(k1), "layers.%u.ple.norm_conv.weight", ple_lid);
-            if ((s = q4_upload_f32_vec_fast(st, k1, 0u, 8192u, 1, &be->ple.conv_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) goto load_done;
-            snprintf(k1, sizeof(k1), "layers.%u.ple.conv1d.weight", ple_lid);
-            if ((s = q4_upload_f32_vec_fast(st, k1, 0u, 8192u * 4u, 0, &be->ple.conv_w, &fl, be->stream, vb, err, err_cap)) != SF_OK) goto load_done;
-            be->st_ref = st;
-        }
+    /* 3. Tail shard weights: PLE fallback (if outside layer range), final HC mixer, and lm_head. */
+    if (ple_wanted && !be->ple.enabled) {
+        if ((s = load_ple()) != SF_OK) goto load_done;
     }
     if (be->has_lm_head) {
         if ((s = q4_load_hc(st, "hyper_connection_mixer", 0, &be->final_hc, &fl, be->stream, vb, err, err_cap)) != SF_OK) goto load_done;
@@ -544,7 +558,7 @@ static SfStatus q4_hip_load_all_weights(
 #ifdef Q4_ENABLE_TP2
     if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto load_done;
 #else
-    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free[defer_bi])) != SF_OK) goto load_done;
+    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
 #endif
     if (be->has_lm_head && !be->final_hc.w10.dn_q && ((s = q4_convert_proj_to_tiled_i8(&be->final_hc.down, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
         || (s = q4_convert_proj_to_tiled_i8(&be->final_hc.up, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK)) goto load_done;
@@ -553,11 +567,10 @@ static SfStatus q4_hip_load_all_weights(
 
 load_done:
 #ifndef Q4_ENABLE_TP2
-    if (!defer_free[0].empty() || !defer_free[1].empty()) {
-        (void)hipStreamSynchronize(be->stream);
-        for (int bi = 0; bi < 2; ++bi) for (void *ptr : defer_free[bi]) (void)hipFree(ptr);
+    if (!defer_free.empty()) {
+        if (s != SF_OK) (void)hipStreamSynchronize(be->stream);
+        for (void *ptr : defer_free) (void)hipFree(ptr);
     }
-    for (int bi = 0; bi < 2; ++bi) if (defer_ev[bi]) (void)hipEventDestroy(defer_ev[bi]);
 #endif
     if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     return s;

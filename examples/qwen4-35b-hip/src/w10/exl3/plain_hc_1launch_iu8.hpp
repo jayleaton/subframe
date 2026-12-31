@@ -308,14 +308,16 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                     const float sum = (base_p[0 * s_stride + idx] + base_p[1 * s_stride + idx])
                                     + (base_p[2 * s_stride + idx] + base_p[3 * s_stride + idx]);
                     const float v_out = round_k<2>(round_k<2>(sum) * 0.25f);
-                    a.act[(long long)(r_base + rr) * LOW + col0 + cc] = float_to_bf16(silu(v_out));
+                    a.act[(long long)(r_base + rr) * LOW + col0 + cc] =
+                        float_to_bf16(v_out * __builtin_amdgcn_rcpf(1.0f + __expf(-v_out)));
                 }
                 if (do_inj && a.inj_out != nullptr && tid < M_G && r_base + tid < R) {
                     const int idx = mt * kTileStride + 256 + tid;
                     const float sum = (base_p[0 * s_stride + idx] + base_p[1 * s_stride + idx])
                                     + (base_p[2 * s_stride + idx] + base_p[3 * s_stride + idx]);
                     const float v_out = round_k<2>(round_k<2>(sum) * 0.25f);
-                    a.inj_out[(long long)(r_base + tid) * STREAMS + nt] = float_to_bf16(2.f * round_k<2>(sigmoid(v_out)));
+                    a.inj_out[(long long)(r_base + tid) * STREAMS + nt] =
+                        float_to_bf16(2.f * round_k<2>(__builtin_amdgcn_rcpf(1.0f + __expf(-v_out))));
                 }
             }
             __syncthreads();

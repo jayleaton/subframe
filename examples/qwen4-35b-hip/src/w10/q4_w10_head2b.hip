@@ -76,14 +76,6 @@ static inline void q4_launch_dequant_group128(
     }
 }
 
-__global__ void __launch_bounds__(256)
-q4_w10_scale_w_svh_k(float *__restrict__ w, const __half *__restrict__ svh, uint32_t N) {
-    const uint32_t j = blockIdx.x * 256u + threadIdx.x;
-    if (j >= N) return;
-    const float s = __half2float(svh[j]);
-    for (uint32_t i = 0u; i < 128u; ++i) w[(size_t)i * N + j] *= s;
-}
-
 __device__ __forceinline__ uint16_t q4_f32_to_f16_ftz(float f) {
     const uint16_t h = __builtin_bit_cast(uint16_t, __float2half_rn(tf_exl3::opaque(f)));
     return ((h & 0x7fffu) < 0x0400u) ? (uint16_t)(h & 0x8000u) : h;
@@ -372,11 +364,8 @@ int q4_w10_head_screen_build(
         pa.g = (int)g;
         pa.n_groups = (int)G;
         pa.N = (int)N;
-        tf_exl3_head_screen_pack<<<nb, 128u, 0, stream>>>(pa);
-
-        q4_w10_scale_w_svh_k<<<(N + 255u) / 256u, 256u, 0, stream>>>(d_w, (const __half *)svh, N);
-        tf_exl3_head_screen_2b_pack<<<nb, 128u, 0, stream>>>(
-            d_w, (tf_exl3::u32x4 *)out->codes2b, (__half *)out->scales2b, (int)g, (int)N
+        tf_exl3_head_screen_pack_all<<<nb, 128u, 0, stream>>>(
+            pa, (tf_exl3::u32x4 *)out->codes2b, (__half *)out->scales2b
         );
     }
 

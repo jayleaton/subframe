@@ -157,6 +157,8 @@ struct Q4DrafterBe {
     /* Pinned zero-alloc D2H buffers (only 256 bytes each!) */
     uint32_t        *h_draft_out;  /* [64] */
     float           *h_conf_out;   /* [64] */
+    uint8_t         *d_scratch_slab;
+    uint8_t         *h_scratch_slab;
     Q4DfGraphEntry       graphs[Q4_DF_GRAPH_CAP];
     Q4DfAbsorbGraphEntry absorb_graphs[Q4_DF_ABSORB_GRAPH_CAP];
     size_t               vram_bytes;

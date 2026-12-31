@@ -143,35 +143,40 @@ static inline void q4_hip_free_slots_and_weights(Q4Backend *be) {
     q4_w10_head_screen_free(&be->head_screen);
     q4_free_proj(&be->lm_head);
 
-    df(be->d_token_ids);     df(be->d_pos);          df(be->d_slot_rings);
-    df(be->d_slot_meta);     df(be->d_commit_meta);
-    df(be->d_h);             df(be->d_h_alt);        df(be->d_x_norm);
-    df(be->d_part_sq);       df(be->d_hc_rinv);
     q4_w10_free_scratch(&be->w10);
-    df(be->d_hc_down);
-    df(be->d_hc_inj_f32);    df(be->d_hc_act);       df(be->d_hc_inj);
-    df(be->d_hc_done);       df(be->d_hc_up);        df(be->d_mixed);
-    df(be->d_branch_bf16);   df(be->d_branch_f32);   df(be->d_xh);
-    df(be->d_ple_emb_buf[0]); df(be->d_ple_emb_buf[1]);
-    df(be->d_ple_kv);        df(be->d_ple_gated);
-    df(be->d_ple_normed);    df(be->d_ple_conv_in);
-    df(be->d_qkv);           df(be->d_z);            df(be->d_a);
-    df(be->d_b);             df(be->d_q_f32);        df(be->d_k_f32);
-    df(be->d_v_f32);         df(be->d_gate_f32);     df(be->d_beta_f32);
-    df(be->d_gdn_y);         df(be->d_attn_out);     df(be->d_idx_qkv);
-    df(be->d_idx_q_f32);     df(be->d_idx_scores);   df(be->d_sel_blocks);
-    df(be->d_sel_counts);    df(be->d_qsa_part_o);   df(be->d_qsa_part_ml);
     q4_gdn_wy_free(&be->gdn_wy);
-    df(be->d_router_logits); df(be->d_top_ids);      df(be->d_top_w);
-    df(be->d_moe_mid_xh);    df(be->d_sh_g);         df(be->d_sh_u);
-    df(be->d_sh_gate);       df(be->d_sh_out);       df(be->d_moe_down_tmp);
-    df(be->moe_pb.sort_slots); df(be->moe_pb.tile_le);
-    df(be->moe_pb.tile_start); df(be->moe_pb.tile_len);
-    df(be->moe_pb.num_tiles);
-    df(be->d_logit_in);      df(be->d_logits);       df(be->d_part_max);
-    df(be->d_part_idx);      df(be->d_part_sum);     df(be->d_part_top_ids);
-    df(be->d_part_top_vals); df(be->d_out_tokens);   df(be->d_out_max);
-    df(be->d_out_lse);       df(be->d_out_top_ids);  df(be->d_out_top_vals);
+    if (be->d_scratch_slab != nullptr) {
+        df(be->d_scratch_slab);
+        be->d_scratch_slab = nullptr;
+    } else {
+        df(be->d_token_ids);     df(be->d_pos);          df(be->d_slot_rings);
+        df(be->d_slot_meta);     df(be->d_commit_meta);
+        df(be->d_h);             df(be->d_h_alt);        df(be->d_x_norm);
+        df(be->d_part_sq);       df(be->d_hc_rinv);
+        df(be->d_hc_down);
+        df(be->d_hc_inj_f32);    df(be->d_hc_act);       df(be->d_hc_inj);
+        df(be->d_hc_done);       df(be->d_hc_up);        df(be->d_mixed);
+        df(be->d_branch_bf16);   df(be->d_branch_f32);   df(be->d_xh);
+        df(be->d_ple_emb_buf[0]); df(be->d_ple_emb_buf[1]);
+        df(be->d_ple_kv);        df(be->d_ple_gated);
+        df(be->d_ple_normed);    df(be->d_ple_conv_in);
+        df(be->d_qkv);           df(be->d_z);            df(be->d_a);
+        df(be->d_b);             df(be->d_q_f32);        df(be->d_k_f32);
+        df(be->d_v_f32);         df(be->d_gate_f32);     df(be->d_beta_f32);
+        df(be->d_gdn_y);         df(be->d_attn_out);     df(be->d_idx_qkv);
+        df(be->d_idx_q_f32);     df(be->d_idx_scores);   df(be->d_sel_blocks);
+        df(be->d_sel_counts);    df(be->d_qsa_part_o);   df(be->d_qsa_part_ml);
+        df(be->d_router_logits); df(be->d_top_ids);      df(be->d_top_w);
+        df(be->d_moe_mid_xh);    df(be->d_sh_g);         df(be->d_sh_u);
+        df(be->d_sh_gate);       df(be->d_sh_out);       df(be->d_moe_down_tmp);
+        df(be->moe_pb.sort_slots); df(be->moe_pb.tile_le);
+        df(be->moe_pb.tile_start); df(be->moe_pb.tile_len);
+        df(be->moe_pb.num_tiles);
+        df(be->d_logit_in);      df(be->d_logits);       df(be->d_part_max);
+        df(be->d_part_idx);      df(be->d_part_sum);     df(be->d_part_top_ids);
+        df(be->d_part_top_vals); df(be->d_out_tokens);   df(be->d_out_max);
+        df(be->d_out_lse);       df(be->d_out_top_ids);  df(be->d_out_top_vals);
+    }
 }
 
 static inline float *q4_slot_qkv_rep_ptr(const Q4HipSlot *sl, uint8_t buf) {

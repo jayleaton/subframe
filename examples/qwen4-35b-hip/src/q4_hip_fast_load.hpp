@@ -41,12 +41,18 @@ struct Q4FastLoadCtx {
     size_t pin_cap[2], stage_cap[2], stage_off, d_raw_cap;
     hipEvent_t pin_ev[2], stage_ev[2];
     uint8_t pin_armed[2], stage_armed[2];
-    uint32_t next_bi, stage_bi;
+    uint32_t next_bi, stage_bi, pool_threads;
+    size_t stage_min_bytes;
     Q4LoadPool *pool;
+    std::atomic<uint64_t> *read_bytes;
 
-    void init() { memset(this, 0, sizeof(*this)); }
+    void init(size_t stage_min = 16u * 1024u * 1024u, uint32_t n_thr = 16u) {
+        memset(this, 0, sizeof(*this));
+        stage_min_bytes = stage_min;
+        pool_threads = n_thr;
+    }
     Q4LoadPool *get_pool() {
-        if (!pool) { pool = new Q4LoadPool(); pool->init(16u); }
+        if (!pool) { pool = new Q4LoadPool(); pool->init(pool_threads ? pool_threads : 16u); }
         return pool;
     }
     void destroy(hipStream_t stream) {
@@ -66,7 +72,7 @@ struct Q4FastLoadCtx {
         if (pin_armed[bi]) { Q4_HIP_CK(hipEventSynchronize(pin_ev[bi]), err, err_cap); pin_armed[bi] = 0u; }
         if (pin_cap[bi] < need) {
             if (h_pin[bi]) { (void)hipHostFree(h_pin[bi]); h_pin[bi] = nullptr; pin_cap[bi] = 0u; }
-            const size_t alloc_b = (need < 64u * 1024u * 1024u) ? (64u * 1024u * 1024u) : need;
+            const size_t alloc_b = (need < 32u * 1024u * 1024u) ? (32u * 1024u * 1024u) : need;
             Q4_HIP_CK(hipHostMalloc((void **)&h_pin[bi], alloc_b, hipHostMallocNonCoherent), err, err_cap);
             pin_cap[bi] = alloc_b;
         }
@@ -90,7 +96,8 @@ struct Q4FastLoadCtx {
         }
         if (stage_cap[stage_bi] < al) {
             if (h_stage[stage_bi]) { Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap); (void)hipHostFree(h_stage[stage_bi]); h_stage[stage_bi] = nullptr; stage_cap[stage_bi] = 0u; }
-            const size_t alloc_b = (al > 64u * 1024u * 1024u) ? al : (64u * 1024u * 1024u);
+            const size_t min_b = stage_min_bytes ? stage_min_bytes : (64u * 1024u * 1024u);
+            const size_t alloc_b = (al > min_b) ? al : min_b;
             Q4_HIP_CK(hipHostMalloc((void **)&h_stage[stage_bi], alloc_b, hipHostMallocNonCoherent), err, err_cap);
             stage_cap[stage_bi] = alloc_b; stage_off = 0u;
         }
@@ -110,6 +117,7 @@ struct Q4FastLoadCtx {
         SfStatus s = reserve_stage(tv->nbytes, &dst_h, stream, err, err_cap);
         if (s != SF_OK) return s;
         q4_tv_copy_bytes(tv, 0u, tv->nbytes, dst_h);
+        if (read_bytes != nullptr) read_bytes->fetch_add((uint64_t)tv->nbytes, std::memory_order_release);
         Q4_HIP_CK(hipMemcpyAsync(d_dst, dst_h, tv->nbytes, hipMemcpyHostToDevice, stream), err, err_cap);
         return SF_OK;
     }
@@ -129,7 +137,7 @@ struct Q4FastLoadCtx {
             *out_dev = d; if (bytes) *bytes += nbytes;
             return SF_OK;
         }
-        constexpr size_t kChunk = 64u * 1024u * 1024u;
+        constexpr size_t kChunk = 32u * 1024u * 1024u;
         Q4LoadPool *lp = get_pool();
         for (size_t off = 0u; off < nbytes; off += kChunk) {
             const size_t clen = (nbytes - off < kChunk) ? (nbytes - off) : kChunk;
@@ -141,6 +149,7 @@ struct Q4FastLoadCtx {
                 const size_t b0 = (clen * t) / nt, b1 = (clen * (t + 1u)) / nt;
                 q4_tv_copy_bytes(tv, off + b0, b1 - b0, dp + b0);
             });
+            if (read_bytes != nullptr) read_bytes->fetch_add((uint64_t)clen, std::memory_order_release);
             Q4_HIP_CK(hipMemcpyAsync((uint8_t *)d + off, dp, clen, hipMemcpyHostToDevice, stream), err, err_cap);
             Q4_HIP_CK(hipEventRecord(pin_ev[bi], stream), err, err_cap);
             pin_armed[bi] = 1u;
@@ -456,6 +465,9 @@ static SfStatus q4_load_moe_experts_fast(
             }
         });
         if (fail_flag.load(std::memory_order_relaxed)) { snprintf(err, err_cap, "missing/size-mismatch MoE expert tensor in layer %u", layer_id); return SF_ERR_WEIGHTS; }
+        if (ctx->read_bytes != nullptr) {
+            ctx->read_bytes->fetch_add((uint64_t)(c_gt + c_ut + c_dt + c_gs + c_gv + c_us + c_uv + c_ds + c_dv), std::memory_order_release);
+        }
         Q4_HIP_CK(hipMemcpyAsync(d_slab + off_gt + (size_t)c0 * gu_stride, gt, c_gt, hipMemcpyHostToDevice, stream), err, err_cap);
         Q4_HIP_CK(hipMemcpyAsync(d_slab + off_ut + (size_t)c0 * gu_stride, ut, c_ut, hipMemcpyHostToDevice, stream), err, err_cap);
         Q4_HIP_CK(hipMemcpyAsync(d_slab + off_dt + (size_t)c0 * dn_stride, dt, c_dt, hipMemcpyHostToDevice, stream), err, err_cap);

@@ -435,4 +435,131 @@ __global__ void __launch_bounds__(256) q4_df_qk_rope_joint_kernel(
     dp[d3] = fmaf(n2, s1,  n3 * c1);
 }
 
+/* GQA K/V-sharing DFlash2 attention (QH_PER_WG in {2, 4, 8}: 2x/4x/8x fewer KV HBM reads + __expf). */
+template <int QH_PER_WG>
+__global__ void __launch_bounds__(256) q4_df_attn_gqa_kernel(
+    const float           *__restrict__ q_f32,
+    const float           *__restrict__ blk_k_f32,
+    const uint16_t        *__restrict__ blk_v_bf16,
+    const Q4DfProposeArgs *__restrict__ args,
+    size_t                 layer_kv_elems,
+    uint16_t              *__restrict__ out_bf16,
+    uint32_t               block_rows,
+    uint32_t               win,
+    uint32_t               is_causal
+) {
+    constexpr int KV_SPLITS = 8 / QH_PER_WG;
+    union DfAttnSm {
+        struct { uint64_t k[8][32], v[8][32]; } kv;
+        struct { float mx[8], ls[8], ov[8][128]; } red;
+    };
+    __shared__ DfAttnSm sm;
+
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int q_loc = wave & (QH_PER_WG - 1);
+    const int ks = wave / QH_PER_WG;
+    const uint32_t qh = blockIdx.x * (uint32_t)QH_PER_WG + (uint32_t)q_loc;
+    const uint32_t r = blockIdx.y;
+    const uint32_t slot_b = blockIdx.z;
+    if (r >= block_rows || qh >= 16u) return;
+
+    const size_t r_base = (size_t)slot_b * block_rows;
+    const uint32_t ctx_len = args->kv_lens[slot_b];
+    const uint32_t kvh = qh >> 3u;
+    const float scale = 0.08838834764831845f;
+    const float4 qv = reinterpret_cast<const float4 *>(q_f32 + ((r_base + r) * 16u + qh) * 128u)[lane];
+    float ov[4] = {0.f, 0.f, 0.f, 0.f};
+    float mx = -INFINITY, lsum = 0.0f;
+
+    const uint32_t end_pos = ctx_len + r;
+    uint32_t ctx_start = (end_pos >= win) ? (end_pos + 1u - win) : 0u;
+    if (ctx_start > ctx_len) ctx_start = ctx_len;
+    const uint16_t *kr = args->k_cache[slot_b] + layer_kv_elems + (size_t)kvh * win * 128u;
+    const uint16_t *vr = args->v_cache[slot_b] + layer_kv_elems + (size_t)kvh * win * 128u;
+
+    for (uint32_t t0 = ctx_start; t0 < ctx_len; t0 += 8u) {
+        const uint32_t tc = t0 + (uint32_t)wave;
+        if (tc < ctx_len) {
+            const uint32_t rp = tc % win;
+            sm.kv.k[wave][lane] = reinterpret_cast<const uint64_t *>(kr + (size_t)rp * 128u)[lane];
+            sm.kv.v[wave][lane] = reinterpret_cast<const uint64_t *>(vr + (size_t)rp * 128u)[lane];
+        }
+        __syncthreads();
+        const uint32_t n_tile = (ctx_len - t0 < 8u) ? (ctx_len - t0) : 8u;
+        for (uint32_t i = (uint32_t)ks; i < n_tile; i += (uint32_t)KV_SPLITS) {
+            const uint64_t pk = sm.kv.k[i][lane];
+            const uint64_t pv = sm.kv.v[i][lane];
+            const float dot = fmaf(qv.w, q4_bf16_to_f32((uint16_t)(pk >> 48u)),
+                              fmaf(qv.z, q4_bf16_to_f32((uint16_t)((pk >> 32u) & 0xFFFFu)),
+                              fmaf(qv.y, q4_bf16_to_f32((uint16_t)((pk >> 16u) & 0xFFFFu)),
+                                   qv.x * q4_bf16_to_f32((uint16_t)(pk & 0xFFFFu)))));
+            const float sc = q4_wave_sum(dot) * scale;
+            const float nmx = fmaxf(mx, sc);
+            const float p = __expf(sc - nmx);
+            const float a = (lsum > 0.0f) ? __expf(mx - nmx) : 0.0f;
+            lsum = fmaf(lsum, a, p);
+            ov[0] = fmaf(p, q4_bf16_to_f32((uint16_t)(pv & 0xFFFFu)), ov[0] * a);
+            ov[1] = fmaf(p, q4_bf16_to_f32((uint16_t)((pv >> 16u) & 0xFFFFu)), ov[1] * a);
+            ov[2] = fmaf(p, q4_bf16_to_f32((uint16_t)((pv >> 32u) & 0xFFFFu)), ov[2] * a);
+            ov[3] = fmaf(p, q4_bf16_to_f32((uint16_t)(pv >> 48u)), ov[3] * a);
+            mx = nmx;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t blk_lim = is_causal ? (r + 1u) : block_rows;
+    for (uint32_t b = (uint32_t)ks; b < blk_lim; b += (uint32_t)KV_SPLITS) {
+        const float4 kf = reinterpret_cast<const float4 *>(blk_k_f32 + ((r_base + b) * 2u + kvh) * 128u)[lane];
+        const uint64_t pv = reinterpret_cast<const uint64_t *>(blk_v_bf16 + ((r_base + b) * 2u + kvh) * 128u)[lane];
+        const float dot = fmaf(qv.w, kf.w, fmaf(qv.z, kf.z, fmaf(qv.y, kf.y, qv.x * kf.x)));
+        const float sc = q4_wave_sum(dot) * scale;
+        const float nmx = fmaxf(mx, sc);
+        const float p = __expf(sc - nmx);
+        const float a = (lsum > 0.0f) ? __expf(mx - nmx) : 0.0f;
+        lsum = fmaf(lsum, a, p);
+        ov[0] = fmaf(p, q4_bf16_to_f32((uint16_t)(pv & 0xFFFFu)), ov[0] * a);
+        ov[1] = fmaf(p, q4_bf16_to_f32((uint16_t)((pv >> 16u) & 0xFFFFu)), ov[1] * a);
+        ov[2] = fmaf(p, q4_bf16_to_f32((uint16_t)((pv >> 32u) & 0xFFFFu)), ov[2] * a);
+        ov[3] = fmaf(p, q4_bf16_to_f32((uint16_t)(pv >> 48u)), ov[3] * a);
+        mx = nmx;
+    }
+
+    if constexpr (KV_SPLITS == 1) {
+        const float inv = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+        const uint64_t pk = (uint64_t)q4_f32_to_bf16(ov[0] * inv)
+                          | ((uint64_t)q4_f32_to_bf16(ov[1] * inv) << 16u)
+                          | ((uint64_t)q4_f32_to_bf16(ov[2] * inv) << 32u)
+                          | ((uint64_t)q4_f32_to_bf16(ov[3] * inv) << 48u);
+        reinterpret_cast<uint64_t *>(out_bf16 + ((r_base + r) * 16u + qh) * 128u)[lane] = pk;
+    } else {
+        if (lane == 0) { sm.red.mx[wave] = mx; sm.red.ls[wave] = lsum; }
+        *reinterpret_cast<float4 *>(sm.red.ov[wave] + lane * 4) = make_float4(ov[0], ov[1], ov[2], ov[3]);
+        __syncthreads();
+        if (ks == 0) {
+            float gmx = sm.red.mx[q_loc];
+#pragma unroll
+            for (int k = 1; k < KV_SPLITS; ++k) gmx = fmaxf(gmx, sm.red.mx[k * QH_PER_WG + q_loc]);
+            float gls = 0.0f, go[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int k = 0; k < KV_SPLITS; ++k) {
+                const int w = k * QH_PER_WG + q_loc;
+                if (sm.red.ls[w] > 0.0f) {
+                    const float sc = __expf(sm.red.mx[w] - gmx);
+                    gls = fmaf(sm.red.ls[w], sc, gls);
+                    const float4 vo = *reinterpret_cast<const float4 *>(sm.red.ov[w] + lane * 4);
+                    go[0] = fmaf(vo.x, sc, go[0]); go[1] = fmaf(vo.y, sc, go[1]);
+                    go[2] = fmaf(vo.z, sc, go[2]); go[3] = fmaf(vo.w, sc, go[3]);
+                }
+            }
+            const float inv = (gls > 0.0f) ? (1.0f / gls) : 0.0f;
+            const uint64_t pk = (uint64_t)q4_f32_to_bf16(go[0] * inv)
+                              | ((uint64_t)q4_f32_to_bf16(go[1] * inv) << 16u)
+                              | ((uint64_t)q4_f32_to_bf16(go[2] * inv) << 32u)
+                              | ((uint64_t)q4_f32_to_bf16(go[3] * inv) << 48u);
+            reinterpret_cast<uint64_t *>(out_bf16 + ((r_base + r) * 16u + qh) * 128u)[lane] = pk;
+        }
+    }
+}
+
 #endif /* Q4_HIP_DFLASH_BATCH_HPP */

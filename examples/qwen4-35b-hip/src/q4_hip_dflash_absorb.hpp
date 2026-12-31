@@ -48,13 +48,8 @@ extern "C" void q4_backend_draft_destroy(Q4Backend *be, Q4DrafterBe *dr) {
     }
     auto df = [](void *p) { if (p) (void)hipFree(p); };
     auto hf = [](void *p) { if (p) (void)hipHostFree(p); };
-    df(dr->d_pred_cb); df(dr->d_succ_cb); hf(dr->h_prop_args); df(dr->d_prop_args);
-    hf(dr->h_abs_args); df(dr->d_abs_args);
-    hf(dr->h_absorb_start); df(dr->d_absorb_start); df(dr->d_pos); df(dr->d_ctx_in);
-    df(dr->d_ctx_h); df(dr->d_h); df(dr->d_xn); df(dr->d_conv_out); df(dr->d_dyn);
-    df(dr->d_q); df(dr->d_k); df(dr->d_v); df(dr->d_qf); df(dr->d_kf);
-    df(dr->d_attn); df(dr->d_g); df(dr->d_u); df(dr->d_sel);
-    df(dr->d_draft_out); df(dr->d_conf_out); hf(dr->h_draft_out); hf(dr->h_conf_out);
+    df(dr->d_pred_cb); df(dr->d_succ_cb);
+    df(dr->d_scratch_slab); hf(dr->h_scratch_slab);
     free(dr);
 }
 
@@ -120,19 +115,34 @@ static void q4_df_launch_absorb_body(
     );
     q4_project<0>(dr->d_ctx_in, dr->fc, dr->d_ctx_h, nullptr, want, stream);
     q4_df_rmsnorm_kernel<<<want, 256, 0, stream>>>(dr->d_ctx_h, dr->hidden_norm, dr->d_ctx_h, want, D, dr->cfg.rms_norm_eps);
-    for (uint32_t l = 0u; l < dr->cfg.num_layers; ++l) {
-        const Q4DevProj *kvp[2] = { &dr->layers[l].k_proj, &dr->layers[l].v_proj };
-        void *kvo[2] = { dr->d_k, dr->d_v };
-        q4_project_exl3_multi<0>(dr->d_ctx_h, kvp, kvo, 2u, nullptr, want, stream);
-        uint32_t kb = (want * 2u + 7u) / 8u;
-        q4_df_qk_rope_kernel<<<kb, 256, 0, stream>>>(
-            dr->d_k, dr->layers[l].k_norm, dr->d_pos, nullptr,
-            ds->k_cache + (size_t)l * layer_kv_elems, want, 2u, win, dr->cfg.rope_theta, dr->cfg.rms_norm_eps
-        );
-        uint32_t vb = (want * 256u + 255u) / 256u;
-        q4_df_kv_write_v_kernel<<<vb, 256, 0, stream>>>(
-            dr->d_v, dr->d_pos, ds->v_cache + (size_t)l * layer_kv_elems, want, 2u, win
-        );
+    for (uint32_t l = 0u; l < dr->cfg.num_layers; ) {
+        const uint32_t n_pair = (l + 1u < dr->cfg.num_layers) ? 2u : 1u;
+        const size_t kv_stride = (size_t)want * 256u;
+        if (n_pair == 2u) {
+            const Q4DevProj *kvp[4] = {
+                &dr->layers[l].k_proj, &dr->layers[l].v_proj,
+                &dr->layers[l + 1u].k_proj, &dr->layers[l + 1u].v_proj
+            };
+            void *kvo[4] = { dr->d_k, dr->d_v, dr->d_k + kv_stride, dr->d_v + kv_stride };
+            q4_project_exl3_multi<0>(dr->d_ctx_h, kvp, kvo, 4u, nullptr, want, stream);
+        } else {
+            const Q4DevProj *kvp[2] = { &dr->layers[l].k_proj, &dr->layers[l].v_proj };
+            void *kvo[2] = { dr->d_k, dr->d_v };
+            q4_project_exl3_multi<0>(dr->d_ctx_h, kvp, kvo, 2u, nullptr, want, stream);
+        }
+        const uint32_t kb = (want * 2u + 7u) / 8u;
+        const uint32_t vb = (want * 256u + 255u) / 256u;
+        for (uint32_t j = 0u; j < n_pair; ++j) {
+            const uint32_t lj = l + j;
+            q4_df_qk_rope_kernel<<<kb, 256, 0, stream>>>(
+                dr->d_k + j * kv_stride, dr->layers[lj].k_norm, dr->d_pos, nullptr,
+                ds->k_cache + (size_t)lj * layer_kv_elems, want, 2u, win, dr->cfg.rope_theta, dr->cfg.rms_norm_eps
+            );
+            q4_df_kv_write_v_kernel<<<vb, 256, 0, stream>>>(
+                dr->d_v + j * kv_stride, dr->d_pos, ds->v_cache + (size_t)lj * layer_kv_elems, want, 2u, win
+            );
+        }
+        l += n_pair;
     }
 }
 

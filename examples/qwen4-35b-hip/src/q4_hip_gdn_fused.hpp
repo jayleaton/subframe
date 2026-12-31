@@ -185,6 +185,7 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
         float aa[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         float ab[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         using q4_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+#pragma clang loop unroll(disable)
         for (uint32_t k = ltid * 8u; k < D; k += 1024u) {
             const q4_u32x4 ra = *reinterpret_cast<const q4_u32x4 *>(wra + k);
             const q4_u32x4 rb = *reinterpret_cast<const q4_u32x4 *>(wrb + k);
@@ -256,12 +257,9 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
                 const float bt = rp[kw + vw + v_heads + vh];
                 const float4 h4 = *reinterpret_cast<const float4 *>(rp + (size_t)kh * 128u + (uint32_t)lane * 4u);
                 const float held[4] = { h4.x, h4.y, h4.z, h4.w };
-                float rem[RPW], pv[RPW];
+                float rem[RPW];
 #pragma unroll
-                for (int p = 0; p < RPW; ++p) {
-                    pv[p] = rp[kw + (size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)];
-                    rem[p] = 0.0f;
-                }
+                for (int p = 0; p < RPW; ++p) rem[p] = 0.0f;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const float hi = held[i];
@@ -277,14 +275,16 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
                     q4_wave_sum4(rem[8], rem[9], rem[10], rem[11]);
                     q4_wave_sum4(rem[12], rem[13], rem[14], rem[15]);
                 }
-                float dlt[RPW];
 #pragma unroll
-                for (int p = 0; p < RPW; ++p) dlt[p] = (pv[p] - rem[p]) * bt;
+                for (int p = 0; p < RPW; ++p) {
+                    const float pv = rp[kw + (size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)];
+                    rem[p] = (pv - rem[p]) * bt;
+                }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const float hi = held[i];
 #pragma unroll
-                    for (int p = 0; p < RPW; ++p) s[p][i] = fmaf(hi, dlt[p], s[p][i]);
+                    for (int p = 0; p < RPW; ++p) s[p][i] = fmaf(hi, rem[p], s[p][i]);
                 }
             }
 #pragma unroll
@@ -320,10 +320,10 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
             q4_wave_sum4(rem[8], rem[9], rem[10], rem[11]);
             q4_wave_sum4(rem[12], rem[13], rem[14], rem[15]);
         }
-        float dlt[RPW], ro_v[RPW];
+        float ro_v[RPW];
 #pragma unroll
         for (int p = 0; p < RPW; ++p) {
-            dlt[p] = (sv[t][p * WAVES + wave] - rem[p]) * bt;
+            rem[p] = (sv[t][p * WAVES + wave] - rem[p]) * bt;
             ro_v[p] = 0.0f;
         }
 #pragma unroll
@@ -331,7 +331,7 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
             const float hi = kv[i], qi = qv[i];
 #pragma unroll
             for (int p = 0; p < RPW; ++p) {
-                s[p][i] = fmaf(hi, dlt[p], s[p][i]);
+                s[p][i] = fmaf(hi, rem[p], s[p][i]);
                 ro_v[p] = fmaf(s[p][i], qi, ro_v[p]);
             }
         }

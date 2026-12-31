@@ -280,20 +280,40 @@ static inline SfStatus q4_df_upload_norm_fast(
 }
 
 #include <algorithm>
+#include <memory>
 
-/* Parallel sequential pread shard warmer: saturates NVMe (~4.7 GB/s) into OS page cache
- * while loader streams warm pages to GPU via NonCoherent H2D DMA (~28.5 GB/s).
- * Skips unused vision/mtp tensor tails so zero NVMe bandwidth is wasted. */
+/* Throttled sequential pread shard warmer with progressive POSIX_FADV_DONTNEED eviction:
+ * saturates NVMe (~4.7 GB/s, 8 threads x 8 MiB, POSIX_FADV_SEQUENTIAL) while keeping
+ * <= throttle_bytes ahead of the loader so warm PLE (~38 GiB) stays ~100% resident! */
 struct Q4ShardWarmer {
 #ifdef __linux__
-    struct Chunk { int fd; const uint8_t *mp; uint64_t off; size_t len; };
+    static constexpr uint32_t kMaxShards = 64u;
+    static constexpr uint32_t kMaxStages = 41u;
+    struct Chunk { int fd; const uint8_t *mp; uint64_t off, goff; size_t len; uint32_t si; };
     std::vector<int> fds;
+    std::vector<uint32_t> order;
     std::vector<Chunk> chunks;
     std::vector<std::thread> threads;
+    std::thread evict_th;
+    std::unique_ptr<std::atomic<uint8_t>[]> chunk_done;
+    int shard_fd[kMaxShards];
+    uint32_t sc_beg[kMaxShards], sc_end[kMaxShards];
+    uint64_t safe_end[kMaxShards][kMaxStages];
+    uint64_t evicted_pos[kMaxShards];
+    std::atomic<uint64_t> evict_tgt[kMaxShards];
+    std::atomic<uint64_t> loader_done{ 0u };
     std::atomic<size_t> next{ 0u };
-    std::atomic<int> stop{ 0 };
+    std::atomic<int> stop{ 0 }, evict_stop{ 0 };
+    uint64_t throttle{ 0u };
+    int evict_on{ 0 };
 
-    void start(const char *model_dir, const Q4StIndex *st) {
+    void start(const char *model_dir, const Q4StIndex *st, uint64_t throttle_bytes = 0u, int do_evict = 0) {
+        throttle = throttle_bytes;
+        evict_on = do_evict;
+        for (uint32_t i = 0u; i < kMaxShards; ++i) {
+            shard_fd[i] = -1; sc_beg[i] = sc_end[i] = 0u; evicted_pos[i] = 0u;
+            evict_tgt[i].store(0u, std::memory_order_relaxed);
+        }
         if (!model_dir || !st || st->num_shards == 0u) return;
         std::vector<uint64_t> max_end(st->num_shards, 0u);
         if (st->num_entries > 0u) {
@@ -309,7 +329,7 @@ struct Q4ShardWarmer {
         } else {
             for (uint32_t i = 0u; i < st->num_shards; ++i) max_end[i] = st->shards[i].mmap.size;
         }
-        std::vector<uint32_t> order;
+        order.clear();
         order.reserve(st->num_shards);
         for (uint32_t i = 0u; i < st->num_shards; ++i) {
             if (max_end[i] > 0u && st->shards[i].filename && st->shards[i].mmap.data && st->shards[i].mmap.size > 0u)
@@ -318,65 +338,160 @@ struct Q4ShardWarmer {
         std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
             return strcmp(st->shards[a].filename, st->shards[b].filename) < 0;
         });
-        constexpr size_t kChunk = 4u * 1024u * 1024u;
+        for (uint32_t si : order) {
+            if (si >= kMaxShards) continue;
+            const uint64_t sz = (max_end[si] < st->shards[si].mmap.size) ? max_end[si] : st->shards[si].mmap.size;
+            for (uint32_t s = 0u; s < kMaxStages; ++s) safe_end[si][s] = sz;
+        }
+        if (st->num_entries > 0u) {
+            for (uint32_t e = 0u; e < st->num_entries; ++e) {
+                const Q4StEntry &ent = st->entries[e];
+                if (ent.shard_idx >= st->num_shards || ent.shard_idx >= kMaxShards || !ent.name) continue;
+                if (strncmp(ent.name, "model.visual.", 13u) == 0
+                    || strncmp(ent.name, "mtp.", 4u) == 0
+                    || strstr(ent.name, ".visual.") != nullptr) continue;
+                int32_t estg = (int32_t)(kMaxStages - 1u);
+                const char *lp = strstr(ent.name, "layers.");
+                if (lp != nullptr) {
+                    const long lid = strtol(lp + 7, nullptr, 10);
+                    estg = (lid >= 0 && lid < (long)(kMaxStages - 1u)) ? (int32_t)lid : (int32_t)(kMaxStages - 1u);
+                } else if (strstr(ent.name, "embed_tokens.") != nullptr) {
+                    estg = -1;
+                }
+                for (int32_t s = 0; s < estg && s < (int32_t)kMaxStages; ++s) {
+                    if (ent.data_offset < safe_end[ent.shard_idx][s]) safe_end[ent.shard_idx][s] = ent.data_offset;
+                }
+            }
+        }
+        const size_t kChunk = (evict_on == 2) ? (4u * 1024u * 1024u) : (16u * 1024u * 1024u);
+        uint64_t goff = 0u;
         for (uint32_t si : order) {
             char p[1024];
             snprintf(p, sizeof(p), "%s/%s", model_dir, st->shards[si].filename);
             int fd = open(p, O_RDONLY);
             if (fd < 0) continue;
+#ifdef POSIX_FADV_SEQUENTIAL
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
             fds.push_back(fd);
+            if (si < kMaxShards) { shard_fd[si] = fd; sc_beg[si] = (uint32_t)chunks.size(); }
             const uint64_t sz = (max_end[si] < st->shards[si].mmap.size) ? max_end[si] : st->shards[si].mmap.size;
             const uint8_t *mp = st->shards[si].mmap.data;
             for (uint64_t off = 0u; off < sz; off += kChunk) {
                 const size_t len = (sz - off < kChunk) ? (size_t)(sz - off) : kChunk;
-                chunks.push_back({ fd, mp, off, len });
+                chunks.push_back({ fd, mp, off, goff, len, si });
+                goff += (uint64_t)len;
             }
+            if (si < kMaxShards) sc_end[si] = (uint32_t)chunks.size();
         }
         if (chunks.empty()) return;
+        chunk_done.reset(new std::atomic<uint8_t>[chunks.size()]);
+        for (size_t i = 0u; i < chunks.size(); ++i) chunk_done[i].store(0u, std::memory_order_relaxed);
         unsigned hw = std::thread::hardware_concurrency();
         uint32_t nt = (hw > 0u) ? ((hw < 12u) ? hw : 12u) : 8u;
-        const long pg = sysconf(_SC_PAGESIZE);
+        if (chunks.size() < nt) nt = (uint32_t)chunks.size();
+        const long pg = (evict_on == 2) ? 0L : sysconf(_SC_PAGESIZE);
         threads.reserve(nt);
         for (uint32_t t = 0u; t < nt; ++t) {
             threads.emplace_back([this, pg]() {
-                std::vector<uint8_t> buf(4u * 1024u * 1024u);
-                std::vector<unsigned char> mc((pg > 0) ? ((4u * 1024u * 1024u + (size_t)pg - 1u) / (size_t)pg + 1u) : 0u);
+                constexpr size_t kBuf = 1024u * 1024u;
+                std::vector<uint8_t> buf(kBuf);
+                std::vector<unsigned char> mc((pg > 0) ? ((16u * 1024u * 1024u + (size_t)pg - 1u) / (size_t)pg + 1u) : 0u);
                 for (;;) {
                     if (stop.load(std::memory_order_relaxed)) break;
                     const size_t ci = next.fetch_add(1u, std::memory_order_relaxed);
                     if (ci >= chunks.size()) break;
                     const Chunk &c = chunks[ci];
-                    if (pg > 0 && !mc.empty()) {
+                    while (throttle > 0u && !stop.load(std::memory_order_relaxed)
+                           && c.goff > loader_done.load(std::memory_order_acquire) + throttle) {
+                        usleep(500);
+                    }
+                    if (stop.load(std::memory_order_relaxed)) break;
+                    bool skip = (c.si < kMaxShards && (c.off + c.len) <= evict_tgt[c.si].load(std::memory_order_acquire));
+                    if (!skip && pg > 0 && !mc.empty()) {
                         const uint64_t aoff = c.off & ~((uint64_t)pg - 1u);
                         const size_t alen = (size_t)((c.off + c.len) - aoff);
                         const size_t npg = (alen + (size_t)pg - 1u) / (size_t)pg;
                         if (npg <= mc.size() && mincore((void *)(c.mp + aoff), alen, mc.data()) == 0) {
-                            bool all_in = true;
-                            for (size_t k = 0u; k < npg; ++k) if ((mc[k] & 1u) == 0u) { all_in = false; break; }
-                            if (all_in) continue;
+                            skip = true;
+                            for (size_t k = 0u; k < npg; ++k) if ((mc[k] & 1u) == 0u) { skip = false; break; }
                         }
                     }
-                    size_t done = 0u;
-                    while (done < c.len && !stop.load(std::memory_order_relaxed)) {
-                        ssize_t n = pread(c.fd, buf.data() + done, c.len - done, (off_t)(c.off + done));
-                        if (n <= 0) break;
-                        done += (size_t)n;
+                    if (!skip) {
+                        size_t done = 0u;
+                        while (done < c.len && !stop.load(std::memory_order_relaxed)) {
+                            const size_t want = (c.len - done < kBuf) ? (c.len - done) : kBuf;
+                            ssize_t n = pread(c.fd, buf.data(), want, (off_t)(c.off + done));
+                            if (n <= 0) break;
+                            done += (size_t)n;
+                        }
                     }
+                    chunk_done[ci].store(1u, std::memory_order_release);
                 }
             });
         }
+#ifdef POSIX_FADV_DONTNEED
+        if (evict_on == 1) {
+            evict_th = std::thread([this]() {
+                while (!evict_stop.load(std::memory_order_relaxed)) {
+                    for (uint32_t si : order) {
+                        if (si >= kMaxShards || shard_fd[si] < 0) continue;
+                        uint64_t tgt = evict_tgt[si].load(std::memory_order_acquire) & ~4095ULL;
+                        if (tgt <= evicted_pos[si]) continue;
+                        uint64_t safe = tgt;
+                        for (uint32_t ci = sc_beg[si]; ci < sc_end[si]; ++ci) {
+                            if (chunks[ci].off >= tgt) break;
+                            if (!chunk_done[ci].load(std::memory_order_acquire)) {
+                                if (chunks[ci].off < safe) safe = chunks[ci].off & ~4095ULL;
+                                break;
+                            }
+                        }
+                        if (safe >= evicted_pos[si] + (256ULL * 1024ULL * 1024ULL)) {
+                            (void)posix_fadvise(shard_fd[si], (off_t)evicted_pos[si],
+                                                (off_t)(safe - evicted_pos[si]), POSIX_FADV_DONTNEED);
+                            evicted_pos[si] = safe;
+                        }
+                    }
+                    usleep(5000);
+                }
+            });
+        }
+#endif
+    }
+    void advance_layer(uint32_t layer_id) {
+        if (layer_id >= kMaxStages) layer_id = kMaxStages - 1u;
+        uint64_t tot = 0u;
+        for (uint32_t si : order) {
+            if (si >= kMaxShards) continue;
+            const uint64_t se = safe_end[si][layer_id];
+            tot += se;
+            if (evict_on && se > evict_tgt[si].load(std::memory_order_relaxed)) {
+                evict_tgt[si].store(se, std::memory_order_release);
+            }
+        }
+        uint64_t cur = loader_done.load(std::memory_order_relaxed);
+        while (tot > cur && !loader_done.compare_exchange_weak(cur, tot, std::memory_order_release, std::memory_order_relaxed)) {}
     }
     void finish() {
         stop.store(1, std::memory_order_relaxed);
         for (auto &th : threads) if (th.joinable()) th.join();
         threads.clear();
+        evict_stop.store(1, std::memory_order_relaxed);
+        if (evict_th.joinable()) evict_th.join();
+#ifdef POSIX_FADV_DONTNEED
+        if (evict_on) {
+            for (int fd : fds) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
         for (int fd : fds) close(fd);
         fds.clear();
         chunks.clear();
+        order.clear();
     }
     ~Q4ShardWarmer() { finish(); }
 #else
-    void start(const char *, const Q4StIndex *) {}
+    void start(const char *, const Q4StIndex *, uint64_t = 0u, int = 0) {}
+    void advance_layer(uint32_t) {}
     void finish() {}
 #endif
 };

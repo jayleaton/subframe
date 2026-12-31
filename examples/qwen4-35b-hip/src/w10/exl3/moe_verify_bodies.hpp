@@ -15,21 +15,27 @@ __device__ __forceinline__ int pick_gu_kchunk(int sub, int k_slice) {
     return kc;
 }
 
+__device__ __forceinline__ int pick_gu_kchunk_f1(int sub, int k_slice) {
+    int kc = (sub <= 1) ? 2048 : ((sub <= 2) ? 1024 : ((sub <= 4) ? 512 : ((sub <= 8) ? 256 : 128)));
+    if (kc > k_slice) kc = k_slice;
+    return kc;
+}
+
 #if TF_DEVICE_WMMA_GFX12
 
-template <int K2_R, int K2_S, typename EmitFn>
+template <int K2_R, int K2_S, bool F1_LDS = false, typename EmitFn>
 __device__ __forceinline__ void gu_exec_mat(
-    const GateUpVerifyArgs &a, const WorkItem &it, int my_p, int nb, int k_start, int k_slice,
+    const GateUpVerifyArgs &a, const WorkItem &it, int my_row, int nb, int k_start, int k_slice,
     const uint32_t *T, const __half *suh_base,
     _Float16 *xs, float (*red)[128], uint32_t *ws_w, int wave, int lane, EmitFn &&emit_row
 ) {
     const int kt0 = k_start >> 4;
     const int n_kt = k_slice >> 4;
-    const int kc = pick_gu_kchunk(it.sub, k_slice);
+    const int kc = F1_LDS ? pick_gu_kchunk_f1(it.sub, k_slice) : pick_gu_kchunk(it.sub, k_slice);
     const int ldx = kc + 8;
     const int chunk_kt = kc >> 4;
     auto stage = [&](int c0) {
-        stage_x_rot_f16(a.x, a.x_kind, suh_base, xs, my_p, it.sub, a.slots, a.K, k_start + (c0 << 4), kc, ldx, wave, lane);
+        stage_x_rot_f16(a.x, a.x_kind, suh_base, xs, my_row, it.sub, a.K, k_start + (c0 << 4), kc, ldx, wave, lane);
     };
     tf::exl3::f32x8 acc;
     if (it.is_shared) {
@@ -84,6 +90,7 @@ __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) 
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int col = nb * 128 + 4 * lane;
     const int my_p = item_load_p(it, a.members, a.slots, a.top_k, lane);
+    const int my_row = (my_p >= 0) ? (my_p / a.slots) : 0;
     const int k_slice = a.K / a.SK;
     const int k_start = split * k_slice;
 
@@ -97,7 +104,7 @@ __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) 
     const __half *suh = (mat ? a.suh_u : a.suh_g) + (long long)it.e * a.K;
 
     gu_exec_mat<K2_R, K2_S>(
-        a, it, my_p, nb, k_start, k_slice, T, suh, sm.xs, sm.red, ws[wave], wave, lane,
+        a, it, my_row, nb, k_start, k_slice, T, suh, sm.xs, sm.red, ws[wave], wave, lane,
         [&](int r, float (&v)[4]) {
             const int pm = __shfl(my_p, r, 32);
             const long long dst = ((long long)(mat * a.SK + split) * a.P + pm) * a.N + col;
@@ -143,7 +150,7 @@ __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) 
                 g = (g < a.limit || g != g) ? g : a.limit;
                 if (uu == uu) uu = fminf(fmaxf(uu, -a.limit), a.limit);
             }
-            const float act = __half2float(__float2half_rn((g / (1.f + expf(-g))) * uu));
+            const float act = __half2float(__float2half_rn((g * __builtin_amdgcn_rcpf(1.f + __expf(-g))) * uu));
             v[j] = act * sd[j];
         }
         fwht128(v, lane);
@@ -151,6 +158,73 @@ __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) 
         for (int j = 0; j < 4; ++j) out[j] = v[j] * kHadScale;
         store4_h(a.xd, (long long)pm * a.N + col, out);
     }
+}
+
+/* Single-WG fused SK=1 gate + up + FWHT + SiLU + FWHT -> xd (zero z_gu HBM, zero flags atomics). */
+template <int K2_R, int K2_S>
+__device__ __forceinline__ void gateup_fused_sk1_body(const GateUpVerifyArgs &a) {
+    const int y = static_cast<int>(blockIdx.y);
+    if (y >= a.work_meta[0]) return;
+    const WorkItem it = unpack_work_item(a.work_items[y]);
+    const int nb = static_cast<int>(blockIdx.x);
+    const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x >> 5));
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int col = nb * 128 + 4 * lane;
+    const int my_p = item_load_p(it, a.members, a.slots, a.top_k, lane);
+    const int my_row = (my_p >= 0) ? (my_p / a.slots) : 0;
+    const long long eo = (long long)it.e * a.N + col;
+
+    __shared__ union {
+        __attribute__((aligned(16))) _Float16 xs[16 * 136];
+        __attribute__((aligned(16))) float red[8][128];
+    } sm;
+    __shared__ __attribute__((aligned(16))) float g_hold[16][128];
+    __shared__ __attribute__((aligned(16))) uint32_t ws[8][64];
+
+    gu_exec_mat<K2_R, K2_S, true>(
+        a, it, my_row, nb, 0, a.K,
+        reinterpret_cast<const uint32_t *>(a.tp_g[it.e]), a.suh_g + (long long)it.e * a.K,
+        sm.xs, sm.red, ws[wave], wave, lane,
+        [&](int r, float (&v)[4]) {
+            fwht128(v, lane);
+            float sg[4];
+            load4_h(a.svh_g, eo, sg);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float g = v[j] * kHadScale * sg[j];
+                if (a.limit > 0.f) g = (g < a.limit || g != g) ? g : a.limit;
+                v[j] = g * __builtin_amdgcn_rcpf(1.f + __expf(-g));
+            }
+            *reinterpret_cast<float4 *>(&g_hold[r][4 * lane]) = make_float4(v[0], v[1], v[2], v[3]);
+        });
+
+    lds_barrier();
+
+    gu_exec_mat<K2_R, K2_S, true>(
+        a, it, my_row, nb, 0, a.K,
+        reinterpret_cast<const uint32_t *>(a.tp_u[it.e]), a.suh_u + (long long)it.e * a.K,
+        sm.xs, sm.red, ws[wave], wave, lane,
+        [&](int r, float (&v)[4]) {
+            fwht128(v, lane);
+            float su[4], sd[4];
+            load4_h(a.svh_u, eo, su);
+            load4_h(a.suh_d, eo, sd);
+            const float4 gs4 = *reinterpret_cast<const float4 *>(&g_hold[r][4 * lane]);
+            const float gs[4] = { gs4.x, gs4.y, gs4.z, gs4.w };
+            float out[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float uu = v[j] * kHadScale * su[j];
+                if (a.limit > 0.f && uu == uu) uu = fminf(fmaxf(uu, -a.limit), a.limit);
+                const float act = __half2float(__float2half_rn(gs[j] * uu));
+                v[j] = act * sd[j];
+            }
+            fwht128(v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) out[j] = v[j] * kHadScale;
+            const int pm = __shfl(my_p, r, 32);
+            store4_h(a.xd, (long long)pm * a.N + col, out);
+        });
 }
 
 /* WN=8, WK=1, NT=1 chunked-K down verify (256-K chunks -> supports I=256 and I=512 in 10.25 KiB LDS, 0 spills). */
@@ -164,6 +238,7 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int col = nb * 128 + 4 * lane;
     const int my_p = item_load_p(it, a.members, a.slots, a.top_k, lane);
+    const int my_row = (my_p >= 0) ? (my_p / a.slots) : 0;
     const uint32_t *T = reinterpret_cast<const uint32_t *>(a.tp_d[it.e]);
     const __half *svh = a.svh_d + (long long)it.e * a.D + col;
 
@@ -251,7 +326,7 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
         if (wave == 0) {
             int done_row = -1;
             if (lane < it.sub) {
-                const int row = my_p / a.slots;
+                const int row = my_row;
                 const int fidx = row * (a.D >> 7) + nb;
                 const unsigned int prev =
                     __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);

@@ -74,7 +74,8 @@ extern "C" SfStatus q4_backend_draft_load(
         goto fail;
     }
     q4_fast_load_madvise(st);
-    df_warmer.start(params->drafter_dir, st);
+    fl.init(16u * 1024u * 1024u, 8u);
+    df_warmer.start(params->drafter_dir, st, 0u, 2);
 
     {
         auto up_a4_gpu = [&](const char *tname, Q4DevProj *p) -> SfStatus {
@@ -173,35 +174,39 @@ extern "C" SfStatus q4_backend_draft_load(
         const uint32_t D = dr->cfg.hidden_size;
         const uint32_t I = dr->cfg.intermediate_size;
         const uint32_t C = Q4_TAP_RING_ROWS;
-        auto am = [&](auto **p, size_t n) -> SfStatus {
-            return hip_ck(hipMalloc((void **)p, n * sizeof(**p)));
-        };
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_prop_args, sizeof(Q4DfProposeArgs), 0))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipMalloc((void **)&dr->d_prop_args, sizeof(Q4DfProposeArgs)))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_abs_args, sizeof(Q4DfAbsorbArgs), 0))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipMalloc((void **)&dr->d_abs_args, sizeof(Q4DfAbsorbArgs)))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_absorb_start, 4u, 0))) != SF_OK) goto fail;
-        if ((s = am(&dr->d_absorb_start, 1u)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_pos, C)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_ctx_in, (size_t)C * Q4_DFLASH_TAPS * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_ctx_h, (size_t)C * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_h, (size_t)R * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_xn, (size_t)R * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_conv_out, (size_t)R * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_dyn, (size_t)R * 512u)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_q, (size_t)R * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_k, (size_t)C * 256u)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_v, (size_t)C * 256u)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_qf, (size_t)R * 16u * 128u)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_kf, (size_t)R * 2u * 128u)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_attn, (size_t)R * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_g, (size_t)R * I)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_u, (size_t)R * I)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_sel, (size_t)R * Q4_DFLASH_SEL_RANK)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_draft_out, be->max_logit_rows)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_conf_out, be->max_logit_rows)) != SF_OK) goto fail;
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_draft_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_conf_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK) goto fail;
+        const size_t lr = be->max_logit_rows;
+        auto al256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+        size_t h_off = 0u, d_off = 0u;
+        auto h_add = [&](size_t bytes) -> size_t { size_t o = h_off; h_off += al256(bytes); return o; };
+        auto d_add = [&](size_t bytes) -> size_t { size_t o = d_off; d_off += al256(bytes); return o; };
+        const size_t ho_prop = h_add(sizeof(Q4DfProposeArgs)), ho_abs = h_add(sizeof(Q4DfAbsorbArgs));
+        const size_t ho_st = h_add(4u), ho_dr = h_add(lr * 4u), ho_cf = h_add(lr * 4u);
+        const size_t do_prop = d_add(sizeof(Q4DfProposeArgs)), do_abs = d_add(sizeof(Q4DfAbsorbArgs));
+        const size_t do_st = d_add(4u), do_pos = d_add((size_t)C * 4u);
+        const size_t do_ci = d_add((size_t)C * Q4_DFLASH_TAPS * D * 2u), do_ch = d_add((size_t)C * D * 2u);
+        const size_t do_h = d_add((size_t)R * D * 2u), do_xn = d_add((size_t)R * D * 2u);
+        const size_t do_co = d_add((size_t)R * D * 2u), do_dy = d_add((size_t)R * 512u * 2u);
+        const size_t do_q = d_add((size_t)R * D * 2u), do_k = d_add((size_t)2u * C * 256u * 2u);
+        const size_t do_v = d_add((size_t)2u * C * 256u * 2u), do_qf = d_add((size_t)R * 16u * 128u * 4u);
+        const size_t do_kf = d_add((size_t)R * 2u * 128u * 4u), do_at = d_add((size_t)R * D * 2u);
+        const size_t do_g = d_add((size_t)R * I * 2u), do_u = d_add((size_t)R * I * 2u);
+        const size_t do_sel = d_add((size_t)R * Q4_DFLASH_SEL_RANK * 4u);
+        const size_t do_dr = d_add(lr * 4u), do_cf = d_add(lr * 4u);
+        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_scratch_slab, h_off, 0))) != SF_OK) goto fail;
+        if ((s = hip_ck(hipMalloc((void **)&dr->d_scratch_slab, d_off))) != SF_OK) goto fail;
+        uint8_t *hb = dr->h_scratch_slab, *db = dr->d_scratch_slab;
+        dr->h_prop_args = (Q4DfProposeArgs *)(hb + ho_prop); dr->h_abs_args = (Q4DfAbsorbArgs *)(hb + ho_abs);
+        dr->h_absorb_start = (uint32_t *)(hb + ho_st); dr->h_draft_out = (uint32_t *)(hb + ho_dr);
+        dr->h_conf_out = (float *)(hb + ho_cf);
+        dr->d_prop_args = (Q4DfProposeArgs *)(db + do_prop); dr->d_abs_args = (Q4DfAbsorbArgs *)(db + do_abs);
+        dr->d_absorb_start = (uint32_t *)(db + do_st); dr->d_pos = (uint32_t *)(db + do_pos);
+        dr->d_ctx_in = (uint16_t *)(db + do_ci); dr->d_ctx_h = (uint16_t *)(db + do_ch);
+        dr->d_h = (uint16_t *)(db + do_h); dr->d_xn = (uint16_t *)(db + do_xn);
+        dr->d_conv_out = (uint16_t *)(db + do_co); dr->d_dyn = (uint16_t *)(db + do_dy);
+        dr->d_q = (uint16_t *)(db + do_q); dr->d_k = (uint16_t *)(db + do_k); dr->d_v = (uint16_t *)(db + do_v);
+        dr->d_qf = (float *)(db + do_qf); dr->d_kf = (float *)(db + do_kf); dr->d_attn = (uint16_t *)(db + do_at);
+        dr->d_g = (uint16_t *)(db + do_g); dr->d_u = (uint16_t *)(db + do_u); dr->d_sel = (float *)(db + do_sel);
+        dr->d_draft_out = (uint32_t *)(db + do_dr); dr->d_conf_out = (float *)(db + do_cf);
     }
 
     dr->active = 1u;
@@ -280,11 +285,19 @@ static void q4_df_launch_propose_body(
             dr->d_q, dr->d_k, L.q_norm, L.k_norm, dr->d_prop_args->pos,
             dr->d_qf, dr->d_kf, total_rows, neg_log2_theta, dr->cfg.rms_norm_eps
         );
-        dim3 agrid(16u, block_rows, num_slots);
-        q4_df_attn_kernel<<<agrid, 256, 0, stream>>>(
-            dr->d_qf, dr->d_kf, dr->d_v, dr->d_prop_args,
-            (size_t)l * layer_kv_elems, dr->d_attn, block_rows, win, dr->cfg.is_causal
-        );
+        if (num_slots >= 4u) {
+            q4_df_attn_gqa_kernel<8><<<dim3(2u, block_rows, num_slots), 256, 0, stream>>>(
+                dr->d_qf, dr->d_kf, dr->d_v, dr->d_prop_args,
+                (size_t)l * layer_kv_elems, dr->d_attn, block_rows, win, dr->cfg.is_causal);
+        } else if (num_slots >= 2u) {
+            q4_df_attn_gqa_kernel<4><<<dim3(4u, block_rows, num_slots), 256, 0, stream>>>(
+                dr->d_qf, dr->d_kf, dr->d_v, dr->d_prop_args,
+                (size_t)l * layer_kv_elems, dr->d_attn, block_rows, win, dr->cfg.is_causal);
+        } else {
+            q4_df_attn_gqa_kernel<2><<<dim3(8u, block_rows, num_slots), 256, 0, stream>>>(
+                dr->d_qf, dr->d_kf, dr->d_v, dr->d_prop_args,
+                (size_t)l * layer_kv_elems, dr->d_attn, block_rows, win, dr->cfg.is_causal);
+        }
         q4_project<0>(dr->d_attn, L.o_proj, dr->d_conv_out, be->d_xh, total_rows, stream);
         if (D == 2048u) {
             q4_df_dyn_conv_rms_kernel<<<total_rows, 256, 0, stream>>>(

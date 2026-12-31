@@ -37,6 +37,10 @@ q4_w10_moe_select_compact_k(
         Q4_MOE_V2_OR_TRAP((tf_exl3::gateup_sk_split_body<KR_, KS_>(a))); \
     } \
     extern "C" __global__ void __launch_bounds__(256) \
+    q4_w10_moe_gu_f1_k##KR_##_##KS_(tf_exl3::GateUpVerifyArgs a) { \
+        Q4_MOE_V2_OR_TRAP((tf_exl3::gateup_fused_sk1_body<KR_, KS_>(a))); \
+    } \
+    extern "C" __global__ void __launch_bounds__(256) \
     q4_w10_moe_dn_v2_k##KR_##_##KS_(tf_exl3::DownVerifyArgs a) { \
         Q4_MOE_V2_OR_TRAP((tf_exl3::down_verify_body_v2<KR_, KS_>(a))); \
     }
@@ -391,7 +395,8 @@ void q4_w10_moe_decode_verify(
         const uint32_t chunk = (rows > 16u) ? 16u : 0u;
         const uint32_t xcap = (chunk != 0u) ? (pairs / chunk + 1u) : 0u;
         const uint32_t grid_y = max_u + xcap;
-        uint32_t sk_gu = (rows <= 48u) ? 2u : 1u;
+        const bool fused_gu = (rows >= 16u);
+        uint32_t sk_gu = fused_gu ? 1u : 2u;
         while (sk_gu > 1u && (d % (sk_gu * 128u)) != 0u) sk_gu >>= 1u;
 
         size_t off = 0u;
@@ -399,7 +404,8 @@ void q4_w10_moe_decode_verify(
         int *members = (int *)(sc->arena + off); off += q4_w10_align256(pairs * sizeof(int));
         uint32_t *work_items = (uint32_t *)(sc->arena + off); off += q4_w10_align256(grid_y * sizeof(uint32_t));
         int *work_meta = (int *)(sc->arena + off); off += q4_w10_align256(sizeof(int));
-        float *z_gu = (float *)(sc->arena + off); off += q4_w10_align256((size_t)2u * sk_gu * pairs * inter * sizeof(float));
+        float *z_gu = fused_gu ? nullptr : (float *)(sc->arena + off);
+        if (!fused_gu) off += q4_w10_align256((size_t)2u * sk_gu * pairs * inter * sizeof(float));
         __half *xd = (__half *)(sc->arena + off); off += q4_w10_align256((size_t)pairs * inter * sizeof(__half));
         float *y_out = (float *)(sc->arena + off);
 
@@ -433,9 +439,11 @@ void q4_w10_moe_decode_verify(
         da.xd = xd; da.out = out; da.flags = sc->exl3_flags; da.comb_wts = wts;
         da.out_kind = out_is_f32 ? 0 : 2;
 
-        const dim3 gu_grid(inter / 128u, grid_y, sk_gu * 2u);
+        const dim3 gu_grid(inter / 128u, grid_y, fused_gu ? 1u : (sk_gu * 2u));
         const dim3 dn_grid(d / 128u, grid_y, 1u);
-#define Q4_V2_GU(KR_, KS_) q4_w10_moe_gu_sk_k##KR_##_##KS_<<<gu_grid, 256u, 0, stream>>>(ga)
+#define Q4_V2_GU(KR_, KS_) \
+    do { if (fused_gu) q4_w10_moe_gu_f1_k##KR_##_##KS_<<<gu_grid, 256u, 0, stream>>>(ga); \
+         else q4_w10_moe_gu_sk_k##KR_##_##KS_<<<gu_grid, 256u, 0, stream>>>(ga); } while (0)
 #define Q4_V2_DN(KR_, KS_) q4_w10_moe_dn_v2_k##KR_##_##KS_<<<dn_grid, 256u, 0, stream>>>(da)
         if (kr_gu == 8u && ks_gu == 16u)       Q4_V2_GU(8, 16);
         else if (kr_gu == 10u && ks_gu == 16u) Q4_V2_GU(10, 16);

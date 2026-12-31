@@ -80,7 +80,7 @@ __device__ __forceinline__ uint16_t hc_fuse_mix_one(float g0, float g1, float g2
                                                     uint16_t x0, uint16_t x1, uint16_t x2, uint16_t x3) {
     auto term = [](float gv, uint16_t xb) -> float {
         const float g_r = round_k<Kind>(gv);
-        const float gate = round_k<Kind>(sigmoid(g_r));
+        const float gate = round_k<Kind>(__builtin_amdgcn_rcpf(1.0f + __expf(-g_r)));
         return round_k<Kind>(gate * hc_fuse_from_u16<Kind>(xb));
     };
     float total = 0.f;

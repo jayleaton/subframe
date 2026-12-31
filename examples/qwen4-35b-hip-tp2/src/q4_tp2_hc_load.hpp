@@ -13,7 +13,7 @@
 static constexpr uint32_t Q4_TP2_LD_THREADS = 8u;
 static constexpr size_t   Q4_TP2_HC_BUF_BYTES = 9u * 1024u * 1024u;
 static constexpr size_t   Q4_TP2_TBL_BUF_BYTES = 2u * 1024u * 1024u;
-static constexpr size_t   Q4_TP2_PROJ_BUF_BYTES = 32u * 1024u * 1024u;
+static constexpr size_t   Q4_TP2_PROJ_BUF_BYTES = 16u * 1024u * 1024u;
 
 struct Q4Tp2LoadPool {
     pthread_t        threads[Q4_TP2_LD_THREADS];

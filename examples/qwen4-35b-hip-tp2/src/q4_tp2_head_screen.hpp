@@ -360,3 +360,167 @@ int q4_tp2_head_screen_step_devk(
         y_scratch, h->list, h->surv_list, (int)N, (int)nb, kHot, vocab_start, out_tokens, out_max);
     return 1;
 }
+
+namespace q4_tp2_hs {
+
+/* Direct 1x-pass EXL3 tile decode + FWHT-N for K-group g (128x less HBM read than 128x eye-GEMM). */
+template <int K2>
+__global__ void __launch_bounds__(256)
+dequant_group_k(const uint32_t *__restrict__ trellis, float *__restrict__ d_w, uint32_t g, uint32_t N) {
+#if TF_DEVICE_WMMA_GFX12
+    constexpr int TW = 4 * K2;
+    const uint32_t nb = blockIdx.x, kt_local = blockIdx.y, kt = g * 8u + kt_local;
+    const int t = (int)(threadIdx.x >> 5u), lane = (int)(threadIdx.x & 31u);
+    const int m = lane & 15, h = lane >> 4;
+    __shared__ uint32_t ws[8][64];
+    __shared__ float sm[16][128];
+
+    const long long stride_k = (long long)((N >> 2u) * (uint32_t)K2);
+    const long long stride_nb = (long long)(32u * (uint32_t)K2);
+    const uint32_t *tile = trellis + (long long)nb * stride_nb + (long long)kt * stride_k + (long long)t * TW;
+    for (int i = lane; i < TW; i += 32) ws[t][i] = __builtin_nontemporal_load(tf_exl3::gl(tile + i));
+    __builtin_amdgcn_wave_barrier();
+
+    const tf::exl3::CompactWin<K2> win(lane);
+    const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws[t], win);
+    tf::exl3::f16x8 xa_eye;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) xa_eye[e] = ((8 * h + e) == m) ? (_Float16)1.0f : (_Float16)0.0f;
+    tf::exl3::f32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa_eye, b, acc);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sm[8 * h + i][t * 16 + m] = acc[i];
+    tf_exl3::lds_barrier();
+
+    const uint32_t col = nb * 128u + (uint32_t)(4 * lane);
+    for (int r = t; r < 16; r += 8) {
+        float v[4] = { sm[r][4 * lane + 0], sm[r][4 * lane + 1], sm[r][4 * lane + 2], sm[r][4 * lane + 3] };
+        tf_exl3::fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= tf_exl3::kHadScale;
+        *reinterpret_cast<float4 *>(d_w + (size_t)(kt_local * 16u + (uint32_t)r) * N + col) =
+            make_float4(v[0], v[1], v[2], v[3]);
+    }
+#else
+    (void)trellis; (void)d_w; (void)g; (void)N; __builtin_trap();
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+pack_4b2b_k(const tf_exl3::HeadScreenPackArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf_exl3::screen_pack_body(a);
+#else
+    (void)a; __builtin_trap();
+#endif
+}
+
+/* Fused svh scale + symmetric 2-bit Lloyd-Max pack (skips 127 MiB scale_w_svh pass). */
+__global__ void __launch_bounds__(128)
+scale_pack_2b_k(
+    const float *__restrict__ w, const __half *__restrict__ svh,
+    tf_exl3::u32x4 *__restrict__ codes, __half *__restrict__ scales, int g, int N
+) {
+    const int j = (int)(blockIdx.x * 128u + threadIdx.x);
+    if (j >= N) return;
+    const float sv = __half2float(svh[j]);
+    float ss = 0.f;
+    for (int i = 0; i < 128; ++i) { const float v = w[(long long)i * N + j] * sv; ss += v * v; }
+    float s = 0.9957f * sqrtf(ss * (1.0f / 128.0f));
+    for (int it = 0; it < 4 && s > 0.f; ++it) {
+        const float inv = 1.0f / s;
+        float num = 0.f, den = 0.f;
+        for (int i = 0; i < 128; ++i) {
+            const float v = w[(long long)i * N + j] * sv;
+            const float l = fminf(fmaxf(rintf(v * inv + 1.5f), 0.f), 3.f) - 1.5f;
+            num += v * l; den += l * l;
+        }
+        if (!(num > 0.f) || !(den > 0.f)) break;
+        s = num / den;
+    }
+    const __half sh = __float2half_rn(s);
+    const float sq = __half2float(sh);
+    scales[(long long)g * N + j] = sh;
+    const float inv = sq > 0.f ? 1.0f / sq : 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        uint32_t word[4] = {0u, 0u, 0u, 0u};
+        for (int i = 0; i < 64; ++i) {
+            const float v = w[(long long)(h * 64 + i) * N + j] * sv;
+            const uint32_t c = static_cast<uint32_t>(fminf(fmaxf(rintf(v * inv + 1.5f), 0.f), 3.f));
+            const int r = i & 15;
+            word[i >> 4] |= c << (2 * (r >> 1) + 16 * (r & 1));
+        }
+        codes[(long long)(2 * g + h) * N + j] = tf_exl3::u32x4{word[0], word[1], word[2], word[3]};
+    }
+}
+
+} /* namespace q4_tp2_hs */
+
+extern "C" int q4_tp2_head_screen_build(
+    const void *trellis, const void *suh, const void *svh,
+    uint32_t halves, uint32_t K, uint32_t N, uint32_t max_rows,
+    Q4W10HeadScreen *out, size_t *vram_bytes, hipStream_t stream
+) {
+    memset(out, 0, sizeof(*out));
+    if (trellis == nullptr || suh == nullptr || svh == nullptr) return 0;
+    if ((K & 127u) != 0u || (N & 127u) != 0u || K == 0u || K > 4096u || N == 0u) return 0;
+    const uint32_t nb = N >> 7u;
+    if (nb > (uint32_t)tf_exl3::kScreenMaxBlocks) return 0;
+    if (halves != 8u && halves != 10u && halves != 12u && halves != 16u) return 0;
+
+    const size_t c4_b = (size_t)(K >> 5u) * N * 16u, s4_b = (size_t)(K >> 7u) * N * 2u;
+    const size_t c2_b = (size_t)N * (K >> 5u) * 16u, s2_b = (size_t)N * (K >> 7u) * 2u;
+    const size_t en_b = (size_t)N * sizeof(float);
+    const size_t c2b_b = (size_t)(K >> 6u) * N * 16u, s2b_b = (size_t)(K >> 7u) * N * 2u;
+    const size_t xh_b = (size_t)max_rows * K * 2u, yf_b = (size_t)32u * N * sizeof(float);
+    const size_t bmax_b = (size_t)32u * nb * sizeof(float), bub4_b = (size_t)32u * nb * 4u * sizeof(float);
+    const size_t xst_b = (size_t)(32u + 32u * (K >> 5u)) * sizeof(float);
+    const size_t list_b = (size_t)32u * 64u * sizeof(int), best_b = (size_t)32u * sizeof(float);
+    const size_t kreq_b = (size_t)32u * sizeof(int), ns2_b = (size_t)nb;
+    const size_t surv_b = (size_t)nb * sizeof(int), flg_b = 2u * sizeof(unsigned);
+
+    float *d_w = nullptr, *d_wsq = nullptr;
+    auto am = [](auto **p, size_t b) { return hipMalloc((void **)p, b) == hipSuccess; };
+    if (!am(&out->codes4, c4_b) || !am(&out->scales4, s4_b) || !am(&out->codes2, c2_b) || !am(&out->scales2, s2_b)
+        || !am(&out->enorm4, en_b) || !am(&out->enorm6, en_b) || !am(&out->codes2b, c2b_b) || !am(&out->scales2b, s2b_b)
+        || !am(&out->xh, xh_b) || !am(&out->y_f32, yf_b) || !am(&out->bmax, bmax_b) || !am(&out->bsum, bmax_b)
+        || !am(&out->bub4, bub4_b) || !am(&out->xstats, xst_b) || !am(&out->list, list_b) || !am(&out->uniq_list, list_b)
+        || !am(&out->best_val, best_b) || !am(&out->local_best, best_b) || !am(&out->k_req, kreq_b)
+        || !am(&out->need_s2, ns2_b) || !am(&out->surv_list, surv_b) || !am(&out->flags, flg_b)
+        || !am(&d_w, (size_t)128u * N * sizeof(float)) || !am(&d_wsq, (size_t)3u * N * sizeof(float))) {
+        if (d_w) (void)hipFree(d_w);
+        if (d_wsq) (void)hipFree(d_wsq);
+        q4_w10_head_screen_free(out);
+        return 0;
+    }
+
+    (void)hipMemsetAsync(out->flags, 0, flg_b, stream);
+    const uint32_t G = K >> 7u;
+    for (uint32_t g = 0u; g < G; ++g) {
+        if (halves == 8u)       q4_tp2_hs::dequant_group_k<8><<<dim3(nb, 8u), 256u, 0, stream>>>((const uint32_t *)trellis, d_w, g, N);
+        else if (halves == 10u) q4_tp2_hs::dequant_group_k<10><<<dim3(nb, 8u), 256u, 0, stream>>>((const uint32_t *)trellis, d_w, g, N);
+        else if (halves == 12u) q4_tp2_hs::dequant_group_k<12><<<dim3(nb, 8u), 256u, 0, stream>>>((const uint32_t *)trellis, d_w, g, N);
+        else                    q4_tp2_hs::dequant_group_k<16><<<dim3(nb, 8u), 256u, 0, stream>>>((const uint32_t *)trellis, d_w, g, N);
+        tf_exl3::HeadScreenPackArgs pa{};
+        pa.w = d_w; pa.svh = (const __half *)svh;
+        pa.codes4 = (tf_exl3::u32x4 *)out->codes4; pa.scales4 = (__half *)out->scales4;
+        pa.codes2 = (tf_exl3::u32x4 *)out->codes2; pa.scales2 = (__half *)out->scales2;
+        pa.enorm4 = out->enorm4; pa.enorm6 = out->enorm6; pa.wsq = d_wsq;
+        pa.g = (int)g; pa.n_groups = (int)G; pa.N = (int)N;
+        q4_tp2_hs::pack_4b2b_k<<<nb, 128u, 0, stream>>>(pa);
+        q4_tp2_hs::scale_pack_2b_k<<<nb, 128u, 0, stream>>>(
+            d_w, (const __half *)svh, (tf_exl3::u32x4 *)out->codes2b, (__half *)out->scales2b, (int)g, (int)N);
+    }
+
+    const hipError_t e = hipStreamSynchronize(stream);
+    (void)hipFree(d_w); (void)hipFree(d_wsq);
+    if (e != hipSuccess) { q4_w10_head_screen_free(out); return 0; }
+    out->trellis = trellis; out->suh = suh; out->svh = svh;
+    out->halves = halves; out->K = K; out->N = N; out->max_rows = max_rows; out->ready = 1u;
+    if (vram_bytes != nullptr) {
+        *vram_bytes += c4_b + s4_b + c2_b + s2_b + 2u * en_b + c2b_b + s2b_b
+                     + xh_b + yf_b + 2u * bmax_b + bub4_b + xst_b + 2u * list_b + best_b + ns2_b + surv_b + flg_b;
+    }
+    return 1;
+}

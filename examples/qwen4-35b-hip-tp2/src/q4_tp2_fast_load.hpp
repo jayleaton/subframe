@@ -11,6 +11,10 @@
 
 extern "C" void q4_tp2_evict_shard_file(const char *model_dir, const char *filename);
 extern "C" void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_dir, int start_ple_prefetch);
+extern "C" int q4_tp2_head_screen_build(
+    const void *trellis, const void *suh, const void *svh,
+    uint32_t halves, uint32_t K, uint32_t N, uint32_t max_rows,
+    Q4W10HeadScreen *out, size_t *vram_bytes, hipStream_t stream);
 
 struct Q4Tp2MoeStage {
     uint8_t   *buf[2];
@@ -40,7 +44,7 @@ static SfStatus q4_tp2_fast_load_moe_experts(
     moe->gu_k_bits = (uint32_t)(g0.shape[2] / 16u); moe->dn_k_bits = (uint32_t)(d0.shape[2] / 16u);
     moe->gu_trellis_stride = gu_stride; moe->dn_trellis_stride = dn_stride;
 
-    const uint32_t chunk_e = (e_count > 64u) ? 64u : e_count;
+    const uint32_t chunk_e = (e_count > 16u) ? 16u : e_count;
     const size_t sz_gt = gu_stride * e_count, sz_dt = dn_stride * e_count;
     const size_t sz_k = k_f16 * e_count, sz_i = i_f16 * e_count;
     const size_t ch_need = (gu_stride * 2u + dn_stride + k_f16 * 3u + i_f16 * 3u) * chunk_e;
@@ -246,9 +250,9 @@ static SfStatus q4_tp2_fast_load_all_weights(
         }
     }
 
-    {   /* Pre-scan max 64-expert MoE staging chunk (4x smaller hipHostMalloc & intra-layer DMA overlap!). */
+    {   /* Pre-scan max 16-expert MoE staging chunk (16x smaller hipHostMalloc & finer intra-layer DMA overlap!). */
         size_t max_moe_need = 0u;
-        const size_t e_c = (be->cfg.num_experts > 64u) ? 64u : be->cfg.num_experts;
+        const size_t e_c = (be->cfg.num_experts > 16u) ? 16u : be->cfg.num_experts;
         for (uint32_t i = be->layer_start; i < be->layer_end; ++i) {
             char kbuf[256]; Q4TensorView g0{}, d0{};
             snprintf(kbuf, sizeof(kbuf), "layers.%u.mlp.experts.0.gate_proj.trellis", i);
@@ -480,7 +484,7 @@ done:
     hs.destroy();
     pool.destroy();
     q4_tp2_shard_pf_stop(&pf);
-    if (s == SF_OK) q4_tp2_release_weight_shards(st, model_dir, 0);
+    if (s == SF_OK) q4_tp2_release_weight_shards(st, is_r0 ? model_dir : nullptr, 0);
     return s;
 }
 
@@ -557,7 +561,7 @@ static SfStatus q4_tp2_alloc_scratch_8k(Q4Backend *be, size_t step_host_bytes, c
             const bool sup = (be->lm_head.K > 0u && be->lm_head.K <= 4096u && (be->lm_head.K & 127u) == 0u
                 && be->lm_head.N > 0u && (be->lm_head.N & 127u) == 0u && (be->lm_head.N >> 7u) <= 2048u
                 && (hl == 8u || hl == 10u || hl == 12u || hl == 16u));
-            if (!q4_w10_head_screen_build(be->lm_head.w, be->lm_head.suh, be->lm_head.svh, hl, be->lm_head.K,
+            if (!q4_tp2_head_screen_build(be->lm_head.w, be->lm_head.suh, be->lm_head.svh, hl, be->lm_head.K,
                     be->lm_head.N, be->max_logit_rows, &be->head_screen, &be->weight_vram_bytes, be->stream)
                 && sup && be->topo.tp_size > 1u) {
                 snprintf(err, err_cap, "head_screen build failed on rank %u", be->topo.tp_rank);

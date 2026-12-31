@@ -393,26 +393,26 @@ __device__ __forceinline__ tf::exl3::f32x8 run_wmma_chunked_pp(
     const tf::exl3::CompactWin<K2> win(lane);
     const int m = lane & 15, h = lane >> 4;
     const int mr = (m < sub) ? m : 0;
-    const int last = n_kt - 1;
 
     tf::exl3::f32x8 acc = tf::exl3::f32x8{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
     if (n_kt <= 0) return acc;
 
     auto pf_load = [&](int jj) -> typename Fetch::RegT {
-        const int cl = (jj < n_kt) ? jj : last;
-        return Fetch::load(strip + (long long)cl * stride_k, lane);
+        return Fetch::load(strip + (long long)jj * stride_k, lane);
     };
     typename Fetch::RegT pf0 = pf_load(0);
-    typename Fetch::RegT pf1 = pf_load(1);
+    typename Fetch::RegT pf1 = (1 < n_kt) ? pf_load(1) : typename Fetch::RegT{};
     Fetch::store(ws0, pf0, lane);
-    pf0 = pf_load(2);
+    if (2 < n_kt) pf0 = pf_load(2);
 
     for (int c0 = 0; c0 < n_kt; c0 += chunk_kt) {
         if (c0 > 0) lds_barrier();
         stage_chunk(c0);
         lds_barrier();
         const int c_end = (c0 + chunk_kt < n_kt) ? (c0 + chunk_kt) : n_kt;
-        for (int j = c0; j < c_end; j += 2) {
+        const int lim4 = (n_kt >= 4) ? (n_kt - 4) : 0;
+        const int main_end = (c_end < lim4) ? c_end : lim4;
+        for (int j = c0; j < main_end; j += 2) {
             Fetch::store(ws1, pf1, lane);
             pf1 = pf_load(j + 3);
             {
@@ -424,6 +424,26 @@ __device__ __forceinline__ tf::exl3::f32x8 run_wmma_chunked_pp(
             __builtin_amdgcn_wave_barrier();
             Fetch::store(ws0, pf0, lane);
             pf0 = pf_load(j + 4);
+            {
+                const int kx = (((j + 1) - c0) << 4) + 8 * h;
+                const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8 *>(xs + mr * ldx + kx);
+                const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws1, win);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc);
+            }
+            __builtin_amdgcn_wave_barrier();
+        }
+        const int tail_start = (main_end > c0) ? main_end : c0;
+        for (int j = tail_start; j < c_end; j += 2) {
+            Fetch::store(ws1, pf1, lane);
+            if (j + 3 < n_kt) pf1 = pf_load(j + 3);
+            {
+                const int kx = ((j - c0) << 4) + 8 * h;
+                const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8 *>(xs + mr * ldx + kx);
+                const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws0, win);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc);
+            }
+            __builtin_amdgcn_wave_barrier();
+            if (j + 2 < n_kt) Fetch::store(ws0, pf0, lane);
             {
                 const int kx = (((j + 1) - c0) << 4) + 8 * h;
                 const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8 *>(xs + mr * ldx + kx);

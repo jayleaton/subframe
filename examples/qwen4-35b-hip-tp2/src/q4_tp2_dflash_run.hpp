@@ -346,7 +346,7 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_s
     if (dr == nullptr || !dr->active) return;
     if (be->comm.df_abs_graphs_64 == nullptr) be->comm.df_abs_graphs_64 = calloc(64u, sizeof(Q4DfAbsorbGraphEntry));
     auto *atbl = static_cast<Q4DfAbsorbGraphEntry *>(be->comm.df_abs_graphs_64);
-    const uint32_t hot_tw[] = { 8u, 16u, 32u, 64u };
+    const uint32_t hot_tw[] = { 8u, 16u, 24u, 32u, 48u, 64u };
     for (uint32_t tw : hot_tw) {
         if (atbl == nullptr || tw > lim_s * (lim_dw + 1u)) continue;
         Q4DfAbsorbGraphEntry &e = atbl[tw - 1u];
@@ -380,7 +380,8 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_s
     };
     cap_df(1u, 1u, 1u, false);
     cap_df(1u, lim_dw, 1u, true);
-    for (uint32_t ns : { 2u, 4u, 8u }) if (ns <= lim_s) cap_df(ns, lim_dw, 1u, true);
+    for (uint32_t ns : { 2u, 3u, 4u, 5u, 6u, 7u, 8u })
+        if (ns <= lim_s) cap_df(ns, lim_dw, 1u, (ns == 2u || ns == 4u || ns == 8u));
 }
 
 static SfStatus q4_df_run_graphed(

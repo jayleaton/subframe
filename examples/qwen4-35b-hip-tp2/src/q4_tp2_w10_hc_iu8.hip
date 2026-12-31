@@ -173,7 +173,7 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
     }
 
     __shared__ union {
-        float norm[NW];
+        float norm[STREAMS][NW];
         __attribute__((aligned(16))) int8_t xs_q[NW][HALF_ROWS * 64];
         struct {
             __attribute__((aligned(16))) float red[NW][HALF_ROWS][16];
@@ -244,14 +244,15 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             hc_unpack_f16_u2(*reinterpret_cast<const uint2 *>(a.local_recv_base + p2p_off + (size_t)r * DIMS + (size_t)d0), pv);
 #pragma unroll
             for (int j = 0; j < 4; ++j) br[j] = round_k<2>((a.rank == 0u) ? (lv[j] + pv[j]) : (pv[j] + lv[j]));
+            float vals[SPW][4];
 #pragma unroll
-            for (int k = 0; k < SPW; ++k) {
-                float vals[4];
-                hc_inject_stream(a, br, vals, &sm.norm[wave], r, s0 + k, d0, lane);
-                __syncthreads();
-                hc_norm_quant_stream(a, vals, sm.norm, r, s0 + k, d0, wave, lane);
-                if (k + 1 < SPW || wi + 64 < n_norm) __syncthreads();
-            }
+            for (int k = 0; k < SPW; ++k)
+                hc_inject_stream(a, br, vals[k], &sm.norm[k][wave], r, s0 + k, d0, lane);
+            __syncthreads();
+#pragma unroll
+            for (int k = 0; k < SPW; ++k)
+                hc_norm_quant_stream(a, vals[k], sm.norm[k], r, s0 + k, d0, wave, lane);
+            if (wi + 64 < n_norm) __syncthreads();
         }
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();

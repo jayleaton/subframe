@@ -277,10 +277,11 @@ fn build_worker_args_isolates_manifest_and_forwards_token() {
 }
 
 #[test]
-fn initial_probe_device_honors_cli_devices_before_fallback() {
-    assert_eq!(initial_probe_device(Some(&[2, 3]), 0), 2);
-    assert_eq!(initial_probe_device(Some(&[]), 1), 1);
-    assert_eq!(initial_probe_device(None, 3), 3);
+fn initial_probe_device_honors_cli_and_manifest_devices_before_fallback() {
+    assert_eq!(initial_probe_device(Some(&[2, 3]), Some(&[1, 0]), 0), 2);
+    assert_eq!(initial_probe_device(None, Some(&[1, 0]), 0), 1);
+    assert_eq!(initial_probe_device(Some(&[]), Some(&[1, 0]), 3), 3);
+    assert_eq!(initial_probe_device(None, None, 3), 3);
 }
 
 #[test]
@@ -460,4 +461,65 @@ fn parses_reasoning_delimiter_flags_manifest_precedence_and_burst_coalesce_ms() 
     ]))
     .unwrap_err();
     assert!(err.contains("cannot combine --think-tags"), "{err}");
+}
+
+#[test]
+fn serve_parity_flags_and_manifest_precedence_for_prefix_cache_chunks_dp_and_devices() {
+    let manifest = Manifest::parse_with_base(
+        r#"
+            [topology]
+            tp_size = 2
+            world_size = 2
+            comm_transport = "pcie_p2p"
+            devices = [2, 3]
+            [serve]
+            enable_prefix_cache = false
+            prefill_chunk_cold = 4096
+            prefill_chunk_mixed = 512
+            allow_teacher_force = true
+            "#,
+        Path::new("."),
+    )
+    .expect("parse manifest");
+
+    let from_m = resolve_serve_config(&ServeArgs::default(), Some(&manifest), None).unwrap();
+    assert!(!from_m.enable_prefix_cache);
+    assert_eq!(from_m.prefill_chunk_cold, 4096);
+    assert_eq!(from_m.prefill_chunk_mixed, 512);
+    assert_eq!(from_m.allow_teacher_force, Some(true));
+    assert_eq!(from_m.dp, 1);
+
+    let topo = resolve_topology(
+        &TopologyCliArgs::default(),
+        Some(&manifest),
+        None,
+        0,
+        false,
+        false,
+    )
+    .expect("resolve manifest devices");
+    assert_eq!(topo.device_for_rank, 2);
+    assert_eq!(topo.worker_devices, vec![2, 3]);
+
+    let cli = parse_args(&s(&[
+        "--no-prefix-cache",
+        "--prefill-chunk-mixed",
+        "256",
+        "--dp",
+        "2",
+    ]))
+    .unwrap()
+    .unwrap();
+    let over = resolve_serve_config(&cli, None, None).unwrap();
+    assert!(!over.enable_prefix_cache);
+    assert_eq!(over.prefill_chunk_mixed, 256);
+    assert_eq!(over.dp, 2);
+
+    let zero_dp = parse_args(&s(&["--dp", "0"])).unwrap().unwrap();
+    assert!(resolve_serve_config(&zero_dp, None, None).is_err());
+
+    let zero_mixed = parse_args(&s(&["--prefill-chunk-mixed", "0"]))
+        .unwrap()
+        .unwrap();
+    assert!(resolve_serve_config(&zero_mixed, None, None).is_err());
 }

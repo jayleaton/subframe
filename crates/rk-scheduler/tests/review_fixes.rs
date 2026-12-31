@@ -560,11 +560,11 @@ fn s6_reload_drops_old_core_before_loading_replacement_and_s8_teacher_force_pos0
         g.clear();
     }
     let tf = engine
-        .teacher_force(TeacherForceRequest {
-            token_ids: vec![11, 22, 33, 44],
-            mode: TeacherForceMode::Decode,
-            top_k: 8,
-        })
+        .teacher_force(TeacherForceRequest::new(
+            vec![11, 22, 33, 44],
+            TeacherForceMode::Decode,
+            8,
+        ))
         .expect("teacher_force");
     assert_eq!(tf.rows, 4);
     let modes = RECORDED_MODES.lock().unwrap().clone();

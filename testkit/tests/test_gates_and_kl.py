@@ -344,3 +344,29 @@ def test_gate_clean_hashes_table_passes_and_shifted_seed_fails(tmp_path: Path):
         assert cli.main(["gate", "--url", server.url, "--hashes", str(table_path), "--only", "hashes"]) == 0
     with cli.stand_in(cli.inputs(args, samples=True), fault="hashes") as bad_server:
         assert cli.main(["gate", "--url", bad_server.url, "--hashes", str(table_path), "--only", "hashes"]) == 1
+
+
+def test_thinking_room_and_cold_warm_budget_flags_propagate():
+    from recipe_testkit import cold_warm_check
+    from recipe_testkit.gates import quality
+
+    body = quality.greedy([{"role": "user", "content": "hi"}], 32, thinking_room=1024)
+    assert body["max_tokens"] == 1056
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+    args = cli.parser().parse_args(["gate", "--mock", "--thinking-room", "1024", "--cold-warm-max-tokens", "96"])
+    given = cli.inputs(args, samples=True)
+    assert given.thinking_room == 1024
+    assert given.cold_warm_max_tokens == 96
+
+    cw_args = cli.parser().parse_args(
+        ["cold-warm", "--mock", "--max-tokens", "48", "--thinking-room", "256", "--enable-thinking"]
+    )
+    assert cw_args.max_tokens == 48
+    assert cw_args.thinking_room == 256
+    assert cw_args.enable_thinking is True
+
+    cfg = cold_warm_check.ColdWarmConfig(max_tokens=48, thinking_room=256, enable_thinking=True, mock=True)
+    assert cfg.max_tokens == 48
+    assert cfg.thinking_room == 256
+    assert cfg.enable_thinking is True

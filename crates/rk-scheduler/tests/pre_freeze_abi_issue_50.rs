@@ -307,19 +307,19 @@ fn fast_only_core_rejecting_deterministic_flag_runs_cleanly_through_scheduler() 
 
         // 3. Teacher-force in both Prefill and Decode modes.
         let tf_p = sched
-            .teacher_force(TeacherForceRequest {
-                token_ids: vec![1, 2, 3, 4],
-                mode: TeacherForceMode::Prefill,
-                top_k: 4,
-            })
+            .teacher_force(TeacherForceRequest::new(
+                vec![1, 2, 3, 4],
+                TeacherForceMode::Prefill,
+                4,
+            ))
             .expect("teacher_force prefill");
         assert_eq!(tf_p.rows, 4);
         let tf_d = sched
-            .teacher_force(TeacherForceRequest {
-                token_ids: vec![1, 2, 3, 4],
-                mode: TeacherForceMode::Decode,
-                top_k: 4,
-            })
+            .teacher_force(TeacherForceRequest::new(
+                vec![1, 2, 3, 4],
+                TeacherForceMode::Decode,
+                4,
+            ))
             .expect("teacher_force decode");
         assert_eq!(tf_d.rows, 4);
 

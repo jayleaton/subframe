@@ -212,26 +212,40 @@ fn run_sampling_and_teacher_force(lib: Arc<CoreLibrary>) {
     assert_eq!(res_img_b.cached_tokens, 0);
     assert_ne!(res_img_b.tokens, res_img_a1.tokens);
 
-    // 4. Teacher-force decode vs prefill exact top-K + full-vocab LSE parity
-    let tf_tokens = vec![11u32, 22, 33, 44, 55, 66];
-    let tf_prefill = engine
-        .teacher_force(TeacherForceRequest {
-            token_ids: tf_tokens.clone(),
-            mode: TeacherForceMode::Prefill,
-            top_k: 8,
-        })
-        .expect("tf prefill");
+    // 4. Teacher-force decode vs chunked prefill vs verify16 vs eval_start parity
+    let tf_tokens: Vec<u32> = (11..43).collect();
+    let mut tf_prefill_req =
+        TeacherForceRequest::new(tf_tokens.clone(), TeacherForceMode::Prefill, 8);
+    tf_prefill_req.chunk_size = Some(7);
+    let tf_prefill = engine.teacher_force(tf_prefill_req).expect("tf prefill");
     let tf_decode = engine
-        .teacher_force(TeacherForceRequest {
-            token_ids: tf_tokens.clone(),
-            mode: TeacherForceMode::Decode,
-            top_k: 8,
-        })
+        .teacher_force(TeacherForceRequest::new(
+            tf_tokens.clone(),
+            TeacherForceMode::Decode,
+            8,
+        ))
         .expect("tf decode");
+    let tf_verify = engine
+        .teacher_force(TeacherForceRequest::new(
+            tf_tokens.clone(),
+            TeacherForceMode::Verify16,
+            8,
+        ))
+        .expect("tf verify16");
+    let mut tf_tail_req = TeacherForceRequest::new(tf_tokens.clone(), TeacherForceMode::Prefill, 8);
+    tf_tail_req.chunk_size = Some(5);
+    tf_tail_req.eval_start = Some(20);
+    let tf_tail = engine.teacher_force(tf_tail_req).expect("tf tail");
     assert_eq!(tf_prefill.rows, tf_tokens.len());
     assert_eq!(tf_prefill.top_ids, tf_decode.top_ids);
     assert_eq!(tf_prefill.top_logits, tf_decode.top_logits);
     assert_eq!(tf_prefill.row_lse, tf_decode.row_lse);
+    assert_eq!(tf_verify.top_ids, tf_decode.top_ids);
+    assert_eq!(tf_verify.top_logits, tf_decode.top_logits);
+    assert_eq!(tf_verify.row_lse, tf_decode.row_lse);
+    assert_eq!(tf_tail.rows, tf_tokens.len() - 20);
+    assert_eq!(tf_tail.top_ids, tf_decode.top_ids[20 * 8..]);
+    assert_eq!(tf_tail.row_lse, tf_decode.row_lse[20..]);
 
     // Verify full-vocab log-sum-exp normalization on last row
     let mut state = INIT_STATE;

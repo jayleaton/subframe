@@ -14,7 +14,7 @@ pub(super) const DEFAULT_MAX_BATCH_SIZE: usize = 16;
 pub(super) const DEFAULT_MAX_CONTEXT_TOKENS: usize = 49_152;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct ServeArgs {
+pub(crate) struct ServeArgs {
     pub manifest: Option<String>,
     pub core: Option<String>,
     pub model: Option<String>,
@@ -38,6 +38,9 @@ pub(super) struct ServeArgs {
     pub max_context_tokens: Option<usize>,
     pub max_pending_requests: Option<usize>,
     pub prefill_chunk_cold: Option<usize>,
+    pub prefill_chunk_mixed: Option<usize>,
+    pub no_prefix_cache: bool,
+    pub dp: Option<usize>,
     pub burst_coalesce_ms: Option<u64>,
     pub device: Option<u32>,
     pub deterministic: Option<bool>,
@@ -91,6 +94,11 @@ pub(super) fn parse_args(args: &[String]) -> Result<Option<ServeArgs>, String> {
             "--prefill-chunk-cold" => {
                 cfg.prefill_chunk_cold = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
             }
+            "--prefill-chunk-mixed" => {
+                cfg.prefill_chunk_mixed = Some(parse_usize(next_arg(args, &mut i, f)?, f)?)
+            }
+            "--no-prefix-cache" => cfg.no_prefix_cache = true,
+            "--dp" => cfg.dp = Some(parse_usize(next_arg(args, &mut i, f)?, f)?),
             "--burst-coalesce-ms" => {
                 cfg.burst_coalesce_ms = Some(parse_u64(next_arg(args, &mut i, f)?, f)?)
             }
@@ -139,7 +147,7 @@ fn validate_reasoning_args(cfg: &ServeArgs) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ResolvedServeConfig {
+pub(crate) struct ResolvedServeConfig {
     pub core: String,
     pub model: String,
     pub tokenizer: Option<String>,
@@ -163,6 +171,8 @@ pub(super) struct ResolvedServeConfig {
     pub drafter_spec: Option<String>,
     pub prefill_chunk_cold: usize,
     pub prefill_chunk_mixed: usize,
+    pub enable_prefix_cache: bool,
+    pub dp: usize,
     pub burst_coalesce_ms: u64,
 }
 
@@ -170,7 +180,7 @@ fn opt_str(cli: &Option<String>, from_manifest: Option<&String>) -> Option<Strin
     cli.clone().or_else(|| from_manifest.cloned())
 }
 
-pub(super) fn resolve_serve_config(
+pub(crate) fn resolve_serve_config(
     args: &ServeArgs,
     manifest: Option<&Manifest>,
     profile: Option<&HardwareProfile>,
@@ -201,6 +211,12 @@ pub(super) fn resolve_serve_config(
     }
     if args.prefill_chunk_cold == Some(0) {
         return Err("--prefill-chunk-cold must be >= 1".to_string());
+    }
+    if args.prefill_chunk_mixed == Some(0) {
+        return Err("--prefill-chunk-mixed must be >= 1".to_string());
+    }
+    if args.dp == Some(0) {
+        return Err("--dp must be >= 1".to_string());
     }
     let spec_mode = args
         .spec_mode
@@ -266,7 +282,9 @@ pub(super) fn resolve_serve_config(
             .allow_reload
             .or_else(|| manifest.and_then(|m| m.allow_reload))
             .unwrap_or(false),
-        allow_teacher_force: args.allow_teacher_force,
+        allow_teacher_force: args
+            .allow_teacher_force
+            .or_else(|| manifest.and_then(|m| m.allow_teacher_force)),
         reload_allowed_dirs: args
             .reload_allowed_dirs
             .iter()
@@ -280,12 +298,20 @@ pub(super) fn resolve_serve_config(
         drafter_spec,
         prefill_chunk_cold: args
             .prefill_chunk_cold
+            .or_else(|| manifest.and_then(|m| m.prefill_chunk_cold))
             .or_else(|| profile.map(HardwareProfile::prefill_chunk_cold))
             .unwrap_or(rk_scheduler::DEFAULT_PREFILL_CHUNK_COLD),
-        prefill_chunk_mixed: profile.map_or(
-            rk_scheduler::DEFAULT_PREFILL_CHUNK_MIXED,
-            HardwareProfile::prefill_chunk_mixed,
-        ),
+        prefill_chunk_mixed: args
+            .prefill_chunk_mixed
+            .or_else(|| manifest.and_then(|m| m.prefill_chunk_mixed))
+            .or_else(|| profile.map(HardwareProfile::prefill_chunk_mixed))
+            .unwrap_or(rk_scheduler::DEFAULT_PREFILL_CHUNK_MIXED),
+        enable_prefix_cache: if args.no_prefix_cache {
+            false
+        } else {
+            manifest.and_then(|m| m.enable_prefix_cache).unwrap_or(true)
+        },
+        dp: args.dp.unwrap_or(1),
         burst_coalesce_ms: args
             .burst_coalesce_ms
             .or_else(|| manifest.and_then(|m| m.burst_coalesce_ms))

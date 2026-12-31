@@ -193,7 +193,12 @@ pub(crate) fn cmd_worker(args: &[String]) -> Result<String, String> {
         .device
         .or_else(|| {
             let r = cfg.topology.rank? as usize;
-            cfg.topology.devices.as_ref()?.get(r).copied()
+            cfg.topology
+                .devices
+                .as_deref()
+                .or_else(|| manifest.and_then(|m| m.topology_devices.as_deref()))?
+                .get(r)
+                .copied()
         })
         .or_else(|| manifest.and_then(|m| m.device))
         .unwrap_or(0);

@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use rk_abi::{
     decode_core_cap_flags, decode_dev_runtime_flags, decode_isa_feature_flags, decode_state_flags,
 };
-use rk_scheduler::{EngineHealth, MAX_TEACHER_FORCE_ENTRIES};
+use rk_scheduler::EngineHealth;
 use rk_telemetry::MetricsRegistry;
 use rk_tokenizer::{
     ChatFormatOptions, JinjaPromptFormatter, PromptFormatter, ThinkTags, Tokenizer, TokenizerConfig,
@@ -463,12 +463,22 @@ async fn teacher_force_handler(
         ));
     }
     let req: TeacherForceRequest = parse_json_body(&body)?;
-    let entries = req.token_ids.len().saturating_mul(req.top_k as usize);
-    if entries > MAX_TEACHER_FORCE_ENTRIES {
+    let eval_start = req.eval_start.unwrap_or(0) as usize;
+    if eval_start >= req.token_ids.len() && !req.token_ids.is_empty() {
         return Err(ApiError::bad_request(
             format!(
-                "teacher_force rows * top_k ({entries}) exceeds limit {MAX_TEACHER_FORCE_ENTRIES}"
+                "teacher_force eval_start ({eval_start}) must be < token_ids.len() ({})",
+                req.token_ids.len()
             ),
+            Some("eval_start"),
+        ));
+    }
+    let eval_rows = req.token_ids.len().saturating_sub(eval_start);
+    let entries = eval_rows.saturating_mul(req.top_k as usize);
+    let limit = state.config.max_teacher_force_entries.max(1);
+    if entries > limit {
+        return Err(ApiError::bad_request(
+            format!("teacher_force eval_rows * top_k ({entries}) exceeds limit {limit}"),
             Some("top_k"),
         ));
     }

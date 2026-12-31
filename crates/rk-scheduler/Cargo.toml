@@ -10,6 +10,9 @@ rk-abi = { path = "../rk-abi" }
 rk-kv = { path = "../rk-kv" }
 rk-telemetry = { path = "../rk-telemetry" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rk-mock-core = { path = "../rk-mock-core" }
 

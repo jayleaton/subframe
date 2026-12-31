@@ -28,6 +28,8 @@ class ColdWarmConfig:
     prefix_tokens: int = 4096
     extension_tokens: int = 64
     max_tokens: int = 32
+    thinking_room: int = 0
+    enable_thinking: bool = False
     warm_repeats: int = 2
     warm_ttft_ratio_max: float = 0.65
     min_cached_ratio: float = 0.5
@@ -90,10 +92,18 @@ def run_cold_warm_check(
     }
     base_messages = [system_msg, cold_user]
 
+    effective_max_tokens = cfg.max_tokens + max(0, int(cfg.thinking_room))
+    chat_kwargs = {"enable_thinking": bool(cfg.enable_thinking)}
+
     cold = chat_request(
         url,
         model,
-        {"messages": list(base_messages), "temperature": 0.0, "max_tokens": cfg.max_tokens},
+        {
+            "messages": list(base_messages),
+            "temperature": 0.0,
+            "max_tokens": effective_max_tokens,
+            "chat_template_kwargs": chat_kwargs,
+        },
         cfg.timeout_s,
         stream=True,
     )
@@ -145,7 +155,12 @@ def run_cold_warm_check(
         res = chat_request(
             url,
             model,
-            {"messages": msgs, "temperature": 0.0, "max_tokens": cfg.max_tokens},
+            {
+                "messages": msgs,
+                "temperature": 0.0,
+                "max_tokens": effective_max_tokens,
+                "chat_template_kwargs": chat_kwargs,
+            },
             cfg.timeout_s,
             stream=True,
         )
@@ -265,9 +280,17 @@ def run_managed_cold_warm(
         return run_cold_warm_check(url, model, cfg, boot_s=server.boot_s, page_cache=cache_state)
 
 
-def gate(url: str, model: str | None = None, mock: bool = False) -> GateResult:
+def gate(
+    url: str,
+    model: str | None = None,
+    mock: bool = False,
+    *,
+    max_tokens: int = 32,
+    thinking_room: int = 0,
+) -> GateResult:
     """Run cold-start vs warm-start verification as a served gate returning GateResult."""
-    doc = run_cold_warm_check(url, model or "mock", ColdWarmConfig(mock=mock))
+    cfg = ColdWarmConfig(max_tokens=max_tokens, thinking_room=thinking_room, mock=mock)
+    doc = run_cold_warm_check(url, model or "mock", cfg)
     passed = bool(doc.get("passed"))
     cold = doc.get("cold") or {}
     warm = doc.get("warm") or {}
@@ -335,6 +358,17 @@ def add_parser(commands) -> None:
     sub.add_argument("--target", default="default", help="Target label recorded in receipts (default: default)")
     sub.add_argument("--prefix-tokens", type=int, default=4096, help="Shared prefix size in tokens (default: 4096)")
     sub.add_argument("--max-tokens", type=int, default=32, help="Completion tokens per request (default: 32)")
+    sub.add_argument(
+        "--thinking-room",
+        type=int,
+        default=0,
+        help="Extra completion-token headroom for models that emit reasoning before visible text (default: 0)",
+    )
+    sub.add_argument(
+        "--enable-thinking",
+        action="store_true",
+        help="Pass chat_template_kwargs.enable_thinking=true instead of disabling thinking",
+    )
     sub.add_argument("--warm-repeats", type=int, default=2, help="Number of warm follow-up probes (default: 2)")
     sub.add_argument("--warm-ttft-ratio-max", type=float, default=0.65, help="Max warm/cold TTFT ratio (default: 0.65)")
     sub.add_argument(
@@ -350,6 +384,8 @@ def run_cli(args) -> int:
     cfg = ColdWarmConfig(
         prefix_tokens=args.prefix_tokens,
         max_tokens=args.max_tokens,
+        thinking_room=args.thinking_room,
+        enable_thinking=args.enable_thinking,
         warm_repeats=args.warm_repeats,
         warm_ttft_ratio_max=args.warm_ttft_ratio_max,
         mock=args.mock,

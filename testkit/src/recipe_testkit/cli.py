@@ -100,6 +100,8 @@ class Inputs:
     kl_cmd: str | None = None
     max_mean_kl: float = kl_eval.DEFAULT_MAX_MEAN_KL
     max_peak_kl: float = kl_eval.DEFAULT_MAX_PEAK_KL
+    thinking_room: int = quality.ROOM
+    cold_warm_max_tokens: int = 32
     mock: bool = False
 
 
@@ -220,6 +222,18 @@ def _inputs(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--kl-cmd", help="Model-core KL eval command ({url}, {model}, {out} placeholders)")
     sub.add_argument("--max-mean-kl", type=float, default=kl_eval.DEFAULT_MAX_MEAN_KL, help="Max allowed mean KL")
     sub.add_argument("--max-peak-kl", type=float, default=kl_eval.DEFAULT_MAX_PEAK_KL, help="Max allowed peak KL")
+    sub.add_argument(
+        "--thinking-room",
+        type=int,
+        default=quality.ROOM,
+        help=f"Extra completion-token headroom for reasoning models in quality gates (default: {quality.ROOM})",
+    )
+    sub.add_argument(
+        "--cold-warm-max-tokens",
+        type=int,
+        default=32,
+        help="Completion token budget for the cold_warm gate (default: 32)",
+    )
 
 
 def inputs(args, samples: bool = False) -> Inputs:
@@ -251,6 +265,8 @@ def inputs(args, samples: bool = False) -> Inputs:
         kl_cmd=kl_cmd,
         max_mean_kl=getattr(args, "max_mean_kl", kl_eval.DEFAULT_MAX_MEAN_KL),
         max_peak_kl=getattr(args, "max_peak_kl", kl_eval.DEFAULT_MAX_PEAK_KL),
+        thinking_room=getattr(args, "thinking_room", quality.ROOM),
+        cold_warm_max_tokens=getattr(args, "cold_warm_max_tokens", 32),
         mock=samples or bool(getattr(args, "mock", False)),
     )
 
@@ -279,21 +295,43 @@ def _gate(name: str, given: Inputs, client: Client) -> GateResult:
     if name == "nondeterminism":
         return timed(hashes.nondeterminism, client, given.table, given.repeats)
     if name == "canary":
-        return timed(quality.canary, client)
+        return timed(quality.canary, client, given.thinking_room)
     if name == "mmlu":
-        return timed(quality.mmlu, client, given.mmlu, given.mmlu_min) if given.mmlu else skipped(name, "needs --mmlu")
+        return (
+            timed(quality.mmlu, client, given.mmlu, given.mmlu_min, given.thinking_room)
+            if given.mmlu
+            else skipped(name, "needs --mmlu")
+        )
     if name == "grounded":
         if not given.grounded:
             return skipped(name, "needs --grounded")
-        return timed(quality.grounded, client, given.grounded, given.grounded_min, given.grounded_max_fabricated)
+        return timed(
+            quality.grounded,
+            client,
+            given.grounded,
+            given.grounded_min,
+            given.grounded_max_fabricated,
+            given.thinking_room,
+        )
     if name == "tools":
-        return timed(quality.tools, client, given.chains) if given.chains else skipped(name, "needs --tool-chains")
+        return (
+            timed(quality.tools, client, given.chains, given.thinking_room)
+            if given.chains
+            else skipped(name, "needs --tool-chains")
+        )
     if name == "readiness":
         return timed(readiness.gate, client.url, given.model, given.mock)
     if name == "image_prefix_cache":
         return timed(prefix_cache_check.image_prefix_cache_gate, client.url, given.model, given.mock)
     if name == "cold_warm":
-        return timed(cold_warm_check.gate, client.url, given.model, given.mock)
+        return timed(
+            cold_warm_check.gate,
+            client.url,
+            given.model,
+            given.mock,
+            max_tokens=given.cold_warm_max_tokens,
+            thinking_room=max(0, given.thinking_room - quality.ROOM),
+        )
     if name == "coding_acceptance":
         return timed(coding_acceptance.gate, client.url, given.model, given.mock)
     if name == "kl_eval":

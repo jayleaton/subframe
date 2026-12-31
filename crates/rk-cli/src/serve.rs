@@ -1,7 +1,7 @@
 //! `subframe serve` subcommand: boot the OpenAI-compatible HTTP/SSE server.
 
 #[path = "serve_config.rs"]
-mod config;
+pub(crate) mod config;
 
 use self::config::*;
 use crate::manifest::Manifest;
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(unix)]
-fn install_shutdown_signal()
+pub(crate) fn install_shutdown_signal()
 -> Result<impl std::future::Future<Output = ()> + Send + 'static, String> {
     use std::future::Future;
     use std::pin::pin;
@@ -53,7 +53,7 @@ fn install_shutdown_signal()
 }
 
 #[cfg(not(unix))]
-fn install_shutdown_signal()
+pub(crate) fn install_shutdown_signal()
 -> Result<impl std::future::Future<Output = ()> + Send + 'static, String> {
     Ok(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -114,6 +114,15 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     };
     let resolved = resolve_serve_config(&cfg, manifest, profile.as_ref())?;
 
+    if resolved.dp > 1 {
+        return crate::dp_serve::cmd_serve_dp(
+            &cfg,
+            &resolved,
+            manifest_opt.as_ref(),
+            profile_path.as_deref(),
+        );
+    }
+
     if resolved.core != "mock" && !Path::new(&resolved.core).exists() {
         let hint = manifest.map_or("make / cargo build / zig build", Manifest::build_hint);
         return Err(format!(
@@ -129,7 +138,11 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
             resolved.core, resolved.core
         )
     })?;
-    let probe_dev = initial_probe_device(cfg.topology.devices.as_deref(), resolved.device);
+    let probe_dev = initial_probe_device(
+        cfg.topology.devices.as_deref(),
+        manifest.and_then(|m| m.topology_devices.as_deref()),
+        resolved.device,
+    );
     let (isa_caps, dev_caps) = lib
         .probe_caps(probe_dev)
         .map_err(|e| format!("probe_caps(device={probe_dev}) failed: {e}"))?;
@@ -201,6 +214,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     }
     engine_cfg.spec_mode = resolved.spec_mode;
     engine_cfg.enable_speculation = resolved.spec_mode != SpecMode::Off;
+    engine_cfg.enable_prefix_cache = resolved.enable_prefix_cache;
     engine_cfg.prefill_chunk_cold = resolved.prefill_chunk_cold;
     engine_cfg.prefill_chunk_mixed = resolved.prefill_chunk_mixed;
     engine_cfg.burst_coalesce_window = Duration::from_millis(resolved.burst_coalesce_ms);

@@ -38,6 +38,7 @@ pub const OP_SLOT_RESTORE: u8 = 0x18;
 
 // Hot-path execution opcodes
 pub const OP_STEP: u8 = 0x20;
+pub const OP_COMMIT_AND_ABSORB: u8 = 0x21;
 
 // External drafter opcodes
 pub const OP_DRAFT_RESET_SLOT: u8 = 0x30;
@@ -293,7 +294,51 @@ pub fn read_frame_into_bounded(
     Ok((opcode, flags))
 }
 
+#[cfg(unix)]
+fn peek_nonblocking_byte(stream: &mut TcpStream) -> io::Result<Option<usize>> {
+    use std::os::fd::AsRawFd;
+    let mut probe = 0u8;
+    loop {
+        // SAFETY: `stream` owns a live socket descriptor and `probe` is a valid 1-byte buffer.
+        let rc = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&raw mut probe).cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if rc >= 0 {
+            return Ok(Some(rc as usize));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(not(unix))]
+fn peek_nonblocking_byte(stream: &mut TcpStream) -> io::Result<Option<usize>> {
+    stream.set_nonblocking(true)?;
+    let mut probe = [0u8; 1];
+    let peek_res = stream.peek(&mut probe);
+    let restore_res = stream.set_nonblocking(false);
+    restore_res?;
+    match peek_res {
+        Ok(n) => Ok(Some(n)),
+        Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Non-blocking check for unsolicited follower error frames or TCP disconnect (`EOF`/`RST`).
+///
+/// Uses a single `MSG_PEEK | MSG_DONTWAIT` `recv` syscall on Unix without toggling `O_NONBLOCK`.
 ///
 /// Returns:
 /// - `Ok(None)` when the peer is healthy with no pending bytes (zero RTT wait).
@@ -304,23 +349,17 @@ pub fn poll_unsolicited_frame(
     payload_buf: &mut Vec<u8>,
     read_timeout: Duration,
 ) -> io::Result<Option<(u8, u8)>> {
-    stream.set_nonblocking(true)?;
-    let mut probe = [0u8; 1];
-    let peek_res = stream.peek(&mut probe);
-    let restore_res = stream.set_nonblocking(false);
-    restore_res?;
-    match peek_res {
-        Ok(0) => Err(io::Error::new(
+    match peek_nonblocking_byte(stream)? {
+        None => Ok(None),
+        Some(0) => Err(io::Error::new(
             ErrorKind::UnexpectedEof,
             "peer closed control connection",
         )),
-        Ok(_) => {
+        Some(_) => {
             stream.set_read_timeout(Some(read_timeout))?;
             let hdr = read_frame_into(stream, payload_buf)?;
             Ok(Some(hdr))
         }
-        Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
-        Err(err) => Err(err),
     }
 }
 
@@ -387,4 +426,40 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn poll_unsolicited_frame_handles_idle_async_error_and_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+
+        let mut rx = Vec::new();
+        assert_eq!(
+            poll_unsolicited_frame(&mut client, &mut rx, Duration::from_secs(1)).expect("idle"),
+            None
+        );
+
+        let mut tx = Vec::new();
+        encode_status_frame(&mut tx, OP_ASYNC_ERROR, -5, 0, "boom");
+        write_frame(&mut server, &tx).expect("write");
+
+        let hdr =
+            poll_unsolicited_frame(&mut client, &mut rx, Duration::from_secs(1)).expect("frame");
+        assert_eq!(hdr, Some((OP_ASYNC_ERROR, 0)));
+        let (status, _, msg) = decode_status_payload(&rx).expect("decode");
+        assert_eq!(status, -5);
+        assert_eq!(msg, "boom");
+
+        drop(server);
+        let err =
+            poll_unsolicited_frame(&mut client, &mut rx, Duration::from_secs(1)).expect_err("eof");
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
 }

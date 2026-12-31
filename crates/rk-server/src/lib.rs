@@ -1,7 +1,9 @@
 //! OpenAI-compatible HTTP/SSE server shell (`tokio` + `axum`) and inference backend seam.
 
 pub mod backend;
+pub mod channel_framing;
 pub mod codec;
+pub mod dp_proxy;
 mod handlers;
 mod reload;
 pub mod routes;
@@ -33,7 +35,7 @@ pub use tools::{
 pub use types::ApiError;
 
 use rk_abi::{CoreMetadata, TopologyConfig};
-use rk_scheduler::SchedulerConfig;
+use rk_scheduler::{MAX_TEACHER_FORCE_ENTRIES, SchedulerConfig};
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use rk_tokenizer::ThinkTags;
 use std::net::SocketAddr;
@@ -64,6 +66,8 @@ pub struct ServerConfig {
     /// Optional explicit toggle for `/v1/internal/teacher_force`.
     /// When `None` (default), teacher-force is allowed ONLY on loopback bind addresses.
     pub allow_teacher_force: Option<bool>,
+    /// Maximum `(eval_rows * top_k)` entries permitted per `/v1/internal/teacher_force` call.
+    pub max_teacher_force_entries: usize,
     /// Canonical directory roots permitted for `/v1/internal/reload` `core_path` / `model_dir`.
     pub reload_allowed_dirs: Vec<PathBuf>,
     /// Optional path to the dynamic core library loaded at startup (for same-path reload checks).
@@ -83,6 +87,7 @@ impl ServerConfig {
             topology: TopologyConfig::default(),
             allow_reload: false,
             allow_teacher_force: None,
+            max_teacher_force_entries: MAX_TEACHER_FORCE_ENTRIES,
             reload_allowed_dirs: Vec::new(),
             initial_core_path: None,
             think_tags: None,

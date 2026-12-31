@@ -10,12 +10,13 @@ use crate::dist_follower_ops::{
     send_unit_result,
 };
 use crate::dist_proto::{
-    Decoder, FLAG_REQUIRE_ACK, OP_ACK, OP_DRAFT_ABSORB, OP_DRAFT_CLONE_SLOT, OP_DRAFT_PROPOSE,
-    OP_DRAFT_RESET_SLOT, OP_DRAFT_RESTORE, OP_DRAFT_SPILL, OP_HELLO, OP_RELOAD, OP_SHUTDOWN,
-    OP_SLOT_ALLOC, OP_SLOT_CLONE_COW, OP_SLOT_COMMIT_BATCH, OP_SLOT_FREE, OP_SLOT_RESET,
-    OP_SLOT_RESTORE, OP_SLOT_ROLLBACK, OP_SLOT_SNAPSHOT, OP_SLOT_SPILL, OP_STEP, OP_VISION_ENCODE,
-    OP_VISION_SPAN_FREE, OP_WELCOME, PROTO_MAGIC, PROTO_VERSION, begin_frame, encode_ready_frame,
-    encode_status_frame, finish_frame, put_bytes_u32_len, put_u32, read_frame_into, write_frame,
+    Decoder, FLAG_REQUIRE_ACK, OP_ACK, OP_COMMIT_AND_ABSORB, OP_DRAFT_ABSORB, OP_DRAFT_CLONE_SLOT,
+    OP_DRAFT_PROPOSE, OP_DRAFT_RESET_SLOT, OP_DRAFT_RESTORE, OP_DRAFT_SPILL, OP_HELLO, OP_RELOAD,
+    OP_SHUTDOWN, OP_SLOT_ALLOC, OP_SLOT_CLONE_COW, OP_SLOT_COMMIT_BATCH, OP_SLOT_FREE,
+    OP_SLOT_RESET, OP_SLOT_RESTORE, OP_SLOT_ROLLBACK, OP_SLOT_SNAPSHOT, OP_SLOT_SPILL, OP_STEP,
+    OP_VISION_ENCODE, OP_VISION_SPAN_FREE, OP_WELCOME, PROTO_MAGIC, PROTO_VERSION, begin_frame,
+    encode_ready_frame, encode_status_frame, finish_frame, put_bytes_u32_len, put_u32,
+    read_frame_into, write_frame,
 };
 use crate::dist_rendezvous::{DEFAULT_RENDEZVOUS_TIMEOUT, WELCOME_FLAG_SKIP_WARMUP};
 use crate::engine_reload::run_post_load_warmup;
@@ -315,6 +316,23 @@ pub fn run_follower(mut cfg: FollowerConfig) -> Result<(), EngineError> {
             }
             OP_STEP => {
                 handle_step_cmd(&mut stream, &mut core, &vision_spans, flags, &mut scratch)?;
+            }
+            OP_COMMIT_AND_ABSORB => {
+                let mut dec = Decoder::new(&scratch.rx_buf);
+                let n = dec.read_u32().map_err(proto_err)? as usize;
+                scratch.slot_ids.resize(n, 0);
+                scratch.accepted_counts.resize(n, 0);
+                dec.read_u32_into(&mut scratch.slot_ids)
+                    .map_err(proto_err)?;
+                dec.read_u32_into(&mut scratch.accepted_counts)
+                    .map_err(proto_err)?;
+                let res = core
+                    .slot_commit_batch(&scratch.slot_ids, &scratch.accepted_counts)
+                    .and_then(|()| match drafter.as_mut() {
+                        Some(d) => d.absorb(&scratch.slot_ids, &scratch.accepted_counts),
+                        None => Ok(()),
+                    });
+                send_unit_result(&mut stream, &mut scratch.tx_buf, flags, res)?;
             }
             OP_DRAFT_RESET_SLOT => {
                 let mut dec = Decoder::new(&scratch.rx_buf);

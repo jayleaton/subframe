@@ -1,6 +1,7 @@
 //! Pre-allocated flat scratch buffers and explicit scheduling/sampling policy limits
 //! for zero-allocation steady-state decode/verify steps.
 
+use crate::api::FinishReason;
 use crate::policy::WaitingCandidate;
 use rk_abi::{SfPhaseSample, SfSlotSamplingParamsV1};
 use rk_telemetry::MAX_PHASES_PER_STEP;
@@ -125,6 +126,7 @@ pub struct StepScratchBuffers {
     pub prefill_nonfinal_idx: Vec<usize>,
     pub prefill_final_greedy_idx: Vec<usize>,
     pub prefill_final_sampled_idx: Vec<usize>,
+    pub prefill_finish_reasons: Vec<Option<FinishReason>>,
     pub decode_sampled_idx: Vec<usize>,
     pub decode_verify_idx: Vec<usize>,
     pub decode_mtp_idx: Vec<usize>,
@@ -185,6 +187,7 @@ impl StepScratchBuffers {
             prefill_nonfinal_idx: Vec::with_capacity(slots),
             prefill_final_greedy_idx: Vec::with_capacity(slots),
             prefill_final_sampled_idx: Vec::with_capacity(slots),
+            prefill_finish_reasons: vec![None; slots],
             decode_sampled_idx: Vec::with_capacity(slots),
             decode_verify_idx: Vec::with_capacity(slots),
             decode_mtp_idx: Vec::with_capacity(slots),

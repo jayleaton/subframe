@@ -182,11 +182,11 @@ fn teacher_force_slot_free_failure_marks_engine_unavailable() {
     .unwrap();
 
     FAIL_SLOT_FREE.store(true, Ordering::Release);
-    let _ = engine.teacher_force(TeacherForceRequest {
-        token_ids: vec![1, 2, 3, 4],
-        mode: TeacherForceMode::Prefill,
-        top_k: 4,
-    });
+    let _ = engine.teacher_force(TeacherForceRequest::new(
+        vec![1, 2, 3, 4],
+        TeacherForceMode::Prefill,
+        4,
+    ));
     FAIL_SLOT_FREE.store(false, Ordering::Release);
 
     match engine.health() {

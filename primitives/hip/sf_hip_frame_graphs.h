@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define SF_HIP_FRAME_GRAPH_MAX_CAP 64u
+#define SF_HIP_FRAME_GRAPH_MAX_CAP 256u
 
 typedef struct SfHipGraphKey {
     uint32_t step_kind;
@@ -62,15 +62,20 @@ typedef struct SfHipGraphSlot {
 } SfHipGraphSlot;
 
 typedef struct SfHipFrameGraphCache {
-    SfHipGraphOps  ops;
-    uint32_t       capacity;
-    uint32_t       count;
-    uint64_t       clock_tick;
-    uint64_t       hits;
-    uint64_t       misses;
-    uint64_t       evictions;
-    SfHipGraphSlot slots[SF_HIP_FRAME_GRAPH_MAX_CAP];
+    SfHipGraphOps   ops;
+    uint32_t        capacity;
+    uint32_t        count;
+    uint64_t        clock_tick;
+    uint64_t        hits;
+    uint64_t        misses;
+    uint64_t        evictions;
+    SfHipGraphSlot *slot_storage; /* NULL => inline `slots`; non-NULL => caller-supplied backing array */
+    SfHipGraphSlot  slots[SF_HIP_FRAME_GRAPH_MAX_CAP];
 } SfHipFrameGraphCache;
+
+static inline SfHipGraphSlot *sf_hip_frame_graphs_slots_(SfHipFrameGraphCache *cache) {
+    return (cache->slot_storage != NULL) ? cache->slot_storage : cache->slots;
+}
 
 static inline int sf_hip_graph_key_eq(const SfHipGraphKey *a, const SfHipGraphKey *b) {
     return a->step_kind == b->step_kind
@@ -93,6 +98,30 @@ static inline SfStatus sf_hip_frame_graphs_init(
     memset(cache, 0, sizeof(*cache));
     cache->ops = *ops;
     cache->capacity = capacity;
+    /* Keep slot_storage NULL so inline caches remain trivially relocatable on copy/move. */
+    return SF_OK;
+}
+
+/*
+ * Initialize with caller-supplied backing storage of arbitrary `capacity` (>= 1),
+ * enabling >SF_HIP_FRAME_GRAPH_MAX_CAP entries with zero internal heap allocations.
+ * `external_slots` must outlive the cache (or until sf_hip_frame_graphs_destroy()).
+ */
+static inline SfStatus sf_hip_frame_graphs_init_with_storage(
+    SfHipFrameGraphCache *cache,
+    SfHipGraphSlot *external_slots,
+    uint32_t capacity,
+    const SfHipGraphOps *ops
+) {
+    if (cache == NULL || external_slots == NULL || capacity == 0u
+        || ops == NULL || ops->capture == NULL || ops->launch == NULL) {
+        return SF_ERR_INVALID_ARG;
+    }
+    memset(cache, 0, sizeof(*cache));
+    memset(external_slots, 0, (size_t)capacity * sizeof(SfHipGraphSlot));
+    cache->ops = *ops;
+    cache->capacity = capacity;
+    cache->slot_storage = external_slots;
     return SF_OK;
 }
 
@@ -100,12 +129,14 @@ static inline void sf_hip_frame_graphs_clear(SfHipFrameGraphCache *cache) {
     if (cache == NULL) {
         return;
     }
-    for (uint32_t i = 0u; i < cache->capacity; ++i) {
-        if (cache->slots[i].occupied != 0u) {
+    SfHipGraphSlot *slots = sf_hip_frame_graphs_slots_(cache);
+    uint32_t limit = (cache->count <= cache->capacity) ? cache->count : cache->capacity;
+    for (uint32_t i = 0u; i < limit; ++i) {
+        if (slots[i].occupied != 0u) {
             if (cache->ops.destroy != NULL) {
-                cache->ops.destroy(cache->slots[i].exec, cache->ops.user_ctx);
+                cache->ops.destroy(slots[i].exec, cache->ops.user_ctx);
             }
-            memset(&cache->slots[i], 0, sizeof(cache->slots[i]));
+            memset(&slots[i], 0, sizeof(slots[i]));
         }
     }
     cache->count = 0u;
@@ -126,12 +157,14 @@ static inline void *sf_hip_frame_graphs_lookup(
     if (cache == NULL || key == NULL) {
         return NULL;
     }
-    for (uint32_t i = 0u; i < cache->capacity; ++i) {
-        if (cache->slots[i].occupied != 0u && sf_hip_graph_key_eq(&cache->slots[i].key, key)) {
+    SfHipGraphSlot *slots = sf_hip_frame_graphs_slots_(cache);
+    uint32_t limit = (cache->count <= cache->capacity) ? cache->count : cache->capacity;
+    for (uint32_t i = 0u; i < limit; ++i) {
+        if (slots[i].occupied != 0u && sf_hip_graph_key_eq(&slots[i].key, key)) {
             cache->clock_tick += 1u;
-            cache->slots[i].last_used_tick = cache->clock_tick;
+            slots[i].last_used_tick = cache->clock_tick;
             cache->hits += 1u;
-            return cache->slots[i].exec;
+            return slots[i].exec;
         }
     }
     return NULL;
@@ -143,7 +176,8 @@ static inline SfStatus sf_hip_frame_graphs_get_or_capture(
     void *stream,
     void **out_exec
 ) {
-    if (cache == NULL || key == NULL || out_exec == NULL || cache->ops.capture == NULL) {
+    if (cache == NULL || key == NULL || out_exec == NULL || cache->ops.capture == NULL
+        || cache->capacity == 0u) {
         return SF_ERR_INVALID_ARG;
     }
     *out_exec = NULL;
@@ -161,25 +195,30 @@ static inline SfStatus sf_hip_frame_graphs_get_or_capture(
         return st;
     }
 
+    SfHipGraphSlot *slots = sf_hip_frame_graphs_slots_(cache);
     uint32_t target = cache->capacity;
-    for (uint32_t i = 0u; i < cache->capacity; ++i) {
-        if (cache->slots[i].occupied == 0u) {
-            target = i;
-            break;
+    if (cache->count < cache->capacity && slots[cache->count].occupied == 0u) {
+        target = cache->count;
+    } else {
+        for (uint32_t i = 0u; i < cache->capacity; ++i) {
+            if (slots[i].occupied == 0u) {
+                target = i;
+                break;
+            }
         }
     }
 
     if (target == cache->capacity) {
         uint32_t victim = 0u;
-        uint64_t oldest = cache->slots[0].last_used_tick;
+        uint64_t oldest = slots[0].last_used_tick;
         for (uint32_t i = 1u; i < cache->capacity; ++i) {
-            if (cache->slots[i].last_used_tick < oldest) {
-                oldest = cache->slots[i].last_used_tick;
+            if (slots[i].last_used_tick < oldest) {
+                oldest = slots[i].last_used_tick;
                 victim = i;
             }
         }
         if (cache->ops.destroy != NULL) {
-            cache->ops.destroy(cache->slots[victim].exec, cache->ops.user_ctx);
+            cache->ops.destroy(slots[victim].exec, cache->ops.user_ctx);
         }
         cache->evictions += 1u;
         target = victim;
@@ -188,11 +227,11 @@ static inline SfStatus sf_hip_frame_graphs_get_or_capture(
     }
 
     cache->clock_tick += 1u;
-    cache->slots[target].key = *key;
-    cache->slots[target].exec = new_exec;
-    cache->slots[target].last_used_tick = cache->clock_tick;
-    cache->slots[target].occupied = 1u;
-    cache->slots[target]._pad0 = 0u;
+    slots[target].key = *key;
+    slots[target].exec = new_exec;
+    slots[target].last_used_tick = cache->clock_tick;
+    slots[target].occupied = 1u;
+    slots[target]._pad0 = 0u;
 
     *out_exec = new_exec;
     return SF_OK;

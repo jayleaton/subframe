@@ -423,6 +423,8 @@ static const SfCoreVtableV1 kQwenCoreVtable = {
     .draft_clone_slot = NULL,
     .draft_absorb = NULL,
     .draft_propose = NULL,
+    .draft_spill = NULL,
+    .draft_restore = NULL,
     .vision_encode = NULL,
     .vision_span_free = NULL
 };

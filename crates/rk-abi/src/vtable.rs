@@ -1,6 +1,6 @@
 //! `SfCoreVtableV1` definition and mirrored 44 compile-time ABI layout assertions.
 
-use crate::consts::{SfCore, SfDrafter, SfStatus, SfVisionSpan};
+use crate::consts::{SF_ABI_VERSION, SfCore, SfDrafter, SfStatus, SfVisionSpan};
 use crate::types::{
     SfCoreCreateParams, SfDeviceCaps, SfDraftLoadParams, SfDraftProposeInput, SfDraftProposeOutput,
     SfDrafterDesc, SfIsaCaps, SfModelDesc, SfPhaseSample, SfSlotStats, SfStepInput, SfStepOutput,
@@ -10,11 +10,11 @@ use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
 
 /// Baseline minimum byte size of the `v1.0-candidate` (`0.x` pre-freeze) `SfCoreVtableV1`
-/// (`struct_size` + `abi_version` + 26 function pointers = 216 bytes on 64-bit).
+/// (`struct_size` + `abi_version` + 28 function pointers = 232 bytes on 64-bit).
 ///
 /// Additive v1.x extensions must be queried via `sf_core_query_extension_v1` or gated
 /// behind `vtable.struct_size` checks rather than raising this baseline minimum.
-pub const SF_CORE_VTABLE_V1_0_MIN_SIZE: u32 = (8 + 26 * size_of::<usize>()) as u32;
+pub const SF_CORE_VTABLE_V1_0_MIN_SIZE: u32 = (8 + 28 * size_of::<usize>()) as u32;
 
 /// Optional C symbol exported by v1.x cores to expose named extension tables without
 /// altering the baseline v1.0 `SfCoreVtableV1` layout.
@@ -22,6 +22,15 @@ pub const SF_CORE_QUERY_EXTENSION_V1_SYMBOL: &[u8] = b"sf_core_query_extension_v
 
 /// Named v1.x extension ID for per-slot stochastic sampling inside `step()` (including `USE_MTP`).
 pub const SF_EXT_SAMPLING_STEP_V1: &str = "subframe.sampling_step.v1";
+
+/// Named v1.x extension ID for per-slot keyed stochastic draft proposal.
+pub const SF_EXT_SAMPLED_DRAFT_V1: &str = "subframe.sampled_draft.v1";
+
+/// Named v1.x extension ID for explicit post-load warmup / graph capture / communicator prime.
+pub const SF_EXT_WARMUP_V1: &str = "subframe.warmup.v1";
+
+/// Named v1.x extension ID exposing hard per-step verify/prefill/logit limits.
+pub const SF_EXT_CORE_LIMITS_V1: &str = "subframe.core_limits.v1";
 
 /// Common leading header shared by every opt-in v1.x extension table returned by
 /// `sf_core_query_extension_v1`.
@@ -71,6 +80,96 @@ pub type SfSamplingStepFn = unsafe extern "C" fn(
 pub struct SfSamplingStepExtV1 {
     pub header: SfExtensionHeader,
     pub step_sampled: Option<SfSamplingStepFn>,
+}
+
+/// Function pointer type of [`SfDraftProposeSampledExtV1::draft_propose_sampled`].
+pub type SfDraftProposeSampledFn = unsafe extern "C" fn(
+    *mut SfCore,
+    *mut SfDrafter,
+    *const SfDraftProposeInput,
+    *const SfSlotSamplingParamsV1,
+    *mut SfDraftProposeOutput,
+) -> SfStatus;
+
+/// Opt-in v1.x extension table queried via `sf_core_query_extension_v1(SF_EXT_SAMPLED_DRAFT_V1)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SfDraftProposeSampledExtV1 {
+    pub header: SfExtensionHeader,
+    pub draft_propose_sampled: Option<SfDraftProposeSampledFn>,
+}
+
+/// Parameters passed to [`SfWarmupExtV1::core_warmup`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SfWarmupParamsV1 {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub max_batch_slots: u32,
+    pub max_seq_len: u32,
+    pub max_draft_width: u32,
+    pub flags: u32,
+}
+
+impl Default for SfWarmupParamsV1 {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            abi_version: SF_ABI_VERSION,
+            max_batch_slots: 0,
+            max_seq_len: 0,
+            max_draft_width: 0,
+            flags: 0,
+        }
+    }
+}
+
+/// Function pointer type of [`SfWarmupExtV1::core_warmup`].
+pub type SfCoreWarmupFn =
+    unsafe extern "C" fn(*mut SfCore, *mut SfDrafter, *const SfWarmupParamsV1) -> SfStatus;
+
+/// Opt-in v1.x extension table queried via `sf_core_query_extension_v1(SF_EXT_WARMUP_V1)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SfWarmupExtV1 {
+    pub header: SfExtensionHeader,
+    pub core_warmup: Option<SfCoreWarmupFn>,
+}
+
+/// Hard per-step verify/prefill/logit caps returned by [`SfCoreLimitsExtV1::core_query_limits`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SfCoreLimitsV1 {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub max_verify_tokens: u32,
+    pub max_logit_rows: u32,
+    pub max_prefill_tokens: u32,
+    pub flags: u32,
+}
+
+impl Default for SfCoreLimitsV1 {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            abi_version: SF_ABI_VERSION,
+            max_verify_tokens: 0,
+            max_logit_rows: 0,
+            max_prefill_tokens: 0,
+            flags: 0,
+        }
+    }
+}
+
+/// Function pointer type of [`SfCoreLimitsExtV1::core_query_limits`].
+pub type SfCoreQueryLimitsFn = unsafe extern "C" fn(*const SfCore, *mut SfCoreLimitsV1) -> SfStatus;
+
+/// Opt-in v1.x extension table queried via `sf_core_query_extension_v1(SF_EXT_CORE_LIMITS_V1)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SfCoreLimitsExtV1 {
+    pub header: SfExtensionHeader,
+    pub core_query_limits: Option<SfCoreQueryLimitsFn>,
 }
 
 /// Optional C export symbol (`sf_core_query_extension_v1`) allowing v1.x cores to expose
@@ -145,6 +244,8 @@ pub struct SfCoreVtableV1 {
             *mut SfDraftProposeOutput,
         ) -> SfStatus,
     >,
+    pub draft_spill: Option<unsafe extern "C" fn(*mut SfCore, *mut SfDrafter, u32) -> SfStatus>,
+    pub draft_restore: Option<unsafe extern "C" fn(*mut SfCore, *mut SfDrafter, u32) -> SfStatus>,
 
     // Optional vision hooks
     pub vision_encode: Option<
@@ -162,6 +263,12 @@ const _: () = {
     assert!(size_of::<SfExtensionHeader>() == 8);
     assert!(size_of::<SfSlotSamplingParamsV1>() == 24);
     assert!(offset_of!(SfSlotSamplingParamsV1, seed) == 16);
+    assert!(size_of::<SfWarmupParamsV1>() == 24);
+    assert!(offset_of!(SfWarmupParamsV1, max_batch_slots) == 8);
+    assert!(offset_of!(SfWarmupParamsV1, flags) == 20);
+    assert!(size_of::<SfCoreLimitsV1>() == 24);
+    assert!(offset_of!(SfCoreLimitsV1, max_verify_tokens) == 8);
+    assert!(offset_of!(SfCoreLimitsV1, flags) == 20);
     assert!(size_of::<SfIsaCaps>() == 32);
     assert!(offset_of!(SfIsaCaps, feature_flags) == 24);
     assert!(size_of::<SfDeviceCaps>() == 128);
@@ -204,12 +311,18 @@ const _: () = {
     assert!(size_of::<SfVisionInput>() == 48);
     assert!(offset_of!(SfVisionInput, data_bytes) == 32);
     assert!(offset_of!(SfVisionInput, data) == 40);
-    assert!(size_of::<SfCoreVtableV1>() == 216);
+    assert!(size_of::<SfCoreVtableV1>() == 232);
     assert!(offset_of!(SfCoreVtableV1, probe_caps) == 8);
     assert!(offset_of!(SfCoreVtableV1, slot_commit_batch) == 104);
     assert!(offset_of!(SfCoreVtableV1, step) == 144);
     assert!(offset_of!(SfCoreVtableV1, draft_clone_slot) == 176);
-    assert!(offset_of!(SfCoreVtableV1, vision_encode) == 200);
+    assert!(offset_of!(SfCoreVtableV1, vision_encode) == 216);
     assert!(size_of::<SfSamplingStepExtV1>() == 16);
     assert!(offset_of!(SfSamplingStepExtV1, step_sampled) == 8);
+    assert!(size_of::<SfDraftProposeSampledExtV1>() == 16);
+    assert!(offset_of!(SfDraftProposeSampledExtV1, draft_propose_sampled) == 8);
+    assert!(size_of::<SfWarmupExtV1>() == 16);
+    assert!(offset_of!(SfWarmupExtV1, core_warmup) == 8);
+    assert!(size_of::<SfCoreLimitsExtV1>() == 16);
+    assert!(offset_of!(SfCoreLimitsExtV1, core_query_limits) == 8);
 };

@@ -116,6 +116,9 @@ pub const SF_CORE_CAP_LOGITS_TOPK: u64 = 1u64 << 5;
 pub const SF_CORE_CAP_BATCHED_PREFILL: u64 = 1u64 << 6;
 pub const SF_CORE_CAP_DETERMINISTIC: u64 = 1u64 << 7;
 
+// Core create flags (`SfCoreCreateParams.flags`)
+pub const SF_CORE_CREATE_FLAG_DETERMINISTIC: u32 = 1u32 << 0;
+
 // Step mode (`enum SfStepMode`)
 pub const SF_STEP_PREFILL: u32 = 0;
 pub const SF_STEP_DECODE: u32 = 1;
@@ -133,6 +136,8 @@ pub const SF_STEP_FLAG_PREFILL_NO_LOGITS: u32 = 1u32 << 5;
 pub const SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB: u32 = 1u32 << 0;
 pub const SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT: u32 = 1u32 << 1;
 pub const SF_DRAFTER_FLAG_EMITS_CONFIDENCES: u32 = 1u32 << 2;
+pub const SF_DRAFTER_FLAG_SUPPORTS_SPILL: u32 = 1u32 << 3;
+pub const SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB: u32 = 1u32 << 4;
 
 // Vision tensor dtype (`enum SfTensorDtype`)
 pub const SF_DTYPE_U8: u32 = 0;
@@ -369,6 +374,8 @@ pub struct SfCoreVtableV1 {
     pub draft_propose: Option<
         unsafe extern "C" fn(*mut crate::SfCore, *mut SfDrafter, *const c_void, *mut c_void) -> i32,
     >,
+    pub draft_spill: Option<unsafe extern "C" fn(*mut crate::SfCore, *mut SfDrafter, u32) -> i32>,
+    pub draft_restore: Option<unsafe extern "C" fn(*mut crate::SfCore, *mut SfDrafter, u32) -> i32>,
     pub vision_encode: Option<
         unsafe extern "C" fn(*mut crate::SfCore, *const c_void, *mut *mut SfVisionSpan) -> i32,
     >,
@@ -382,6 +389,7 @@ const _: () = {
     assert!(size_of::<SfModelDesc>() == 160);
     assert!(size_of::<SfStepInput>() == 80);
     assert!(size_of::<SfStepOutput>() == 56);
-    assert!(size_of::<SfCoreVtableV1>() == 216);
+    assert!(size_of::<SfCoreVtableV1>() == 232);
     assert!(offset_of!(SfCoreVtableV1, step) == 144);
+    assert!(offset_of!(SfCoreVtableV1, vision_encode) == 216);
 };

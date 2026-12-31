@@ -269,6 +269,20 @@ pub(crate) fn handle_draft_propose_cmd(
     dec.read_u32_into(&mut scratch.draft_target_widths)
         .map_err(proto_err)?;
 
+    let has_slot_sampling = (flags & FLAG_HAS_SLOT_SAMPLING) != 0;
+    if has_slot_sampling {
+        scratch.slot_sampling.clear();
+        for _ in 0..n {
+            scratch.slot_sampling.push(SfSlotSamplingParamsV1 {
+                temperature: dec.read_f32().map_err(proto_err)?,
+                top_p: dec.read_f32().map_err(proto_err)?,
+                min_p: dec.read_f32().map_err(proto_err)?,
+                top_k: dec.read_u32().map_err(proto_err)?,
+                seed: dec.read_u64().map_err(proto_err)?,
+            });
+        }
+    }
+
     if out_cap > scratch.draft_out_tokens.len() {
         scratch.draft_out_tokens.resize(out_cap, 0);
     }
@@ -281,6 +295,17 @@ pub(crate) fn handle_draft_propose_cmd(
     }
 
     let res = match drafter {
+        Some(d) if has_slot_sampling => d.propose_sampled(
+            &scratch.slot_ids,
+            &scratch.pos_offsets,
+            &scratch.draft_anchors,
+            &scratch.draft_target_widths,
+            &scratch.slot_sampling,
+            draft_flags,
+            &mut scratch.draft_out_tokens[..out_cap],
+            &mut scratch.draft_out_widths[..n],
+            want_conf.then_some(&mut scratch.draft_out_confidences[..out_cap]),
+        ),
         Some(d) => d.propose(
             &scratch.slot_ids,
             &scratch.pos_offsets,

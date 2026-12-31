@@ -18,7 +18,7 @@ comptime {
     if (@sizeOf(abi.SfStepInput) != 80) @compileError("SfStepInput size mismatch");
     if (@sizeOf(abi.SfStepOutput) != 56) @compileError("SfStepOutput size mismatch");
     if (@sizeOf(abi.SfStepTelemetry) != 56) @compileError("SfStepTelemetry size mismatch");
-    if (@sizeOf(abi.SfCoreVtableV1) != 216) @compileError("SfCoreVtableV1 size mismatch");
+    if (@sizeOf(abi.SfCoreVtableV1) != 232) @compileError("SfCoreVtableV1 size mismatch");
 }
 
 const CoreState = struct {
@@ -455,6 +455,8 @@ const CORE_VTABLE_V1: abi.SfCoreVtableV1 = .{
     .draft_clone_slot = null,
     .draft_absorb = null,
     .draft_propose = null,
+    .draft_spill = null,
+    .draft_restore = null,
     .vision_encode = null,
     .vision_span_free = null,
 };

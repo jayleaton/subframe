@@ -24,9 +24,12 @@ pub use handle::CoreHandle;
 pub use loader::CoreLibrary;
 pub use types::*;
 pub use vtable::{
-    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SF_EXT_SAMPLING_STEP_V1,
-    SfCoreExportV1Fn, SfCoreQueryExtensionV1Fn, SfCoreVtableV1, SfExtensionHeader,
-    SfSamplingStepExtV1, SfSamplingStepFn, SfSlotSamplingParamsV1,
+    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SF_EXT_CORE_LIMITS_V1,
+    SF_EXT_SAMPLED_DRAFT_V1, SF_EXT_SAMPLING_STEP_V1, SF_EXT_WARMUP_V1, SfCoreExportV1Fn,
+    SfCoreLimitsExtV1, SfCoreLimitsV1, SfCoreQueryExtensionV1Fn, SfCoreQueryLimitsFn,
+    SfCoreVtableV1, SfCoreWarmupFn, SfDraftProposeSampledExtV1, SfDraftProposeSampledFn,
+    SfExtensionHeader, SfSamplingStepExtV1, SfSamplingStepFn, SfSlotSamplingParamsV1,
+    SfWarmupExtV1, SfWarmupParamsV1,
 };
 
 /// Element storage data type across weight manifests and tensor descriptors.
@@ -87,6 +90,8 @@ mod tests {
             draft_clone_slot: None,
             draft_absorb: None,
             draft_propose: None,
+            draft_spill: None,
+            draft_restore: None,
             vision_encode: None,
             vision_span_free: None,
         };
@@ -120,5 +125,27 @@ mod tests {
         write_fixed_c_str(&mut buf, "abcdefghijkl");
         assert_eq!(fixed_c_str(&buf), "abcdefg");
         assert_eq!(buf[7], 0);
+    }
+
+    #[test]
+    fn core_create_deterministic_flag_validation_and_partial_drafter_rejection() {
+        let valid_det = CoreCreateConfig {
+            flags: SF_CORE_CREATE_FLAG_DETERMINISTIC,
+            ..Default::default()
+        };
+        valid_det
+            .validate()
+            .expect("SF_CORE_CREATE_FLAG_DETERMINISTIC must pass validation");
+        let bad_det = CoreCreateConfig {
+            flags: 1u32 << 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_det.validate(),
+            Err(AbiError::InvalidConfig {
+                field: "create.flags",
+                ..
+            })
+        ));
     }
 }

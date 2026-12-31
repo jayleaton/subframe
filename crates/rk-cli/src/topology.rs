@@ -135,11 +135,16 @@ fn split_host_port(raw: &str) -> Result<(String, u16), String> {
 
 /// Select the device index to probe for backend capabilities before full topology resolution.
 ///
-/// Honors `--devices <d0,...>` so `serve` / `bench-decode` do not prematurely probe device `0`
-/// when Rank 0 is explicitly assigned to a different GPU (e.g., `--devices 2,3`).
+/// Honors `--devices <d0,...>` then `[topology].devices` so `serve` / `bench-decode` / `kl-eval`
+/// do not prematurely probe device `0` when Rank 0 is explicitly assigned to a different GPU.
 #[must_use]
-pub(crate) fn initial_probe_device(cli_devices: Option<&[u32]>, fallback_device: u32) -> u32 {
+pub(crate) fn initial_probe_device(
+    cli_devices: Option<&[u32]>,
+    manifest_devices: Option<&[u32]>,
+    fallback_device: u32,
+) -> u32 {
     cli_devices
+        .or(manifest_devices)
         .and_then(|devs| devs.first().copied())
         .unwrap_or(fallback_device)
 }
@@ -165,6 +170,11 @@ pub(crate) fn resolve_topology(
         .and_then(|v| v.checked_mul(ep))
         .ok_or_else(|| "tp * pp * ep overflowed u32".to_string())?;
 
+    let effective_devices = cli
+        .devices
+        .as_deref()
+        .or_else(|| manifest.and_then(|m| m.topology_devices.as_deref()));
+
     if world_size == 1 {
         if is_worker {
             return Err(
@@ -179,9 +189,7 @@ pub(crate) fn resolve_topology(
                 "--rank must be 0 when world_size == 1 (got {rank})"
             ));
         }
-        let dev = cli
-            .devices
-            .as_ref()
+        let dev = effective_devices
             .and_then(|d| d.first().copied())
             .or(explicit_device)
             .unwrap_or(default_device);
@@ -282,15 +290,15 @@ pub(crate) fn resolve_topology(
     }
     topo.validate().map_err(|e| e.to_string())?;
 
-    let worker_devices = if let Some(devs) = &cli.devices {
+    let worker_devices = if let Some(devs) = effective_devices {
         if devs.len() != world_size as usize {
             return Err(format!(
-                "--devices listed {} device(s), expected {} (world_size = tp {tp} * pp {pp} * ep {ep})",
+                "--devices / [topology].devices listed {} device(s), expected {} (world_size = tp {tp} * pp {pp} * ep {ep})",
                 devs.len(),
                 world_size
             ));
         }
-        devs.clone()
+        devs.to_vec()
     } else if is_mock_backend {
         vec![0u32; world_size as usize]
     } else {
@@ -354,6 +362,7 @@ pub(crate) struct WorkerSpawnSpec<'a> {
     pub(crate) aux_dir: Option<&'a str>,
     pub(crate) spill_dir: Option<&'a str>,
     pub(crate) core_options_json: Option<&'a str>,
+    pub(crate) deterministic: bool,
     pub(crate) drafter: Option<&'a str>,
     pub(crate) spec_mode: SpecMode,
     pub(crate) max_batch_size: usize,
@@ -434,6 +443,9 @@ pub(crate) fn build_worker_args_with_token(
     if let Some(opts) = spec.core_options_json {
         args.push("--core-options-json".to_string());
         args.push(opts.to_string());
+    }
+    if spec.deterministic {
+        args.push("--deterministic".to_string());
     }
     args
 }

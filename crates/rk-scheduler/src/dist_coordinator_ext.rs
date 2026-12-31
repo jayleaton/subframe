@@ -3,13 +3,15 @@
 use crate::api::EngineError;
 use crate::dist_coordinator::CoordinatorCluster;
 use crate::dist_proto::{
-    Decoder, FLAG_HAS_CONFIDENCES, FLAG_REQUIRE_ACK, FLAG_RETURN_OUTPUT, OP_DRAFT_ABSORB,
-    OP_DRAFT_CLONE_SLOT, OP_DRAFT_OUTPUT, OP_DRAFT_PROPOSE, OP_DRAFT_RESET_SLOT, OP_RELOAD,
-    OP_SHUTDOWN, OP_VISION_ENCODE, OP_VISION_SPAN_FREE, begin_frame, finish_frame,
-    put_bytes_u32_len, put_u8, put_u32, put_u32_slice, put_u64, read_frame_into, set_frame_flags,
-    write_frame,
+    Decoder, FLAG_HAS_CONFIDENCES, FLAG_HAS_SLOT_SAMPLING, FLAG_REQUIRE_ACK, FLAG_RETURN_OUTPUT,
+    OP_COMMIT_AND_ABSORB, OP_DRAFT_ABSORB, OP_DRAFT_CLONE_SLOT, OP_DRAFT_OUTPUT, OP_DRAFT_PROPOSE,
+    OP_DRAFT_RESET_SLOT, OP_DRAFT_RESTORE, OP_DRAFT_SPILL, OP_RELOAD, OP_SHUTDOWN,
+    OP_VISION_ENCODE, OP_VISION_SPAN_FREE, begin_frame, finish_frame, put_bytes_u32_len, put_f32,
+    put_u8, put_u32, put_u32_slice, put_u64, read_frame_into, set_frame_flags, write_frame,
 };
-use rk_abi::{AbiError, CoreHandle, DrafterHandle, SF_OK, VisionSpanHandle};
+use rk_abi::{
+    AbiError, CoreHandle, DrafterHandle, SF_OK, SfSlotSamplingParamsV1, VisionSpanHandle,
+};
 
 impl CoordinatorCluster {
     pub fn draft_reset_slot(
@@ -23,6 +25,34 @@ impl CoordinatorCluster {
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
         let res = drafter.reset_slot(slot_id);
+        self.finish_ack_op(res, |_| None)
+    }
+
+    pub fn draft_spill_slot(
+        &mut self,
+        drafter: &mut DrafterHandle,
+        slot_id: u32,
+    ) -> Result<(), AbiError> {
+        self.check_healthy()?;
+        begin_frame(&mut self.tx_buf, OP_DRAFT_SPILL, FLAG_REQUIRE_ACK);
+        put_u32(&mut self.tx_buf, slot_id);
+        finish_frame(&mut self.tx_buf);
+        self.broadcast_tx()?;
+        let res = drafter.spill_slot(slot_id);
+        self.finish_ack_op(res, |_| None)
+    }
+
+    pub fn draft_restore_slot(
+        &mut self,
+        drafter: &mut DrafterHandle,
+        slot_id: u32,
+    ) -> Result<(), AbiError> {
+        self.check_healthy()?;
+        begin_frame(&mut self.tx_buf, OP_DRAFT_RESTORE, FLAG_REQUIRE_ACK);
+        put_u32(&mut self.tx_buf, slot_id);
+        finish_frame(&mut self.tx_buf);
+        self.broadcast_tx()?;
+        let res = drafter.restore_slot(slot_id);
         self.finish_ack_op(res, |_| None)
     }
 
@@ -64,6 +94,37 @@ impl CoordinatorCluster {
         self.poll_followers_nonblocking(None)
     }
 
+    /// Coalesced `slot_commit_batch` + `draft_absorb` in a single pipelined wire frame.
+    pub fn slot_commit_and_absorb(
+        &mut self,
+        core: &mut CoreHandle,
+        drafter: Option<&mut DrafterHandle>,
+        slot_ids: &[u32],
+        accepted_counts: &[u32],
+    ) -> Result<(), AbiError> {
+        let Some(drafter) = drafter else {
+            return self.slot_commit_batch(core, slot_ids, accepted_counts);
+        };
+        self.check_healthy()?;
+        begin_frame(&mut self.tx_buf, OP_COMMIT_AND_ABSORB, 0);
+        put_u32(&mut self.tx_buf, slot_ids.len() as u32);
+        put_u32_slice(&mut self.tx_buf, slot_ids);
+        put_u32_slice(&mut self.tx_buf, accepted_counts);
+        finish_frame(&mut self.tx_buf);
+        self.broadcast_tx()?;
+        if let Err(local_err) = core.slot_commit_batch(slot_ids, accepted_counts) {
+            let _ = self.poison(format!(
+                "local rank 0 slot_commit_batch failed: {local_err}"
+            ));
+            return Err(local_err);
+        }
+        if let Err(local_err) = drafter.absorb(slot_ids, accepted_counts) {
+            let _ = self.poison(format!("local rank 0 draft_absorb failed: {local_err}"));
+            return Err(local_err);
+        }
+        self.poll_followers_nonblocking(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draft_propose(
         &mut self,
@@ -75,11 +136,43 @@ impl CoordinatorCluster {
         flags: u32,
         out_draft_tokens: &mut [u32],
         out_widths: &mut [u32],
+        out_confidences: Option<&mut [f32]>,
+    ) -> Result<(), AbiError> {
+        self.draft_propose_sampled(
+            drafter,
+            slot_ids,
+            pos_offsets,
+            anchor_tokens,
+            target_widths,
+            None,
+            flags,
+            out_draft_tokens,
+            out_widths,
+            out_confidences,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_propose_sampled(
+        &mut self,
+        drafter: &mut DrafterHandle,
+        slot_ids: &[u32],
+        pos_offsets: &[u32],
+        anchor_tokens: &[u32],
+        target_widths: &[u32],
+        slot_sampling: Option<&[SfSlotSamplingParamsV1]>,
+        flags: u32,
+        out_draft_tokens: &mut [u32],
+        out_widths: &mut [u32],
         mut out_confidences: Option<&mut [f32]>,
     ) -> Result<(), AbiError> {
         self.check_healthy()?;
         let base_flags = if out_confidences.is_some() {
             FLAG_HAS_CONFIDENCES
+        } else {
+            0
+        } | if slot_sampling.is_some() {
+            FLAG_HAS_SLOT_SAMPLING
         } else {
             0
         };
@@ -91,6 +184,15 @@ impl CoordinatorCluster {
         put_u32_slice(&mut self.tx_buf, pos_offsets);
         put_u32_slice(&mut self.tx_buf, anchor_tokens);
         put_u32_slice(&mut self.tx_buf, target_widths);
+        if let Some(params) = slot_sampling {
+            for p in params {
+                put_f32(&mut self.tx_buf, p.temperature);
+                put_f32(&mut self.tx_buf, p.top_p);
+                put_f32(&mut self.tx_buf, p.min_p);
+                put_u32(&mut self.tx_buf, p.top_k);
+                put_u64(&mut self.tx_buf, p.seed);
+            }
+        }
         finish_frame(&mut self.tx_buf);
 
         for i in 0..self.followers.len() {
@@ -108,16 +210,31 @@ impl CoordinatorCluster {
             }
         }
 
-        if let Err(local_err) = drafter.propose(
-            slot_ids,
-            pos_offsets,
-            anchor_tokens,
-            target_widths,
-            flags,
-            out_draft_tokens,
-            out_widths,
-            out_confidences.as_deref_mut(),
-        ) {
+        let local_res = if let Some(params) = slot_sampling {
+            drafter.propose_sampled(
+                slot_ids,
+                pos_offsets,
+                anchor_tokens,
+                target_widths,
+                params,
+                flags,
+                out_draft_tokens,
+                out_widths,
+                out_confidences.as_deref_mut(),
+            )
+        } else {
+            drafter.propose(
+                slot_ids,
+                pos_offsets,
+                anchor_tokens,
+                target_widths,
+                flags,
+                out_draft_tokens,
+                out_widths,
+                out_confidences.as_deref_mut(),
+            )
+        };
+        if let Err(local_err) = local_res {
             if let Some(pp_idx) = self.pp_output_idx {
                 let _ = read_frame_into(&mut self.followers[pp_idx].stream, &mut self.rx_buf);
             }

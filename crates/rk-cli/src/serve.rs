@@ -1,7 +1,7 @@
 //! `subframe serve` subcommand: boot the OpenAI-compatible HTTP/SSE server.
 
 #[path = "serve_config.rs"]
-mod config;
+pub(crate) mod config;
 
 use self::config::*;
 use crate::manifest::Manifest;
@@ -11,7 +11,10 @@ use crate::topology::{
     resolve_topology,
 };
 use crate::{help, load_core_library};
-use rk_abi::{CoreCreateConfig, CoreLaunchConfig, SF_BACKEND_CPU_MOCK, WeightLoadConfig};
+use rk_abi::{
+    CoreCreateConfig, CoreLaunchConfig, SF_BACKEND_CPU_MOCK, SF_CORE_CREATE_FLAG_DETERMINISTIC,
+    WeightLoadConfig,
+};
 use rk_kv::KvBudget;
 use rk_scheduler::{
     CoordinatorRendezvous, DEFAULT_RENDEZVOUS_TIMEOUT, EngineConfig, SchedulerConfig, SpecMode,
@@ -26,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(unix)]
-fn install_shutdown_signal()
+pub(crate) fn install_shutdown_signal()
 -> Result<impl std::future::Future<Output = ()> + Send + 'static, String> {
     use std::future::Future;
     use std::pin::pin;
@@ -50,7 +53,7 @@ fn install_shutdown_signal()
 }
 
 #[cfg(not(unix))]
-fn install_shutdown_signal()
+pub(crate) fn install_shutdown_signal()
 -> Result<impl std::future::Future<Output = ()> + Send + 'static, String> {
     Ok(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -111,6 +114,15 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     };
     let resolved = resolve_serve_config(&cfg, manifest, profile.as_ref())?;
 
+    if resolved.dp > 1 {
+        return crate::dp_serve::cmd_serve_dp(
+            &cfg,
+            &resolved,
+            manifest_opt.as_ref(),
+            profile_path.as_deref(),
+        );
+    }
+
     if resolved.core != "mock" && !Path::new(&resolved.core).exists() {
         let hint = manifest.map_or("make / cargo build / zig build", Manifest::build_hint);
         return Err(format!(
@@ -126,7 +138,11 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
             resolved.core, resolved.core
         )
     })?;
-    let probe_dev = initial_probe_device(cfg.topology.devices.as_deref(), resolved.device);
+    let probe_dev = initial_probe_device(
+        cfg.topology.devices.as_deref(),
+        manifest.and_then(|m| m.topology_devices.as_deref()),
+        resolved.device,
+    );
     let (isa_caps, dev_caps) = lib
         .probe_caps(probe_dev)
         .map_err(|e| format!("probe_caps(device={probe_dev}) failed: {e}"))?;
@@ -162,13 +178,17 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
             device_index: rank0_device,
             max_batch_slots: resolved.max_batch_size.min(u32::MAX as usize) as u32,
             max_seq_len: resolved.max_context_tokens.min(u32::MAX as usize) as u32,
+            flags: if resolved.deterministic {
+                SF_CORE_CREATE_FLAG_DETERMINISTIC
+            } else {
+                0
+            },
             topology: if active_topology.is_distributed() {
                 Some(active_topology.clone())
             } else {
                 resolved.topology.clone()
             },
             core_options_json: resolved.core_options_json.clone(),
-            ..Default::default()
         },
         weights: WeightLoadConfig {
             model_dir: resolved.model.clone(),
@@ -194,6 +214,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
     }
     engine_cfg.spec_mode = resolved.spec_mode;
     engine_cfg.enable_speculation = resolved.spec_mode != SpecMode::Off;
+    engine_cfg.enable_prefix_cache = resolved.enable_prefix_cache;
     engine_cfg.prefill_chunk_cold = resolved.prefill_chunk_cold;
     engine_cfg.prefill_chunk_mixed = resolved.prefill_chunk_mixed;
     engine_cfg.burst_coalesce_window = Duration::from_millis(resolved.burst_coalesce_ms);
@@ -227,6 +248,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<String, String> {
                     aux_dir: resolved.aux_dir.as_deref(),
                     spill_dir: resolved.spill_dir.as_deref(),
                     core_options_json: resolved.core_options_json.as_deref(),
+                    deterministic: resolved.deterministic,
                     drafter: resolved.drafter_spec.as_deref(),
                     spec_mode: resolved.spec_mode,
                     max_batch_size: resolved.max_batch_size,

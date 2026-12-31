@@ -131,6 +131,10 @@ pub struct TeacherForceRequest {
     pub mode: String,
     #[serde(default = "default_tf_topk")]
     pub top_k: u32,
+    #[serde(default)]
+    pub chunk_size: Option<u32>,
+    #[serde(default)]
+    pub eval_start: Option<u32>,
 }
 
 fn default_tf_mode() -> String {
@@ -341,11 +345,12 @@ impl InferenceBackend for SchedulerBackend {
     ) -> oneshot::Receiver<Result<TeacherForceResponse, BackendError>> {
         let (tx, rx) = oneshot::channel();
         let mode = match req.mode.as_str() {
-            "decode" | "decode16" => TeacherForceMode::Decode,
+            "decode" => TeacherForceMode::Decode,
             "prefill" => TeacherForceMode::Prefill,
+            "verify16" | "decode16" => TeacherForceMode::Verify16,
             other => {
                 let _ = tx.send(Err(BackendError::invalid(format!(
-                    "unsupported teacher_force mode `{other}` (expected decode, decode16, or prefill)"
+                    "unsupported teacher_force mode `{other}` (expected decode, prefill, verify16, or decode16)"
                 ))));
                 return rx;
             }
@@ -359,6 +364,8 @@ impl InferenceBackend for SchedulerBackend {
                     token_ids: req.token_ids,
                     mode,
                     top_k: req.top_k,
+                    chunk_size: req.chunk_size,
+                    eval_start: req.eval_start,
                 })
                 .map_err(map_engine_error)
                 .map(|tf| {

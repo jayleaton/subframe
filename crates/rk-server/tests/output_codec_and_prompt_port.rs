@@ -437,3 +437,107 @@ async fn custom_prompt_formatter_and_output_codec_work_for_buffered_and_streamin
     let _ = tx.send(());
     srv.await.expect("join").expect("serve exit");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_output_codec_strips_user_channel_headers_with_and_without_tools() {
+    let model = SfModelDesc {
+        max_seq_len: 2048,
+        ..Default::default()
+    };
+    let backend = Arc::new(ScriptedBackend {
+        meta: Arc::new(CoreMetadata {
+            isa: SfIsaCaps::default(),
+            device: SfDeviceCaps::default(),
+            model,
+            capabilities_json: "{}".to_string(),
+            features: Default::default(),
+        }),
+        scripted_output: "<|start|>assistant to=user<|message|>NOT STATED<|eom|>".to_string(),
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+
+    let cfg = ServerConfig::new(
+        "127.0.0.1:0".to_string(),
+        "channel-strip-model".to_string(),
+        SchedulerConfig {
+            max_batch_size: 4,
+            max_context_tokens: 2048,
+            kv_budget: KvBudget {
+                device_bytes: 1 << 20,
+                host_ram_bytes: 0,
+                nvme_bytes: 0,
+            },
+        },
+    );
+    let mut tok_cfg = TokenizerConfig::default();
+    tok_cfg.chat_template = Some("{% for m in messages %}{{ m.content }}{% endfor %}".to_string());
+    let state = AppState::new(
+        cfg,
+        Arc::clone(&backend) as Arc<dyn InferenceBackend>,
+        Arc::new(ByteTokenizer),
+        tok_cfg,
+        Arc::new(MetricsRegistry::new()),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        serve(listener, state, async move {
+            let _ = rx.await;
+        })
+        .await
+    });
+
+    for (with_tools, stream) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut req_val = json!({
+            "model": "channel-strip-model",
+            "messages": [{"role": "user", "content": "answer"}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "stream": stream
+        });
+        if with_tools {
+            req_val["tools"] = json!([{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }]);
+        }
+        let (status, body) = http_req(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&req_val.to_string()),
+        )
+        .await;
+        assert_eq!(status, 200, "unexpected body: {body}");
+        if !stream {
+            let doc: Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(
+                doc["choices"][0]["message"]["content"], "NOT STATED",
+                "with_tools={with_tools}"
+            );
+        } else {
+            let mut content = String::new();
+            for line in body.lines() {
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                if data == "[DONE]" {
+                    break;
+                }
+                let chunk: Value = serde_json::from_str(data).expect("chunk");
+                if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+                    content.push_str(c);
+                }
+            }
+            assert_eq!(content, "NOT STATED", "sse with_tools={with_tools}");
+        }
+    }
+
+    let _ = tx.send(());
+    srv.await.expect("join").expect("serve exit");
+}

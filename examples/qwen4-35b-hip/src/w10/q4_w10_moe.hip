@@ -1,0 +1,434 @@
+/*
+ * q4_w10_moe.hip — Wave 10 EXL3 MoE Decode (M=1, 2 launches) & Verify (M=2..16, 3 launches).
+ * Routed experts [0..E) and shared expert [E] run fused in the same table (`strips=0`).
+ */
+#define TF_WAVE 32
+#define TF_MATRIX 1
+#define TF_DOT2_BF16 1
+
+#include "../q4_w10_api.hpp"
+#include "exl3/experts_m1.hpp"
+#include "exl3/experts_fused_m5.hpp"
+#include "exl3/experts_verify.hpp"
+#include "exl3/router_select.hpp"
+
+template <int NWORDS>
+__global__ void __launch_bounds__(512)
+q4_w10_moe_select_group_k(
+    const float *__restrict__ logits, int *__restrict__ pick, float *__restrict__ wts,
+    int *__restrict__ uids, int *__restrict__ ucount, int *__restrict__ members,
+    int M, int E, int top_k, int include_shared, int maxm,
+    int *__restrict__ xitems, int chunk
+) {
+    __shared__ tf_exl3::RouterSelectSm<NWORDS> sm;
+    tf_exl3::router_select_group_fast<512, NWORDS>(
+        sm, logits, pick, wts, uids, ucount, members, M, E, top_k, include_shared, maxm, xitems, chunk);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+q4_w10_moe_gateup_fused_m1_k(tf_exl3::Exl3FusedGateUpM1Args a) {
+    tf_exl3::moe_gateup_fused_m1_body(a);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+q4_w10_moe_down_sk2_combine_m1_k(tf_exl3::Exl3DownSk2CombineM1Args a) {
+    tf_exl3::moe_down_sk2_combine_m1_body(a);
+}
+
+#if defined(__GFX11__) || defined(__GFX12__)
+#define Q4_W10_MOE_V_LB(T_) __launch_bounds__(T_) __attribute__((amdgpu_waves_per_eu(8)))
+#else
+#define Q4_W10_MOE_V_LB(T_) __launch_bounds__(T_)
+#endif
+
+extern "C" __global__ void Q4_W10_MOE_V_LB(256)
+q4_w10_moe_gateup_fused_m4_k(tf_exl3::Exl3FusedGateUpVerifyArgs a) {
+    tf_exl3::moe_gateup_fused_m4_body(a);
+}
+
+extern "C" __global__ void Q4_W10_MOE_V_LB(256)
+q4_w10_moe_down_fused_m4_k(tf_exl3::Exl3FusedDownVerifyArgs a) {
+    tf_exl3::moe_down_fused_m4_body(a);
+}
+
+extern "C" __global__ void Q4_W10_MOE_V_LB(512)
+q4_w10_moe_gateup_fused_m16_k(tf_exl3::Exl3FusedGateUpVerifyArgs a) {
+    tf_exl3::moe_gateup_fused_m16_body(a);
+}
+
+extern "C" __global__ void Q4_W10_MOE_V_LB(512)
+q4_w10_moe_down_fused_m16_k(tf_exl3::Exl3FusedDownVerifyArgs a) {
+    tf_exl3::moe_down_fused_m16_body(a);
+}
+#undef Q4_W10_MOE_V_LB
+
+namespace {
+
+typedef __bf16   r257_bf16x8 __attribute__((ext_vector_type(8)));
+typedef _Float16 r257_f16x8  __attribute__((ext_vector_type(8)));
+typedef float    r257_f32x8  __attribute__((ext_vector_type(8)));
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+__device__ __forceinline__ r257_f16x8 r257_bf16x8_to_f16x8(const uint4 raw) {
+    auto pk = [](uint32_t w) -> uint32_t {
+        const float f0 = __builtin_bit_cast(float, w << 16u);
+        const float f1 = __builtin_bit_cast(float, w & 0xFFFF0000u);
+        return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(f0, f1));
+    };
+    const uint4 out = { pk(raw.x), pk(raw.y), pk(raw.z), pk(raw.w) };
+    return __builtin_bit_cast(r257_f16x8, out);
+}
+#endif
+
+template <int IS_F16, int MT, int SK>
+__global__ void __launch_bounds__(128)
+q4_w10_router257_wmma_k(
+    const uint16_t *__restrict__ x_bf16,
+    const uint16_t *__restrict__ w_272,
+    float          *__restrict__ part_buf,
+    uint32_t       *__restrict__ flags,
+    float          *__restrict__ out_257,
+    uint32_t        M,
+    uint32_t        D
+) {
+#if TF_DEVICE_WMMA_GFX12
+    constexpr int BM = MT * 16;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int lane16 = lane & 15;
+    const int khalf = lane >> 4;
+    const uint32_t nt = blockIdx.x;
+    const uint32_t sk = blockIdx.y;
+    const uint32_t m0 = blockIdx.z * (uint32_t)BM;
+    const uint32_t col = (nt << 4u) + (uint32_t)lane16;
+
+    const uint32_t k_part = D / (uint32_t)SK;
+    const uint32_t k_wave = k_part >> 2u;
+    const uint32_t k_beg = sk * k_part + (uint32_t)wave * k_wave;
+    const uint32_t k_end = k_beg + k_wave;
+    const uint16_t *wr = w_272 + (size_t)col * D;
+
+    r257_f32x8 acc[MT];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) acc[mt] = r257_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+
+    uint4 rw_cur = *reinterpret_cast<const uint4 *>(wr + k_beg + (uint32_t)(khalf * 8));
+    for (uint32_t k = k_beg; k < k_end; k += 16u) {
+        uint4 rw_nxt = rw_cur;
+        if (k + 16u < k_end) {
+            rw_nxt = *reinterpret_cast<const uint4 *>(wr + k + 16u + (uint32_t)(khalf * 8));
+        }
+        if constexpr (IS_F16) {
+            const r257_f16x8 bv = __builtin_bit_cast(r257_f16x8, rw_cur);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const uint32_t gr = m0 + (uint32_t)(mt * 16 + lane16);
+                const r257_f16x8 av = (gr < M)
+                    ? r257_bf16x8_to_f16x8(*reinterpret_cast<const uint4 *>(x_bf16 + (size_t)gr * D + k + (uint32_t)(khalf * 8)))
+                    : r257_f16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, bv, acc[mt]);
+            }
+        } else {
+            const r257_bf16x8 bv = __builtin_bit_cast(r257_bf16x8, rw_cur);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const uint32_t gr = m0 + (uint32_t)(mt * 16 + lane16);
+                const r257_bf16x8 av = (gr < M)
+                    ? __builtin_bit_cast(r257_bf16x8, *reinterpret_cast<const uint4 *>(x_bf16 + (size_t)gr * D + k + (uint32_t)(khalf * 8)))
+                    : r257_bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv, acc[mt]);
+            }
+        }
+        rw_cur = rw_nxt;
+    }
+
+    __shared__ float s_red[4][BM][16];
+    __shared__ int sh_last;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            s_red[wave][mt * 16 + khalf * 8 + e][lane16] = acc[mt][e];
+        }
+    }
+    tf_exl3::lds_barrier();
+
+    if constexpr (SK == 1) {
+        if (col < 257u) {
+            for (int r = wave; r < BM; r += 4) {
+                const uint32_t gr = m0 + (uint32_t)r;
+                if (gr < M && khalf == 0) {
+                    const float tot = (s_red[0][r][lane16] + s_red[1][r][lane16])
+                                    + (s_red[2][r][lane16] + s_red[3][r][lane16]);
+                    out_257[(size_t)gr * 257u + col] = tot;
+                }
+            }
+        }
+    } else {
+        const size_t tile_stride = (size_t)BM * 16u;
+        float *dst_p = part_buf + ((size_t)nt * SK + sk) * tile_stride;
+        for (int idx = tid; idx < BM * 16; idx += 128) {
+            const int rr = idx >> 4, cc = idx & 15;
+            dst_p[idx] = (s_red[0][rr][cc] + s_red[1][rr][cc]) + (s_red[2][rr][cc] + s_red[3][rr][cc]);
+        }
+        tf_exl3::lds_barrier();
+        if (tid == 0) {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+            const uint32_t prev = __scoped_atomic_fetch_add(flags + nt, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+            sh_last = (prev == (uint32_t)(SK - 1)) ? 1 : 0;
+            if (sh_last) __scoped_atomic_store_n(flags + nt, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+        }
+        tf_exl3::lds_barrier();
+        if (!sh_last) return;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        const float *base_p = part_buf + (size_t)nt * SK * tile_stride;
+        for (int idx = tid; idx < BM * 16; idx += 128) {
+            const int rr = idx >> 4, cc = idx & 15;
+            const uint32_t gr = m0 + (uint32_t)rr;
+            const uint32_t gc = (nt << 4u) + (uint32_t)cc;
+            if (gr < M && gc < 257u) {
+                float tot = 0.0f;
+#pragma unroll
+                for (int s = 0; s < SK; ++s) tot += base_p[(size_t)s * tile_stride + idx];
+                out_257[(size_t)gr * 257u + gc] = tot;
+            }
+        }
+    }
+#else
+    (void)x_bf16; (void)w_272; (void)part_buf; (void)flags; (void)out_257; (void)M; (void)D;
+    __builtin_trap();
+#endif
+}
+
+}  // namespace
+
+void q4_w10_router257_wmma(
+    const void *x_bf16, const void *w_272, int w_is_f16, float *out_257,
+    uint32_t M, uint32_t D, Q4W10Scratch *sc, hipStream_t stream
+) {
+    const uint16_t *x16 = (const uint16_t *)x_bf16;
+    const uint16_t *w16 = (const uint16_t *)w_272;
+    float *part = (float *)sc->arena;
+    if (M <= 16u) {
+        if (w_is_f16) q4_w10_router257_wmma_k<1, 1, 4><<<dim3(17u, 4u, 1u), 128u, 0, stream>>>(x16, w16, part, sc->exl3_flags, out_257, M, D);
+        else          q4_w10_router257_wmma_k<0, 1, 4><<<dim3(17u, 4u, 1u), 128u, 0, stream>>>(x16, w16, part, sc->exl3_flags, out_257, M, D);
+    } else if (M <= 32u) {
+        if (w_is_f16) q4_w10_router257_wmma_k<1, 2, 4><<<dim3(17u, 4u, 1u), 128u, 0, stream>>>(x16, w16, part, sc->exl3_flags, out_257, M, D);
+        else          q4_w10_router257_wmma_k<0, 2, 4><<<dim3(17u, 4u, 1u), 128u, 0, stream>>>(x16, w16, part, sc->exl3_flags, out_257, M, D);
+    } else if (M <= 64u) {
+        if (w_is_f16) q4_w10_router257_wmma_k<1, 4, 4><<<dim3(17u, 4u, 1u), 128u, 0, stream>>>(x16, w16, part, sc->exl3_flags, out_257, M, D);
+        else          q4_w10_router257_wmma_k<0, 4, 4><<<dim3(17u, 4u, 1u), 128u, 0, stream>>>(x16, w16, part, sc->exl3_flags, out_257, M, D);
+    } else {
+        const uint32_t gz = (M + 63u) >> 6u;
+        if (w_is_f16) q4_w10_router257_wmma_k<1, 4, 1><<<dim3(17u, 1u, gz), 128u, 0, stream>>>(x16, w16, nullptr, nullptr, out_257, M, D);
+        else          q4_w10_router257_wmma_k<0, 4, 1><<<dim3(17u, 1u, gz), 128u, 0, stream>>>(x16, w16, nullptr, nullptr, out_257, M, D);
+    }
+}
+
+static inline size_t q4_w10_align256(size_t n) { return (n + 255u) & ~size_t(255u); }
+
+static inline uint32_t q4_w10_pick_sk(uint32_t k, uint32_t max_slice) {
+    const uint32_t cands[4] = { 4u, 2u, 1u, 8u };
+    for (int i = 0; i < 4; ++i) {
+        uint32_t sk = cands[i];
+        if ((k % (sk * 128u)) == 0u && (k / sk) <= max_slice) return sk;
+    }
+    return 1u;
+}
+
+static inline uint32_t q4_w10_verify_lds(uint32_t slice, uint32_t maxm, uint32_t max_grp, uint32_t max_red) {
+    uint32_t g = 8192u / slice;
+    if (maxm < g) g = maxm;
+    if (max_grp < g) g = max_grp;
+    if (g < 1u) g = 1u;
+    uint32_t a = g * slice * 2u;
+    uint32_t mr = (max_red < maxm) ? max_red : maxm;
+    uint32_t b = 4u * mr * 128u * 4u;
+    return (a > b) ? a : b;
+}
+
+void q4_w10_moe_decode_m1(
+    const float *logits257, const void *x_bf16, const Q4W10MoeTable *tbl,
+    void *out, int out_is_f32, uint32_t d, uint32_t experts, uint32_t top_k,
+    Q4W10Scratch *sc, hipStream_t stream
+) {
+    const uint32_t inter = tbl->inter_local;
+    const uint32_t slots = top_k + 1u;
+    const uint32_t sk_gu = q4_w10_pick_sk(d, 2048u);
+
+    size_t off = 0u;
+    int *pick = (int *)(sc->arena + off); off += q4_w10_align256(slots * sizeof(int));
+    float *wts = (float *)(sc->arena + off); off += q4_w10_align256(slots * sizeof(float));
+    float *z_gu = (float *)(sc->arena + off); off += q4_w10_align256((size_t)2u * sk_gu * slots * inter * sizeof(float));
+    __half *xd = (__half *)(sc->arena + off); off += q4_w10_align256((size_t)slots * inter * sizeof(__half));
+    float *z_down = (float *)(sc->arena + off);
+
+    tf_exl3::Exl3FusedGateUpM1Args ga{};
+    ga.logits = logits257;
+    ga.x = x_bf16;
+    ga.suh_g = (const __half *)tbl->suh_g;
+    ga.suh_u = (const __half *)tbl->suh_u;
+    ga.tp_g = tbl->tp_g;
+    ga.tp_u = tbl->tp_u;
+    ga.k2_g = tbl->k2_g;
+    ga.k2_u = tbl->k2_u;
+    ga.pick = pick;
+    ga.wts = wts;
+    ga.z_gu = z_gu;
+    ga.svh_g = (const __half *)tbl->svh_g;
+    ga.svh_u = (const __half *)tbl->svh_u;
+    ga.suh_d = (const __half *)tbl->suh_d;
+    ga.xd = xd;
+    ga.flags = sc->exl3_flags;
+    ga.x_kind = 2; /* BF16 */
+    ga.E = (int)experts;
+    ga.top_k = (int)top_k;
+    ga.include_shared = 1;
+    ga.K = (int)d;
+    ga.N = (int)inter;
+    ga.SK = (int)sk_gu;
+    ga.strips = 0;
+    ga.limit = 0.0f;
+    q4_w10_moe_gateup_fused_m1_k<<<dim3(inter / 128u, slots, sk_gu * 2u), 256u, 0, stream>>>(ga);
+
+    tf_exl3::Exl3DownSk2CombineM1Args da{};
+    da.xd = xd;
+    da.tp_d = tbl->tp_d;
+    da.k2_d = tbl->k2_d;
+    da.svh_d = (const __half *)tbl->svh_d;
+    da.pick = pick;
+    da.wts = wts;
+    da.z_down = z_down;
+    da.flags = sc->exl3_flags;
+    da.out = out;
+    da.y_kind = out_is_f32 ? 0 : 2;
+    da.I = (int)inter;
+    da.D = (int)d;
+    da.slots = (int)slots;
+    da.strips = 0;
+    q4_w10_moe_down_sk2_combine_m1_k<<<dim3(d / 128u, slots, 2u), 128u, 0, stream>>>(da);
+}
+
+void q4_w10_moe_decode_verify(
+    const float *logits257, const void *x_bf16, const Q4W10MoeTable *tbl,
+    void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k,
+    Q4W10Scratch *sc, hipStream_t stream
+) {
+    const uint32_t inter = tbl->inter_local;
+    const uint32_t slots = top_k + 1u;
+    const uint32_t pairs = rows * slots;
+    const uint32_t e_tot = experts + 1u;
+    const uint32_t max_u = (e_tot < pairs) ? e_tot : pairs;
+    const uint32_t chunk = (rows > 8u) ? 8u : 0u;
+    const uint32_t xcap = (chunk != 0u) ? (pairs / chunk + 1u) : 0u;
+    const uint32_t sk_gu = (rows <= 8u)
+        ? q4_w10_pick_sk(d, 2048u)
+        : (((d & 255u) == 0u && d >= 1024u) ? 2u : q4_w10_pick_sk(d, 1024u));
+
+    size_t off = 0u;
+    int *pick = (int *)(sc->arena + off); off += q4_w10_align256(pairs * sizeof(int));
+    float *wts = (float *)(sc->arena + off); off += q4_w10_align256(pairs * sizeof(float));
+    int *uids = (int *)(sc->arena + off); off += q4_w10_align256(e_tot * sizeof(int));
+    int *ucount = (int *)(sc->arena + off); off += q4_w10_align256(sizeof(int));
+    int *members = (int *)(sc->arena + off); off += q4_w10_align256((size_t)e_tot * rows * sizeof(int));
+    int *xitems = nullptr;
+    if (chunk != 0u) {
+        xitems = (int *)(sc->arena + off);
+        off += q4_w10_align256((size_t)(1u + xcap) * sizeof(int));
+    }
+    float *z_gu = (float *)(sc->arena + off); off += q4_w10_align256((size_t)2u * sk_gu * pairs * inter * sizeof(float));
+    __half *xd = (__half *)(sc->arena + off); off += q4_w10_align256((size_t)pairs * inter * sizeof(__half));
+    float *y_out = (float *)(sc->arena + off);
+
+    if (pairs <= 64u) {
+        q4_w10_moe_select_group_k<2><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+            logits257, pick, wts, uids, ucount, members,
+            (int)rows, (int)experts, (int)top_k, 1, (int)rows, xitems, (int)chunk);
+    } else if (pairs <= 160u) {
+        q4_w10_moe_select_group_k<5><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+            logits257, pick, wts, uids, ucount, members,
+            (int)rows, (int)experts, (int)top_k, 1, (int)rows, xitems, (int)chunk);
+    } else if (pairs <= 320u) {
+        q4_w10_moe_select_group_k<10><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+            logits257, pick, wts, uids, ucount, members,
+            (int)rows, (int)experts, (int)top_k, 1, (int)rows, xitems, (int)chunk);
+    } else {
+        q4_w10_moe_select_group_k<18><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+            logits257, pick, wts, uids, ucount, members,
+            (int)rows, (int)experts, (int)top_k, 1, (int)rows, xitems, (int)chunk);
+    }
+
+    tf_exl3::Exl3FusedGateUpVerifyArgs ga{};
+    ga.x = x_bf16;
+    ga.suh_g = (const __half *)tbl->suh_g;
+    ga.suh_u = (const __half *)tbl->suh_u;
+    ga.tp_g = tbl->tp_g;
+    ga.tp_u = tbl->tp_u;
+    ga.k2_g = tbl->k2_g;
+    ga.k2_u = tbl->k2_u;
+    ga.uids = uids;
+    ga.ucount = ucount;
+    ga.members = members;
+    ga.z_gu = z_gu;
+    ga.x_kind = 2;
+    ga.K = (int)d;
+    ga.N = (int)inter;
+    ga.P = (int)pairs;
+    ga.SK = (int)sk_gu;
+    ga.maxm = (int)rows;
+    ga.slots = (int)slots;
+    ga.strips = 0;
+    ga.svh_g = (const __half *)tbl->svh_g;
+    ga.svh_u = (const __half *)tbl->svh_u;
+    ga.suh_d = (const __half *)tbl->suh_d;
+    ga.xd = xd;
+    ga.flags = sc->exl3_flags;
+    ga.limit = 0.0f;
+    ga.xitems = xitems;
+    ga.xcap = (int)xcap;
+    ga.chunk = (int)chunk;
+
+    tf_exl3::Exl3FusedDownVerifyArgs da{};
+    da.z_gu = z_gu;
+    da.svh_g = (const __half *)tbl->svh_g;
+    da.svh_u = (const __half *)tbl->svh_u;
+    da.suh_d = (const __half *)tbl->suh_d;
+    da.tp_d = tbl->tp_d;
+    da.k2_d = tbl->k2_d;
+    da.svh_d = (const __half *)tbl->svh_d;
+    da.wts = nullptr;
+    da.uids = uids;
+    da.ucount = ucount;
+    da.members = members;
+    da.y_out = y_out;
+    da.I = (int)inter;
+    da.D = (int)d;
+    da.P = (int)pairs;
+    da.SK_gu = (int)sk_gu;
+    da.maxm = (int)rows;
+    da.strips = 0;
+    da.limit = 0.0f;
+    da.xd = xd;
+    da.out = out;
+    da.flags = sc->exl3_flags;
+    da.comb_wts = wts;
+    da.out_kind = out_is_f32 ? 0 : 2;
+    da.slots = (int)slots;
+    da.xitems = xitems;
+    da.xcap = (int)xcap;
+    da.chunk = (int)chunk;
+
+    const uint32_t grid_y = max_u + xcap;
+    if (rows <= 8u || chunk != 0u) {
+        const uint32_t lds_gu = q4_w10_verify_lds(d / sk_gu, rows, 8u, 4u);
+        const uint32_t lds_dn = q4_w10_verify_lds(inter, rows, 8u, 4u);
+        q4_w10_moe_gateup_fused_m4_k<<<dim3(inter / 128u, grid_y, sk_gu * 2u), 256u, lds_gu, stream>>>(ga);
+        q4_w10_moe_down_fused_m4_k<<<dim3(d / 128u, grid_y, 1u), 256u, lds_dn, stream>>>(da);
+    } else {
+        const uint32_t lds_gu = q4_w10_verify_lds(d / sk_gu, rows, 16u, 8u);
+        const uint32_t lds_dn = q4_w10_verify_lds(inter, rows, 16u, 8u);
+        q4_w10_moe_gateup_fused_m16_k<<<dim3(inter / 128u, grid_y, sk_gu * 2u), 512u, lds_gu, stream>>>(ga);
+        q4_w10_moe_down_fused_m16_k<<<dim3(d / 128u, grid_y, 1u), 512u, lds_dn, stream>>>(da);
+    }
+}

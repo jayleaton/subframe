@@ -1,15 +1,12 @@
 //! `subframe kl-eval` subcommand: fail-closed float64 top-K truncated teacher-forced KL approximation.
 
+use crate::kl_eval_exec::trace_in_process;
+use crate::kl_eval_io::{resolve_input_tokens, trace_via_http};
 use crate::manifest::Manifest;
-use crate::{help, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize};
-use rk_abi::{
-    SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_DETERMINISTIC,
-    SF_STEP_FLAG_RETURN_TOPK, SF_STEP_PREFILL, StepInputView, StepOutputView,
-};
-use serde_json::{Value, json};
+use crate::topology::{TopologyCliArgs, try_parse_topology_flag};
+use crate::{help, next_arg, parse_u32, parse_usize};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
-use std::net::TcpStream;
 
 const ESTIMATOR_NAME: &str = "topk_truncated_kl_approx";
 const FALLBACK_POLICY: &str = "cand_min_log_prob_minus_2";
@@ -22,11 +19,11 @@ pub(crate) struct TopKRow {
 }
 
 #[derive(Debug, Clone)]
-struct TeacherForceTrace {
-    backend: String,
-    model_id: String,
-    vocab_size: Option<u32>,
-    rows: Vec<TopKRow>,
+pub(crate) struct TeacherForceTrace {
+    pub(crate) backend: String,
+    pub(crate) model_id: String,
+    pub(crate) vocab_size: Option<u32>,
+    pub(crate) rows: Vec<TopKRow>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,24 +34,32 @@ pub(crate) struct RowKlSample {
 }
 
 #[derive(Default)]
-struct KlArgs {
-    manifest: Option<String>,
-    core: Option<String>,
-    ref_core: Option<String>,
-    url: Option<String>,
-    ref_url: Option<String>,
-    mode: String,
-    tokens: usize,
-    top_k: u32,
-    device: Option<u32>,
-    model: Option<String>,
-    ref_model: Option<String>,
-    out: Option<String>,
+pub(crate) struct KlArgs {
+    pub(crate) manifest: Option<String>,
+    pub(crate) core: Option<String>,
+    pub(crate) ref_core: Option<String>,
+    pub(crate) url: Option<String>,
+    pub(crate) ref_url: Option<String>,
+    pub(crate) mode: String,
+    pub(crate) tokens: usize,
+    pub(crate) tokens_explicit: bool,
+    pub(crate) tokens_file: Option<String>,
+    pub(crate) prompt_file: Option<String>,
+    pub(crate) tokenizer: Option<String>,
+    pub(crate) chunk_size: Option<u32>,
+    pub(crate) eval_tail: Option<usize>,
+    pub(crate) top_k: u32,
+    pub(crate) device: Option<u32>,
+    pub(crate) deterministic: Option<bool>,
+    pub(crate) model: Option<String>,
+    pub(crate) ref_model: Option<String>,
+    pub(crate) out: Option<String>,
+    pub(crate) topology: TopologyCliArgs,
 }
 
-fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
+pub(crate) fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
     let mut cfg = KlArgs {
-        mode: "decode16".into(),
+        mode: "decode".into(),
         tokens: 256,
         top_k: 64,
         ..Default::default()
@@ -69,251 +74,53 @@ fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
             "--url" => cfg.url = Some(next_arg(args, &mut i, a)?.into()),
             "--ref-url" => cfg.ref_url = Some(next_arg(args, &mut i, a)?.into()),
             "--mode" => cfg.mode = next_arg(args, &mut i, a)?.into(),
-            "--tokens" => cfg.tokens = parse_usize(next_arg(args, &mut i, a)?, a)?,
+            "--tokens" => {
+                cfg.tokens = parse_usize(next_arg(args, &mut i, a)?, a)?;
+                cfg.tokens_explicit = true;
+            }
+            "--tokens-file" => cfg.tokens_file = Some(next_arg(args, &mut i, a)?.into()),
+            "--prompt-file" => cfg.prompt_file = Some(next_arg(args, &mut i, a)?.into()),
+            "--tokenizer" => cfg.tokenizer = Some(next_arg(args, &mut i, a)?.into()),
+            "--chunk-size" => cfg.chunk_size = Some(parse_u32(next_arg(args, &mut i, a)?, a)?),
+            "--eval-tail" => cfg.eval_tail = Some(parse_usize(next_arg(args, &mut i, a)?, a)?),
             "--top-k" => cfg.top_k = parse_u32(next_arg(args, &mut i, a)?, a)?,
             "--device" => cfg.device = Some(parse_u32(next_arg(args, &mut i, a)?, a)?),
+            "--deterministic" => cfg.deterministic = Some(true),
             "--model" => cfg.model = Some(next_arg(args, &mut i, a)?.into()),
             "--ref-model" => cfg.ref_model = Some(next_arg(args, &mut i, a)?.into()),
             "--out" => cfg.out = Some(next_arg(args, &mut i, a)?.into()),
             "--json" => {}
             "--help" | "-h" => return Ok(None),
-            other => return Err(format!("unknown `subframe kl-eval` option `{other}`")),
+            other => {
+                if !try_parse_topology_flag(args, &mut i, &mut cfg.topology)? {
+                    return Err(format!("unknown `subframe kl-eval` option `{other}`"));
+                }
+            }
         }
         i += 1;
     }
-    if !matches!(cfg.mode.as_str(), "decode" | "decode16" | "prefill") {
-        return Err(format!("unsupported --mode `{}`", cfg.mode));
+    if !matches!(
+        cfg.mode.as_str(),
+        "decode" | "prefill" | "verify16" | "decode16"
+    ) {
+        return Err(format!(
+            "unsupported --mode `{}` (expected decode, prefill, verify16, or decode16)",
+            cfg.mode
+        ));
+    }
+    if cfg.tokens_file.is_some() && cfg.prompt_file.is_some() {
+        return Err("cannot pass both --tokens-file and --prompt-file".into());
     }
     if cfg.tokens == 0 || cfg.top_k == 0 {
         return Err("--tokens and --top-k must both be >= 1".into());
     }
+    if cfg.chunk_size == Some(0) {
+        return Err("--chunk-size must be >= 1".into());
+    }
+    if cfg.eval_tail == Some(0) {
+        return Err("--eval-tail must be >= 1".into());
+    }
     Ok(Some(cfg))
-}
-
-fn canonical_prompt_tokens(count: usize) -> Vec<u32> {
-    let mut s: u64 = 0x524b_4b4c_4556_414cu64;
-    (0..count)
-        .map(|_| {
-            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = (s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            (((z ^ (z >> 31)) as u32) % 4092) + 4
-        })
-        .collect()
-}
-
-fn run_topk_step(
-    core: &mut rk_abi::CoreHandle,
-    slot_id: u32,
-    mode: u32,
-    flags: u32,
-    pos: u32,
-    tokens: &[u32],
-    k: usize,
-) -> Result<Vec<TopKRow>, String> {
-    let n = tokens.len();
-    let (mut tok, mut ids, mut logits, mut lse) = (
-        [0u32; 1],
-        vec![0u32; n * k],
-        vec![0.0f32; n * k],
-        vec![0.0f32; n],
-    );
-    let step_in = StepInputView {
-        mode,
-        flags,
-        top_k: k as u32,
-        slot_ids: &[slot_id],
-        pos_offsets: &[pos],
-        row_counts: &[n as u32],
-        token_ids: tokens,
-        vision_span_counts: None,
-        vision_spans: None,
-    };
-    let mut step_out = StepOutputView {
-        out_tokens: Some(&mut tok),
-        out_accepted_counts: None,
-        out_top_ids: Some(&mut ids),
-        out_top_logits: Some(&mut logits),
-        out_row_lse: Some(&mut lse),
-        out_topk_rows_cap: n as u32,
-    };
-    core.step(&step_in, &mut step_out, None)
-        .map_err(|e| e.to_string())?;
-    Ok((0..n)
-        .map(|r| TopKRow {
-            top_ids: ids[r * k..(r + 1) * k].to_vec(),
-            top_logits: logits[r * k..(r + 1) * k].to_vec(),
-            row_lse: lse[r],
-        })
-        .collect())
-}
-
-fn trace_in_process(
-    spec: &str,
-    m: Option<&Manifest>,
-    model: &str,
-    dev: u32,
-    cfg: &KlArgs,
-    ids: &[u32],
-) -> Result<TeacherForceTrace, String> {
-    let launch = Manifest::resolve_launch_config(m, model.into(), dev, 4, (ids.len() + 16) as u32)?;
-    let (_lib, mut core) = open_loaded_core_with_launch(spec, &launch)?;
-    let meta = core.snapshot_metadata().map_err(|e| e.to_string())?;
-    if !meta.supports_logits_topk() {
-        return Err(format!("core `{spec}` lacks SF_CORE_CAP_LOGITS_TOPK"));
-    }
-    let slot = core.slot_alloc().map_err(|e| e.to_string())?;
-    let k = cfg.top_k.min(meta.model.vocab_size) as usize;
-    let flags = SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_RETURN_TOPK;
-    let res = if cfg.mode == "prefill" {
-        let f = flags | SF_STEP_FLAG_ALL_ROW_LOGITS;
-        run_topk_step(&mut core, slot, SF_STEP_PREFILL, f, 0, ids, k)
-    } else {
-        let mut rows = Vec::with_capacity(ids.len());
-        let mut err = None;
-        for (pos, &tok) in ids.iter().enumerate() {
-            let sm = [SF_STEP_PREFILL, SF_STEP_DECODE][usize::from(pos > 0)];
-            match run_topk_step(&mut core, slot, sm, flags, pos as u32, &[tok], k) {
-                Ok(mut one) => rows.append(&mut one),
-                Err(e) => {
-                    err = Some(format!("pos {pos}: {e}"));
-                    break;
-                }
-            }
-        }
-        err.map_or(Ok(rows), Err)
-    };
-    let _ = core.slot_free(slot);
-    Ok(TeacherForceTrace {
-        backend: meta.backend_name().into(),
-        model_id: meta.model_id().into(),
-        vocab_size: Some(meta.model.vocab_size),
-        rows: res?,
-    })
-}
-
-fn decode_chunked_bytes(mut bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let (mut out, mut saw_eof) = (Vec::new(), false);
-    while let Some(end) = bytes.windows(2).position(|w| w == b"\r\n") {
-        let line = std::str::from_utf8(&bytes[..end]).map_err(|_| "bad chunk UTF-8")?;
-        let len_s = line.split(';').next().unwrap_or("").trim();
-        let len = usize::from_str_radix(len_s, 16).map_err(|_| format!("bad chunk `{len_s}`"))?;
-        let rest = &bytes[end + 2..];
-        if len == 0 {
-            if rest != b"\r\n" && !rest.ends_with(b"\r\n\r\n") {
-                return Err("truncated chunked trailer".into());
-            }
-            saw_eof = true;
-            break;
-        }
-        if rest.len() < len {
-            return Err(format!("truncated chunk: need {len}, got {}", rest.len()));
-        }
-        out.extend_from_slice(&rest[..len]);
-        bytes = rest[len..]
-            .strip_prefix(b"\r\n")
-            .ok_or("missing chunk CRLF")?;
-    }
-    if !saw_eof {
-        return Err("truncated chunked response: missing 0 chunk".into());
-    }
-    Ok(out)
-}
-
-fn parse_f32_finite(v: &Value, ctx: &str) -> Result<f32, String> {
-    let x = v.as_f64().ok_or_else(|| format!("{ctx} not finite: {v}"))?;
-    let f = x as f32;
-    if !x.is_finite() || !f.is_finite() {
-        return Err(format!("{ctx} non-finite f32: {x}"));
-    }
-    Ok(f)
-}
-
-fn parse_http_trace(doc: &Value) -> Result<TeacherForceTrace, String> {
-    let vocab_size = match doc.get("vocab_size") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let n = v.as_u64().and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
-            if n == 0 {
-                return Err(format!("invalid vocab_size: {v}"));
-            }
-            Some(n)
-        }
-    };
-    let rows_arr = doc["rows"].as_array().ok_or("missing `rows`")?;
-    let mut rows = Vec::with_capacity(rows_arr.len());
-    for (r, row) in rows_arr.iter().enumerate() {
-        let ids_a = row["top_ids"].as_array().ok_or("missing top_ids")?;
-        let log_a = row["top_logits"].as_array().ok_or("missing top_logits")?;
-        let mut top_ids = Vec::with_capacity(ids_a.len());
-        let mut top_logits = Vec::with_capacity(log_a.len());
-        for (j, v) in ids_a.iter().enumerate() {
-            let id = v.as_u64().and_then(|n| u32::try_from(n).ok());
-            top_ids.push(id.ok_or_else(|| format!("row {r} bad top_ids[{j}]: {v}"))?);
-        }
-        for (j, v) in log_a.iter().enumerate() {
-            top_logits.push(parse_f32_finite(v, &format!("row {r} top_logits[{j}]"))?);
-        }
-        let row_lse = parse_f32_finite(&row["row_lse"], &format!("row {r} row_lse"))?;
-        rows.push(TopKRow {
-            top_ids,
-            top_logits,
-            row_lse,
-        });
-    }
-    Ok(TeacherForceTrace {
-        backend: doc["backend"].as_str().unwrap_or("unknown").into(),
-        model_id: doc["model_id"].as_str().unwrap_or("unknown").into(),
-        vocab_size,
-        rows,
-    })
-}
-
-fn trace_via_http(url: &str, mode: &str, ids: &[u32], k: u32) -> Result<TeacherForceTrace, String> {
-    let s = url.strip_prefix("http://").ok_or("only http://")?;
-    let (hp, pfx) = s
-        .find('/')
-        .map_or((s, ""), |i| (&s[..i], s[i..].trim_end_matches('/')));
-    let addr = if hp.contains(':') {
-        hp.to_string()
-    } else {
-        format!("{hp}:80")
-    };
-    let body = json!({ "token_ids": ids, "top_k": k, "mode": mode }).to_string();
-    let mut stream = TcpStream::connect(&addr).map_err(|e| format!("connect {addr}: {e}"))?;
-    let req = format!(
-        "POST {pfx}/v1/internal/teacher_force HTTP/1.1\r\nHost: {addr}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("bad HTTP")?;
-    let head = String::from_utf8_lossy(&raw[..sep]);
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    let chunked = head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked");
-    let bytes = if chunked {
-        decode_chunked_bytes(&raw[sep + 4..])?
-    } else {
-        raw[sep + 4..].to_vec()
-    };
-    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-    if status != 200 {
-        return Err(format!("teacher_force HTTP {status}: {text}"));
-    }
-    parse_http_trace(&serde_json::from_str(&text).map_err(|e| e.to_string())?)
 }
 
 fn validate_log_probs(
@@ -421,18 +228,30 @@ fn percentile_f64(sorted: &[f64], pct: f64) -> f64 {
     sorted[((last as f64) * pct).round().min(last as f64) as usize]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_trace(
     url: Option<&str>,
     core: &str,
-    m: Option<&Manifest>,
+    manifest_opt: Option<&(std::path::PathBuf, Manifest)>,
     model: &str,
     dev: u32,
     cfg: &KlArgs,
     ids: &[u32],
+    eval_start: usize,
+    use_topology: bool,
 ) -> Result<TeacherForceTrace, String> {
     match url {
-        Some(u) => trace_via_http(u, &cfg.mode, ids, cfg.top_k),
-        None => trace_in_process(core, m, model, dev, cfg, ids),
+        Some(u) => trace_via_http(u, &cfg.mode, ids, cfg.top_k, cfg.chunk_size, eval_start),
+        None => trace_in_process(
+            core,
+            manifest_opt,
+            model,
+            dev,
+            cfg,
+            ids,
+            eval_start,
+            use_topology,
+        ),
     }
 }
 
@@ -460,24 +279,43 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
         }
     });
     let ref_model = cfg.ref_model.clone().unwrap_or_else(|| model.clone());
-    let ref_m = (ref_core == core).then_some(m).flatten();
+    let ref_manifest = (ref_core == core)
+        .then_some(manifest_opt.as_ref())
+        .flatten();
     let dev = cfg.device.or_else(|| m.and_then(|x| x.device)).unwrap_or(0);
 
-    let ids = canonical_prompt_tokens(cfg.tokens);
-    let cand = load_trace(cfg.url.as_deref(), &core, m, &model, dev, &cfg, &ids)?;
+    let ids = resolve_input_tokens(&cfg, &model)?;
+    let eval_start = match cfg.eval_tail {
+        Some(tail) => ids.len().saturating_sub(tail),
+        None => 0,
+    };
+    let expected_rows = ids.len() - eval_start;
+
+    let cand = load_trace(
+        cfg.url.as_deref(),
+        &core,
+        manifest_opt.as_ref(),
+        &model,
+        dev,
+        &cfg,
+        &ids,
+        eval_start,
+        true,
+    )?;
     let refr = load_trace(
         cfg.ref_url.as_deref(),
         &ref_core,
-        ref_m,
+        ref_manifest,
         &ref_model,
         dev,
         &cfg,
         &ids,
+        eval_start,
+        false,
     )?;
-    if cand.rows.len() != ids.len() || refr.rows.len() != ids.len() {
+    if cand.rows.len() != expected_rows || refr.rows.len() != expected_rows {
         return Err(format!(
-            "row count mismatch: need {}, cand {}, ref {}",
-            ids.len(),
+            "row count mismatch: need {expected_rows}, cand {}, ref {}",
             cand.rows.len(),
             refr.rows.len()
         ));
@@ -500,11 +338,11 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
     let doc = json!({
         "backend": cand.backend, "model_id": cand.model_id, "mode": cfg.mode,
         "estimator": ESTIMATOR_NAME, "fallback_policy": FALLBACK_POLICY,
-        "tokens_compared": n, "top_k": cfg.top_k,
-        "missing_support_count": miss_c, "missing_support_rows": miss_r, "ref_support_entries": ref_e,
-        "mean_kl": mean_kl, "peak_kl": kls.last().copied().unwrap_or(0.0),
-        "p95_kl": percentile_f64(&kls, 0.95), "p99_kl": percentile_f64(&kls, 0.99),
-        "top1_match_rate": (top1 as f64) / (n as f64),
+        "prompt_tokens": ids.len(), "eval_start": eval_start,
+        "tokens_compared": n, "top_k": cfg.top_k, "missing_support_count": miss_c,
+        "missing_support_rows": miss_r, "ref_support_entries": ref_e, "mean_kl": mean_kl,
+        "peak_kl": kls.last().copied().unwrap_or(0.0), "p95_kl": percentile_f64(&kls, 0.95),
+        "p99_kl": percentile_f64(&kls, 0.99), "top1_match_rate": (top1 as f64) / (n as f64),
     });
     let pretty = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
     if let Some(out) = &cfg.out {
@@ -519,80 +357,5 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row(ids: &[u32], logits: &[f32], row_lse: f32) -> TopKRow {
-        TopKRow {
-            top_ids: ids.to_vec(),
-            top_logits: logits.to_vec(),
-            row_lse,
-        }
-    }
-
-    #[test]
-    fn kld_controls_reversed_ids_and_missing_support() {
-        let ctrl = row(&[1, 2], &[0.9f32.ln(), 0.1f32.ln()], 0.0);
-        let same = row_top_and_kld(&ctrl, &ctrl, Some(16), Some(16)).unwrap();
-        assert_eq!((same.kl, same.missing_support), (0.0, 0));
-        let rev_row = row(&[2, 1], &[0.9f32.ln(), 0.1f32.ln()], 0.0);
-        let rev = row_top_and_kld(&ctrl, &rev_row, Some(16), Some(16)).unwrap();
-        assert!((rev.kl - 1.757_779_7).abs() < 1e-3);
-        let lse = (2.0f64.exp() + 1.0f64.exp()).ln() as f32;
-        let m_row = row(&[3, 4], &[2.0, 1.0], lse);
-        let miss = row_top_and_kld(&ctrl, &m_row, Some(16), Some(16)).unwrap();
-        assert!(miss.missing_support == 2 && miss.kl > 0.5 && miss.kl.is_finite());
-    }
-
-    #[test]
-    fn kld_rejects_empty_bad_width_duplicate_oob_nan_and_overflow() {
-        let ctrl = row(&[1, 2], &[0.9f32.ln(), 0.1f32.ln()], 0.0);
-        let empty = row(&[], &[], 0.0);
-        assert!(row_top_and_kld(&empty, &empty, Some(16), Some(16)).is_err());
-        for bad in [
-            row(&[1], &[-0.1], 0.0),
-            row(&[1, 1], &[-0.7, -0.7], 0.0),
-            row(&[1, 16], &[-0.1, -2.3], 0.0),
-            row(&[1, 2], &[f32::NAN, 0.0], 0.0),
-            row(&[1, 2], &[f32::INFINITY, 0.0], 0.0),
-            row(&[1, 2], &[1e30, 0.0], 0.0),
-        ] {
-            assert!(row_top_and_kld(&ctrl, &bad, Some(16), Some(16)).is_err());
-        }
-        for doc in [
-            json!({"rows":[{"top_ids":[1,2],"top_logits":[1e50,0.0],"row_lse":0.0}]}),
-            json!({"rows":[{"top_ids":[1,"x"],"top_logits":[-0.1,-2.3],"row_lse":0.0}]}),
-        ] {
-            assert!(parse_http_trace(&doc).is_err());
-        }
-    }
-
-    #[test]
-    fn decode_chunked_bytes_and_cli_flags() {
-        let payload = "{\"sym\":\"€🚀\"}".as_bytes();
-        let mut wire = Vec::new();
-        for part in [&payload[..9], &payload[9..12], &payload[12..]] {
-            wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
-            wire.extend_from_slice(part);
-            wire.extend_from_slice(b"\r\n");
-        }
-        wire.extend_from_slice(b"0\r\n\r\n");
-        let decoded = decode_chunked_bytes(&wire).unwrap();
-        assert_eq!(std::str::from_utf8(&decoded).unwrap(), "{\"sym\":\"€🚀\"}");
-        let bads: &[&[u8]] = &[
-            b"",
-            b"2\r\n{}\r\n",
-            b"2\r\n{}",
-            b"2\r\n{}EXTRA",
-            b"2\r\n{}EXTRA\r\n0\r\n\r\n",
-            b"2\r\n{}\r\n0\r\n",
-        ];
-        for bad in bads {
-            assert!(decode_chunked_bytes(bad).is_err());
-        }
-        let args =
-            ["--core", "mock", "--device", "2", "--tokens", "8", "--json"].map(str::to_string);
-        let cfg = parse_args(&args).unwrap().unwrap();
-        assert_eq!((cfg.device, cfg.tokens), (Some(2), 8));
-    }
-}
+#[path = "kl_eval_tests.rs"]
+mod tests;

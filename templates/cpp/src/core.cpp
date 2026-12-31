@@ -515,6 +515,8 @@ const SfCoreVtableV1 kCoreVtable = {
     nullptr,
     nullptr,
     nullptr,
+    nullptr,
+    nullptr,
     nullptr
 };
 

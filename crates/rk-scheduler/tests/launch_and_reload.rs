@@ -125,9 +125,9 @@ fn topology_and_launch_validation_rejects_invalid_configs_before_ffi() {
         })
     ));
 
-    // 5. Reserved non-zero create flags.
+    // 5. Reserved non-zero create flags (unknown bits above SF_CORE_CREATE_FLAG_DETERMINISTIC).
     let bad_flags = CoreCreateConfig {
-        flags: 1,
+        flags: 1 << 1,
         ..Default::default()
     };
     assert!(matches!(

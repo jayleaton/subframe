@@ -1,0 +1,482 @@
+//! Any backend's drafts from a hold's candidates: a chain, the planner's lanes, or a best-first tree (DFlash2, DSpine).
+const std = @import("std");
+const platform = @import("sys");
+const Sampling = @import("sampling.zig").Sampling;
+const gpu_rule = @import("gpu_rule.zig");
+const shape = @import("shape.zig");
+const simd = @import("draft_tree_simd.zig");
+
+/// Children a node, the selector's weight, the softmax scale, and the nodes a tree takes by default.
+pub const branch = 4;
+pub const edge_weight: f64 = 0.6;
+pub const scale: f64 = 1.5;
+/// A sampled stream's candidates carry the draw's own Gumbel noise at this weight (the 27B engine's draft_tree).
+pub const noise_weight: f64 = 0.7;
+const default_nodes = 15;
+/// Candidates a row at most (the arrays the walker sizes by it).
+pub const lp_top = 20;
+const lp_words = 3 + 2 * lp_top;
+
+/// Where a row's words hold its candidates: `words` u32 a row, ids from `ids`, f32 logits from `logits`.
+pub const Layout = struct { words: usize = lp_words, ids: usize = 2, logits: usize = 2 + lp_top };
+
+/// A backend's rows apart (HIP's downloads): ids and f32 logits `topk` a row, f32 selector projections `rank` a row.
+pub const Apart = struct { ids: []const u32, logits: []const f32, projected: []const f32 };
+
+/// A hold's rows: each row's logprob words (ids, then logits at lp_top), its selector projection, the codebooks.
+pub const Candidates = struct {
+    words: []const u8 = &.{},
+    projected: []const u8 = &.{}, // bf16 (rows, rank), or DSpine's table
+    topk: usize,
+    rank: usize,
+    predecessor: []const u16, // (vocab, rank) bf16
+    successor: []const u16,
+    // a sampled stream's rule and its first draft's position: row r's candidates scored as the target's draw at r
+    sampling: ?Sampling = null,
+    position: u64 = 0,
+    // DSpine: `projected` holds f32 [row][sender][candidate] logits, the sender the row before's candidate (or pending)
+    table: bool = false,
+    layout: Layout = .{}, // CUDA's topkRows words; another backend gives its own
+    apart: ?Apart = null, // the rows apart instead of `words` and `projected`
+    // Precomputed f32 [row][sender][candidate] selector edges (row 0 uses sender 0).
+    edges: ?[]const f32 = null,
+};
+
+/// Row `r`'s candidate row buffers and top-k width fit the candidate layout before any read.
+fn checkRow(c: Candidates, r: usize) !void {
+    if (c.topk == 0 or c.topk > lp_top) return error.ProposalNonfinite;
+    const row1 = r + 1;
+    if (c.apart) |a| {
+        const need = try std.math.mul(usize, row1, c.topk);
+        if (need > a.ids.len or need > a.logits.len) return error.ProposalNonfinite;
+        if (!c.table and c.edges == null and try std.math.mul(usize, row1, c.rank) > a.projected.len) return error.ProposalNonfinite;
+    } else {
+        if (try std.math.add(usize, c.layout.ids, c.topk) > c.layout.words) return error.ProposalNonfinite;
+        if (try std.math.add(usize, c.layout.logits, c.topk) > c.layout.words) return error.ProposalNonfinite;
+        const words_need = try std.math.mul(usize, try std.math.mul(usize, row1, c.layout.words), 4);
+        if (words_need > c.words.len) return error.ProposalNonfinite;
+        if (!c.table and c.edges == null and try std.math.mul(usize, try std.math.mul(usize, row1, c.rank), 2) > c.projected.len) {
+            return error.ProposalNonfinite;
+        }
+    }
+    if (c.table) {
+        const table_need = try std.math.mul(usize, try std.math.mul(usize, row1, c.topk * c.topk), 4);
+        if (table_need > c.projected.len) return error.ProposalNonfinite;
+    }
+    if (c.edges) |e| {
+        const edges_need = try std.math.mul(usize, row1, c.topk * c.topk);
+        if (edges_need > e.len) return error.ProposalNonfinite;
+    }
+}
+
+/// Row `r`'s precomputed selector edges after `pred` (row 0 uses sender 0, the pending token).
+fn edgeRow(c: Candidates, r: usize, pred: u32) ?[]const f32 {
+    const e = c.edges orelse return null;
+    const s = if (r == 0) 0 else for (0..c.topk) |j| {
+        if (idAt(c, r - 1, j) == pred) break j;
+    } else return null;
+    return e[(r * c.topk + s) * c.topk ..][0..c.topk];
+}
+
+/// Row `r`'s logits after `pred` from the table: its sender's row (row 0: any, all hold the pending token's).
+fn tableRow(c: Candidates, r: usize, pred: u32) ?[]align(1) const f32 {
+    const s = if (r == 0) 0 else for (0..c.topk) |j| {
+        if (idAt(c, r - 1, j) == pred) break j;
+    } else return null;
+    return std.mem.bytesAsSlice(f32, c.projected[(r * c.topk + s) * c.topk * 4 ..][0 .. c.topk * 4]);
+}
+
+/// Row `r`'s candidate j's score after `pred`: its table logit, or unary logit plus `weight` x the selector edge.
+fn score(c: Candidates, r: usize, pred: u32, row: ?[]align(1) const f32, j: usize, weight: f64) !f64 {
+    const unary: f64 = logitAt(c, r, j);
+    if (c.table) {
+        const v: f64 = if (row) |t| t[j] else unary;
+        if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
+        return v;
+    }
+    if (c.edges != null) {
+        if (std.math.isNan(unary) or unary == std.math.inf(f64)) return error.ProposalNonfinite;
+        const er = edgeRow(c, r, pred) orelse return error.ProposalNonfinite;
+        const edge = er[j];
+        if (!std.math.isFinite(edge)) return error.ProposalNonfinite;
+        if (weight == 1) return @as(f32, @floatCast(unary)) + edge;
+        return unary + weight * @as(f64, edge);
+    }
+    const id = idAt(c, r, j);
+    if (c.apart) |a| return selected(c, pred, id, a.projected[r * c.rank ..][0..c.rank], unary, weight);
+    return selected(c, pred, id, std.mem.bytesAsSlice(u16, c.projected[r * c.rank * 2 ..][0 .. c.rank * 2]), unary, weight);
+}
+
+/// `unary` + `weight` x the selector edge pred . hp . successor(id), `hp` bf16 or f32: choice's f32 sums at weight 1.
+fn selected(c: Candidates, pred: u32, id: u32, hp: anytype, unary: f64, weight: f64) !f64 {
+    if (std.math.isNan(unary) or unary == std.math.inf(f64)) return error.ProposalNonfinite;
+    if (c.rank > 0) {
+        if (@as(usize, pred) >= c.predecessor.len / c.rank or @as(usize, id) >= c.successor.len / c.rank) {
+            return error.ProposalNonfinite;
+        }
+    }
+    if (weight == 1) {
+        var edge: f32 = 0;
+        for (0..c.rank) |k| edge += bf32(c.predecessor[pred * c.rank + k]) * wide(hp[k]) * bf32(c.successor[id * c.rank + k]);
+        if (!std.math.isFinite(edge)) return error.ProposalNonfinite;
+        return @as(f32, @floatCast(unary)) + edge;
+    }
+    var edge: f64 = 0; // chancesAfter's f64 sums
+    for (0..c.rank) |k| edge += bf16(c.predecessor[pred * c.rank + k]) * @as(f64, wide(hp[k])) * bf16(c.successor[id * c.rank + k]);
+    if (!std.math.isFinite(edge)) return error.ProposalNonfinite;
+    return unary + weight * edge;
+}
+
+/// A selector projection's value: a bf16 pattern widened, or an f32 as it is.
+fn wide(h: anytype) f32 {
+    return if (@TypeOf(h) == u16) bf32(h) else h;
+}
+
+/// A candidate's score as the target's draw sees it: its logit at the stream's temperature plus the draw's noise.
+fn drawn(c: Candidates, r: usize, token: u32, logit: f64) f64 {
+    const s = c.sampling orelse return logit;
+    const u = @min(gpu_rule.uniform24(s.seed, @intCast(c.position + r), token), @as(f32, @bitCast(@as(u32, 0x3F7FFFFF))));
+    return logit / @max(s.temperature, 1e-6) + noise_weight * -@log(-@log(@as(f64, u)));
+}
+
+/// A tree's nodes at most under `most_window` rows: 0 for chains and lane trees (`no_trees`, TF_DRAFT_NODES=0).
+pub fn nodes(most_window: usize, no_trees: bool) !usize {
+    if (no_trees) return 0;
+    const n = try platform.environment.read(usize, "TF_DRAFT_NODES", default_nodes);
+    return @min(n, most_window - 1);
+}
+
+/// Offered tree nodes (parent row kept) and landed ones by own log-chance in half-nat bins, greedy then every round's.
+pub const Landing = struct {
+    counts: [2][16][2]f64 = @splat(@splat(.{ 0, 0 })),
+
+    /// NaN, -inf and log-chances at or below -8 take the last bin, so the cast only sees values in [0, 16).
+    fn bin(own: f64) usize {
+        if (!(own > -8)) return 15;
+        return @min(15, @as(usize, @intFromFloat(@max(0, @floor(-own / 0.5)))));
+    }
+
+    pub fn observe(l: *Landing, sampled: bool, own: f64, landed: bool) void {
+        for (l.counts[@intFromBool(sampled)..]) |*table| {
+            const x = &table[bin(own)];
+            x[0] += 1;
+            if (landed) x[1] += 1;
+        }
+    }
+
+    pub fn chance(l: *const Landing, sampled: bool, own: f64) f64 {
+        const x = l.counts[@intFromBool(sampled)][bin(own)];
+        const prior: f64 = if (std.math.isNan(own)) 0 else @exp(own); // a NaN own chance adds no prior
+        return (x[1] + 2 * prior) / (x[0] + 2);
+    }
+
+    /// A verified window's offered nodes (the first `offered`, node i at row i + 1) against the rows it kept.
+    pub fn observeTree(l: *Landing, sampled: bool, parents: []const i32, own: []const f64, offered: usize, kept: []const u32) void {
+        for (parents[0..@min(offered, parents.len)], own[0..@min(offered, own.len)], 0..) |p, o, i| {
+            const parent_row: u32 = if (p < 0) 0 else @intCast(p + 1);
+            if (std.mem.indexOfScalar(u32, kept, parent_row) == null) continue;
+            l.observe(sampled, o, std.mem.indexOfScalar(u32, kept, @intCast(i + 1)) != null);
+        }
+    }
+};
+
+fn bf16(h: u16) f64 {
+    return @as(f32, @bitCast(@as(u32, h) << 16));
+}
+
+fn bf32(h: u16) f32 {
+    return @bitCast(@as(u32, h) << 16);
+}
+
+fn prefetchRow(ptr: [*]const u16, rank: usize) void {
+    var off: usize = 0;
+    while (off < rank) : (off += 32) @prefetch(ptr + off, .{ .rw = .read, .locality = 1, .cache = .data });
+}
+
+/// Row `r`'s `rank`th candidate after `pred`, optionally writing the pick's top-k softmax share to `share`.
+fn choiceShare(c: Candidates, r: usize, pred: u32, rank: usize, share: ?*f64) !u32 {
+    try checkRow(c, r);
+    if (rank >= c.topk) return error.ProposalNonfinite;
+    var scores: [lp_top]f32 = undefined;
+    if (!c.table and c.edges == null and c.rank > 0 and c.rank <= 512) {
+        if (@as(usize, pred) >= c.predecessor.len / c.rank) return error.ProposalNonfinite;
+        const succ_vocab = c.successor.len / c.rank;
+        const ahead = @min(@as(usize, 4), c.topk);
+        var ids_r: [lp_top]u32 = undefined;
+        for (0..c.topk) |j| {
+            ids_r[j] = idAt(c, r, j);
+            if (@as(usize, ids_r[j]) >= succ_vocab) return error.ProposalNonfinite;
+            if (j < ahead) prefetchRow(c.successor.ptr + @as(usize, ids_r[j]) * c.rank, c.rank);
+        }
+        var ph: [512]f32 = undefined;
+        const pred_row = c.predecessor[@as(usize, pred) * c.rank ..][0..c.rank];
+        if (c.apart) |a| {
+            simd.mulPredHp(pred_row, a.projected[r * c.rank ..][0..c.rank], ph[0..c.rank]);
+        } else simd.mulPredHp(pred_row, std.mem.bytesAsSlice(u16, c.projected[r * c.rank * 2 ..][0 .. c.rank * 2]), ph[0..c.rank]);
+        for (0..c.topk) |j| {
+            if (j + ahead < c.topk) prefetchRow(c.successor.ptr + @as(usize, ids_r[j + ahead]) * c.rank, c.rank);
+            const unary: f64 = logitAt(c, r, j);
+            if (std.math.isNan(unary) or unary == std.math.inf(f64)) return error.ProposalNonfinite;
+            const edge = simd.dotF32Bf16(ph[0..c.rank], c.successor[@as(usize, ids_r[j]) * c.rank ..][0..c.rank]);
+            if (!std.math.isFinite(edge)) return error.ProposalNonfinite;
+            scores[j] = @floatCast(drawn(c, r, ids_r[j], @as(f32, @floatCast(unary)) + edge));
+            if (std.math.isNan(scores[j]) or scores[j] == std.math.inf(f32)) return error.ProposalNonfinite;
+        }
+    } else for (0..c.topk) |j| {
+        const row = if (c.table) tableRow(c, r, pred) else null;
+        scores[j] = @floatCast(drawn(c, r, idAt(c, r, j), try score(c, r, pred, row, j, 1)));
+        if (std.math.isNan(scores[j]) or scores[j] == std.math.inf(f32)) return error.ProposalNonfinite;
+    }
+    var taken: [lp_top]bool = @splat(false);
+    var pick: usize = 0;
+    var best: f32 = -std.math.inf(f32);
+    for (0..rank + 1) |_| {
+        best = -std.math.inf(f32);
+        var found = false;
+        pick = 0;
+        for (0..c.topk) |j| if (!taken[j] and scores[j] > best) {
+            best = scores[j];
+            pick = j;
+            found = true;
+        };
+        if (!found) return error.ProposalNonfinite;
+        taken[pick] = true;
+    }
+    if (share) |sp| {
+        var sum: f64 = 0;
+        for (scores[0..c.topk]) |s| sum += @exp(@as(f64, s - best));
+        sp.* = if (std.math.isFinite(sum) and sum > 0) 1.0 / sum else 0;
+    }
+    return idAt(c, r, pick);
+}
+
+fn choice(c: Candidates, r: usize, pred: u32, rank: usize) !u32 {
+    return choiceShare(c, r, pred, rank, null);
+}
+
+/// The path through the rows' candidates: each row's best after the one before.
+pub fn chain(c: Candidates, pending: u32, out: []u32) !void {
+    var pred = pending;
+    for (out, 0..) |*o, r| {
+        o.* = try choice(c, r, pred, 0);
+        pred = o.*;
+    }
+}
+
+/// Like `chain`, also returning each picked draft's softmax share of its row's top-k candidate scores.
+pub fn chainProbs(c: Candidates, pending: u32, out: []u32, probs: []f64) !void {
+    if (probs.len < out.len) return error.ProposalNonfinite;
+    var pred = pending;
+    for (out, probs[0..out.len], 0..) |*o, *p, r| {
+        o.* = try choiceShare(c, r, pred, 0, p);
+        pred = o.*;
+    }
+}
+
+/// The planner's lanes in order: lane i the rank-r candidate at its depth's row after its parent lane's token.
+pub fn lanesOf(c: Candidates, pending: u32, rows: usize, l: *const shape.Shape, out: []u32) !void {
+    const n = l.parents.len;
+    if (l.depths.len != n or l.ranks.len != n or out.len < n) return error.BadLanes;
+    for (l.parents, l.depths, l.ranks, 0..) |par, depth, rank, i| {
+        if (depth >= rows or rank >= c.topk or par >= @as(i32, @intCast(i))) return error.BadLanes;
+        out[i] = try choice(c, depth, if (par < 0) pending else out[@intCast(par)], rank);
+    }
+}
+
+fn ids(c: Candidates, r: usize) []align(1) const u32 {
+    return std.mem.bytesAsSlice(u32, c.words[r * c.layout.words * 4 ..][0 .. c.layout.words * 4]);
+}
+
+/// Row `r`'s candidate j's id: from its words, or from the rows apart.
+fn idAt(c: Candidates, r: usize, j: usize) u32 {
+    if (c.apart) |a| return a.ids[r * c.topk + j];
+    return ids(c, r)[c.layout.ids + j];
+}
+
+/// Row `r`'s candidate j's unary logit: from its words, or from the rows apart.
+fn logitAt(c: Candidates, r: usize, j: usize) f32 {
+    if (c.apart) |a| return a.logits[r * c.topk + j];
+    return @bitCast(ids(c, r)[c.layout.logits + j]);
+}
+
+/// Row `r`'s candidates after `pred` as log-chances: softmax of (unary + edge x selector) / scale.
+fn chancesAfter(c: Candidates, r: usize, pred: u32, out: *[lp_top]f64) !void {
+    try checkRow(c, r);
+    const row = if (c.table) tableRow(c, r, pred) else null;
+    var most: f64 = -std.math.inf(f64);
+    if (!c.table and c.edges == null and c.rank > 0 and c.rank <= 512) {
+        const rank = c.rank;
+        if (@as(usize, pred) >= c.predecessor.len / rank) return error.ProposalNonfinite;
+        const pred_row = c.predecessor[pred * rank ..][0..rank];
+        var ah: [512]f64 = undefined;
+        if (c.apart) |a| {
+            const hp = a.projected[r * rank ..][0..rank];
+            for (0..rank) |k| ah[k] = bf16(pred_row[k]) * @as(f64, hp[k]);
+        } else {
+            const hp = std.mem.bytesAsSlice(u16, c.projected[r * rank * 2 ..][0 .. rank * 2]);
+            for (0..rank) |k| ah[k] = bf16(pred_row[k]) * bf16(hp[k]);
+        }
+        const succ_cap = c.successor.len / rank;
+        var ids_r: [lp_top]u32 = undefined;
+        var unaries: [lp_top]f64 = undefined;
+        for (0..c.topk) |j| {
+            const id = idAt(c, r, j);
+            const u: f64 = logitAt(c, r, j);
+            if (std.math.isNan(u) or u == std.math.inf(f64) or @as(usize, id) >= succ_cap) return error.ProposalNonfinite;
+            ids_r[j] = id;
+            unaries[j] = u;
+        }
+        var edges: [lp_top]f64 = undefined;
+        var j: usize = 0;
+        while (j + 8 <= c.topk) : (j += 8) {
+            var ss: [8][]const u16 = undefined;
+            inline for (0..8) |t| ss[t] = c.successor[ids_r[j + t] * rank ..][0..rank];
+            var ev: [4]@Vector(2, f64) = @splat(.{ 0, 0 });
+            for (0..rank) |k| {
+                const a: @Vector(2, f64) = @splat(ah[k]);
+                inline for (0..4) |t| ev[t] += a * @Vector(2, f64){ bf16(ss[2 * t][k]), bf16(ss[2 * t + 1][k]) };
+            }
+            inline for (0..4) |t| {
+                edges[j + 2 * t] = ev[t][0];
+                edges[j + 2 * t + 1] = ev[t][1];
+            }
+        }
+        while (j < c.topk) : (j += 1) {
+            const sj = c.successor[ids_r[j] * rank ..][0..rank];
+            var edge: f64 = 0;
+            for (0..rank) |k| edge += ah[k] * bf16(sj[k]);
+            edges[j] = edge;
+        }
+        for (0..c.topk) |jj| {
+            if (!std.math.isFinite(edges[jj])) return error.ProposalNonfinite;
+            const v = drawn(c, r, ids_r[jj], unaries[jj] + edge_weight * edges[jj]) / scale;
+            if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
+            out[jj] = v;
+            most = @max(most, v);
+        }
+    } else if (c.edges != null) {
+        const er = edgeRow(c, r, pred) orelse return error.ProposalNonfinite;
+        for (0..c.topk) |j| {
+            const u: f64 = logitAt(c, r, j);
+            const edge = er[j];
+            if (std.math.isNan(u) or u == std.math.inf(f64) or !std.math.isFinite(edge)) return error.ProposalNonfinite;
+            const v = drawn(c, r, idAt(c, r, j), u + edge_weight * @as(f64, edge)) / scale;
+            if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
+            out[j] = v;
+            most = @max(most, v);
+        }
+    } else {
+        for (0..c.topk) |j| {
+            const s = try score(c, r, pred, row, j, edge_weight);
+            const v = drawn(c, r, idAt(c, r, j), s) / @as(f64, if (c.table) 1 else scale);
+            if (std.math.isNan(v) or v == std.math.inf(f64)) return error.ProposalNonfinite;
+            out[j] = v;
+            most = @max(most, v);
+        }
+    }
+    if (!std.math.isFinite(most)) return error.ProposalNonfinite;
+    var total: f64 = 0;
+    for (out[0..c.topk]) |v| total += @exp(v - most);
+    if (!std.math.isFinite(total) or total <= 0) return error.ProposalNonfinite;
+    const log_total = most + @log(total);
+    for (out[0..c.topk]) |*v| v.* -= log_total;
+}
+
+/// Grown nodes' own log-chances as path scores in place: each node's plus its parent's path.
+pub fn pathScores(parents: []const i32, scores: []f64) void {
+    for (parents, scores, 0..) |p, *s, i| {
+        std.debug.assert(p < @as(i32, @intCast(i)));
+        if (p >= 0) s.* += scores[@intCast(p)];
+    }
+}
+
+/// One recorded insertion; sequence and priority bits let replay reject loss and reordering.
+pub const GrowNode = struct { sequence: u32, cost: f64, parent: i32, token: u32, row: usize, own: f64 };
+pub const GrowTrace = struct { nodes: []GrowNode, len: usize = 0, expected: usize = 0, overflow: bool = false };
+
+/// Up to `most` nodes best first, with no trace branch in the ordinary specialization.
+pub inline fn grow(comptime most_window: usize, c: Candidates, pending: u32, rows: usize, most: usize, tokens: []u32, parents: []i32, own: []f64) !usize {
+    return @call(.always_inline, growImpl, .{ most_window, false, c, pending, rows, most, tokens, parents, own, {} });
+}
+
+/// The traced compile-time specialization records every insertion after selection computes it.
+pub fn growTraced(comptime most_window: usize, c: Candidates, pending: u32, rows: usize, most: usize, tokens: []u32, parents: []i32, own: []f64, trace: *GrowTrace) !usize {
+    return growImpl(most_window, true, c, pending, rows, most, tokens, parents, own, trace);
+}
+
+fn growImpl(
+    comptime most_window: usize,
+    comptime traced: bool,
+    c: Candidates,
+    pending: u32,
+    rows: usize,
+    most: usize,
+    tokens: []u32,
+    parents: []i32,
+    own: []f64,
+    trace: if (traced) *GrowTrace else void,
+) !usize {
+    const Open = struct { cost: f64, parent: i32, token: u32, row: usize, own: f64 };
+
+    var open: [branch * (most_window + 1)]Open = undefined;
+    var n_open: usize = 0;
+    var count: usize = 0;
+    var pred = pending;
+    var parent: i32 = -1;
+    var row: usize = 0;
+    var path: f64 = 0;
+    while (true) {
+        // the node just taken (or the pending token) opens its best children on the next row
+        if (row < rows) {
+            var lc: [lp_top]f64 = undefined;
+            try chancesAfter(c, row, pred, &lc);
+            var order: [lp_top]usize = undefined;
+            for (order[0..c.topk], 0..) |*o, i| o.* = i;
+            std.mem.sort(usize, order[0..c.topk], &lc, struct {
+                fn more(v: *const [lp_top]f64, a: usize, b: usize) bool {
+                    return v[a] > v[b] or (v[a] == v[b] and a < b);
+                }
+            }.more);
+            for (order[0..@min(branch, c.topk)]) |j| {
+                if (!std.math.isFinite(lc[j]) or n_open == open.len) break;
+                open[n_open] = .{ .cost = path - lc[j], .parent = parent, .token = idAt(c, row, j), .row = row, .own = lc[j] };
+                if (comptime traced) {
+                    trace.expected += 1;
+                    if (trace.len == trace.nodes.len) {
+                        trace.overflow = true;
+                    } else {
+                        const inserted = open[n_open];
+                        trace.nodes[trace.len] = .{
+                            .sequence = @intCast(trace.len),
+                            .cost = inserted.cost,
+                            .parent = inserted.parent,
+                            .token = inserted.token,
+                            .row = inserted.row,
+                            .own = inserted.own,
+                        };
+                        trace.len += 1;
+                    }
+                }
+                n_open += 1;
+            }
+        }
+        if (count == @min(most, tokens.len, parents.len, own.len) or n_open == 0) break;
+        var best: usize = 0;
+        for (open[1..n_open], 1..) |o, i| {
+            const b = open[best];
+            if (o.cost < b.cost or (o.cost == b.cost and (o.parent < b.parent or (o.parent == b.parent and (o.token < b.token or (o.token == b.token and o.row < b.row)))))) best = i;
+        }
+        const node = open[best];
+        open[best] = open[n_open - 1];
+        n_open -= 1;
+        tokens[count] = node.token;
+        parents[count] = node.parent;
+        own[count] = node.own;
+        pred = node.token;
+        parent = @intCast(count);
+        row = node.row + 1;
+        path = node.cost;
+        count += 1;
+    }
+    return count;
+}

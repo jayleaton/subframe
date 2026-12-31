@@ -2,11 +2,17 @@
 //! `capabilities`, `inspect`, `gate`, and `info`.
 
 mod bench;
+mod bench_decode;
+mod bench_modes;
+mod bench_verify;
 mod check_abi;
+mod dp_serve;
 mod gate;
 mod help;
 mod inspect;
 mod kl_eval;
+mod kl_eval_exec;
+mod kl_eval_io;
 mod manifest;
 mod new_cmd;
 mod profile;

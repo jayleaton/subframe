@@ -324,3 +324,40 @@ fn custom_policy_cannot_force_speculation_when_slot_disallows_it() {
         sched.shutdown().expect("shutdown");
     }
 }
+
+#[test]
+fn sampled_verify_replay_is_bit_exact_with_non_speculative_sampled_decode() {
+    use rk_scheduler::DefaultSchedulerPolicy;
+
+    let run = |mode: SpecMode, with_drafter: bool| {
+        let mut sched = build_scheduler(2, with_drafter, mode, Arc::new(DefaultSchedulerPolicy));
+        let stream = sched
+            .submit(SubmitRequest::new(
+                vec![7, 11, 13, 17, 19],
+                SamplingParams {
+                    max_tokens: 24,
+                    temperature: 0.7,
+                    top_p: 0.95,
+                    seed: Some(4242),
+                    ignore_eos: true,
+                },
+            ))
+            .expect("submit");
+        while sched.has_pending_work() {
+            sched.tick().expect("tick");
+        }
+        let done = stream.collect().expect("collect");
+        sched.shutdown().expect("shutdown");
+        done
+    };
+
+    let base = run(SpecMode::Off, false);
+    let spec = run(SpecMode::Draft, true);
+    assert_eq!(base.generated_tokens, 24);
+    assert_eq!(spec.generated_tokens, 24);
+    assert_eq!(base.tokens, spec.tokens);
+    assert!(
+        spec.spec_drafted > 0,
+        "expected sampled VerifyReplay to draft"
+    );
+}

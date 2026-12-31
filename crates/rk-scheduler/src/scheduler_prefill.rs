@@ -1,161 +1,16 @@
-//! Chunked prefill execution, vision span encoding, and teacher-force diagnostics.
+//! Chunked prefill execution and vision span encoding.
 
-use crate::api::{
-    EngineError, MAX_TEACHER_FORCE_ENTRIES, TeacherForceMode, TeacherForceRequest,
-    TeacherForceResponse, VisionPayload,
-};
-use crate::core_cluster::{CoreCluster, TrackedVisionSpan};
-use crate::sampler::sample_from_topk;
+use crate::api::EngineError;
+use crate::sampler::sample_from_topk_keyed;
 use crate::scheduler::{Scheduler, SlotPhase};
 use crate::scheduler_steps::record_step_telemetry_parts;
 use rk_abi::{
-    AbiError, SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_CAPTURE_PHASE,
-    SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK,
+    SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK,
     SF_STEP_PREFILL, StepInputView, StepOutputView, StepTelemetryView, VisionSpanHandle,
 };
 use std::time::Instant;
 
 impl Scheduler {
-    /// Execute `/v1/internal/teacher_force` on a temporary slot (freeing it before returning).
-    pub fn teacher_force(
-        &mut self,
-        req: TeacherForceRequest,
-    ) -> Result<TeacherForceResponse, EngineError> {
-        if !self.core_supports_logits_topk {
-            return Err(EngineError::InvalidRequest(
-                "teacher_force requires SF_CORE_CAP_LOGITS_TOPK".to_string(),
-            ));
-        }
-        if req.token_ids.is_empty() {
-            return Err(EngineError::InvalidRequest(
-                "teacher_force token_ids must not be empty".to_string(),
-            ));
-        }
-        let max_seq = self.model_desc.max_seq_len as usize;
-        if req.token_ids.len() > max_seq {
-            return Err(EngineError::InvalidRequest(format!(
-                "teacher_force length {} exceeds max_seq_len {}",
-                req.token_ids.len(),
-                max_seq
-            )));
-        }
-        if req.top_k == 0 || req.top_k > self.model_desc.vocab_size {
-            return Err(EngineError::InvalidRequest(format!(
-                "teacher_force top_k {} outside 1..={}",
-                req.top_k, self.model_desc.vocab_size
-            )));
-        }
-        let entries = req.token_ids.len().saturating_mul(req.top_k as usize);
-        if entries > MAX_TEACHER_FORCE_ENTRIES {
-            return Err(EngineError::InvalidRequest(format!(
-                "teacher_force rows * top_k ({entries}) exceeds limit {MAX_TEACHER_FORCE_ENTRIES}"
-            )));
-        }
-        let top_k = req.top_k;
-        let slot_id = self
-            .prefix_cache
-            .alloc_slot_with_eviction_exec(&mut self.cluster, self.metrics.as_deref())?;
-
-        let result = self.run_teacher_force_on_slot(slot_id, &req.token_ids, req.mode, top_k);
-        let free_res = self.cluster.slot_free(slot_id);
-        let _ = self.cluster.draft_reset_slot(slot_id);
-        if let Err(free_err) = free_res {
-            self.mark_slot_free_uncertain(slot_id, &free_err);
-            if result.is_ok() {
-                return Err(free_err.into());
-            }
-        }
-        result
-    }
-
-    fn run_teacher_force_on_slot(
-        &mut self,
-        slot_id: u32,
-        token_ids: &[u32],
-        mode: TeacherForceMode,
-        top_k: u32,
-    ) -> Result<TeacherForceResponse, EngineError> {
-        let rows = token_ids.len();
-        let k = top_k as usize;
-        let mut out_top_ids = vec![0u32; rows * k];
-        let mut out_top_logits = vec![0.0f32; rows * k];
-        let mut out_row_lse = vec![0.0f32; rows];
-        let mut out_tok = [0u32; 1];
-
-        match mode {
-            TeacherForceMode::Prefill => {
-                self.cluster.step(
-                    &StepInputView {
-                        mode: SF_STEP_PREFILL,
-                        flags: SF_STEP_FLAG_DETERMINISTIC
-                            | SF_STEP_FLAG_RETURN_TOPK
-                            | SF_STEP_FLAG_ALL_ROW_LOGITS,
-                        top_k,
-                        slot_ids: &[slot_id],
-                        pos_offsets: &[0],
-                        row_counts: &[rows as u32],
-                        token_ids,
-                        vision_span_counts: None,
-                        vision_spans: None,
-                    },
-                    None,
-                    &mut StepOutputView {
-                        out_tokens: Some(&mut out_tok),
-                        out_accepted_counts: None,
-                        out_top_ids: Some(&mut out_top_ids),
-                        out_top_logits: Some(&mut out_top_logits),
-                        out_row_lse: Some(&mut out_row_lse),
-                        out_topk_rows_cap: rows as u32,
-                    },
-                    None,
-                )?;
-            }
-            TeacherForceMode::Decode => {
-                for (pos, &tok) in token_ids.iter().enumerate() {
-                    let id_slice = &mut out_top_ids[pos * k..(pos + 1) * k];
-                    let logit_slice = &mut out_top_logits[pos * k..(pos + 1) * k];
-                    let lse_slice = &mut out_row_lse[pos..=pos];
-                    let step_mode = if pos == 0 {
-                        SF_STEP_PREFILL
-                    } else {
-                        SF_STEP_DECODE
-                    };
-                    self.cluster.step(
-                        &StepInputView {
-                            mode: step_mode,
-                            flags: SF_STEP_FLAG_DETERMINISTIC | SF_STEP_FLAG_RETURN_TOPK,
-                            top_k,
-                            slot_ids: &[slot_id],
-                            pos_offsets: &[pos as u32],
-                            row_counts: &[1],
-                            token_ids: &[tok],
-                            vision_span_counts: None,
-                            vision_spans: None,
-                        },
-                        None,
-                        &mut StepOutputView {
-                            out_tokens: Some(&mut out_tok),
-                            out_accepted_counts: None,
-                            out_top_ids: Some(id_slice),
-                            out_top_logits: Some(logit_slice),
-                            out_row_lse: Some(lse_slice),
-                            out_topk_rows_cap: 1,
-                        },
-                        None,
-                    )?;
-                }
-            }
-        }
-
-        Ok(TeacherForceResponse {
-            rows,
-            top_k,
-            top_ids: out_top_ids,
-            top_logits: out_top_logits,
-            row_lse: out_row_lse,
-        })
-    }
-
     pub(crate) fn run_prefill_step(&mut self) -> Result<(), EngineError> {
         let has_active_decode = self.active.iter().any(|s| {
             s.as_ref()
@@ -193,56 +48,36 @@ impl Scheduler {
 
         // When an external drafter requires immediate prefill tap absorption, prefill one slot
         // at a time and absorb its hidden-state taps before the next slot overwrites tap scratch.
-        let serial_prefill_absorb = self.drafter_requires_prefill_absorb;
+        let serial = self.drafter_requires_prefill_absorb;
+        let batched = self.core_supports_batched_prefill;
 
         // 1. Intermediate prefill chunks (SF_STEP_FLAG_PREFILL_NO_LOGITS — skips HC/LM-head).
-        if !self.scratch.prefill_nonfinal_idx.is_empty() {
-            let total = self.scratch.prefill_nonfinal_idx.len();
-            if serial_prefill_absorb {
-                for k in 0..total {
-                    self.execute_prefill_nonfinal_range(k, k + 1, chunk_budget)?;
-                }
-            } else {
-                let count = if self.core_supports_batched_prefill {
-                    total
-                } else {
-                    1
-                };
-                self.execute_prefill_nonfinal_range(0, count, chunk_budget)?;
+        let n_nonfinal = self.scratch.prefill_nonfinal_idx.len();
+        if serial {
+            for k in 0..n_nonfinal {
+                self.execute_prefill_nonfinal_range(k, k + 1, chunk_budget)?;
             }
+        } else if n_nonfinal > 0 {
+            self.execute_prefill_nonfinal_range(
+                0,
+                if batched { n_nonfinal } else { 1 },
+                chunk_budget,
+            )?;
         }
 
-        // 2. Final greedy prefill chunks.
-        if !self.scratch.prefill_final_greedy_idx.is_empty() {
-            let total = self.scratch.prefill_final_greedy_idx.len();
-            if serial_prefill_absorb {
-                for k in 0..total {
-                    self.execute_prefill_final_range(k, k + 1, false)?;
-                }
+        // 2. Final greedy & stochastic prefill chunks.
+        for sampled in [false, true] {
+            let total = if sampled {
+                self.scratch.prefill_final_sampled_idx.len()
             } else {
-                let count = if self.core_supports_batched_prefill {
-                    total
-                } else {
-                    1
-                };
-                self.execute_prefill_final_range(0, count, false)?;
-            }
-        }
-
-        // 3. Final stochastic prefill chunks (RETURN_TOPK for seeded host sampling).
-        if !self.scratch.prefill_final_sampled_idx.is_empty() {
-            let total = self.scratch.prefill_final_sampled_idx.len();
-            if serial_prefill_absorb {
+                self.scratch.prefill_final_greedy_idx.len()
+            };
+            if serial {
                 for k in 0..total {
-                    self.execute_prefill_final_range(k, k + 1, true)?;
+                    self.execute_prefill_final_range(k, k + 1, sampled)?;
                 }
-            } else {
-                let count = if self.core_supports_batched_prefill {
-                    total
-                } else {
-                    1
-                };
-                self.execute_prefill_final_range(0, count, true)?;
+            } else if total > 0 {
+                self.execute_prefill_final_range(0, if batched { total } else { 1 }, sampled)?;
             }
         }
 
@@ -299,7 +134,7 @@ impl Scheduler {
             "nonfinal prefill dispatch requires positive row counts and non-empty token_ids"
         );
         let any_vision = !vision_refs.is_empty();
-        let flags = SF_STEP_FLAG_DETERMINISTIC
+        let flags = self.deterministic_step_flag()
             | SF_STEP_FLAG_PREFILL_NO_LOGITS
             | if self.config.capture_phase {
                 SF_STEP_FLAG_CAPTURE_PHASE
@@ -348,9 +183,8 @@ impl Scheduler {
             &tel,
         );
 
-        // Absorb intermediate prefill chunk hidden-state taps into external drafter immediately.
-        self.cluster
-            .draft_absorb(&self.scratch.slot_ids, &self.scratch.row_counts)?;
+        // Absorb intermediate prefill chunk hidden-state taps for slots with synced drafter state.
+        self.absorb_synced_prefill_slots(0, start_k, count)?;
 
         for k in 0..count {
             let idx = self.scratch.prefill_nonfinal_idx[start_k + k];
@@ -422,11 +256,28 @@ impl Scheduler {
         );
         let any_vision = !vision_refs.is_empty();
         let top_k = if sampled {
-            self.sampling_policy.top_k
+            let mut max_req_k = 0u32;
+            let mut any_unbounded = false;
+            for k in 0..admitted {
+                let idx = self.scratch.prefill_final_sampled_idx[start_k + k];
+                if let Some(s) = self.active[idx].as_ref() {
+                    match s.top_k {
+                        Some(tk) => {
+                            max_req_k = max_req_k.max(tk.clamp(1, self.sampling_policy.top_k))
+                        }
+                        None => any_unbounded = true,
+                    }
+                }
+            }
+            if any_unbounded || max_req_k == 0 {
+                self.sampling_policy.top_k
+            } else {
+                max_req_k
+            }
         } else {
             0
         };
-        let flags = SF_STEP_FLAG_DETERMINISTIC
+        let flags = self.deterministic_step_flag()
             | if sampled { SF_STEP_FLAG_RETURN_TOPK } else { 0 }
             | if self.config.capture_phase {
                 SF_STEP_FLAG_CAPTURE_PHASE
@@ -475,11 +326,13 @@ impl Scheduler {
             &tel,
         );
 
-        // Immediately absorb target hidden-state taps post-prefill before any other slot runs.
-        self.cluster
-            .draft_absorb(&self.scratch.slot_ids, &self.scratch.row_counts)?;
-
+        // Emit the first token immediately after prefill sampling so TTFT excludes
+        // post-prefill drafter tap absorption and prefix-cache COW snapshotting.
         let top_k_usize = top_k as usize;
+        if self.scratch.prefill_finish_reasons.len() < admitted {
+            self.scratch.prefill_finish_reasons.resize(admitted, None);
+        }
+        self.scratch.prefill_finish_reasons[..admitted].fill(None);
         for k in 0..admitted {
             let idx = if sampled {
                 self.scratch.prefill_final_sampled_idx[start_k + k]
@@ -488,82 +341,115 @@ impl Scheduler {
             };
             let greedy_tok = self.scratch.out_tokens[k];
             let first_tok = if sampled {
-                let slot = self.active[idx].as_mut().expect("active slot");
+                let slot = self.active[idx].as_ref().expect("active slot");
                 let base = k * top_k_usize;
                 let eff_k = slot
                     .top_k
                     .map_or(top_k_usize, |tk| (tk as usize).clamp(1, top_k_usize));
-                sample_from_topk(
+                let pos = slot.prompt_tokens.len().saturating_sub(1) as u64;
+                sample_from_topk_keyed(
                     &self.scratch.out_top_ids[base..base + eff_k],
                     &self.scratch.out_top_logits[base..base + eff_k],
                     self.scratch.out_row_lse[k],
                     slot.temperature,
                     slot.top_p,
                     slot.min_p,
-                    &mut slot.rng,
+                    slot.seed,
+                    pos,
                     &mut self.scratch.probs_scratch,
                 )
             } else {
                 greedy_tok
             };
 
-            let (core_slot_id, mut released_spans) = {
+            let mut released_spans = {
                 let slot = self.active[idx].as_mut().expect("active slot");
                 slot.prefill_cursor = slot.prompt_tokens.len();
                 slot.pos = slot.prompt_tokens.len() as u32;
                 slot.phase = SlotPhase::Decode;
                 slot.anchor_token = first_tok;
                 self.copy_indices[idx].push_slice(&slot.prompt_tokens);
-                (slot.core_slot_id, std::mem::take(&mut slot.vision_spans))
+                std::mem::take(&mut slot.vision_spans)
             };
             self.cluster.release_vision_spans(&mut released_spans);
+            self.scratch.prefill_finish_reasons[k] = self.emit_token(idx, first_tok);
+        }
 
-            if self.config.enable_prefix_cache {
-                let (prompt_ref, vision_ref) = {
-                    let slot = self.active[idx].as_ref().expect("active slot");
-                    (slot.prompt_tokens.as_slice(), slot.vision_hashes.as_slice())
-                };
-                // Snapshot post-prefill `(cache_slot, first_greedy_token)` (with absorbed drafter).
-                let _ = self.prefix_cache.cache_post_prefill_exec(
-                    &mut self.cluster,
-                    core_slot_id,
-                    prompt_ref,
-                    vision_ref,
-                    greedy_tok,
-                    self.metrics.as_deref(),
-                )?;
+        // Absorb target hidden-state taps post-prefill for synced drafter slots before snapshotting.
+        self.absorb_synced_prefill_slots(if sampled { 2 } else { 1 }, start_k, admitted)?;
+
+        for k in 0..admitted {
+            let idx = if sampled {
+                self.scratch.prefill_final_sampled_idx[start_k + k]
+            } else {
+                self.scratch.prefill_final_greedy_idx[start_k + k]
+            };
+            if self.active[idx].is_none() {
+                continue;
             }
-
-            if let Some(reason) = self.emit_token(idx, first_tok) {
+            if self.config.enable_prefix_cache {
+                let greedy_tok = self.scratch.out_tokens[k];
+                let (core_slot_id, prompt_ref, vision_ref, drafter_synced) = {
+                    let slot = self.active[idx].as_ref().expect("active slot");
+                    (
+                        slot.core_slot_id,
+                        slot.prompt_tokens.as_slice(),
+                        slot.vision_hashes.as_slice(),
+                        slot.drafter_state_synced,
+                    )
+                };
+                let _ = self
+                    .prefix_cache
+                    .cache_post_prefill_with_drafter_sync_exec(
+                        &mut self.cluster,
+                        core_slot_id,
+                        prompt_ref,
+                        vision_ref,
+                        greedy_tok,
+                        drafter_synced,
+                        self.metrics.as_deref(),
+                    )?;
+            }
+            if let Some(reason) = self.scratch.prefill_finish_reasons[k] {
                 self.finish_slot(idx, reason)?;
             }
         }
         Ok(())
     }
-}
 
-pub(crate) fn encode_vision_spans(
-    cluster: &mut CoreCluster,
-    payloads: &[VisionPayload],
-    skip_before_pos: u32,
-) -> Result<Vec<(u32, TrackedVisionSpan)>, AbiError> {
-    if payloads.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity(payloads.len());
-    for v in payloads {
-        if v.insert_token_pos < skip_before_pos {
-            continue;
+    fn absorb_synced_prefill_slots(
+        &mut self,
+        bucket: u8,
+        start_k: usize,
+        count: usize,
+    ) -> Result<(), EngineError> {
+        if !self.cluster.has_drafter() {
+            return Ok(());
         }
-        let span = cluster.vision_encode(
-            v.dtype,
-            v.width,
-            v.height,
-            v.channels,
-            v.insert_token_pos,
-            &v.data,
-        )?;
-        out.push((v.insert_token_pos, span));
+        self.scratch.commit_slot_ids.clear();
+        self.scratch.commit_accepted_counts.clear();
+        for k in 0..count {
+            let idx = match bucket {
+                0 => self.scratch.prefill_nonfinal_idx[start_k + k],
+                1 => self.scratch.prefill_final_greedy_idx[start_k + k],
+                _ => self.scratch.prefill_final_sampled_idx[start_k + k],
+            };
+            if self.active[idx]
+                .as_ref()
+                .is_some_and(|s| s.drafter_state_synced)
+            {
+                self.scratch.commit_slot_ids.push(self.scratch.slot_ids[k]);
+                self.scratch
+                    .commit_accepted_counts
+                    .push(self.scratch.row_counts[k]);
+            }
+        }
+        if !self.scratch.commit_slot_ids.is_empty() {
+            self.cluster.draft_absorb(
+                &self.scratch.commit_slot_ids,
+                &self.scratch.commit_accepted_counts,
+            )?;
+        }
+        Ok(())
     }
-    Ok(out)
 }

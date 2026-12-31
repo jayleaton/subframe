@@ -1,8 +1,8 @@
 //! Zero-dependency `subframe.toml` project manifest loader and auto-discovery.
 
 use rk_abi::{
-    CoreCreateConfig, CoreLaunchConfig, TopologyConfig, WeightLoadConfig, parse_comm_transport,
-    parse_kv_group_mode,
+    CoreCreateConfig, CoreLaunchConfig, SF_CORE_CREATE_FLAG_DETERMINISTIC, TopologyConfig,
+    WeightLoadConfig, parse_comm_transport, parse_kv_group_mode,
 };
 use rk_scheduler::SpecMode;
 use rk_tokenizer::ThinkTags;
@@ -26,14 +26,20 @@ pub(crate) struct Manifest {
     pub model_name: Option<String>,
     pub profile: Option<String>,
     pub device: Option<u32>,
+    pub deterministic: Option<bool>,
     pub drafter: Option<String>,
     pub spec_mode: Option<SpecMode>,
     pub topology: Option<TopologyConfig>,
+    pub topology_devices: Option<Vec<u32>>,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub max_batch_size: Option<usize>,
     pub max_context_tokens: Option<usize>,
     pub allow_reload: Option<bool>,
+    pub allow_teacher_force: Option<bool>,
+    pub enable_prefix_cache: Option<bool>,
+    pub prefill_chunk_cold: Option<usize>,
+    pub prefill_chunk_mixed: Option<usize>,
     pub reasoning_open: Option<String>,
     pub reasoning_close: Option<String>,
     pub burst_coalesce_ms: Option<u64>,
@@ -154,6 +160,7 @@ impl Manifest {
                     }
                 }
                 ("core", "device") => m.device = Some(parse_u32(val, line_no)?),
+                ("core", "deterministic") => m.deterministic = Some(parse_bool(val, line_no)?),
                 ("core", "drafter") => {
                     let s = parse_string(val, line_no)?;
                     m.drafter = Some(resolve_special_path(&s, base_dir, &["mock", "none", ""]));
@@ -239,6 +246,9 @@ impl Manifest {
                         .get_or_insert_with(TopologyConfig::default)
                         .rendezvous_addr = Some(parse_string(val, line_no)?);
                 }
+                ("topology", "devices") => {
+                    m.topology_devices = Some(parse_u32_array(val, line_no)?);
+                }
                 ("serve", "host") => m.host = Some(parse_string(val, line_no)?),
                 ("serve", "port") => m.port = Some(parse_u16(val, line_no)?),
                 ("serve", "max_batch_size") => m.max_batch_size = Some(parse_usize(val, line_no)?),
@@ -246,6 +256,30 @@ impl Manifest {
                     m.max_context_tokens = Some(parse_usize(val, line_no)?);
                 }
                 ("serve", "allow_reload") => m.allow_reload = Some(parse_bool(val, line_no)?),
+                ("serve", "allow_teacher_force") => {
+                    m.allow_teacher_force = Some(parse_bool(val, line_no)?);
+                }
+                ("serve", "enable_prefix_cache") => {
+                    m.enable_prefix_cache = Some(parse_bool(val, line_no)?);
+                }
+                ("serve", "prefill_chunk_cold") => {
+                    let v = parse_usize(val, line_no)?;
+                    if v == 0 {
+                        return Err(format!(
+                            "line {line_no}: [serve].prefill_chunk_cold must be >= 1"
+                        ));
+                    }
+                    m.prefill_chunk_cold = Some(v);
+                }
+                ("serve", "prefill_chunk_mixed") => {
+                    let v = parse_usize(val, line_no)?;
+                    if v == 0 {
+                        return Err(format!(
+                            "line {line_no}: [serve].prefill_chunk_mixed must be >= 1"
+                        ));
+                    }
+                    m.prefill_chunk_mixed = Some(v);
+                }
                 ("serve", "reasoning_open") => {
                     let s = parse_string(val, line_no)?;
                     if s.is_empty() {
@@ -314,7 +348,11 @@ impl Manifest {
                 device_index,
                 max_batch_slots,
                 max_seq_len,
-                flags: 0,
+                flags: if manifest.and_then(|m| m.deterministic).unwrap_or(false) {
+                    SF_CORE_CREATE_FLAG_DETERMINISTIC
+                } else {
+                    0
+                },
                 topology: manifest.and_then(|m| m.topology.clone()),
                 core_options_json: manifest.and_then(|m| m.core_options_json.clone()),
             },
@@ -485,6 +523,35 @@ fn parse_bool(val: &str, line_no: usize) -> Result<bool, String> {
         "false" => Ok(false),
         other => Err(format!("line {line_no}: invalid bool `{other}`")),
     }
+}
+
+fn parse_u32_array(val: &str, line_no: usize) -> Result<Vec<u32>, String> {
+    let trimmed = val.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return Err(format!(
+            "line {line_no}: expected integer array `[d0, d1, ...]`, got `{val}`"
+        ));
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return Err(format!(
+            "line {line_no}: [topology].devices must contain at least one device index"
+        ));
+    }
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        out.push(parse_u32(item, line_no)?);
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "line {line_no}: [topology].devices must contain at least one device index"
+        ));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

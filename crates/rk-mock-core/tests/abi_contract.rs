@@ -2,8 +2,9 @@
 
 use rk_abi::{
     AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, SF_BACKEND_CPU_MOCK,
-    SF_DRAFTER_FLAG_EMITS_CONFIDENCES, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
-    SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SF_DTYPE_U8, SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS,
+    SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB, SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+    SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
+    SF_DRAFTER_FLAG_SUPPORTS_SPILL, SF_DTYPE_U8, SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS,
     SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_PREFILL_NO_LOGITS,
     SF_STEP_FLAG_RETURN_TOPK, SF_STEP_FLAG_USE_MTP, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY,
     SfPhaseSample, StatusCode, StepInputView, StepOutputView, StepTelemetryView, WeightLoadConfig,
@@ -313,12 +314,19 @@ fn run_full_abi_suite(lib: Arc<CoreLibrary>) {
         SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
             | SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
             | SF_DRAFTER_FLAG_EMITS_CONFIDENCES
+            | SF_DRAFTER_FLAG_SUPPORTS_SPILL
+            | SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB
     );
 
     // Post-prefill absorb passes chunk_tokens (10)
     drafter
         .absorb(&[s_spec], &[10])
         .expect("post-prefill absorb");
+
+    // Verify drafter spill/restore round-trip preserves slot state and rejects spilled ops.
+    drafter.spill_slot(s_spec).expect("draft_spill");
+    assert!(drafter.absorb(&[s_spec], &[1]).is_err());
+    drafter.restore_slot(s_spec).expect("draft_restore");
 
     // Verify 0-commit rollback path leaves slot cleanly at pos 10
     let mut rollback_out = [0u32; 4];

@@ -1,6 +1,7 @@
 //! Pluggable output codec port (`OutputCodec` / `OutputCodecStream`) for assistant reasoning
 //! splitting and tool-call extraction across both streaming SSE and buffered JSON chat responses.
 
+use crate::channel_framing::{ChannelFramingStripper, strip_channel_framing};
 use crate::tools::{StreamToolDelta, StreamingToolParser, ToolCallOutput, extract_tool_calls};
 use rk_tokenizer::{ThinkSplitter, ThinkTags, split_think_with_tags_in_think};
 
@@ -96,14 +97,20 @@ pub struct DefaultOutputCodec;
 
 struct DefaultOutputCodecStream {
     think: ThinkSplitter,
+    channel: ChannelFramingStripper,
     tool_parser: StreamingToolParser,
 }
 
 impl OutputCodecStream for DefaultOutputCodecStream {
     fn push(&mut self, piece: &str) -> OutputStreamDelta {
         let d = self.think.push(piece);
-        let td = if !d.content.is_empty() {
-            self.tool_parser.push(&d.content)
+        let visible = if !d.content.is_empty() {
+            self.channel.push(&d.content)
+        } else {
+            String::new()
+        };
+        let td = if !visible.is_empty() {
+            self.tool_parser.push(&visible)
         } else {
             StreamToolDelta::default()
         };
@@ -116,8 +123,14 @@ impl OutputCodecStream for DefaultOutputCodecStream {
 
     fn finish(&mut self) -> OutputStreamDelta {
         let d = self.think.finish();
-        let mut td = if !d.content.is_empty() {
-            self.tool_parser.push(&d.content)
+        let mut visible = if !d.content.is_empty() {
+            self.channel.push(&d.content)
+        } else {
+            String::new()
+        };
+        visible.push_str(&self.channel.finish());
+        let mut td = if !visible.is_empty() {
+            self.tool_parser.push(&visible)
         } else {
             StreamToolDelta::default()
         };
@@ -152,6 +165,7 @@ impl OutputCodec for DefaultOutputCodec {
                 cfg.think_tags.cloned(),
                 think_open_in_prompt,
             ),
+            channel: ChannelFramingStripper::new(),
             tool_parser: StreamingToolParser::new(cfg.allow_tools),
         })
     }
@@ -160,7 +174,8 @@ impl OutputCodec for DefaultOutputCodec {
         let think_open_in_prompt = detect_think_open_in_prompt(cfg.prompt_text, cfg.think_tags);
         let (reasoning_content, visible) =
             split_think_with_tags_in_think(raw_text, cfg.think_tags, think_open_in_prompt);
-        let (content, tool_calls) = extract_tool_calls(&visible, cfg.allow_tools);
+        let cleaned = strip_channel_framing(&visible);
+        let (content, tool_calls) = extract_tool_calls(&cleaned, cfg.allow_tools);
         ParsedOutput {
             reasoning_content,
             content,

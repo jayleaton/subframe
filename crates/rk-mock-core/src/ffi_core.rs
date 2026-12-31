@@ -12,11 +12,11 @@ use rk_abi::{
     SF_ABI_VERSION, SF_ABI_VERSION_MAJOR, SF_BACKEND_CPU_MOCK, SF_CORE_CAP_BATCHED_PREFILL,
     SF_CORE_CAP_DETERMINISTIC, SF_CORE_CAP_EXT_DRAFTER, SF_CORE_CAP_IN_MODEL_MTP,
     SF_CORE_CAP_LOGITS_TOPK, SF_CORE_CAP_SLOT_COW, SF_CORE_CAP_SLOT_SPILL,
-    SF_CORE_CAP_VISION_ENCODE, SF_DEV_FLAG_UNIFIED_MEMORY, SF_ERR_ABI_MISMATCH,
-    SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_ERR_NO_FREE_SLOTS,
-    SF_ERR_STATE_NOT_REPLAYABLE, SF_EXEC_MULTIMODAL_LM, SF_FMT_CUSTOM, SF_OK, SF_STATE_PAGED_KV,
-    SF_STATE_RECURRENT_REPLAY, SF_STATE_RECURRENT_SSM, SF_VISION_HOST_STAGED, SfCore,
-    SfCoreCreateParams, SfDeviceCaps, SfIsaCaps, SfModelDesc, SfSlotStats, SfStatus,
+    SF_CORE_CAP_VISION_ENCODE, SF_CORE_CREATE_FLAG_DETERMINISTIC, SF_DEV_FLAG_UNIFIED_MEMORY,
+    SF_ERR_ABI_MISMATCH, SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT,
+    SF_ERR_NO_FREE_SLOTS, SF_ERR_STATE_NOT_REPLAYABLE, SF_EXEC_MULTIMODAL_LM, SF_FMT_CUSTOM, SF_OK,
+    SF_STATE_PAGED_KV, SF_STATE_RECURRENT_REPLAY, SF_STATE_RECURRENT_SSM, SF_VISION_HOST_STAGED,
+    SfCore, SfCoreCreateParams, SfDeviceCaps, SfIsaCaps, SfModelDesc, SfSlotStats, SfStatus,
     SfWeightLoadParams, write_fixed_c_str,
 };
 
@@ -145,8 +145,8 @@ pub(crate) unsafe extern "C" fn mock_core_create(
         set_thread_error("mock CPU core only supports device_index 0");
         return SF_ERR_INVALID_ARG;
     }
-    if p.flags != 0 {
-        set_thread_error("reserved SfCoreCreateParams.flags must be 0 in v1.0");
+    if (p.flags & !SF_CORE_CREATE_FLAG_DETERMINISTIC) != 0 {
+        set_thread_error("unknown SfCoreCreateParams.flags bits");
         return SF_ERR_INVALID_ARG;
     }
     let max_slots = if p.max_batch_slots == 0 {

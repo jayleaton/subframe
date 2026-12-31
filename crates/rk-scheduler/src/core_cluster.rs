@@ -95,6 +95,28 @@ impl CoreCluster {
     }
 
     #[inline]
+    pub(crate) fn slot_commit_and_absorb(
+        &mut self,
+        slot_ids: &[u32],
+        accepted_tokens: &[u32],
+    ) -> Result<(), AbiError> {
+        if let Some(coord) = self.coordinator.as_mut() {
+            coord.slot_commit_and_absorb(
+                &mut self.core,
+                self.drafter.as_mut(),
+                slot_ids,
+                accepted_tokens,
+            )
+        } else {
+            self.core.slot_commit_batch(slot_ids, accepted_tokens)?;
+            if let Some(drafter) = self.drafter.as_mut() {
+                drafter.absorb(slot_ids, accepted_tokens)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[inline]
     pub(crate) fn step(
         &mut self,
         input: &StepInputView<'_>,
@@ -195,6 +217,53 @@ impl CoreCluster {
                 pos_offsets,
                 anchor_tokens,
                 target_widths,
+                flags,
+                out_draft_tokens,
+                out_widths,
+                out_confidences,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn draft_propose_sampled(
+        &mut self,
+        slot_ids: &[u32],
+        pos_offsets: &[u32],
+        anchor_tokens: &[u32],
+        target_widths: &[u32],
+        slot_sampling: &[SfSlotSamplingParamsV1],
+        flags: u32,
+        out_draft_tokens: &mut [u32],
+        out_widths: &mut [u32],
+        out_confidences: Option<&mut [f32]>,
+    ) -> Result<(), AbiError> {
+        let Some(drafter) = self.drafter.as_mut() else {
+            return Err(AbiError::Unsupported(
+                "draft_propose_sampled without drafter",
+            ));
+        };
+        if let Some(coord) = self.coordinator.as_mut() {
+            coord.draft_propose_sampled(
+                drafter,
+                slot_ids,
+                pos_offsets,
+                anchor_tokens,
+                target_widths,
+                Some(slot_sampling),
+                flags,
+                out_draft_tokens,
+                out_widths,
+                out_confidences,
+            )
+        } else {
+            drafter.propose_sampled(
+                slot_ids,
+                pos_offsets,
+                anchor_tokens,
+                target_widths,
+                slot_sampling,
                 flags,
                 out_draft_tokens,
                 out_widths,
@@ -331,6 +400,30 @@ impl KvSlotExecutor for CoreCluster {
     #[inline]
     fn draft_reset_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
         CoreCluster::draft_reset_slot(self, slot_id)
+    }
+
+    #[inline]
+    fn draft_spill_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let Some(drafter) = self.drafter.as_mut() else {
+            return Ok(());
+        };
+        if let Some(coord) = self.coordinator.as_mut() {
+            coord.draft_spill_slot(drafter, slot_id)
+        } else {
+            drafter.spill_slot(slot_id)
+        }
+    }
+
+    #[inline]
+    fn draft_restore_slot(&mut self, slot_id: u32) -> Result<(), AbiError> {
+        let Some(drafter) = self.drafter.as_mut() else {
+            return Ok(());
+        };
+        if let Some(coord) = self.coordinator.as_mut() {
+            coord.draft_restore_slot(drafter, slot_id)
+        } else {
+            drafter.restore_slot(slot_id)
+        }
     }
 }
 

@@ -1,0 +1,151 @@
+/*
+ * q4_w10_dense.hip — Wave 10 GFX12 small/mid-M (M=1..64) native EXL3 WMMA dense projections.
+ *   - M <= 16 & narrow (tot_nb <= 128): fused-rot mm16_body (1 launch).
+ *   - M = 17..64 OR wide (tot_nb > 128, e.g. lm_head): pre-rotated FP16 mm_pr_body<K2, MT=1/2/4>
+ *     (1x FWHT128 into L2-resident xh, 4 KiB LDS, ZERO K-loop barriers, 1x weight read across all rows).
+ */
+#define TF_WAVE 32
+#define TF_MATRIX 1
+#define TF_DOT2_BF16 1
+
+#include "../q4_w10_api.hpp"
+#include "exl3/mm32.hpp"
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm16_rot_k12_w4(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm16_body<12, true, 4>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm16_rot_k16_w4(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm16_body<16, true, 4>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_rot_f16_group(const tf_exl3::Exl3PrRotArgs a) {
+    tf_exl3::mm_rot_f16_group_body(a);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k12_mt1(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<12, 1>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k16_mt1(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<16, 1>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k12_mt2(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<12, 2>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k16_mt2(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<16, 2>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k12_mt4(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<12, 4>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_k16_mt4(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<16, 4>(a, (int)blockIdx.x);
+}
+
+int q4_w10_mm16_dense(
+    const void *x_bf16, int count,
+    const void *const *t_ptrs, const void *const *suh_ptrs, const void *const *svh_ptrs,
+    void *const *y_ptrs, const uint32_t *ns, int y_is_f32,
+    uint32_t halves, uint32_t M, uint32_t K,
+    Q4W10Scratch *sc, hipStream_t stream
+) {
+    if (M == 0u || M > 64u || count < 1 || count > 4 || (K & 127u) != 0u) return 0;
+    if (halves != 12u && halves != 16u) return 0;
+    if (sc == nullptr || sc->arena == nullptr || sc->exl3_flags == nullptr) return 0;
+
+    tf_exl3::Exl3MmArgs a{};
+    a.nb_prefix[0] = 0;
+    for (int i = 0; i < count; ++i) {
+        if ((ns[i] & 127u) != 0u) return 0;
+        a.x[i] = x_bf16;
+        a.suh[i] = (const __half *)suh_ptrs[i];
+        a.T[i] = (const uint32_t *)t_ptrs[i];
+        a.stride_k[i] = (long long)((ns[i] / 4u) * halves);
+        a.stride_nb[i] = (long long)(32u * halves);
+        a.svh[i] = (const __half *)svh_ptrs[i];
+        a.y[i] = y_ptrs[i];
+        a.N[i] = (int)ns[i];
+        a.nb_prefix[i + 1] = a.nb_prefix[i] + (int)(ns[i] >> 7u);
+    }
+    const uint32_t tot_nb = (uint32_t)a.nb_prefix[count];
+    if (tot_nb == 0u || tot_nb > 16384u) return 0;
+
+    const bool use_pr = (M >= 17u) || (tot_nb > 128u);
+    const size_t xh_one = ((size_t)M * K * sizeof(uint16_t) + 255u) & ~size_t(255u);
+    const size_t rot_bytes = use_pr ? (xh_one * (size_t)count) : 0u;
+    if (rot_bytes > sc->arena_bytes) return 0;
+    const size_t z_avail = sc->arena_bytes - rot_bytes;
+
+    /* Pick R9700 optimal split-K to saturate all 64 CUs (>= 2 WGs/CU on narrow TP=1 & TP=2 projections). */
+    uint32_t sk = 1u;
+    if (tot_nb <= 32u && K >= 2048u && (K % 1024u) == 0u) {
+        sk = 8u;
+    } else if (tot_nb <= 64u && K >= 2048u && (K % 512u) == 0u) {
+        sk = 4u;
+    } else if (tot_nb <= 128u) {
+        if (K >= 4096u && (K % 512u) == 0u) sk = 4u;
+        else if (K >= 2048u && (K % 256u) == 0u) sk = 2u;
+    }
+    const uint32_t kslice_mask = use_pr ? 127u : 63u;
+    while (sk > 1u) {
+        const size_t z_bytes = (size_t)sk * M * tot_nb * 128u * sizeof(float);
+        if (z_bytes <= z_avail && ((K / sk) & kslice_mask) == 0u && (K / sk) >= 128u) break;
+        sk >>= 1u;
+    }
+
+    a.z = (float *)sc->arena;
+    a.flags = sc->exl3_flags;
+    a.x_kind = 2; /* BF16 */
+    a.y_kind = y_is_f32 ? 0 : 2;
+    a.M = (int)M;
+    a.K = (int)K;
+    a.SK = (int)sk;
+    a.count = count;
+
+    dim3 grid(tot_nb, sk, 1u);
+    if (!use_pr) {
+        if (halves == 12u) tf_exl3_mm16_rot_k12_w4<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm16_rot_k16_w4<<<grid, 256u, 0, stream>>>(a);
+        return 1;
+    }
+
+    uint8_t *xh_base = (uint8_t *)sc->arena + z_avail;
+    tf_exl3::Exl3PrRotArgs ra{};
+    ra.x = x_bf16;
+    ra.count = count;
+    ra.x_kind = 2;
+    ra.M = (int)M;
+    ra.K = (int)K;
+    for (int i = 0; i < count; ++i) {
+        ra.suh[i] = (const __half *)suh_ptrs[i];
+        ra.xh[i] = (__half *)(xh_base + (size_t)i * xh_one);
+        a.x[i] = ra.xh[i];
+    }
+    tf_exl3_mm_rot_f16_group<<<dim3(K >> 7u, (M + 7u) >> 3u, (uint32_t)count), 256u, 0, stream>>>(ra);
+
+    if (M <= 16u) {
+        if (halves == 12u) tf_exl3_mm_pr_k12_mt1<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm_pr_k16_mt1<<<grid, 256u, 0, stream>>>(a);
+    } else if (M <= 32u) {
+        if (halves == 12u) tf_exl3_mm_pr_k12_mt2<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm_pr_k16_mt2<<<grid, 256u, 0, stream>>>(a);
+    } else {
+        if (halves == 12u) tf_exl3_mm_pr_k12_mt4<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm_pr_k16_mt4<<<grid, 256u, 0, stream>>>(a);
+    }
+    return 1;
+}

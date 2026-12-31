@@ -78,6 +78,7 @@ macro_rules! parity_suite {
         rk_only_structs { $( $rt:ident { $( $rf:ident ),+ $(,)? } ),+ $(,)? }
         i64_consts { $( $ic:ident ),+ $(,)? }
         u64_consts { $( $uc:ident ),+ $(,)? }
+        rk_only_u64_consts { $( $ruc:ident ),+ $(,)? }
     ) => {{
         let mut probe_body = String::new();
         $(
@@ -90,6 +91,7 @@ macro_rules! parity_suite {
         )+
         $( let _ = writeln!(probe_body, "P_I64({});", stringify!($ic)); )+
         $( let _ = writeln!(probe_body, "P_U64({});", stringify!($uc)); )+
+        $( let _ = writeln!(probe_body, "P_U64({});", stringify!($ruc)); )+
 
         let c = run_c11_probe(&probe_body);
 
@@ -158,6 +160,10 @@ macro_rules! parity_suite {
                 stringify!($uc)
             );
         )+
+        $(
+            let expected = c[concat!("const.", stringify!($ruc))].as_str();
+            assert_eq!($ruc.to_string(), expected, "rk_abi const {}", stringify!($ruc));
+        )+
     }};
 }
 
@@ -208,13 +214,23 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
                 slot_free, slot_reset, slot_clone_cow, slot_snapshot, slot_commit_batch,
                 slot_rollback, slot_spill, slot_restore, slot_stats, step, draft_load,
                 draft_destroy, draft_reset_slot, draft_clone_slot, draft_absorb, draft_propose,
-                vision_encode, vision_span_free,
+                draft_spill, draft_restore, vision_encode, vision_span_free,
             },
         }
         rk_only_structs {
             SfExtensionHeader { struct_size, abi_version },
             SfSlotSamplingParamsV1 { temperature, top_p, min_p, top_k, seed },
             SfSamplingStepExtV1 { header, step_sampled },
+            SfDraftProposeSampledExtV1 { header, draft_propose_sampled },
+            SfWarmupParamsV1 {
+                struct_size, abi_version, max_batch_slots, max_seq_len, max_draft_width, flags,
+            },
+            SfWarmupExtV1 { header, core_warmup },
+            SfCoreLimitsV1 {
+                struct_size, abi_version, max_verify_tokens, max_logit_rows, max_prefill_tokens,
+                flags,
+            },
+            SfCoreLimitsExtV1 { header, core_query_limits },
             SfDraftLoadParams { max_draft_width, flags, drafter_dir },
             SfDrafterDesc { max_draft_width, step1_width, est_draft_us, drafter_flags },
             SfDraftProposeInput {
@@ -259,13 +275,18 @@ fn c11_header_matches_rk_abi_and_rust_template_abi_byte_for_byte() {
             SF_CORE_CAP_SLOT_COW, SF_CORE_CAP_SLOT_SPILL, SF_CORE_CAP_IN_MODEL_MTP,
             SF_CORE_CAP_EXT_DRAFTER, SF_CORE_CAP_VISION_ENCODE, SF_CORE_CAP_LOGITS_TOPK,
             SF_CORE_CAP_BATCHED_PREFILL, SF_CORE_CAP_DETERMINISTIC,
+            SF_CORE_CREATE_FLAG_DETERMINISTIC,
             SF_STEP_PREFILL, SF_STEP_DECODE, SF_STEP_VERIFY_REPLAY,
             SF_STEP_FLAG_DETERMINISTIC, SF_STEP_FLAG_USE_MTP, SF_STEP_FLAG_RETURN_TOPK,
             SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_ALL_ROW_LOGITS,
             SF_STEP_FLAG_PREFILL_NO_LOGITS,
             SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
-            SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+            SF_DRAFTER_FLAG_EMITS_CONFIDENCES, SF_DRAFTER_FLAG_SUPPORTS_SPILL,
+            SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB,
             SF_DTYPE_U8, SF_DTYPE_FP16, SF_DTYPE_BF16, SF_DTYPE_FP32,
+        }
+        rk_only_u64_consts {
+            SF_WARMUP_FLAG_DETERMINISTIC,
         }
     }
 }

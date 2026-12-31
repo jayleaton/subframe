@@ -5,9 +5,11 @@ use crate::consts::{SF_ABI_VERSION_MAJOR, SF_OK};
 use crate::error::{AbiError, StatusCode};
 use crate::types::{SfDeviceCaps, SfIsaCaps};
 use crate::vtable::{
-    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SF_EXT_SAMPLING_STEP_V1,
-    SfCoreExportV1Fn, SfCoreQueryExtensionV1Fn, SfCoreVtableV1, SfExtensionHeader,
-    SfSamplingStepExtV1, SfSamplingStepFn,
+    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SF_EXT_CORE_LIMITS_V1,
+    SF_EXT_SAMPLED_DRAFT_V1, SF_EXT_SAMPLING_STEP_V1, SF_EXT_WARMUP_V1, SfCoreExportV1Fn,
+    SfCoreLimitsExtV1, SfCoreQueryExtensionV1Fn, SfCoreQueryLimitsFn, SfCoreVtableV1,
+    SfCoreWarmupFn, SfDraftProposeSampledExtV1, SfDraftProposeSampledFn, SfExtensionHeader,
+    SfSamplingStepExtV1, SfSamplingStepFn, SfWarmupExtV1,
 };
 use core::ffi::{CStr, c_char, c_void};
 use core::mem::size_of;
@@ -22,6 +24,9 @@ pub struct CoreLibrary {
     vtable: *const SfCoreVtableV1,
     query_extension: Option<SfCoreQueryExtensionV1Fn>,
     sampling_step_ext: Option<SfSamplingStepFn>,
+    draft_propose_sampled_ext: Option<SfDraftProposeSampledFn>,
+    warmup_ext: Option<SfCoreWarmupFn>,
+    core_limits_ext: Option<SfCoreQueryLimitsFn>,
 }
 
 // SAFETY: `CoreLibrary` only owns the immutable vtable pointer and OS shared-library
@@ -70,12 +75,18 @@ impl CoreLibrary {
         };
 
         let sampling_step_ext = resolve_sampling_step_ext(query_extension)?;
+        let draft_propose_sampled_ext = resolve_draft_propose_sampled_ext(query_extension)?;
+        let warmup_ext = resolve_warmup_ext(query_extension)?;
+        let core_limits_ext = resolve_core_limits_ext(query_extension)?;
 
         Ok(Arc::new(Self {
             _dynamic: Some(lib),
             vtable: vtable_ptr,
             query_extension,
             sampling_step_ext,
+            draft_propose_sampled_ext,
+            warmup_ext,
+            core_limits_ext,
         }))
     }
 
@@ -102,11 +113,17 @@ impl CoreLibrary {
         let ptr = ptr::from_ref(vtable);
         validate_vtable_ptr(ptr)?;
         let sampling_step_ext = resolve_sampling_step_ext(query_extension)?;
+        let draft_propose_sampled_ext = resolve_draft_propose_sampled_ext(query_extension)?;
+        let warmup_ext = resolve_warmup_ext(query_extension)?;
+        let core_limits_ext = resolve_core_limits_ext(query_extension)?;
         Ok(Arc::new(Self {
             _dynamic: None,
             vtable: ptr,
             query_extension,
             sampling_step_ext,
+            draft_propose_sampled_ext,
+            warmup_ext,
+            core_limits_ext,
         }))
     }
 
@@ -175,6 +192,42 @@ impl CoreLibrary {
         self.sampling_step_ext
     }
 
+    #[inline]
+    #[must_use]
+    pub fn has_sampled_draft_ext(&self) -> bool {
+        self.draft_propose_sampled_ext.is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn draft_propose_sampled_fn(&self) -> Option<SfDraftProposeSampledFn> {
+        self.draft_propose_sampled_ext
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_warmup_ext(&self) -> bool {
+        self.warmup_ext.is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn warmup_fn(&self) -> Option<SfCoreWarmupFn> {
+        self.warmup_ext
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_core_limits_ext(&self) -> bool {
+        self.core_limits_ext.is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn core_limits_fn(&self) -> Option<SfCoreQueryLimitsFn> {
+        self.core_limits_ext
+    }
+
     /// Safely retrieve the calling thread's last error via `core_last_error(NULL)`.
     #[must_use]
     pub fn last_thread_error(&self) -> String {
@@ -227,32 +280,104 @@ pub(crate) fn c_error_ptr_to_string(ptr: *const c_char) -> String {
         .into_owned()
 }
 
-fn resolve_sampling_step_ext(
+fn resolve_extension_ptr(
     query_extension: Option<SfCoreQueryExtensionV1Fn>,
-) -> Result<Option<SfSamplingStepFn>, AbiError> {
+    ext_id: &str,
+    descriptor: &'static str,
+    min_size: usize,
+) -> Result<Option<*const c_void>, AbiError> {
     let Some(query_fn) = query_extension else {
         return Ok(None);
     };
-    let c_id = CString::new(SF_EXT_SAMPLING_STEP_V1).expect("static ext_id has no NUL");
+    let c_id = CString::new(ext_id).expect("static ext_id has no NUL");
     // SAFETY: `c_id` is a valid NUL-terminated C string and `query_fn` lives as long as `CoreLibrary`.
     let ptr = unsafe { query_fn(c_id.as_ptr()) };
     if ptr.is_null() {
         return Ok(None);
     }
-    let min_size = size_of::<SfSamplingStepExtV1>();
     // SAFETY: Extension tables start with `SfExtensionHeader`.
     let header = unsafe { ptr.cast::<SfExtensionHeader>().read() };
-    validate_descriptor_header(
+    validate_descriptor_header(descriptor, header.struct_size, min_size, header.abi_version)?;
+    Ok(Some(ptr))
+}
+
+fn resolve_sampling_step_ext(
+    query_extension: Option<SfCoreQueryExtensionV1Fn>,
+) -> Result<Option<SfSamplingStepFn>, AbiError> {
+    let Some(ptr) = resolve_extension_ptr(
+        query_extension,
+        SF_EXT_SAMPLING_STEP_V1,
         "SfSamplingStepExtV1",
-        header.struct_size,
-        min_size,
-        header.abi_version,
-    )?;
+        size_of::<SfSamplingStepExtV1>(),
+    )?
+    else {
+        return Ok(None);
+    };
     // SAFETY: `header.struct_size >= size_of::<SfSamplingStepExtV1>()`.
     let table = unsafe { &*ptr.cast::<SfSamplingStepExtV1>() };
     let f = table
         .step_sampled
         .ok_or(AbiError::MissingRequiredFn("step_sampled"))?;
+    Ok(Some(f))
+}
+
+fn resolve_draft_propose_sampled_ext(
+    query_extension: Option<SfCoreQueryExtensionV1Fn>,
+) -> Result<Option<SfDraftProposeSampledFn>, AbiError> {
+    let Some(ptr) = resolve_extension_ptr(
+        query_extension,
+        SF_EXT_SAMPLED_DRAFT_V1,
+        "SfDraftProposeSampledExtV1",
+        size_of::<SfDraftProposeSampledExtV1>(),
+    )?
+    else {
+        return Ok(None);
+    };
+    // SAFETY: `header.struct_size >= size_of::<SfDraftProposeSampledExtV1>()`.
+    let table = unsafe { &*ptr.cast::<SfDraftProposeSampledExtV1>() };
+    let f = table
+        .draft_propose_sampled
+        .ok_or(AbiError::MissingRequiredFn("draft_propose_sampled"))?;
+    Ok(Some(f))
+}
+
+fn resolve_warmup_ext(
+    query_extension: Option<SfCoreQueryExtensionV1Fn>,
+) -> Result<Option<SfCoreWarmupFn>, AbiError> {
+    let Some(ptr) = resolve_extension_ptr(
+        query_extension,
+        SF_EXT_WARMUP_V1,
+        "SfWarmupExtV1",
+        size_of::<SfWarmupExtV1>(),
+    )?
+    else {
+        return Ok(None);
+    };
+    // SAFETY: `header.struct_size >= size_of::<SfWarmupExtV1>()`.
+    let table = unsafe { &*ptr.cast::<SfWarmupExtV1>() };
+    let f = table
+        .core_warmup
+        .ok_or(AbiError::MissingRequiredFn("core_warmup"))?;
+    Ok(Some(f))
+}
+
+fn resolve_core_limits_ext(
+    query_extension: Option<SfCoreQueryExtensionV1Fn>,
+) -> Result<Option<SfCoreQueryLimitsFn>, AbiError> {
+    let Some(ptr) = resolve_extension_ptr(
+        query_extension,
+        SF_EXT_CORE_LIMITS_V1,
+        "SfCoreLimitsExtV1",
+        size_of::<SfCoreLimitsExtV1>(),
+    )?
+    else {
+        return Ok(None);
+    };
+    // SAFETY: `header.struct_size >= size_of::<SfCoreLimitsExtV1>()`.
+    let table = unsafe { &*ptr.cast::<SfCoreLimitsExtV1>() };
+    let f = table
+        .core_query_limits
+        .ok_or(AbiError::MissingRequiredFn("core_query_limits"))?;
     Ok(Some(f))
 }
 
@@ -315,6 +440,8 @@ fn validate_vtable_ptr(ptr: *const SfCoreVtableV1) -> Result<(), AbiError> {
         vt.draft_clone_slot.is_some(),
         vt.draft_absorb.is_some(),
         vt.draft_propose.is_some(),
+        vt.draft_spill.is_some(),
+        vt.draft_restore.is_some(),
     ];
     if drafter.iter().any(|&p| p) && !drafter.iter().all(|&p| p) {
         return Err(AbiError::IncompleteOptionalGroup("draft_*"));

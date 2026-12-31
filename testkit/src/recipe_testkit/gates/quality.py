@@ -31,10 +31,10 @@ NOT_STATED = "NOT STATED"
 ROOM = 512
 
 
-def greedy(messages: list, max_tokens: int, **extra) -> dict:
+def greedy(messages: list, max_tokens: int, *, thinking_room: int = ROOM, **extra) -> dict:
     return {
         "messages": messages,
-        "max_tokens": max_tokens + ROOM,
+        "max_tokens": max_tokens + max(0, int(thinking_room)),
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": False},
         **extra,
@@ -54,10 +54,13 @@ def degenerate(text: str) -> str | None:
     return None
 
 
-def canary(client: Client) -> GateResult:
+def canary(client: Client, thinking_room: int = ROOM) -> GateResult:
     nonce, bad = uuid.uuid4().hex[:8], []
     for name, prompt, tokens, expect in PROBES:
-        reply = client.post(CHAT, greedy([{"role": "user", "content": f"[canary {nonce}] {prompt}"}], tokens))
+        reply = client.post(
+            CHAT,
+            greedy([{"role": "user", "content": f"[canary {nonce}] {prompt}"}], tokens, thinking_room=thinking_room),
+        )
         why = (
             reply.error
             or degenerate(reply.text)
@@ -82,10 +85,12 @@ def load_mmlu(path: Path) -> list[dict]:
     return rows
 
 
-def mmlu(client: Client, rows: list[dict], minimum: float) -> GateResult:
+def mmlu(client: Client, rows: list[dict], minimum: float, thinking_room: int = ROOM) -> GateResult:
     right = 0
     for row in rows:
-        reply = client.post(CHAT, greedy([{"role": "user", "content": mmlu_prompt(row)}], 8))
+        reply = client.post(
+            CHAT, greedy([{"role": "user", "content": mmlu_prompt(row)}], 8, thinking_room=thinking_room)
+        )
         found = re.search(r"\b([ABCD])\b", reply.text)
         right += bool(found and found[1] == row["answer"])
     share = right / len(rows)
@@ -100,20 +105,20 @@ def load_chains(path: Path) -> list[dict]:
     return chains
 
 
-def tools(client: Client, chains: list[dict]) -> GateResult:
+def tools(client: Client, chains: list[dict], thinking_room: int = ROOM) -> GateResult:
     bad = []
     for chain in chains:
-        why = run_chain(client, chain)
+        why = run_chain(client, chain, thinking_room=thinking_room)
         if why:
             bad.append(f"{chain['name']}: {why}")
     line = f"{len(chains) - len(bad)}/{len(chains)} chains" + "".join("; " + b for b in bad)
     return GateResult("tools", not bad, line, metrics={"passed": len(chains) - len(bad), "chains": len(chains)})
 
 
-def run_chain(client: Client, chain: dict) -> str | None:
+def run_chain(client: Client, chain: dict, thinking_room: int = ROOM) -> str | None:
     messages = list(chain["messages"])
     for i, step in enumerate(chain["steps"] + [None]):
-        reply = client.post(CHAT, greedy(messages, 256, tools=chain["tools"]))
+        reply = client.post(CHAT, greedy(messages, 256, thinking_room=thinking_room, tools=chain["tools"]))
         if reply.error:
             return f"step {i}: {reply.error}"
         if step is None:
@@ -175,12 +180,20 @@ def abstains(reply: str) -> bool:
     return " ".join(re.sub(r"[\W_]+", " ", reply).split()).upper() == NOT_STATED
 
 
-def grounded(client: Client, rows: list[dict], minimum: float, max_fabricated: int) -> GateResult:
+def grounded(
+    client: Client,
+    rows: list[dict],
+    minimum: float,
+    max_fabricated: int,
+    thinking_room: int = ROOM,
+) -> GateResult:
     answerable = [r for r in rows if r["answer"] is not None]
     right = abstained = 0
     fabricated = []
     for row in rows:
-        reply = client.post(CHAT, greedy([{"role": "user", "content": grounded_prompt(row)}], 32)).text
+        reply = client.post(
+            CHAT, greedy([{"role": "user", "content": grounded_prompt(row)}], 32, thinking_room=thinking_room)
+        ).text
         if row["answer"] is None:
             if not abstains(reply):
                 fabricated.append(f"{row['name']}: {reply[:40]!r}")

@@ -192,8 +192,10 @@ pub(crate) struct ActiveSlot {
     pub(crate) ignore_eos: bool,
     pub(crate) stop_token_ids: Vec<u32>,
     pub(crate) allow_speculation: bool,
+    pub(crate) drafter_state_synced: bool,
     pub(crate) first_decode_step: bool,
     pub(crate) in_verify: bool,
+    pub(crate) seed: u64,
     pub(crate) rng: SplitMix64,
     pub(crate) hasher: TokenHasher,
     pub(crate) spec_drafted: u64,
@@ -203,6 +205,8 @@ pub(crate) struct ActiveSlot {
     pub(crate) mtp_bonus_emitted: u64,
     pub(crate) mtp_bonus_delivered: u64,
     pub(crate) spec_accept_ema: f32,
+    pub(crate) spec_acc_ema: f32,
+    pub(crate) spec_trials_ema: f32,
     pub(crate) cancel_flag: Arc<AtomicBool>,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) sender: NotifyingSender,
@@ -220,6 +224,7 @@ pub(crate) struct WaitingRequest {
 }
 
 impl WaitingRequest {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn into_active_slot(
         self,
         core_slot_id: u32,
@@ -227,6 +232,7 @@ impl WaitingRequest {
         vision_spans: Vec<(u32, TrackedVisionSpan)>,
         matched_tokens: usize,
         allow_speculation: bool,
+        drafter_state_synced: bool,
         seed: u64,
     ) -> ActiveSlot {
         ActiveSlot {
@@ -249,8 +255,10 @@ impl WaitingRequest {
             ignore_eos: self.req.sampling.ignore_eos,
             stop_token_ids: self.req.stop_token_ids,
             allow_speculation,
+            drafter_state_synced,
             first_decode_step: true,
             in_verify: false,
+            seed,
             rng: SplitMix64::new(seed),
             hasher: TokenHasher::new(),
             spec_drafted: 0,
@@ -260,6 +268,8 @@ impl WaitingRequest {
             mtp_bonus_emitted: 0,
             mtp_bonus_delivered: 0,
             spec_accept_ema: 0.65,
+            spec_acc_ema: 2.60,
+            spec_trials_ema: 4.0,
             cancel_flag: self.cancel_flag,
             stop_flag: self.stop_flag,
             sender: self.sender,

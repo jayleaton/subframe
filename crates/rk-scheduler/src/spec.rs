@@ -5,6 +5,7 @@
 pub use crate::copy_index::CopyIndex;
 pub use crate::verify_budget::{
     VERIFY_ROW_BUCKETS, VerifyLatencyCurve, allocate_batch_widths_marginal,
+    allocate_batch_widths_with_draft,
 };
 
 /// Canonical discrete speculative draft width ladder (bounded by `max_draft_width.min(15)`).
@@ -383,8 +384,13 @@ impl Vl3Calibrator {
             let bin = Self::bin_for(conf);
             let outcome = if idx < accepted { 1.0f32 } else { 0.0f32 };
             let count = self.bin_counts[bin];
-            let alpha = if count < 8 { 0.30 } else { 0.12 };
-            self.bin_accept_ema[bin] = (1.0 - alpha) * self.bin_accept_ema[bin] + alpha * outcome;
+            if count == 0 {
+                self.bin_accept_ema[bin] = 0.55 * 0.65 + 0.35 * outcome;
+            } else {
+                let alpha = if count < 8 { 0.30 } else { 0.12 };
+                self.bin_accept_ema[bin] =
+                    (1.0 - alpha) * self.bin_accept_ema[bin] + alpha * outcome;
+            }
             self.bin_counts[bin] = count.saturating_add(1);
         }
     }
@@ -432,52 +438,24 @@ impl Vl3Calibrator {
     pub fn prob_for(&self, conf: f32) -> f32 {
         self.bin_accept_ema[Self::bin_for(conf)].clamp(0.01, 0.995)
     }
-}
 
-/// Zero-allocation water-filling draft width allocator across a batch of active speculative slots.
-///
-/// Each slot receives `out_widths[i] <= min(desired[i], max_remaining[i], max_draft_width)` such
-/// that `sum(out_widths[i] + 1) <= batch_token_budget` (while guaranteeing at least width 0 when
-/// budget only covers anchors).
-#[inline]
-pub fn allocate_batch_widths_with_draft(
-    desired: &[u32],
-    max_remaining: &[u32],
-    max_draft_width: u32,
-    batch_token_budget: usize,
-    out_widths: &mut [u32],
-) {
-    let n = desired.len().min(max_remaining.len()).min(out_widths.len());
-    if n == 0 {
-        return;
-    }
-    for w in &mut out_widths[..n] {
-        *w = 0;
-    }
-
-    let mut remaining_budget = batch_token_budget.saturating_sub(n);
-    if remaining_budget == 0 {
-        return;
-    }
-
-    loop {
-        let mut progressed = false;
-        for i in 0..n {
-            if remaining_budget == 0 {
-                return;
-            }
-            let cap = desired[i]
-                .min(max_remaining[i].saturating_sub(1))
-                .min(max_draft_width);
-            if out_widths[i] < cap {
-                out_widths[i] += 1;
-                remaining_budget -= 1;
-                progressed = true;
-            }
-        }
-        if !progressed {
-            break;
-        }
+    /// Calibrated single-position acceptance probability, blending cold bins (`count < 8`)
+    /// with an empirical acceptance prior so unvisited low-scale confidence bins do not
+    /// collapse survival before calibration data arrives.
+    #[inline]
+    #[must_use]
+    pub fn prob_for_with_prior(&self, conf: f32, prior: f32) -> f32 {
+        let bin = Self::bin_for(conf);
+        let count = self.bin_counts[bin];
+        let p = if count == 0 {
+            prior
+        } else if count < 8 {
+            let w = (count as f32) / 8.0;
+            w * self.bin_accept_ema[bin] + (1.0 - w) * prior
+        } else {
+            self.bin_accept_ema[bin]
+        };
+        p.clamp(0.01, 0.995)
     }
 }
 

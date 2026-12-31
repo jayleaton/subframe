@@ -9,16 +9,15 @@ pub const VERIFY_ROW_BUCKETS: [u32; 7] = [1, 2, 4, 8, 16, 32, 64];
 const SLOT_ANCHOR_RATIOS: [f32; 7] = [1.00, 1.12, 1.35, 1.85, 2.85, 5.20, 9.80];
 
 /// Dimensionless initial marginal per-draft-row slope relative to single-row latency `T(1, 1)`.
-const PRIOR_ROW_SLOPE_RATIO: f32 = 0.012;
+const PRIOR_ROW_SLOPE_RATIO: f32 = 0.025;
 const MIN_ROW_SLOPE_RATIO: f32 = 0.004;
-const MAX_ROW_SLOPE_RATIO: f32 = 0.030;
+const MAX_ROW_SLOPE_RATIO: f32 = 0.150;
+const SINGLE_ROW_MAX: usize = 16;
 
 /// Zero-allocation online batch-aware verify latency model:
 /// `T_verify(n_slots, total_rows) = T_anchor(n_slots) + row_slope_us(n_slots) * (total_rows - n_slots)`.
-///
-/// Keeping per-slot state/KV cost (`T_anchor(n)`) strictly separate from fixed-`n` marginal
-/// draft-row cost (`row_slope_us`) prevents multi-slot transitions (`n=1 -> n=16 -> n=32`) and
-/// batch-drain slot drops (`n=8 -> n=7`) from inflating `marginal_us` and starving batches.
+/// For single-slot verify (`n_slots == 1`, `1..=16` rows), an exact per-width EMA table captures
+/// non-linear single-stream tile steps without linear bias.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyLatencyCurve {
     base_1r_us: f32,
@@ -27,6 +26,8 @@ pub struct VerifyLatencyCurve {
     last_n_by_bucket: [u32; VERIFY_ROW_BUCKETS.len()],
     last_rows_by_bucket: [u32; VERIFY_ROW_BUCKETS.len()],
     last_us_by_bucket: [f32; VERIFY_ROW_BUCKETS.len()],
+    single_row_us: [f32; SINGLE_ROW_MAX],
+    single_row_obs: [u32; SINGLE_ROW_MAX],
     observations: u64,
 }
 
@@ -45,6 +46,8 @@ impl VerifyLatencyCurve {
             last_n_by_bucket: [0; VERIFY_ROW_BUCKETS.len()],
             last_rows_by_bucket: [0; VERIFY_ROW_BUCKETS.len()],
             last_us_by_bucket: [0.0; VERIFY_ROW_BUCKETS.len()],
+            single_row_us: [0.0; SINGLE_ROW_MAX],
+            single_row_obs: [0; SINGLE_ROW_MAX],
             observations: 0,
         }
     }
@@ -57,6 +60,8 @@ impl VerifyLatencyCurve {
             *dst = base * ratio;
         }
         self.row_slope_us = [base * PRIOR_ROW_SLOPE_RATIO; VERIFY_ROW_BUCKETS.len()];
+        self.single_row_us = [0.0; SINGLE_ROW_MAX];
+        self.single_row_obs = [0; SINGLE_ROW_MAX];
     }
 
     /// Interpolated anchor verify latency `T(n_slots, n_slots)` in microseconds.
@@ -88,8 +93,45 @@ impl VerifyLatencyCurve {
     #[must_use]
     pub fn verify_us(&self, n_slots: u32, total_rows: u32) -> f32 {
         let n = n_slots.max(1);
+        if n == 1 && (1..=(SINGLE_ROW_MAX as u32)).contains(&total_rows) {
+            let r = (total_rows - 1) as usize;
+            if self.single_row_obs[r] > 0 {
+                return self.single_row_us[r];
+            }
+            let lo = (0..r).rev().find(|&i| self.single_row_obs[i] > 0);
+            let hi = ((r + 1)..SINGLE_ROW_MAX).find(|&i| self.single_row_obs[i] > 0);
+            if let (Some(li), Some(hi_i)) = (lo, hi) {
+                let t = ((r - li) as f32) / ((hi_i - li) as f32);
+                return self.single_row_us[li]
+                    + t * (self.single_row_us[hi_i] - self.single_row_us[li]);
+            }
+        }
         let extra_rows = total_rows.saturating_sub(n) as f32;
         self.anchor_us(n) + self.marginal_us(n, total_rows) * extra_rows
+    }
+
+    #[inline]
+    fn observe_single_row(&mut self, total_rows: u32, observed_us: f32, pred_us: f32) {
+        if !(1..=(SINGLE_ROW_MAX as u32)).contains(&total_rows) {
+            return;
+        }
+        let r = (total_rows - 1) as usize;
+        let obs = self.single_row_obs[r];
+        if obs == 0 {
+            if observed_us <= pred_us * 1.45 || self.observations == 0 {
+                self.single_row_us[r] = observed_us;
+                self.single_row_obs[r] = 1;
+            }
+            return;
+        }
+        let cur = self.single_row_us[r];
+        if obs < 3 && observed_us < cur * 0.85 {
+            self.single_row_us[r] = observed_us;
+        } else if observed_us <= cur * 1.35 {
+            let alpha = if obs < 6 { 0.35 } else { 0.20 };
+            self.single_row_us[r] = (1.0 - alpha) * cur + alpha * observed_us.max(cur * 0.50);
+        }
+        self.single_row_obs[r] = obs.saturating_add(1);
     }
 
     /// Marginal verify cost in microseconds to add one draft row at fixed `n_slots`.
@@ -120,6 +162,9 @@ impl VerifyLatencyCurve {
         {
             // Re-anchor cleanly on first observation or when exiting a cold graph-capture spike.
             self.reanchor(implied_base);
+            if n_slots == 1 {
+                self.observe_single_row(total_rows, observed_us, observed_us);
+            }
             let idx = nearest_slot_bucket(n_slots);
             self.last_n_by_bucket[idx] = n_slots;
             self.last_rows_by_bucket[idx] = total_rows;
@@ -129,7 +174,11 @@ impl VerifyLatencyCurve {
         }
 
         let pred = self.verify_us(n_slots, total_rows).max(1.0);
+        if n_slots == 1 {
+            self.observe_single_row(total_rows, observed_us, pred);
+        }
         // Clamp transient capture/GC spikes so one anomalous step cannot skew the curve.
+        let is_spike = self.observations >= 4 && observed_us > pred * 1.35;
         let clamped_obs = if self.observations >= 4 {
             observed_us.clamp(pred * 0.50, pred * 1.80)
         } else {
@@ -137,25 +186,43 @@ impl VerifyLatencyCurve {
         };
 
         let idx = nearest_slot_bucket(n_slots);
-        let prev_n = self.last_n_by_bucket[idx];
-        let prev_rows = self.last_rows_by_bucket[idx];
-        let prev_us = self.last_us_by_bucket[idx];
-        if n_slots >= 2 && prev_n == n_slots && prev_rows > 0 && prev_rows.abs_diff(total_rows) >= 4
-        {
-            let dr = (total_rows as f32) - (prev_rows as f32);
-            let dt = clamped_obs - prev_us;
-            let raw_slope = dt / dr;
-            if raw_slope.is_finite() && raw_slope > 0.0 {
-                let bounded = raw_slope.clamp(
-                    self.base_1r_us * MIN_ROW_SLOPE_RATIO,
-                    self.base_1r_us * MAX_ROW_SLOPE_RATIO,
-                );
-                self.row_slope_us[idx] = 0.80 * self.row_slope_us[idx] + 0.20 * bounded;
+        if !is_spike {
+            let prev_n = self.last_n_by_bucket[idx];
+            let prev_rows = self.last_rows_by_bucket[idx];
+            let prev_us = self.last_us_by_bucket[idx];
+            let min_row_diff = if n_slots == 1 { 2 } else { 4 };
+            let min_extra_anchor = if n_slots == 1 { 3 } else { 8 };
+            if prev_n == n_slots && prev_rows > 0 && prev_rows.abs_diff(total_rows) >= min_row_diff
+            {
+                let dr = (total_rows as f32) - (prev_rows as f32);
+                let dt = clamped_obs - prev_us;
+                let raw_slope = dt / dr;
+                if raw_slope.is_finite() {
+                    let bounded = raw_slope.clamp(
+                        self.base_1r_us * MIN_ROW_SLOPE_RATIO,
+                        self.base_1r_us * MAX_ROW_SLOPE_RATIO,
+                    );
+                    let s_alpha = if self.observations < 16 { 0.35 } else { 0.20 };
+                    self.row_slope_us[idx] =
+                        (1.0 - s_alpha) * self.row_slope_us[idx] + s_alpha * bounded;
+                }
+            } else if total_rows >= n_slots + min_extra_anchor {
+                let anchor_est = self.anchor_us(n_slots);
+                let raw_slope = (clamped_obs - anchor_est) / extra;
+                if raw_slope.is_finite() {
+                    let bounded = raw_slope.clamp(
+                        self.base_1r_us * MIN_ROW_SLOPE_RATIO,
+                        self.base_1r_us * MAX_ROW_SLOPE_RATIO,
+                    );
+                    let s_alpha = if self.observations < 16 { 0.30 } else { 0.15 };
+                    self.row_slope_us[idx] =
+                        (1.0 - s_alpha) * self.row_slope_us[idx] + s_alpha * bounded;
+                }
             }
+            self.last_n_by_bucket[idx] = n_slots;
+            self.last_rows_by_bucket[idx] = total_rows;
+            self.last_us_by_bucket[idx] = clamped_obs;
         }
-        self.last_n_by_bucket[idx] = n_slots;
-        self.last_rows_by_bucket[idx] = total_rows;
-        self.last_us_by_bucket[idx] = clamped_obs;
 
         let implied_anchor = (clamped_obs - self.marginal_us(n_slots, total_rows) * extra)
             .max(self.base_1r_us * 0.5);
@@ -302,6 +369,53 @@ pub fn allocate_batch_widths_marginal(
     total_rows as usize
 }
 
+/// Zero-allocation water-filling draft width allocator across a batch of active speculative slots.
+///
+/// Each slot receives `out_widths[i] <= min(desired[i], max_remaining[i], max_draft_width)` such
+/// that `sum(out_widths[i] + 1) <= batch_token_budget` (while guaranteeing at least width 0 when
+/// budget only covers anchors).
+#[inline]
+pub fn allocate_batch_widths_with_draft(
+    desired: &[u32],
+    max_remaining: &[u32],
+    max_draft_width: u32,
+    batch_token_budget: usize,
+    out_widths: &mut [u32],
+) {
+    let n = desired.len().min(max_remaining.len()).min(out_widths.len());
+    if n == 0 {
+        return;
+    }
+    for w in &mut out_widths[..n] {
+        *w = 0;
+    }
+
+    let mut remaining_budget = batch_token_budget.saturating_sub(n);
+    if remaining_budget == 0 {
+        return;
+    }
+
+    loop {
+        let mut progressed = false;
+        for i in 0..n {
+            if remaining_budget == 0 {
+                return;
+            }
+            let cap = desired[i]
+                .min(max_remaining[i].saturating_sub(1))
+                .min(max_draft_width);
+            if out_widths[i] < cap {
+                out_widths[i] += 1;
+                remaining_budget -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +529,35 @@ mod tests {
             hi_rows >= 224,
             "high-acceptance n=32 should stay wide (got {hi_rows} rows, out={hi_out:?})"
         );
+    }
+
+    #[test]
+    fn verify_latency_curve_resists_capture_spikes_and_recovers_slope() {
+        let mut curve = VerifyLatencyCurve::new(100.0);
+        for _ in 0..5 {
+            curve.observe(1, 8, 12_000.0);
+        }
+        // Inject a cold HIP graph capture spike on a narrower row count and verify it does
+        // not poison row_slope_us or leave last_us_by_bucket corrupted for subsequent steps.
+        curve.observe(1, 4, 30_000.0);
+        curve.observe(1, 8, 12_100.0);
+        curve.observe(1, 5, 11_400.0);
+        let m1 = curve.marginal_us(1, 8);
+        assert!(m1 < 400.0, "capture spike poisoned marginal_us(1)={m1}");
+    }
+
+    #[test]
+    fn verify_latency_curve_tracks_single_row_table_and_resists_capture_spikes() {
+        let mut curve = VerifyLatencyCurve::new(100.0);
+        for _ in 0..5 {
+            curve.observe(1, 8, 12_500.0);
+        }
+        curve.observe(1, 4, 30_000.0);
+        curve.observe(1, 4, 10_300.0);
+        curve.observe(1, 1, 7_500.0);
+        assert!((curve.verify_us(1, 1) - 7_500.0).abs() < 100.0);
+        assert!((curve.verify_us(1, 4) - 10_300.0).abs() < 100.0);
+        let v6 = curve.verify_us(1, 6);
+        assert!(v6 > 11_000.0 && v6 < 11_800.0, "unexpected 1x6={v6}");
     }
 }

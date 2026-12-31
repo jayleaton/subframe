@@ -70,7 +70,7 @@ When `opt_tel != NULL`, fill `graphs_replayed`, `total_launches`, `kv_pages_used
 ## 5. Optional External Drafter & Vision Hooks
 
 Both optional groups are **all-or-nothing** in `SfCoreVtableV1`:
-- **External drafter**: populate all 6 (`draft_load`, `draft_destroy`, `draft_reset_slot`, `draft_clone_slot`, `draft_absorb`, `draft_propose`) and advertise `SF_CORE_CAP_EXT_DRAFTER`, or set all 6 to `NULL`.
+- **External drafter**: populate all 8 (`draft_load`, `draft_destroy`, `draft_reset_slot`, `draft_clone_slot`, `draft_absorb`, `draft_propose`, `draft_spill`, `draft_restore`) and advertise `SF_CORE_CAP_EXT_DRAFTER`, or set all 8 to `NULL`.
 - **Multimodal vision (experimental, subject to change before 1.0 freeze)**: populate both (`vision_encode`, `vision_span_free`) and advertise `SF_CORE_CAP_VISION_ENCODE`, or set both to `NULL`. Note that these are ABI-level hooks only; HTTP multimodal ingress (`image_url`, `input_audio`) is planned for v1.1 and currently fails closed with HTTP `400`.
 
 ## 6. Choosing Your Language

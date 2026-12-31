@@ -51,9 +51,7 @@ extern "C" {
 
 #define SF_INVALID_SLOT_ID UINT32_MAX
 
-/* ------------------------------------------------------------------------- */
-/* Status codes (stored as int32_t SfStatus)                                 */
-/* ------------------------------------------------------------------------- */
+/* Status codes (stored as int32_t SfStatus) */
 typedef int32_t SfStatus;
 
 enum SfStatusCode {
@@ -72,9 +70,7 @@ enum SfStatusCode {
     SF_ERR_INTERNAL             = -12
 };
 
-/* ------------------------------------------------------------------------- */
-/* Backend, ISA, and Device Capabilities (split ISA vs runtime SKU/probe)    */
-/* ------------------------------------------------------------------------- */
+/* Backend, ISA, and Device Capabilities (split ISA vs runtime SKU/probe) */
 enum SfBackendKind {
     SF_BACKEND_CPU_MOCK = 0u,
     SF_BACKEND_CUDA     = 1u,
@@ -136,9 +132,7 @@ typedef struct SfDeviceCaps {
     char     device_name[64];     /* NUL-terminated descriptive name (for logs only, never branch) */
 } SfDeviceCaps;
 
-/* ------------------------------------------------------------------------- */
-/* Multi-Rank Topology — EXPERIMENTAL (subject to change before 1.0 freeze)  */
-/* ------------------------------------------------------------------------- */
+/* Multi-Rank Topology — EXPERIMENTAL (subject to change before 1.0 freeze) */
 enum SfCommTransport {
     SF_COMM_NONE       = 0u,
     SF_COMM_PCIE_P2P   = 1u,
@@ -178,9 +172,7 @@ typedef struct SfTopologyConfig {
     const void *comm_ext;         /* optional core-defined collective bootstrap struct */
 } SfTopologyConfig;
 
-/* ------------------------------------------------------------------------- */
-/* Model & Execution Descriptor                                              */
-/* ------------------------------------------------------------------------- */
+/* Model & Execution Descriptor */
 enum SfExecutionKind {
     SF_EXEC_CAUSAL_LM     = 0u,
     SF_EXEC_MULTIMODAL_LM = 1u,
@@ -253,12 +245,13 @@ typedef struct SfModelDesc {
     char     model_id[64];        /* NUL-terminated canonical model identifier */
 } SfModelDesc;
 
-/* ------------------------------------------------------------------------- */
-/* Core Creation & Weight Loading (cold path)                                */
-/* ------------------------------------------------------------------------- */
+/* Core Creation & Weight Loading (cold path) */
 typedef struct SfCore SfCore;
 typedef struct SfDrafter SfDrafter;
 typedef struct SfVisionSpan SfVisionSpan;
+
+/* Core creation flags (SfCoreCreateParams.flags) */
+#define SF_CORE_CREATE_FLAG_DETERMINISTIC (1u << 0) /* select deterministic mode/kernels at load time */
 
 typedef struct SfCoreCreateParams {
     uint32_t struct_size;
@@ -266,7 +259,7 @@ typedef struct SfCoreCreateParams {
     uint32_t device_index;
     uint32_t max_batch_slots;     /* requested max slots (0 = core default) */
     uint32_t max_seq_len;         /* requested context limit (0 = model default) */
-    uint32_t flags;               /* reserved, must be 0 in v1.0 */
+    uint32_t flags;               /* SF_CORE_CREATE_FLAG_* bitmask (unknown bits rejected) */
     const SfTopologyConfig *topology; /* NULL for single-rank default */
     const char *core_options_json;    /* optional NUL-terminated JSON for core-specific tuning */
 } SfCoreCreateParams;
@@ -281,9 +274,7 @@ typedef struct SfWeightLoadParams {
     const char *spill_dir;        /* optional NVMe spill directory (NULL = disabled) */
 } SfWeightLoadParams;
 
-/* ------------------------------------------------------------------------- */
-/* Opaque Slot Statistics                                                    */
-/* ------------------------------------------------------------------------- */
+/* Opaque Slot Statistics */
 typedef struct SfSlotStats {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -295,9 +286,7 @@ typedef struct SfSlotStats {
     uint32_t _pad0;
 } SfSlotStats;
 
-/* ------------------------------------------------------------------------- */
-/* Hot-Path Batch Execution (step) — ZERO heap allocs on decode replay       */
-/* ------------------------------------------------------------------------- */
+/* Hot-Path Batch Execution (step) — ZERO heap allocs on decode replay */
 enum SfStepMode {
     /* Ragged prompt/chunk prefill (1 or N distinct slots).
      * Compose SF_STEP_FLAG_PREFILL_NO_LOGITS on intermediate chunks to skip final norm/LM-head.
@@ -368,9 +357,7 @@ typedef struct SfStepOutput {
     float    *out_row_lse;
 } SfStepOutput;
 
-/* ------------------------------------------------------------------------- */
-/* Telemetry & Per-Phase Profiling Hook (caller-owned ring, zero allocs)     */
-/* ------------------------------------------------------------------------- */
+/* Telemetry & Per-Phase Profiling Hook (caller-owned ring, zero allocs) */
 typedef struct SfPhaseSample {
     uint32_t phase_id;            /* core-defined stable ID */
     uint32_t launches;            /* GPU kernel launches in this phase */
@@ -392,12 +379,12 @@ typedef struct SfStepTelemetry {
     SfPhaseSample *phases;        /* caller-owned array [phases_cap], may be NULL */
 } SfStepTelemetry;
 
-/* ------------------------------------------------------------------------- */
-/* Optional External Drafter Hooks (external speculative draft models)       */
-/* ------------------------------------------------------------------------- */
+/* Optional External Drafter Hooks (external speculative draft models) */
 #define SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB (1u << 0)
 #define SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT     (1u << 1)
 #define SF_DRAFTER_FLAG_EMITS_CONFIDENCES       (1u << 2)
+#define SF_DRAFTER_FLAG_SUPPORTS_SPILL          (1u << 3)
+#define SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB  (1u << 4)
 
 typedef struct SfDraftLoadParams {
     uint32_t struct_size;
@@ -476,6 +463,8 @@ typedef struct SfCoreVtableV1 {
     SfStatus (*slot_alloc)(SfCore *core, uint32_t *out_slot_id);
     SfStatus (*slot_free)(SfCore *core, uint32_t slot_id);
     SfStatus (*slot_reset)(SfCore *core, uint32_t slot_id);
+    /* Clone prefix [0..prefix_tokens): prefix_tokens > src_seq_len -> SF_ERR_INVALID_ARG;
+     * prefix_tokens < src_seq_len on SF_STATE_RECURRENT_SSM w/o checkpoints -> SF_ERR_STATE_NOT_REPLAYABLE. */
     SfStatus (*slot_clone_cow)(SfCore *core, uint32_t src_slot_id, uint32_t prefix_tokens, uint32_t *out_dst_slot_id);
     SfStatus (*slot_snapshot)(SfCore *core, uint32_t slot_id);
     /* Batched commit post-VERIFY_REPLAY: 0 rolls back, >0 commits; preflight-validated. */
@@ -501,6 +490,8 @@ typedef struct SfCoreVtableV1 {
                              const uint32_t *accepted_counts, uint32_t num_slots);
     SfStatus (*draft_propose)(SfCore *core, SfDrafter *drafter,
                               const SfDraftProposeInput *in, SfDraftProposeOutput *out);
+    SfStatus (*draft_spill)(SfCore *core, SfDrafter *drafter, uint32_t slot_id);
+    SfStatus (*draft_restore)(SfCore *core, SfDrafter *drafter, uint32_t slot_id);
 
     /* Optional Multimodal / Vision Hooks — EXPERIMENTAL (subject to change before 1.0 freeze).
      * Both pointers must be NULL if !(core_cap_flags & SF_CORE_CAP_VISION_ENCODE). */
@@ -517,31 +508,12 @@ typedef struct SfExtensionHeader {
     uint32_t abi_version;
 } SfExtensionHeader;
 
-/* Optional export symbol returning static extension tables without altering SfCoreVtableV1. */
+/* Optional export symbol returning static extension tables without altering SfCoreVtableV1.
+ * Additive v1.x extension tables live in subframe_ext.h (auto-included below when present). */
 const void *sf_core_query_extension_v1(const char *ext_id);
-
-/* Opt-in v1.x extension for per-slot stochastic sampling inside step() (including USE_MTP). */
-#define SF_EXT_SAMPLING_STEP_V1 "subframe.sampling_step.v1"
-
-typedef struct SfSlotSamplingParamsV1 {
-    float    temperature; /* <= 0.0f selects greedy argmax for this slot */
-    float    top_p;       /* nucleus threshold in (0, 1]; 1.0f disables */
-    float    min_p;       /* relative probability floor in [0, 1); 0.0f disables */
-    uint32_t top_k;       /* 0 means full vocab / core default */
-    uint64_t seed;        /* per-step deterministic PRNG seed */
-} SfSlotSamplingParamsV1;
-
-typedef struct SfSamplingStepExtV1 {
-    SfExtensionHeader header;
-    SfStatus (*step_sampled)(SfCore *core, const SfStepInput *in,
-                             const SfSlotSamplingParamsV1 *slot_sampling,
-                             SfStepOutput *out, SfStepTelemetry *opt_tel);
-} SfSamplingStepExtV1;
 
 /* Compile-Time ABI Layout Assertions (mirrored in crates/rk-abi) */
 SF_STATIC_ASSERT(sizeof(SfExtensionHeader) == 8u, "SfExtensionHeader size");
-SF_STATIC_ASSERT(sizeof(SfSlotSamplingParamsV1) == 24u, "SfSlotSamplingParamsV1 size");
-SF_STATIC_ASSERT(offsetof(SfSlotSamplingParamsV1, seed) == 16u, "SfSlotSamplingParamsV1.seed offset");
 SF_STATIC_ASSERT(sizeof(SfIsaCaps) == 32u, "SfIsaCaps size");
 SF_STATIC_ASSERT(offsetof(SfIsaCaps, feature_flags) == 24u, "SfIsaCaps.feature_flags offset");
 SF_STATIC_ASSERT(sizeof(SfDeviceCaps) == 128u, "SfDeviceCaps size");
@@ -582,18 +554,25 @@ SF_STATIC_ASSERT(offsetof(SfDraftProposeOutput, out_draft_tokens) == 16u, "SfDra
 SF_STATIC_ASSERT(sizeof(SfVisionInput) == 48u, "SfVisionInput size");
 SF_STATIC_ASSERT(offsetof(SfVisionInput, data_bytes) == 32u, "SfVisionInput.data_bytes offset");
 SF_STATIC_ASSERT(offsetof(SfVisionInput, data) == 40u, "SfVisionInput.data offset");
-SF_STATIC_ASSERT(sizeof(SfCoreVtableV1) == 216u, "SfCoreVtableV1 size");
+SF_STATIC_ASSERT(sizeof(SfCoreVtableV1) == 232u, "SfCoreVtableV1 size");
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, probe_caps) == 8u, "SfCoreVtableV1.probe_caps offset");
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, slot_commit_batch) == 104u, "SfCoreVtableV1.slot_commit_batch offset");
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, step) == 144u, "SfCoreVtableV1.step offset");
 SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, draft_clone_slot) == 176u, "SfCoreVtableV1.draft_clone_slot offset");
-SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, vision_encode) == 200u, "SfCoreVtableV1.vision_encode offset");
-SF_STATIC_ASSERT(sizeof(SfSamplingStepExtV1) == 16u, "SfSamplingStepExtV1 size");
-SF_STATIC_ASSERT(offsetof(SfSamplingStepExtV1, step_sampled) == 8u, "SfSamplingStepExtV1.step_sampled offset");
+SF_STATIC_ASSERT(offsetof(SfCoreVtableV1, vision_encode) == 216u, "SfCoreVtableV1.vision_encode offset");
 #endif
 
 #ifdef __cplusplus
 }
+#endif
+
+/* Auto-include additive v1.x extensions when subframe_ext.h is alongside this header. */
+#if defined(__has_include)
+#if __has_include("subframe_ext.h")
+#include "subframe_ext.h"
+#endif
+#else
+#include "subframe_ext.h"
 #endif
 
 #endif /* SUBFRAME_CORE_H */

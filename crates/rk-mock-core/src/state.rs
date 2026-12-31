@@ -294,6 +294,9 @@ pub struct MockCoreState {
     pub kv_page_tokens: u32,
     pub topology: MockTopology,
     pub weights_loaded: bool,
+    pub warmup_calls: u32,
+    pub warmup_had_drafter: bool,
+    pub last_warmup_flags: u32,
     pub model_id: [c_char; 64],
     pub capabilities_json: String,
     pub slots: Vec<MockSlot>,
@@ -315,37 +318,46 @@ impl MockCoreState {
             slots.push(MockSlot::with_capacity(max_seq_len));
         }
 
-        let is_pp_terminal = !topology.is_non_terminal_pp_stage();
-        let capabilities_json = format!(
-            "{{\"backend\":\"cpu_mock\",\"model_id\":\"mock/reference-core-v1\",\"vocab_size\":{},\"max_batch_slots\":{},\"max_seq_len\":{},\"kv_page_tokens\":{},\"supports_ext_drafter\":true,\"supports_in_model_mtp\":true,\"supports_vision_encode\":true,\"supports_logits_topk\":true,\"topology\":{{\"tp_size\":{},\"pp_size\":{},\"ep_size\":{},\"tp_rank\":{},\"pp_rank\":{},\"ep_rank\":{},\"world_size\":{},\"global_rank\":{},\"comm_transport\":\"{}\",\"is_pp_terminal\":{}}}}}",
-            MOCK_VOCAB_SIZE,
-            max_batch_slots,
-            max_seq_len,
-            DEFAULT_KV_PAGE_TOKENS,
-            topology.tp_size,
-            topology.pp_size,
-            topology.ep_size,
-            topology.tp_rank,
-            topology.pp_rank,
-            topology.ep_rank,
-            topology.world_size,
-            topology.global_rank,
-            comm_transport_str(topology.comm_transport),
-            is_pp_terminal
-        );
-
-        Self {
+        let mut state = Self {
             device_index,
             max_batch_slots,
             max_seq_len,
             kv_page_tokens: DEFAULT_KV_PAGE_TOKENS,
             topology,
             weights_loaded: false,
+            warmup_calls: 0,
+            warmup_had_drafter: false,
+            last_warmup_flags: 0,
             model_id,
-            capabilities_json,
+            capabilities_json: String::new(),
             slots,
             last_err: ErrorBuf::default(),
-        }
+        };
+        state.rebuild_capabilities_json();
+        state
+    }
+
+    pub fn rebuild_capabilities_json(&mut self) {
+        let is_pp_terminal = !self.topology.is_non_terminal_pp_stage();
+        self.capabilities_json = format!(
+            "{{\"backend\":\"cpu_mock\",\"model_id\":\"mock/reference-core-v1\",\"vocab_size\":{},\"max_batch_slots\":{},\"max_seq_len\":{},\"kv_page_tokens\":{},\"supports_ext_drafter\":true,\"supports_in_model_mtp\":true,\"supports_vision_encode\":true,\"supports_logits_topk\":true,\"supports_warmup\":true,\"warmup_calls\":{},\"warmup_had_drafter\":{},\"topology\":{{\"tp_size\":{},\"pp_size\":{},\"ep_size\":{},\"tp_rank\":{},\"pp_rank\":{},\"ep_rank\":{},\"world_size\":{},\"global_rank\":{},\"comm_transport\":\"{}\",\"is_pp_terminal\":{}}}}}",
+            MOCK_VOCAB_SIZE,
+            self.max_batch_slots,
+            self.max_seq_len,
+            self.kv_page_tokens,
+            self.warmup_calls,
+            self.warmup_had_drafter,
+            self.topology.tp_size,
+            self.topology.pp_size,
+            self.topology.ep_size,
+            self.topology.tp_rank,
+            self.topology.pp_rank,
+            self.topology.ep_rank,
+            self.topology.world_size,
+            self.topology.global_rank,
+            comm_transport_str(self.topology.comm_transport),
+            is_pp_terminal
+        );
     }
 
     #[inline]
@@ -368,6 +380,7 @@ impl MockCoreState {
 /// Per-slot state inside the mock external drafter.
 #[derive(Clone, Copy)]
 pub struct DrafterSlot {
+    pub spilled: bool,
     pub absorbed_state: u64,
     pub absorbed_len: usize,
     pub last_absorbed_count: u32,
@@ -376,6 +389,7 @@ pub struct DrafterSlot {
 impl Default for DrafterSlot {
     fn default() -> Self {
         Self {
+            spilled: false,
             absorbed_state: INIT_STATE,
             absorbed_len: 0,
             last_absorbed_count: 0,

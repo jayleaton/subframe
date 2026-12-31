@@ -4,7 +4,10 @@ use crate::manifest::Manifest;
 use crate::profile::HardwareProfile;
 use crate::topology::{TopologyCliArgs, resolve_topology, try_parse_topology_flag};
 use crate::{help, load_core_library, next_arg, parse_u32, parse_usize};
-use rk_abi::{CoreCreateConfig, CoreLaunchConfig, SF_BACKEND_CPU_MOCK, WeightLoadConfig};
+use rk_abi::{
+    CoreCreateConfig, CoreLaunchConfig, SF_BACKEND_CPU_MOCK, SF_CORE_CREATE_FLAG_DETERMINISTIC,
+    WeightLoadConfig,
+};
 use rk_scheduler::{DrafterLoadConfig, FollowerConfig, SpecMode, run_follower};
 use std::path::Path;
 
@@ -26,6 +29,7 @@ struct WorkerArgs {
     max_batch_size: Option<usize>,
     max_context_tokens: Option<usize>,
     device: Option<u32>,
+    deterministic: Option<bool>,
     topology: TopologyCliArgs,
 }
 
@@ -66,6 +70,7 @@ fn parse_args(args: &[String]) -> Result<Option<WorkerArgs>, String> {
             "--device" => {
                 cfg.device = Some(parse_u32(next_arg(args, &mut i, "--device")?, "--device")?);
             }
+            "--deterministic" => cfg.deterministic = Some(true),
             "--help" | "-h" => return Ok(None),
             other => {
                 if !try_parse_topology_flag(args, &mut i, &mut cfg.topology)? {
@@ -188,7 +193,12 @@ pub(crate) fn cmd_worker(args: &[String]) -> Result<String, String> {
         .device
         .or_else(|| {
             let r = cfg.topology.rank? as usize;
-            cfg.topology.devices.as_ref()?.get(r).copied()
+            cfg.topology
+                .devices
+                .as_deref()
+                .or_else(|| manifest.and_then(|m| m.topology_devices.as_deref()))?
+                .get(r)
+                .copied()
         })
         .or_else(|| manifest.and_then(|m| m.device))
         .unwrap_or(0);
@@ -212,14 +222,22 @@ pub(crate) fn cmd_worker(args: &[String]) -> Result<String, String> {
         .rendezvous_addr
         .expect("worker rendezvous must be present");
 
+    let deterministic = cfg
+        .deterministic
+        .or_else(|| manifest.and_then(|m| m.deterministic))
+        .unwrap_or(false);
     let launch = CoreLaunchConfig {
         create: CoreCreateConfig {
             device_index: resolved_topo.device_for_rank,
             max_batch_slots: max_batch_size.min(u32::MAX as usize) as u32,
             max_seq_len: max_context_tokens.min(u32::MAX as usize) as u32,
+            flags: if deterministic {
+                SF_CORE_CREATE_FLAG_DETERMINISTIC
+            } else {
+                0
+            },
             topology: Some(topo),
             core_options_json,
-            ..Default::default()
         },
         weights: WeightLoadConfig {
             model_dir,

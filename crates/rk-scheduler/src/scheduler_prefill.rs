@@ -1,159 +1,16 @@
-//! Chunked prefill execution, vision span encoding, and teacher-force diagnostics.
+//! Chunked prefill execution and vision span encoding.
 
-use crate::api::{
-    EngineError, FinishReason, MAX_TEACHER_FORCE_ENTRIES, TeacherForceMode, TeacherForceRequest,
-    TeacherForceResponse,
-};
-use crate::sampler::sample_from_topk;
+use crate::api::EngineError;
+use crate::sampler::sample_from_topk_keyed;
 use crate::scheduler::{Scheduler, SlotPhase};
 use crate::scheduler_steps::record_step_telemetry_parts;
 use rk_abi::{
-    SF_STEP_DECODE, SF_STEP_FLAG_ALL_ROW_LOGITS, SF_STEP_FLAG_CAPTURE_PHASE,
-    SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_PREFILL, StepInputView,
-    StepOutputView, StepTelemetryView, VisionSpanHandle,
+    SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_FLAG_RETURN_TOPK,
+    SF_STEP_PREFILL, StepInputView, StepOutputView, StepTelemetryView, VisionSpanHandle,
 };
 use std::time::Instant;
 
 impl Scheduler {
-    /// Execute `/v1/internal/teacher_force` on a temporary slot (freeing it before returning).
-    pub fn teacher_force(
-        &mut self,
-        req: TeacherForceRequest,
-    ) -> Result<TeacherForceResponse, EngineError> {
-        if !self.core_supports_logits_topk {
-            return Err(EngineError::InvalidRequest(
-                "teacher_force requires SF_CORE_CAP_LOGITS_TOPK".to_string(),
-            ));
-        }
-        if req.token_ids.is_empty() {
-            return Err(EngineError::InvalidRequest(
-                "teacher_force token_ids must not be empty".to_string(),
-            ));
-        }
-        let max_seq = self.model_desc.max_seq_len as usize;
-        if req.token_ids.len() > max_seq {
-            return Err(EngineError::InvalidRequest(format!(
-                "teacher_force length {} exceeds max_seq_len {}",
-                req.token_ids.len(),
-                max_seq
-            )));
-        }
-        if req.top_k == 0 || req.top_k > self.model_desc.vocab_size {
-            return Err(EngineError::InvalidRequest(format!(
-                "teacher_force top_k {} outside 1..={}",
-                req.top_k, self.model_desc.vocab_size
-            )));
-        }
-        let entries = req.token_ids.len().saturating_mul(req.top_k as usize);
-        if entries > MAX_TEACHER_FORCE_ENTRIES {
-            return Err(EngineError::InvalidRequest(format!(
-                "teacher_force rows * top_k ({entries}) exceeds limit {MAX_TEACHER_FORCE_ENTRIES}"
-            )));
-        }
-        let top_k = req.top_k;
-        let slot_id = self
-            .prefix_cache
-            .alloc_slot_with_eviction_exec(&mut self.cluster, self.metrics.as_deref())?;
-
-        let result = self.run_teacher_force_on_slot(slot_id, &req.token_ids, req.mode, top_k);
-        let free_res = self.cluster.slot_free(slot_id);
-        let _ = self.cluster.draft_reset_slot(slot_id);
-        if let Err(free_err) = free_res {
-            self.mark_slot_free_uncertain(slot_id, &free_err);
-            if result.is_ok() {
-                return Err(free_err.into());
-            }
-        }
-        result
-    }
-
-    fn run_teacher_force_on_slot(
-        &mut self,
-        slot_id: u32,
-        token_ids: &[u32],
-        mode: TeacherForceMode,
-        top_k: u32,
-    ) -> Result<TeacherForceResponse, EngineError> {
-        let rows = token_ids.len();
-        let k = top_k as usize;
-        let mut out_top_ids = vec![0u32; rows * k];
-        let mut out_top_logits = vec![0.0f32; rows * k];
-        let mut out_row_lse = vec![0.0f32; rows];
-        let mut out_tok = [0u32; 1];
-
-        let det_flag = self.deterministic_step_flag();
-        match mode {
-            TeacherForceMode::Prefill => {
-                self.cluster.step(
-                    &StepInputView {
-                        mode: SF_STEP_PREFILL,
-                        flags: det_flag | SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_ALL_ROW_LOGITS,
-                        top_k,
-                        slot_ids: &[slot_id],
-                        pos_offsets: &[0],
-                        row_counts: &[rows as u32],
-                        token_ids,
-                        vision_span_counts: None,
-                        vision_spans: None,
-                    },
-                    None,
-                    &mut StepOutputView {
-                        out_tokens: Some(&mut out_tok),
-                        out_accepted_counts: None,
-                        out_top_ids: Some(&mut out_top_ids),
-                        out_top_logits: Some(&mut out_top_logits),
-                        out_row_lse: Some(&mut out_row_lse),
-                        out_topk_rows_cap: rows as u32,
-                    },
-                    None,
-                )?;
-            }
-            TeacherForceMode::Decode => {
-                for (pos, &tok) in token_ids.iter().enumerate() {
-                    let id_slice = &mut out_top_ids[pos * k..(pos + 1) * k];
-                    let logit_slice = &mut out_top_logits[pos * k..(pos + 1) * k];
-                    let lse_slice = &mut out_row_lse[pos..=pos];
-                    let step_mode = if pos == 0 {
-                        SF_STEP_PREFILL
-                    } else {
-                        SF_STEP_DECODE
-                    };
-                    self.cluster.step(
-                        &StepInputView {
-                            mode: step_mode,
-                            flags: det_flag | SF_STEP_FLAG_RETURN_TOPK,
-                            top_k,
-                            slot_ids: &[slot_id],
-                            pos_offsets: &[pos as u32],
-                            row_counts: &[1],
-                            token_ids: &[tok],
-                            vision_span_counts: None,
-                            vision_spans: None,
-                        },
-                        None,
-                        &mut StepOutputView {
-                            out_tokens: Some(&mut out_tok),
-                            out_accepted_counts: None,
-                            out_top_ids: Some(id_slice),
-                            out_top_logits: Some(logit_slice),
-                            out_row_lse: Some(lse_slice),
-                            out_topk_rows_cap: 1,
-                        },
-                        None,
-                    )?;
-                }
-            }
-        }
-
-        Ok(TeacherForceResponse {
-            rows,
-            top_k,
-            top_ids: out_top_ids,
-            top_logits: out_top_logits,
-            row_lse: out_row_lse,
-        })
-    }
-
     pub(crate) fn run_prefill_step(&mut self) -> Result<(), EngineError> {
         let has_active_decode = self.active.iter().any(|s| {
             s.as_ref()
@@ -472,7 +329,10 @@ impl Scheduler {
         // Emit the first token immediately after prefill sampling so TTFT excludes
         // post-prefill drafter tap absorption and prefix-cache COW snapshotting.
         let top_k_usize = top_k as usize;
-        let mut finish_reasons: [Option<FinishReason>; 64] = [None; 64];
+        if self.scratch.prefill_finish_reasons.len() < admitted {
+            self.scratch.prefill_finish_reasons.resize(admitted, None);
+        }
+        self.scratch.prefill_finish_reasons[..admitted].fill(None);
         for k in 0..admitted {
             let idx = if sampled {
                 self.scratch.prefill_final_sampled_idx[start_k + k]
@@ -481,19 +341,21 @@ impl Scheduler {
             };
             let greedy_tok = self.scratch.out_tokens[k];
             let first_tok = if sampled {
-                let slot = self.active[idx].as_mut().expect("active slot");
+                let slot = self.active[idx].as_ref().expect("active slot");
                 let base = k * top_k_usize;
                 let eff_k = slot
                     .top_k
                     .map_or(top_k_usize, |tk| (tk as usize).clamp(1, top_k_usize));
-                sample_from_topk(
+                let pos = slot.prompt_tokens.len().saturating_sub(1) as u64;
+                sample_from_topk_keyed(
                     &self.scratch.out_top_ids[base..base + eff_k],
                     &self.scratch.out_top_logits[base..base + eff_k],
                     self.scratch.out_row_lse[k],
                     slot.temperature,
                     slot.top_p,
                     slot.min_p,
-                    &mut slot.rng,
+                    slot.seed,
+                    pos,
                     &mut self.scratch.probs_scratch,
                 )
             } else {
@@ -510,11 +372,7 @@ impl Scheduler {
                 std::mem::take(&mut slot.vision_spans)
             };
             self.cluster.release_vision_spans(&mut released_spans);
-            if k < finish_reasons.len() {
-                finish_reasons[k] = self.emit_token(idx, first_tok);
-            } else if let Some(reason) = self.emit_token(idx, first_tok) {
-                self.finish_slot(idx, reason)?;
-            }
+            self.scratch.prefill_finish_reasons[k] = self.emit_token(idx, first_tok);
         }
 
         // Absorb target hidden-state taps post-prefill for synced drafter slots before snapshotting.
@@ -552,9 +410,7 @@ impl Scheduler {
                         self.metrics.as_deref(),
                     )?;
             }
-            if k < finish_reasons.len()
-                && let Some(reason) = finish_reasons[k]
-            {
+            if let Some(reason) = self.scratch.prefill_finish_reasons[k] {
                 self.finish_slot(idx, reason)?;
             }
         }

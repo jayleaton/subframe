@@ -19,7 +19,7 @@ pub const DEFAULT_SAMPLING_TOP_K: u32 = 64;
 /// Default idle-wakeup burst admission coalesce cap in milliseconds (`0` disables).
 pub const DEFAULT_BURST_COALESCE_MS: u64 = 4;
 /// Maximum aggregate `(rows * top_k)` entries permitted for a single `teacher_force` call.
-pub const MAX_TEACHER_FORCE_ENTRIES: usize = 65_536;
+pub const MAX_TEACHER_FORCE_ENTRIES: usize = 262_144;
 
 /// Monotonic identifier assigned to an admitted inference request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,6 +142,7 @@ pub struct EngineConfig {
     pub max_pending_requests: usize,
     pub copy_history_len: usize,
     pub burst_coalesce_window: Duration,
+    pub max_teacher_force_entries: usize,
     pub prefix_cache_override: Option<PrefixCacheConfig>,
     pub kv_spill_store: Option<Arc<dyn KvSpillStore>>,
     pub scheduler_policy: Option<Arc<dyn SchedulerPolicy>>,
@@ -165,6 +166,7 @@ impl fmt::Debug for EngineConfig {
             .field("max_pending_requests", &self.max_pending_requests)
             .field("copy_history_len", &self.copy_history_len)
             .field("burst_coalesce_window", &self.burst_coalesce_window)
+            .field("max_teacher_force_entries", &self.max_teacher_force_entries)
             .field("prefix_cache_override", &self.prefix_cache_override)
             .field(
                 "kv_spill_store",
@@ -199,6 +201,7 @@ impl EngineConfig {
             max_pending_requests,
             copy_history_len: 4096,
             burst_coalesce_window: Duration::from_millis(DEFAULT_BURST_COALESCE_MS),
+            max_teacher_force_entries: MAX_TEACHER_FORCE_ENTRIES,
             prefix_cache_override: None,
             kv_spill_store: None,
             scheduler_policy: None,
@@ -401,11 +404,12 @@ impl Drop for RequestStream {
     }
 }
 
-/// Execution mode for `/v1/internal/teacher_force` (`decode` vs `prefill` live KL paths).
+/// Execution mode for `/v1/internal/teacher_force` (`decode`, `prefill`, or `verify16`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TeacherForceMode {
     Decode,
     Prefill,
+    Verify16,
 }
 
 /// Teacher-forced top-K logit request for `subframe kl-eval` / `/v1/internal/teacher_force`.
@@ -414,6 +418,21 @@ pub struct TeacherForceRequest {
     pub token_ids: Vec<u32>,
     pub mode: TeacherForceMode,
     pub top_k: u32,
+    pub chunk_size: Option<u32>,
+    pub eval_start: Option<u32>,
+}
+
+impl TeacherForceRequest {
+    #[must_use]
+    pub fn new(token_ids: Vec<u32>, mode: TeacherForceMode, top_k: u32) -> Self {
+        Self {
+            token_ids,
+            mode,
+            top_k,
+            chunk_size: None,
+            eval_start: None,
+        }
+    }
 }
 
 /// Teacher-forced top-K logits + exact full-vocab `row_lse` returned by the engine thread.

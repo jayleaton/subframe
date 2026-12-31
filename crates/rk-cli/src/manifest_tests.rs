@@ -207,3 +207,33 @@ fn parses_and_validates_reasoning_delimiters_and_burst_coalesce_ms() {
         "{err}"
     );
 }
+
+#[test]
+fn parses_topology_devices_and_serve_parity_fields() {
+    let toml = r#"
+        [topology]
+        tp_size = 2
+        world_size = 2
+        comm_transport = "pcie_p2p"
+        devices = [1, 3]
+
+        [serve]
+        enable_prefix_cache = false
+        prefill_chunk_cold = 4096
+        prefill_chunk_mixed = 512
+        allow_teacher_force = true
+    "#;
+    let m = Manifest::parse_with_base(toml, Path::new(".")).expect("parse parity fields");
+    assert_eq!(m.topology_devices, Some(vec![1, 3]));
+    assert_eq!(m.enable_prefix_cache, Some(false));
+    assert_eq!(m.prefill_chunk_cold, Some(4096));
+    assert_eq!(m.prefill_chunk_mixed, Some(512));
+    assert_eq!(m.allow_teacher_force, Some(true));
+
+    let err = Manifest::parse_with_base("[topology]\ndevices = []\n", Path::new(".")).unwrap_err();
+    assert!(err.contains("at least one device"), "{err}");
+
+    let err = Manifest::parse_with_base("[serve]\nprefill_chunk_mixed = 0\n", Path::new("."))
+        .unwrap_err();
+    assert!(err.contains("prefill_chunk_mixed must be >= 1"), "{err}");
+}

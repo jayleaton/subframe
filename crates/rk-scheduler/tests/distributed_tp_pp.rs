@@ -128,19 +128,19 @@ fn execute_suite(engine: &EngineHandle) -> SuiteReceipt {
         .expect("collect sampled");
 
     let tf_prefill = engine
-        .teacher_force(TeacherForceRequest {
-            token_ids: vec![7, 13, 19, 25, 31, 37],
-            mode: TeacherForceMode::Prefill,
-            top_k: 16,
-        })
+        .teacher_force(TeacherForceRequest::new(
+            vec![7, 13, 19, 25, 31, 37],
+            TeacherForceMode::Prefill,
+            16,
+        ))
         .expect("teacher_force prefill");
 
     let tf_decode = engine
-        .teacher_force(TeacherForceRequest {
-            token_ids: vec![7, 13, 19, 25, 31, 37],
-            mode: TeacherForceMode::Decode,
-            top_k: 16,
-        })
+        .teacher_force(TeacherForceRequest::new(
+            vec![7, 13, 19, 25, 31, 37],
+            TeacherForceMode::Decode,
+            16,
+        ))
         .expect("teacher_force decode");
 
     for &tok in cold

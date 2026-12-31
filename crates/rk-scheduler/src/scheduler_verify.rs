@@ -533,12 +533,8 @@ impl Scheduler {
             conf_offset = conf_offset.saturating_add(raw_reported).min(conf_buf_len);
         }
 
-        // Single batched commit + post-commit drafter absorb.
-        self.cluster.slot_commit_batch(
-            &self.scratch.commit_slot_ids,
-            &self.scratch.commit_accepted_counts,
-        )?;
-        self.cluster.draft_absorb(
+        // Single batched commit + post-commit drafter absorb (coalesced into 1 distributed frame).
+        self.cluster.slot_commit_and_absorb(
             &self.scratch.commit_slot_ids,
             &self.scratch.commit_accepted_counts,
         )?;

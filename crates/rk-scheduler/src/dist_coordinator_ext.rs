@@ -4,10 +4,10 @@ use crate::api::EngineError;
 use crate::dist_coordinator::CoordinatorCluster;
 use crate::dist_proto::{
     Decoder, FLAG_HAS_CONFIDENCES, FLAG_HAS_SLOT_SAMPLING, FLAG_REQUIRE_ACK, FLAG_RETURN_OUTPUT,
-    OP_DRAFT_ABSORB, OP_DRAFT_CLONE_SLOT, OP_DRAFT_OUTPUT, OP_DRAFT_PROPOSE, OP_DRAFT_RESET_SLOT,
-    OP_DRAFT_RESTORE, OP_DRAFT_SPILL, OP_RELOAD, OP_SHUTDOWN, OP_VISION_ENCODE,
-    OP_VISION_SPAN_FREE, begin_frame, finish_frame, put_bytes_u32_len, put_f32, put_u8, put_u32,
-    put_u32_slice, put_u64, read_frame_into, set_frame_flags, write_frame,
+    OP_COMMIT_AND_ABSORB, OP_DRAFT_ABSORB, OP_DRAFT_CLONE_SLOT, OP_DRAFT_OUTPUT, OP_DRAFT_PROPOSE,
+    OP_DRAFT_RESET_SLOT, OP_DRAFT_RESTORE, OP_DRAFT_SPILL, OP_RELOAD, OP_SHUTDOWN,
+    OP_VISION_ENCODE, OP_VISION_SPAN_FREE, begin_frame, finish_frame, put_bytes_u32_len, put_f32,
+    put_u8, put_u32, put_u32_slice, put_u64, read_frame_into, set_frame_flags, write_frame,
 };
 use rk_abi::{
     AbiError, CoreHandle, DrafterHandle, SF_OK, SfSlotSamplingParamsV1, VisionSpanHandle,
@@ -87,6 +87,37 @@ impl CoordinatorCluster {
         put_u32_slice(&mut self.tx_buf, accepted_counts);
         finish_frame(&mut self.tx_buf);
         self.broadcast_tx()?;
+        if let Err(local_err) = drafter.absorb(slot_ids, accepted_counts) {
+            let _ = self.poison(format!("local rank 0 draft_absorb failed: {local_err}"));
+            return Err(local_err);
+        }
+        self.poll_followers_nonblocking(None)
+    }
+
+    /// Coalesced `slot_commit_batch` + `draft_absorb` in a single pipelined wire frame.
+    pub fn slot_commit_and_absorb(
+        &mut self,
+        core: &mut CoreHandle,
+        drafter: Option<&mut DrafterHandle>,
+        slot_ids: &[u32],
+        accepted_counts: &[u32],
+    ) -> Result<(), AbiError> {
+        let Some(drafter) = drafter else {
+            return self.slot_commit_batch(core, slot_ids, accepted_counts);
+        };
+        self.check_healthy()?;
+        begin_frame(&mut self.tx_buf, OP_COMMIT_AND_ABSORB, 0);
+        put_u32(&mut self.tx_buf, slot_ids.len() as u32);
+        put_u32_slice(&mut self.tx_buf, slot_ids);
+        put_u32_slice(&mut self.tx_buf, accepted_counts);
+        finish_frame(&mut self.tx_buf);
+        self.broadcast_tx()?;
+        if let Err(local_err) = core.slot_commit_batch(slot_ids, accepted_counts) {
+            let _ = self.poison(format!(
+                "local rank 0 slot_commit_batch failed: {local_err}"
+            ));
+            return Err(local_err);
+        }
         if let Err(local_err) = drafter.absorb(slot_ids, accepted_counts) {
             let _ = self.poison(format!("local rank 0 draft_absorb failed: {local_err}"));
             return Err(local_err);

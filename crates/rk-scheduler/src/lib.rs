@@ -20,6 +20,7 @@ pub mod scheduler;
 mod scheduler_admit;
 mod scheduler_prefill;
 mod scheduler_steps;
+mod scheduler_teacher_force;
 mod scheduler_verify;
 pub mod scratch;
 mod slot;

@@ -1,4 +1,6 @@
 use super::*;
+use crate::kl_eval_io::{decode_chunked_bytes, parse_http_trace};
+use serde_json::Value;
 
 fn row(ids: &[u32], logits: &[f32], row_lse: f32) -> TopKRow {
     TopKRow {
@@ -81,7 +83,67 @@ fn decode_chunked_bytes_and_cli_flags() {
     .map(str::to_string);
     let cfg = parse_args(&args).unwrap().unwrap();
     assert_eq!(
-        (cfg.device, cfg.tokens, cfg.deterministic),
-        (Some(2), 8, Some(true))
+        (cfg.mode.as_str(), cfg.device, cfg.tokens, cfg.deterministic),
+        ("decode", Some(2), 8, Some(true))
     );
+}
+
+#[test]
+fn kl_eval_chunked_prefill_verify16_tokens_file_prompt_file_and_eval_tail() {
+    let dir = std::env::temp_dir().join(format!("rk_kl_eval_f3_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tok_path = dir.join("tokens.json");
+    let prompt_path = dir.join("prompt.txt");
+    let tokens: Vec<u32> = (10..90).collect();
+    std::fs::write(&tok_path, serde_json::to_string(&tokens).unwrap()).unwrap();
+    std::fs::write(&prompt_path, "Hello SubFrame teacher force parity test.").unwrap();
+
+    // 1. Chunked prefill + --tokens-file + --eval-tail
+    let out_pf = cmd_kl_eval(
+        &[
+            "--core",
+            "mock",
+            "--mode",
+            "prefill",
+            "--tokens-file",
+            &tok_path.display().to_string(),
+            "--chunk-size",
+            "11",
+            "--eval-tail",
+            "24",
+            "--top-k",
+            "16",
+        ]
+        .map(str::to_string),
+    )
+    .expect("chunked prefill kl-eval");
+    let doc_pf: Value = serde_json::from_str(&out_pf).unwrap();
+    assert_eq!(doc_pf["prompt_tokens"], 80);
+    assert_eq!(doc_pf["eval_start"], 56);
+    assert_eq!(doc_pf["tokens_compared"], 24);
+    assert_eq!(doc_pf["mean_kl"].as_f64().unwrap(), 0.0);
+
+    // 2. Genuine verify16 mode + --prompt-file (mock tokenizer fallback)
+    let out_v = cmd_kl_eval(
+        &[
+            "--core",
+            "mock",
+            "--mode",
+            "verify16",
+            "--prompt-file",
+            &prompt_path.display().to_string(),
+            "--chunk-size",
+            "8",
+            "--top-k",
+            "16",
+        ]
+        .map(str::to_string),
+    )
+    .expect("verify16 kl-eval");
+    let doc_v: Value = serde_json::from_str(&out_v).unwrap();
+    assert_eq!(doc_v["mode"], "verify16");
+    assert_eq!(doc_v["mean_kl"].as_f64().unwrap(), 0.0);
+    assert!(doc_v["tokens_compared"].as_u64().unwrap() >= 8);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

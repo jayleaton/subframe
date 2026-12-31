@@ -95,6 +95,28 @@ impl CoreCluster {
     }
 
     #[inline]
+    pub(crate) fn slot_commit_and_absorb(
+        &mut self,
+        slot_ids: &[u32],
+        accepted_tokens: &[u32],
+    ) -> Result<(), AbiError> {
+        if let Some(coord) = self.coordinator.as_mut() {
+            coord.slot_commit_and_absorb(
+                &mut self.core,
+                self.drafter.as_mut(),
+                slot_ids,
+                accepted_tokens,
+            )
+        } else {
+            self.core.slot_commit_batch(slot_ids, accepted_tokens)?;
+            if let Some(drafter) = self.drafter.as_mut() {
+                drafter.absorb(slot_ids, accepted_tokens)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[inline]
     pub(crate) fn step(
         &mut self,
         input: &StepInputView<'_>,

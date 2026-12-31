@@ -1,5 +1,9 @@
-//! `subframe bench-decode` subcommand: direct in-process decode microbenchmark over `CoreHandle`.
+//! `subframe bench-decode` subcommand: direct in-process decode, prefill, verify-replay,
+//! and in-model MTP microbenchmarks over `CoreHandle` (+ optional `DrafterHandle` & multi-rank).
 
+use crate::bench_decode::run_decode_mode;
+use crate::bench_modes::{run_mtp_mode, run_prefill_mode};
+use crate::bench_verify::run_verify_mode;
 use crate::manifest::Manifest;
 use crate::topology::{
     TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, generate_ephemeral_rendezvous_token,
@@ -9,30 +13,59 @@ use crate::{
     help, load_core_library, next_arg, open_loaded_core_with_launch, parse_u32, parse_usize,
 };
 use rk_abi::{
-    CoreHandle, SF_BACKEND_CPU_MOCK, SF_CORE_CREATE_FLAG_DETERMINISTIC, SF_STEP_DECODE,
-    SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_DETERMINISTIC, SF_STEP_PREFILL, SfPhaseSample,
-    StepInputView, StepOutputView, StepTelemetryView, TopologyConfig,
+    CoreHandle, CoreMetadata, DrafterHandle, SF_BACKEND_CPU_MOCK,
+    SF_CORE_CREATE_FLAG_DETERMINISTIC, SF_STEP_FLAG_DETERMINISTIC, StepInputView, StepOutputView,
+    StepTelemetryView, TopologyConfig,
 };
 use rk_scheduler::{
     CoordinatorCluster, CoordinatorRendezvous, DEFAULT_RENDEZVOUS_TIMEOUT, SpecMode,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::time::Instant;
 
-struct BenchArgs {
-    manifest: Option<String>,
-    core: Option<String>,
-    model: Option<String>,
-    batch_size: usize,
-    prompt_tokens: usize,
-    steps: usize,
-    warmup: usize,
-    profile: bool,
-    device: Option<u32>,
-    deterministic: Option<bool>,
-    json_out: bool,
-    topology: TopologyCliArgs,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BenchMode {
+    Decode,
+    Prefill,
+    Verify,
+    Mtp,
+}
+
+impl BenchMode {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "decode" | "plain_decode" => Ok(Self::Decode),
+            "prefill" => Ok(Self::Prefill),
+            "verify" | "verify_replay" => Ok(Self::Verify),
+            "mtp" | "in_model_mtp" => Ok(Self::Mtp),
+            other => Err(format!(
+                "unsupported --mode `{other}` (expected decode, prefill, verify, or mtp)"
+            )),
+        }
+    }
+}
+
+pub(crate) struct BenchArgs {
+    pub(crate) manifest: Option<String>,
+    pub(crate) core: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) mode: BenchMode,
+    pub(crate) drafter: Option<String>,
+    pub(crate) aux_dir: Option<String>,
+    pub(crate) verify_width: Option<u32>,
+    pub(crate) prefill_lengths: Vec<usize>,
+    pub(crate) prefill_chunk: usize,
+    pub(crate) batch_size: usize,
+    pub(crate) prompt_tokens: usize,
+    pub(crate) steps: usize,
+    pub(crate) steps_explicit: bool,
+    pub(crate) warmup: usize,
+    pub(crate) warmup_explicit: bool,
+    pub(crate) profile: bool,
+    pub(crate) device: Option<u32>,
+    pub(crate) deterministic: Option<bool>,
+    pub(crate) json_out: bool,
+    pub(crate) topology: TopologyCliArgs,
 }
 
 impl Default for BenchArgs {
@@ -41,10 +74,18 @@ impl Default for BenchArgs {
             manifest: None,
             core: None,
             model: None,
+            mode: BenchMode::Decode,
+            drafter: None,
+            aux_dir: None,
+            verify_width: None,
+            prefill_lengths: Vec::new(),
+            prefill_chunk: 8192,
             batch_size: 1,
             prompt_tokens: 64,
             steps: 64,
+            steps_explicit: false,
             warmup: 8,
+            warmup_explicit: false,
             profile: false,
             device: None,
             deterministic: None,
@@ -52,6 +93,34 @@ impl Default for BenchArgs {
             topology: TopologyCliArgs::default(),
         }
     }
+}
+
+pub(crate) struct BenchCtx<'a> {
+    pub(crate) core: &'a mut CoreHandle,
+    pub(crate) drafter: Option<&'a mut DrafterHandle>,
+    pub(crate) coord: Option<&'a mut CoordinatorCluster>,
+    pub(crate) meta: &'a CoreMetadata,
+    pub(crate) active_topo: &'a TopologyConfig,
+    pub(crate) det_flag: u32,
+}
+
+fn parse_csv_usize(raw: &str, flag: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = parse_usize(trimmed, flag)?;
+        if val == 0 {
+            return Err(format!("{flag} values must be >= 1"));
+        }
+        out.push(val);
+    }
+    if out.is_empty() {
+        return Err(format!("{flag} requires at least one positive integer"));
+    }
+    Ok(out)
 }
 
 fn parse_args(args: &[String]) -> Result<Option<BenchArgs>, String> {
@@ -62,6 +131,27 @@ fn parse_args(args: &[String]) -> Result<Option<BenchArgs>, String> {
             "--manifest" => cfg.manifest = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
             "--core" => cfg.core = Some(next_arg(args, &mut i, "--core")?.to_string()),
             "--model" => cfg.model = Some(next_arg(args, &mut i, "--model")?.to_string()),
+            "--mode" => cfg.mode = BenchMode::parse(next_arg(args, &mut i, "--mode")?)?,
+            "--drafter" => cfg.drafter = Some(next_arg(args, &mut i, "--drafter")?.to_string()),
+            "--aux-dir" => cfg.aux_dir = Some(next_arg(args, &mut i, "--aux-dir")?.to_string()),
+            "--verify-width" => {
+                cfg.verify_width = Some(parse_u32(
+                    next_arg(args, &mut i, "--verify-width")?,
+                    "--verify-width",
+                )?);
+            }
+            "--prefill-lengths" => {
+                cfg.prefill_lengths = parse_csv_usize(
+                    next_arg(args, &mut i, "--prefill-lengths")?,
+                    "--prefill-lengths",
+                )?;
+            }
+            "--prefill-chunk" => {
+                cfg.prefill_chunk = parse_usize(
+                    next_arg(args, &mut i, "--prefill-chunk")?,
+                    "--prefill-chunk",
+                )?;
+            }
             "--batch-size" => {
                 cfg.batch_size =
                     parse_usize(next_arg(args, &mut i, "--batch-size")?, "--batch-size")?;
@@ -72,9 +162,13 @@ fn parse_args(args: &[String]) -> Result<Option<BenchArgs>, String> {
                     "--prompt-tokens",
                 )?;
             }
-            "--steps" => cfg.steps = parse_usize(next_arg(args, &mut i, "--steps")?, "--steps")?,
+            "--steps" => {
+                cfg.steps = parse_usize(next_arg(args, &mut i, "--steps")?, "--steps")?;
+                cfg.steps_explicit = true;
+            }
             "--warmup" => {
                 cfg.warmup = parse_usize(next_arg(args, &mut i, "--warmup")?, "--warmup")?;
+                cfg.warmup_explicit = true;
             }
             "--profile" => cfg.profile = true,
             "--device" => {
@@ -91,13 +185,18 @@ fn parse_args(args: &[String]) -> Result<Option<BenchArgs>, String> {
         }
         i += 1;
     }
-    if cfg.batch_size == 0 || cfg.prompt_tokens == 0 || cfg.steps == 0 {
-        return Err("batch-size, prompt-tokens, and steps must all be >= 1".to_string());
+    if cfg.batch_size == 0 || cfg.prompt_tokens == 0 || cfg.steps == 0 || cfg.prefill_chunk == 0 {
+        return Err(
+            "batch-size, prompt-tokens, prefill-chunk, and steps must all be >= 1".to_string(),
+        );
+    }
+    if cfg.verify_width == Some(0) {
+        return Err("--verify-width must be >= 1".to_string());
     }
     Ok(Some(cfg))
 }
 
-fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
+pub(crate) fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
@@ -105,7 +204,35 @@ fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn exec_slot_alloc(
+pub(crate) fn topology_json(active_topo: &TopologyConfig) -> Value {
+    json!({
+        "tp_size": active_topo.tp_size,
+        "pp_size": active_topo.pp_size,
+        "ep_size": active_topo.ep_size,
+        "world_size": active_topo.world_size,
+        "comm_transport": active_topo.comm_transport_name(),
+    })
+}
+
+pub(crate) fn accumulate_phases(tel: &StepTelemetryView<'_>, totals: &mut BTreeMap<String, u64>) {
+    for sample in tel.written_phases() {
+        let raw_bytes: Vec<u8> = sample
+            .name
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        let name = String::from_utf8_lossy(&raw_bytes).into_owned();
+        let key = if name.is_empty() {
+            format!("phase_{}", sample.phase_id)
+        } else {
+            name
+        };
+        *totals.entry(key).or_insert(0) += sample.duration_ns;
+    }
+}
+
+pub(crate) fn exec_slot_alloc(
     core: &mut CoreHandle,
     coord: Option<&mut CoordinatorCluster>,
 ) -> Result<u32, String> {
@@ -115,7 +242,11 @@ fn exec_slot_alloc(
     }
 }
 
-fn exec_slot_free(core: &mut CoreHandle, coord: Option<&mut CoordinatorCluster>, slot_id: u32) {
+pub(crate) fn exec_slot_free(
+    core: &mut CoreHandle,
+    coord: Option<&mut CoordinatorCluster>,
+    slot_id: u32,
+) {
     match coord {
         Some(c) => {
             let _ = c.slot_free(core, slot_id);
@@ -126,7 +257,7 @@ fn exec_slot_free(core: &mut CoreHandle, coord: Option<&mut CoordinatorCluster>,
     }
 }
 
-fn exec_step(
+pub(crate) fn exec_step(
     core: &mut CoreHandle,
     coord: Option<&mut CoordinatorCluster>,
     input: &StepInputView<'_>,
@@ -149,10 +280,12 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     let manifest = manifest_opt.as_ref().map(|(_, m)| m);
     let core_spec = cfg
         .core
+        .clone()
         .or_else(|| manifest.and_then(|m| m.core_library.clone()))
         .unwrap_or_else(|| "mock".to_string());
     let model_dir = cfg
         .model
+        .clone()
         .or_else(|| manifest.and_then(|m| m.model.clone()))
         .unwrap_or_else(|| "mock/weights".to_string());
     let default_device = cfg
@@ -160,8 +293,33 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         .or_else(|| manifest.and_then(|m| m.device))
         .unwrap_or(0);
 
+    let drafter_dir: Option<String> = match cfg.drafter.as_deref() {
+        Some("none" | "off" | "") => None,
+        Some("mock") => Some("mock/drafter".to_string()),
+        Some(d) => Some(d.to_string()),
+        None if cfg.mode == BenchMode::Verify => manifest
+            .and_then(|m| m.drafter.as_deref())
+            .filter(|s| {
+                let t = s.trim();
+                !t.is_empty() && !t.eq_ignore_ascii_case("none")
+            })
+            .map(|s| {
+                if s.eq_ignore_ascii_case("mock") {
+                    "mock/drafter".to_string()
+                } else {
+                    s.to_string()
+                }
+            }),
+        None => None,
+    };
+    let has_drafter = drafter_dir.is_some();
+
     let probe_lib = load_core_library(&core_spec)?;
-    let probe_dev = initial_probe_device(cfg.topology.devices.as_deref(), default_device);
+    let probe_dev = initial_probe_device(
+        cfg.topology.devices.as_deref(),
+        manifest.and_then(|m| m.topology_devices.as_deref()),
+        default_device,
+    );
     let is_mock_backend = probe_lib
         .probe_caps(probe_dev)
         .map(|(isa, _)| isa.backend_kind == SF_BACKEND_CPU_MOCK)
@@ -178,7 +336,21 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     )?;
 
     let max_slots = (cfg.batch_size + 2) as u32;
-    let min_seq = ((cfg.prompt_tokens + cfg.warmup + cfg.steps + 16) as u32).max(256);
+    let max_prompt = cfg
+        .prefill_lengths
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(cfg.prompt_tokens)
+        .max(cfg.prompt_tokens);
+    let max_step_growth = match cfg.mode {
+        BenchMode::Verify => {
+            (cfg.warmup + cfg.steps) * (cfg.verify_width.unwrap_or(16) as usize + 1)
+        }
+        BenchMode::Mtp => (cfg.warmup + cfg.steps) * 16,
+        _ => cfg.warmup + cfg.steps,
+    };
+    let min_seq = ((max_prompt + max_step_growth + 32) as u32).max(256);
     let mut launch = Manifest::resolve_launch_config(
         manifest,
         model_dir.clone(),
@@ -186,12 +358,23 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         max_slots,
         min_seq,
     )?;
+    if let Some(aux) = cfg.aux_dir.as_deref() {
+        launch.weights.aux_dir = Some(aux.to_string());
+    }
     if cfg.deterministic == Some(true) {
         launch.create.flags |= SF_CORE_CREATE_FLAG_DETERMINISTIC;
     }
 
+    let worker_spec_mode = match cfg.mode {
+        BenchMode::Verify => SpecMode::Draft,
+        BenchMode::Mtp => SpecMode::Mtp,
+        _ => SpecMode::Off,
+    };
+
     let mut worker_group: Option<WorkerProcessGroup> = None;
-    let (active_topo, _lib, mut core, mut coord) = if let Some(topo) = resolved_topo.topology {
+    let (active_topo, _lib, mut core, mut drafter, mut coord) = if let Some(topo) =
+        resolved_topo.topology
+    {
         let rdv_token = if resolved_topo.external_workers {
             resolved_topo.rendezvous_token.clone()
         } else {
@@ -220,8 +403,8 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
                     spill_dir: launch.weights.spill_dir.as_deref(),
                     core_options_json: launch.create.core_options_json.as_deref(),
                     deterministic: (launch.create.flags & SF_CORE_CREATE_FLAG_DETERMINISTIC) != 0,
-                    drafter: None,
-                    spec_mode: SpecMode::Off,
+                    drafter: drafter_dir.as_deref(),
+                    spec_mode: worker_spec_mode,
                     max_batch_size: max_slots as usize,
                     max_context_tokens: min_seq as usize,
                     topology: &rdv_topo,
@@ -233,267 +416,81 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         }
         launch.create.topology = Some(rdv_topo.clone());
         let accepted = rdv
-            .accept_all(false, max_slots, min_seq)
+            .accept_all(has_drafter, max_slots, min_seq)
             .map_err(|e| e.to_string())?;
-        let (lib, core) = match open_loaded_core_with_launch(&core_spec, &launch) {
+        let (lib, mut core) = match open_loaded_core_with_launch(&core_spec, &launch) {
             Ok(pair) => pair,
             Err(err) => {
                 accepted.abort_startup();
                 return Err(err);
             }
         };
+        let drafter = if let Some(dir) = drafter_dir.as_deref() {
+            let mw = cfg.verify_width.unwrap_or(0);
+            match core.load_drafter(dir, mw, 0) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    accepted.abort_startup();
+                    return Err(format!("draft_load failed: {e}"));
+                }
+            }
+        } else {
+            None
+        };
         let local_desc = core.describe().map_err(|e| e.to_string())?;
         let coord = accepted
-            .wait_all_ready_matching(local_desc.max_batch_slots, local_desc.max_seq_len, false)
+            .wait_all_ready_matching(
+                local_desc.max_batch_slots,
+                local_desc.max_seq_len,
+                has_drafter,
+            )
             .map_err(|e| e.to_string())?;
-        (rdv_topo, lib, core, Some(coord))
+        (rdv_topo, lib, core, drafter, Some(coord))
     } else {
-        let (lib, core) = open_loaded_core_with_launch(&core_spec, &launch)?;
-        (TopologyConfig::default(), lib, core, None)
+        let (lib, mut core) = open_loaded_core_with_launch(&core_spec, &launch)?;
+        let drafter = if let Some(dir) = drafter_dir.as_deref() {
+            let mw = cfg.verify_width.unwrap_or(0);
+            Some(
+                core.load_drafter(dir, mw, 0)
+                    .map_err(|e| format!("draft_load failed: {e}"))?,
+            )
+        } else {
+            None
+        };
+        (TopologyConfig::default(), lib, core, drafter, None)
     };
+
     let meta = core.snapshot_metadata().map_err(|e| e.to_string())?;
-
-    let mut slots = Vec::with_capacity(cfg.batch_size);
-    for _ in 0..cfg.batch_size {
-        slots.push(exec_slot_alloc(&mut core, coord.as_mut())?);
-    }
-
-    let prompt: Vec<u32> = (0..cfg.prompt_tokens)
-        .map(|i| ((i * 31 + 7) % (meta.model.vocab_size as usize).max(1)) as u32)
-        .collect();
-    let mut next_tokens = vec![0u32; cfg.batch_size];
-
     let det_flag = if meta.supports_deterministic() {
         SF_STEP_FLAG_DETERMINISTIC
     } else {
         0
     };
 
-    // Prefill each slot once.
-    for (idx, &slot_id) in slots.iter().enumerate() {
-        let slot_arr = [slot_id];
-        let pos_arr = [0u32];
-        let rows_arr = [prompt.len() as u32];
-        let mut out = [0u32; 1];
-        let step_in = StepInputView {
-            mode: SF_STEP_PREFILL,
-            flags: det_flag,
-            top_k: 0,
-            slot_ids: &slot_arr,
-            pos_offsets: &pos_arr,
-            row_counts: &rows_arr,
-            token_ids: &prompt,
-            vision_span_counts: None,
-            vision_spans: None,
+    let res = {
+        let mut ctx = BenchCtx {
+            core: &mut core,
+            drafter: drafter.as_mut(),
+            coord: coord.as_mut(),
+            meta: &meta,
+            active_topo: &active_topo,
+            det_flag,
         };
-        let mut step_out = StepOutputView {
-            out_tokens: Some(&mut out),
-            out_accepted_counts: None,
-            out_top_ids: None,
-            out_top_logits: None,
-            out_row_lse: None,
-            out_topk_rows_cap: 0,
-        };
-        exec_step(&mut core, coord.as_mut(), &step_in, &mut step_out, None)
-            .map_err(|e| format!("prefill failed: {e}"))?;
-        next_tokens[idx] = out[0];
-    }
-
-    let mut pos_offsets = vec![prompt.len() as u32; cfg.batch_size];
-    let row_counts = vec![1u32; cfg.batch_size];
-    let mut out_tokens = vec![0u32; cfg.batch_size];
-    let flags = if cfg.profile {
-        det_flag | SF_STEP_FLAG_CAPTURE_PHASE
-    } else {
-        det_flag
+        match cfg.mode {
+            BenchMode::Decode => run_decode_mode(&mut ctx, &cfg),
+            BenchMode::Prefill => run_prefill_mode(&mut ctx, &cfg),
+            BenchMode::Verify => run_verify_mode(&mut ctx, &cfg),
+            BenchMode::Mtp => run_mtp_mode(&mut ctx, &cfg),
+        }
     };
 
-    // Warmup decode steps.
-    for _ in 0..cfg.warmup {
-        let step_in = StepInputView {
-            mode: SF_STEP_DECODE,
-            flags,
-            top_k: 0,
-            slot_ids: &slots,
-            pos_offsets: &pos_offsets,
-            row_counts: &row_counts,
-            token_ids: &next_tokens,
-            vision_span_counts: None,
-            vision_spans: None,
-        };
-        let mut step_out = StepOutputView {
-            out_tokens: Some(&mut out_tokens),
-            out_accepted_counts: None,
-            out_top_ids: None,
-            out_top_logits: None,
-            out_row_lse: None,
-            out_topk_rows_cap: 0,
-        };
-        exec_step(&mut core, coord.as_mut(), &step_in, &mut step_out, None)
-            .map_err(|e| format!("warmup decode failed: {e}"))?;
-        next_tokens.copy_from_slice(&out_tokens);
-        for p in &mut pos_offsets {
-            *p += 1;
-        }
-    }
-
-    let mut host_ns = Vec::with_capacity(cfg.steps);
-    let mut wall_step_ns = Vec::with_capacity(cfg.steps);
-    let mut gpu_ns_sum = 0u64;
-    let mut graphs_replayed_total = 0u64;
-    let mut total_launches_sum = 0u64;
-    let mut phase_buf = [SfPhaseSample::default(); 64];
-    let mut phase_totals_ns: BTreeMap<String, u64> = BTreeMap::new();
-
-    let t0 = Instant::now();
-    for _ in 0..cfg.steps {
-        let step_in = StepInputView {
-            mode: SF_STEP_DECODE,
-            flags,
-            top_k: 0,
-            slot_ids: &slots,
-            pos_offsets: &pos_offsets,
-            row_counts: &row_counts,
-            token_ids: &next_tokens,
-            vision_span_counts: None,
-            vision_spans: None,
-        };
-        let mut step_out = StepOutputView {
-            out_tokens: Some(&mut out_tokens),
-            out_accepted_counts: None,
-            out_top_ids: None,
-            out_top_logits: None,
-            out_row_lse: None,
-            out_topk_rows_cap: 0,
-        };
-        let mut tel = StepTelemetryView::new(cfg.profile.then_some(&mut phase_buf[..]));
-        let step_t0 = Instant::now();
-        exec_step(
-            &mut core,
-            coord.as_mut(),
-            &step_in,
-            &mut step_out,
-            Some(&mut tel),
-        )
-        .map_err(|e| format!("decode step failed: {e}"))?;
-        let wall_ns = step_t0.elapsed().as_nanos() as u64;
-        wall_step_ns.push(wall_ns);
-        let effective_host_ns = if tel.core_host_ns > 0 {
-            tel.core_host_ns
-        } else {
-            wall_ns.saturating_sub(tel.gpu_step_ns)
-        };
-        host_ns.push(effective_host_ns);
-        gpu_ns_sum += tel.gpu_step_ns;
-        graphs_replayed_total += u64::from(tel.graphs_replayed);
-        total_launches_sum += u64::from(tel.total_launches);
-        if cfg.profile {
-            for sample in tel.written_phases() {
-                let raw_bytes: Vec<u8> = sample
-                    .name
-                    .iter()
-                    .take_while(|&&c| c != 0)
-                    .map(|&c| c as u8)
-                    .collect();
-                let name = String::from_utf8_lossy(&raw_bytes).into_owned();
-                let key = if name.is_empty() {
-                    format!("phase_{}", sample.phase_id)
-                } else {
-                    name
-                };
-                *phase_totals_ns.entry(key).or_insert(0) += sample.duration_ns;
-            }
-        }
-        next_tokens.copy_from_slice(&out_tokens);
-        for p in &mut pos_offsets {
-            *p += 1;
-        }
-    }
-    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
-
-    for slot_id in slots {
-        exec_slot_free(&mut core, coord.as_mut(), slot_id);
-    }
     if let Some(mut c) = coord {
         c.shutdown();
     }
+    drop(drafter);
     drop(core);
     if let Some(mut workers) = worker_group {
         workers.shutdown();
     }
-
-    let total_tokens = cfg.batch_size * cfg.steps;
-    let tok_s = (total_tokens as f64) / elapsed_s;
-    let ms_per_tok = (elapsed_s * 1000.0) / (total_tokens as f64);
-    host_ns.sort_unstable();
-    wall_step_ns.sort_unstable();
-    let p50_us = (percentile_sorted(&host_ns, 0.50) as f64) / 1000.0;
-    let p99_us = (percentile_sorted(&host_ns, 0.99) as f64) / 1000.0;
-    let wall_p50_us = (percentile_sorted(&wall_step_ns, 0.50) as f64) / 1000.0;
-    let wall_p99_us = (percentile_sorted(&wall_step_ns, 0.99) as f64) / 1000.0;
-    let steps_f = cfg.steps as f64;
-    let graphs_replayed_per_step = (graphs_replayed_total as f64) / steps_f;
-    let launches_per_step = (total_launches_sum as f64) / steps_f;
-    let phase_mean_us: BTreeMap<String, f64> = phase_totals_ns
-        .iter()
-        .map(|(k, &v)| (k.clone(), (v as f64) / (steps_f * 1000.0)))
-        .collect();
-
-    if cfg.json_out {
-        let doc = json!({
-            "mode": "plain_decode",
-            "backend": meta.backend_name(),
-            "model_id": meta.model_id(),
-            "topology": {
-                "tp_size": active_topo.tp_size,
-                "pp_size": active_topo.pp_size,
-                "ep_size": active_topo.ep_size,
-                "world_size": active_topo.world_size,
-                "comm_transport": active_topo.comm_transport_name(),
-            },
-            "batch_size": cfg.batch_size,
-            "prompt_tokens": cfg.prompt_tokens,
-            "steps": cfg.steps,
-            "warmup": cfg.warmup,
-            "total_tokens": total_tokens,
-            "elapsed_sec": elapsed_s,
-            "tokens_per_sec": tok_s,
-            "ms_per_token": ms_per_tok,
-            "host_overhead_p50_us": p50_us,
-            "host_overhead_p99_us": p99_us,
-            "wall_step_p50_us": wall_p50_us,
-            "wall_step_p99_us": wall_p99_us,
-            "gpu_step_mean_us": (gpu_ns_sum as f64) / (steps_f * 1000.0),
-            "graphs_replayed_total": graphs_replayed_total,
-            "graphs_replayed_per_step": graphs_replayed_per_step,
-            "launches_per_step": launches_per_step,
-            "profile": cfg.profile,
-            "phase_mean_us": phase_mean_us,
-        });
-        return serde_json::to_string_pretty(&doc).map_err(|e| e.to_string());
-    }
-
-    let mut out = format!(
-        "bench-decode mode=plain_decode backend={} model={} batch={} prompt={} steps={} total_toks={} tok/s={:.1} ms/tok={:.4} host_p50_us={:.2} host_p99_us={:.2} graphs/step={:.2} launches/step={:.2}",
-        meta.backend_name(),
-        meta.model_id(),
-        cfg.batch_size,
-        cfg.prompt_tokens,
-        cfg.steps,
-        total_tokens,
-        tok_s,
-        ms_per_tok,
-        p50_us,
-        p99_us,
-        graphs_replayed_per_step,
-        launches_per_step,
-    );
-    if cfg.profile && !phase_mean_us.is_empty() {
-        let parts: Vec<String> = phase_mean_us
-            .iter()
-            .map(|(k, v)| format!("{k}={v:.2}"))
-            .collect();
-        out.push_str(&format!("\nphase_mean_us: {}", parts.join(" ")));
-    }
-    Ok(out)
+    res
 }

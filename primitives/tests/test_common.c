@@ -6,6 +6,7 @@
 #endif
 
 #include "sf_arena.h"
+#include "sf_ipc_exchange.h"
 #include "sf_mbucket_table.h"
 #include "sf_mmap_weights.h"
 #include "sf_phase_timer.h"
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_tests_run = 0;
@@ -360,12 +362,114 @@ static void test_phase_timer_enabled(void) {
     g_tests_run += 1;
 }
 
+static void run_ipc_allgather_case(uint32_t world_size, uint32_t port, const char *tag, uint32_t flags) {
+    uint8_t local_blob[64];
+    uint8_t gathered[4 * 64];
+    memset(gathered, 0, sizeof(gathered));
+
+    pid_t pids[4];
+    for (uint32_t r = 1u; r < world_size; ++r) {
+        pid_t pid = fork();
+        SF_ASSERT(pid >= 0);
+        if (pid == 0) {
+            uint8_t child_local[64];
+            uint8_t child_out[4 * 64];
+            memset(child_out, 0, sizeof(child_out));
+            for (size_t i = 0u; i < sizeof(child_local); ++i) {
+                child_local[i] = (uint8_t)((r * 37u + i) & 0xffu);
+            }
+            SfStatus st = sf_ipc_allgather_blobs_ex(
+                world_size, r, port, tag, child_local, sizeof(child_local), child_out, 5000u, flags
+            );
+            if (st != SF_OK) {
+                _exit(2);
+            }
+            for (uint32_t p = 0u; p < world_size; ++p) {
+                for (size_t i = 0u; i < sizeof(child_local); ++i) {
+                    if (child_out[p * sizeof(child_local) + i] != (uint8_t)((p * 37u + i) & 0xffu)) {
+                        _exit(3);
+                    }
+                }
+            }
+            _exit(0);
+        }
+        pids[r] = pid;
+    }
+
+    for (size_t i = 0u; i < sizeof(local_blob); ++i) {
+        local_blob[i] = (uint8_t)(i & 0xffu);
+    }
+    SfStatus st0 = sf_ipc_allgather_blobs_ex(
+        world_size, 0u, port, tag, local_blob, sizeof(local_blob), gathered, 5000u, flags
+    );
+    SF_ASSERT(st0 == SF_OK);
+
+    for (uint32_t p = 0u; p < world_size; ++p) {
+        for (size_t i = 0u; i < sizeof(local_blob); ++i) {
+            SF_ASSERT(gathered[p * sizeof(local_blob) + i] == (uint8_t)((p * 37u + i) & 0xffu));
+        }
+    }
+
+    for (uint32_t r = 1u; r < world_size; ++r) {
+        int wstatus = 0;
+        SF_ASSERT(waitpid(pids[r], &wstatus, 0) == pids[r]);
+        SF_ASSERT(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    }
+}
+
+static void test_ipc_exchange(void) {
+    /* World size 1 fast path (zero sockets, port=0 allowed). */
+    uint8_t in1[16];
+    uint8_t out1[16];
+    for (size_t i = 0u; i < sizeof(in1); ++i) {
+        in1[i] = (uint8_t)(0xa0u + i);
+    }
+    memset(out1, 0, sizeof(out1));
+    SfTopologyConfig topo1;
+    memset(&topo1, 0, sizeof(topo1));
+    topo1.struct_size = (uint32_t)sizeof(topo1);
+    topo1.abi_version = SF_ABI_VERSION;
+    topo1.world_size = 1u;
+    topo1.global_rank = 0u;
+    topo1.rendezvous_port = 0u;
+    SF_ASSERT(sf_ipc_allgather_blobs_topo(&topo1, "single", in1, sizeof(in1), out1, 100u) == SF_OK);
+    SF_ASSERT(memcmp(in1, out1, sizeof(in1)) == 0);
+
+    /* Validation checks. */
+    SF_ASSERT(sf_ipc_allgather_blobs(0u, 0u, 40000u, "bad", in1, sizeof(in1), out1, 100u) == SF_ERR_INVALID_ARG);
+    SF_ASSERT(sf_ipc_allgather_blobs(2u, 2u, 40000u, "bad", in1, sizeof(in1), out1, 100u) == SF_ERR_INVALID_ARG);
+    SF_ASSERT(sf_ipc_allgather_blobs(2u, 0u, 0u, "bad", in1, sizeof(in1), out1, 100u) == SF_ERR_INVALID_ARG);
+    SF_ASSERT(sf_ipc_allgather_blobs(2u, 0u, 40000u, "../bad", in1, sizeof(in1), out1, 100u) == SF_ERR_INVALID_ARG);
+    SF_ASSERT(sf_ipc_allgather_blobs_ex(2u, 0u, 40000u, "bad", in1, sizeof(in1), out1, 100u, 0x80u) == SF_ERR_INVALID_ARG);
+
+    uint32_t base_port = 30000u + (uint32_t)((unsigned long)getpid() % 20000u);
+
+    /* 2-rank & 4-rank abstract namespace (Linux default) + 2-rank filesystem socket fallback. */
+    run_ipc_allgather_case(2u, base_port, "p2p_mem", 0u);
+    run_ipc_allgather_case(4u, base_port + 1u, "p2p_4rank", 0u);
+    run_ipc_allgather_case(2u, base_port + 2u, "p2p_fs", SF_IPC_EXCHANGE_FLAG_FILESYSTEM_SOCKET);
+
+    /* Timeout test: rank 0 with missing peer fails cleanly within timeout instead of hanging. */
+    uint8_t timeout_out[2 * 16];
+    SF_ASSERT(
+        sf_ipc_allgather_blobs(2u, 0u, base_port + 3u, "timeout_r0", in1, sizeof(in1), timeout_out, 50u)
+        == SF_ERR_IO
+    );
+    SF_ASSERT(
+        sf_ipc_allgather_blobs(2u, 1u, base_port + 4u, "timeout_r1", in1, sizeof(in1), timeout_out, 50u)
+        == SF_ERR_IO
+    );
+
+    g_tests_run += 1;
+}
+
 int main(void) {
     test_arena();
     test_pinned_ring();
     test_mmap_weights();
     test_mbucket_table();
     test_phase_timer_enabled();
+    test_ipc_exchange();
     printf("test_common: PASS (%d test groups)\n", g_tests_run);
     return 0;
 }

@@ -24,10 +24,12 @@ pub use handle::CoreHandle;
 pub use loader::CoreLibrary;
 pub use types::*;
 pub use vtable::{
-    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SF_EXT_SAMPLED_DRAFT_V1,
-    SF_EXT_SAMPLING_STEP_V1, SfCoreExportV1Fn, SfCoreQueryExtensionV1Fn, SfCoreVtableV1,
-    SfDraftProposeSampledExtV1, SfDraftProposeSampledFn, SfExtensionHeader, SfSamplingStepExtV1,
-    SfSamplingStepFn, SfSlotSamplingParamsV1,
+    SF_CORE_QUERY_EXTENSION_V1_SYMBOL, SF_CORE_VTABLE_V1_0_MIN_SIZE, SF_EXT_CORE_LIMITS_V1,
+    SF_EXT_SAMPLED_DRAFT_V1, SF_EXT_SAMPLING_STEP_V1, SF_EXT_WARMUP_V1, SfCoreExportV1Fn,
+    SfCoreLimitsExtV1, SfCoreLimitsV1, SfCoreQueryExtensionV1Fn, SfCoreQueryLimitsFn,
+    SfCoreVtableV1, SfCoreWarmupFn, SfDraftProposeSampledExtV1, SfDraftProposeSampledFn,
+    SfExtensionHeader, SfSamplingStepExtV1, SfSamplingStepFn, SfSlotSamplingParamsV1,
+    SfWarmupExtV1, SfWarmupParamsV1,
 };
 
 /// Element storage data type across weight manifests and tensor descriptors.

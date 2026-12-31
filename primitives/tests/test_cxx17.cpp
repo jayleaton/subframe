@@ -2,6 +2,7 @@
  * test_cxx17.cpp — Strict C++17 compilation and runtime interop test for all
  * headers across primitives/{common,cuda,hip,metal}/ and sf_cuda_loader.c.
  */
+#include "subframe_ext.h"
 #include "sf_arena.h"
 #include "sf_comm_topo.h"
 #include "sf_cuda_caps.h"
@@ -13,6 +14,7 @@
 #include "sf_hip_comm.h"
 #include "sf_hip_frame_graphs.h"
 #include "sf_hip_wmma_repack.h"
+#include "sf_ipc_exchange.h"
 #include "sf_mbucket_table.h"
 #include "sf_metal_caps.h"
 #include "sf_metal_cb.h"
@@ -72,6 +74,70 @@ int main() {
     /* PDL no-op on host C++17 */
     SF_CUDA_PDL_WAIT();
     SF_CUDA_PDL_LAUNCH_DEPENDENTS();
+
+    /* System-scope HIP P2P fence & release/acquire signal helpers */
+    volatile uint32_t sig32 = 0u;
+    volatile uint64_t sig64 = 0u;
+    sf_hip_p2p_fence_system();
+    SF_ASSERT(!sf_hip_p2p_signal_reached_u32(&sig32, 1u));
+    sf_hip_p2p_signal_release_u32(&sig32, 7u);
+    SF_ASSERT(sf_hip_p2p_signal_acquire_u32(&sig32) == 7u);
+    SF_ASSERT(sf_hip_p2p_signal_reached_u32(&sig32, 7u));
+    SF_ASSERT(!sf_hip_p2p_signal_reached_u32(&sig32, 8u));
+    sf_hip_p2p_signal_release_u64(&sig64, 0x1122334455667788ull);
+    SF_ASSERT(sf_hip_p2p_signal_acquire_u64(&sig64) == 0x1122334455667788ull);
+
+    /* HIP FrameGraphs: 256 inline capacity + caller-supplied 300-entry external storage */
+    struct CxxGraphCtx {
+        uint32_t captures;
+        uint32_t launches;
+        uint32_t destroys;
+    } gctx{0u, 0u, 0u};
+    SfHipGraphOps gops{};
+    gops.capture = [](const SfHipGraphKey *, void *, void **out_exec, void *ctx) -> SfStatus {
+        auto *c = static_cast<CxxGraphCtx *>(ctx);
+        c->captures += 1u;
+        *out_exec = reinterpret_cast<void *>(static_cast<uintptr_t>(c->captures));
+        return SF_OK;
+    };
+    gops.launch = [](void *, void *, void *ctx) -> SfStatus {
+        static_cast<CxxGraphCtx *>(ctx)->launches += 1u;
+        return SF_OK;
+    };
+    gops.destroy = [](void *, void *ctx) {
+        static_cast<CxxGraphCtx *>(ctx)->destroys += 1u;
+    };
+    gops.user_ctx = &gctx;
+
+    SfHipFrameGraphCache inline_cache{};
+    SF_ASSERT(SF_HIP_FRAME_GRAPH_MAX_CAP == 256u);
+    SF_ASSERT(sf_hip_frame_graphs_init(&inline_cache, 256u, &gops) == SF_OK);
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        SfHipGraphKey k{SF_STEP_DECODE, i, 128u, 0u};
+        SF_ASSERT(sf_hip_frame_graphs_launch(&inline_cache, &k, nullptr) == SF_OK);
+    }
+    SF_ASSERT(inline_cache.count == 256u && inline_cache.evictions == 0u && gctx.captures == 256u);
+    SfHipGraphKey hit_key{SF_STEP_DECODE, 200u, 128u, 0u};
+    SF_ASSERT(sf_hip_frame_graphs_launch(&inline_cache, &hit_key, nullptr) == SF_OK);
+    SF_ASSERT(inline_cache.hits == 1u && gctx.captures == 256u);
+    sf_hip_frame_graphs_destroy(&inline_cache);
+    SF_ASSERT(gctx.destroys == 256u);
+
+    SfHipGraphSlot ext_slots[300];
+    SfHipFrameGraphCache ext_cache{};
+    SF_ASSERT(sf_hip_frame_graphs_init_with_storage(&ext_cache, ext_slots, 300u, &gops) == SF_OK);
+    for (uint32_t i = 0u; i < 301u; ++i) {
+        SfHipGraphKey k{SF_STEP_VERIFY_REPLAY, i, 256u, 1u};
+        SF_ASSERT(sf_hip_frame_graphs_launch(&ext_cache, &k, nullptr) == SF_OK);
+    }
+    SF_ASSERT(ext_cache.count == 300u && ext_cache.evictions == 1u);
+    sf_hip_frame_graphs_destroy(&ext_cache);
+
+    /* IPC exchange single-rank fast path under C++17 */
+    uint8_t ipc_in[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+    uint8_t ipc_out[8]{};
+    SF_ASSERT(sf_ipc_allgather_blobs(1u, 0u, 0u, "cxx_single", ipc_in, sizeof(ipc_in), ipc_out, 50u) == SF_OK);
+    SF_ASSERT(std::memcmp(ipc_in, ipc_out, sizeof(ipc_in)) == 0);
 
     /* Full C++17 TP/PP topology, HIP comm, and CUDA PP stage ring test suite */
     int tp_pp_groups = 0;

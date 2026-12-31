@@ -137,6 +137,7 @@ pub const SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB: u32 = 1u32 << 0;
 pub const SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT: u32 = 1u32 << 1;
 pub const SF_DRAFTER_FLAG_EMITS_CONFIDENCES: u32 = 1u32 << 2;
 pub const SF_DRAFTER_FLAG_SUPPORTS_SPILL: u32 = 1u32 << 3;
+pub const SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB: u32 = 1u32 << 4;
 
 // Vision tensor dtype (`enum SfTensorDtype`)
 pub const SF_DTYPE_U8: u32 = 0;

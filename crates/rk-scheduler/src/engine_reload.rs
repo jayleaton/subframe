@@ -4,22 +4,75 @@ use crate::api::{DrafterLoadConfig, EngineError, ReloadConfig};
 use crate::dist_rendezvous::CoordinatorRendezvous;
 use crate::engine::EngineRuntimeState;
 use crate::scheduler::Scheduler;
-use rk_abi::{AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, WeightLoadConfig};
+use rk_abi::{
+    AbiError, CoreCreateConfig, CoreHandle, CoreLibrary, CoreMetadata, DrafterHandle,
+    SF_CORE_CREATE_FLAG_DETERMINISTIC, SF_WARMUP_FLAG_DETERMINISTIC, SfWarmupParamsV1,
+    WeightLoadConfig,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+pub(crate) fn run_post_load_warmup(
+    core: &mut CoreHandle,
+    drafter: Option<&mut DrafterHandle>,
+    create_cfg: &CoreCreateConfig,
+    enable_warmup: bool,
+) -> Result<(), EngineError> {
+    if !enable_warmup || !core.supports_warmup() {
+        return Ok(());
+    }
+    let desc = core.describe()?;
+    let max_batch_slots = if create_cfg.max_batch_slots > 0 {
+        create_cfg.max_batch_slots
+    } else {
+        desc.max_batch_slots
+    };
+    let max_seq_len = if create_cfg.max_seq_len > 0 {
+        create_cfg.max_seq_len
+    } else {
+        desc.max_seq_len
+    };
+    let max_draft_width = drafter
+        .as_deref()
+        .map_or(desc.max_draft_width, |d| d.desc().max_draft_width);
+    let flags = if (create_cfg.flags & SF_CORE_CREATE_FLAG_DETERMINISTIC) != 0 {
+        SF_WARMUP_FLAG_DETERMINISTIC
+    } else {
+        0
+    };
+    let params = SfWarmupParamsV1 {
+        max_batch_slots,
+        max_seq_len,
+        max_draft_width,
+        flags,
+        ..Default::default()
+    };
+    let ran = core.warmup(drafter, &params)?;
+    if ran {
+        let stats = core.slot_stats()?;
+        if stats.active_slots != 0 {
+            return Err(EngineError::Execution(format!(
+                "core_warmup violated clean-slot invariant: {} active slot(s) remaining",
+                stats.active_slots
+            )));
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn init_local_core_and_drafter(
     library: Arc<CoreLibrary>,
     create_cfg: &CoreCreateConfig,
     weight_cfg: &WeightLoadConfig,
     drafter_cfg: Option<&DrafterLoadConfig>,
-) -> Result<(CoreHandle, Option<rk_abi::DrafterHandle>), EngineError> {
+    enable_warmup: bool,
+) -> Result<(CoreHandle, Option<DrafterHandle>), EngineError> {
     create_cfg.validate()?;
     weight_cfg.validate()?;
     let mut core = CoreHandle::create(library, create_cfg)?;
     core.load_weights(weight_cfg)?;
-    let drafter = match drafter_cfg {
+    let mut drafter = match drafter_cfg {
         Some(cfg) => {
             let meta = core.snapshot_metadata()?;
             if !meta.features.ext_drafter {
@@ -33,6 +86,7 @@ pub(crate) fn init_local_core_and_drafter(
         }
         None => None,
     };
+    run_post_load_warmup(&mut core, drafter.as_mut(), create_cfg, enable_warmup)?;
     Ok((core, drafter))
 }
 
@@ -42,6 +96,7 @@ pub(crate) fn build_scheduler(state: &EngineRuntimeState) -> Result<Scheduler, E
         &state.create_cfg,
         &state.weight_cfg,
         state.drafter_cfg.as_ref(),
+        state.engine_cfg.enable_warmup,
     )?;
     Scheduler::new_distributed(
         core,
@@ -189,6 +244,7 @@ pub(crate) fn handle_reload(
         &next_create,
         &next_weight,
         next_drafter.as_ref(),
+        state.engine_cfg.enable_warmup,
     );
     let reload_res = match local_res {
         Ok((core, drafter)) => {
@@ -273,16 +329,18 @@ pub(crate) fn init_distributed_scheduler(
     state: &EngineRuntimeState,
     rdv: CoordinatorRendezvous,
 ) -> Result<Scheduler, EngineError> {
-    let accepted = rdv.accept_all(
+    let accepted = rdv.accept_all_with_warmup(
         state.drafter_cfg.is_some(),
         state.create_cfg.max_batch_slots,
         state.create_cfg.max_seq_len,
+        state.engine_cfg.enable_warmup,
     )?;
     match init_local_core_and_drafter(
         Arc::clone(&state.library),
         &state.create_cfg,
         &state.weight_cfg,
         state.drafter_cfg.as_ref(),
+        state.engine_cfg.enable_warmup,
     ) {
         Ok((core, drafter)) => {
             let local_desc = core.describe()?;

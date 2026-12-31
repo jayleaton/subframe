@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const INITIAL_BUF_CAP: usize = 256 * 1024;
+/// `OP_WELCOME` header flag bit instructing followers to skip `subframe.warmup.v1` in lockstep.
+pub(crate) const WELCOME_FLAG_SKIP_WARMUP: u8 = 1 << 0;
 
 pub(crate) struct FollowerPeer {
     pub(crate) global_rank: u32,
@@ -107,12 +109,24 @@ impl CoordinatorRendezvous {
     }
 
     /// Accept all `world_size - 1` followers, validate their rank coordinates, and broadcast
-    /// `Welcome` so followers begin `core_create` + `core_load_weights` concurrently with Rank 0.
+    /// `Welcome` so followers begin `core_create` + `core_load_weights` + `core_warmup`
+    /// concurrently with Rank 0.
     pub fn accept_all(
         self,
         has_drafter: bool,
         max_batch_slots: u32,
         max_seq_len: u32,
+    ) -> Result<AcceptedFollowers, EngineError> {
+        self.accept_all_with_warmup(has_drafter, max_batch_slots, max_seq_len, true)
+    }
+
+    /// Accept all `world_size - 1` followers with explicit lockstep `subframe.warmup.v1` control.
+    pub fn accept_all_with_warmup(
+        self,
+        has_drafter: bool,
+        max_batch_slots: u32,
+        max_seq_len: u32,
+        enable_warmup: bool,
     ) -> Result<AcceptedFollowers, EngineError> {
         let expected = (self.topology.world_size - 1) as usize;
         let mut slots: Vec<Option<TcpStream>> = (0..expected).map(|_| None).collect();
@@ -205,8 +219,13 @@ impl CoordinatorRendezvous {
             }
         }
 
+        let welcome_flags = if enable_warmup {
+            0
+        } else {
+            WELCOME_FLAG_SKIP_WARMUP
+        };
         let mut tx_buf = Vec::with_capacity(64);
-        begin_frame(&mut tx_buf, OP_WELCOME, 0);
+        begin_frame(&mut tx_buf, OP_WELCOME, welcome_flags);
         put_i32(&mut tx_buf, SF_OK);
         put_u8(&mut tx_buf, u8::from(has_drafter));
         put_u32(&mut tx_buf, max_batch_slots);

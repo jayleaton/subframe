@@ -14,11 +14,12 @@ use crate::state::{
 };
 use core::mem::size_of;
 use rk_abi::{
-    SF_ABI_VERSION, SF_DRAFTER_FLAG_EMITS_CONFIDENCES, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB,
-    SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT, SF_DRAFTER_FLAG_SUPPORTS_SPILL, SF_DTYPE_FP32,
-    SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG, SF_ERR_INVALID_SLOT, SF_ERR_STATE_NOT_REPLAYABLE,
-    SF_OK, SfCore, SfCoreVtableV1, SfDraftLoadParams, SfDraftProposeInput, SfDraftProposeOutput,
-    SfDrafter, SfDrafterDesc, SfStatus, SfVisionInput, SfVisionSpan,
+    SF_ABI_VERSION, SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB, SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
+    SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT,
+    SF_DRAFTER_FLAG_SUPPORTS_SPILL, SF_DTYPE_FP32, SF_ERR_BUFFER_TOO_SMALL, SF_ERR_INVALID_ARG,
+    SF_ERR_INVALID_SLOT, SF_ERR_STATE_NOT_REPLAYABLE, SF_OK, SfCore, SfCoreVtableV1,
+    SfDraftLoadParams, SfDraftProposeInput, SfDraftProposeOutput, SfDrafter, SfDrafterDesc,
+    SfStatus, SfVisionInput, SfVisionSpan,
 };
 
 unsafe extern "C" fn mock_draft_load(
@@ -67,7 +68,8 @@ unsafe extern "C" fn mock_draft_load(
         drafter_flags: SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB
             | SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
             | SF_DRAFTER_FLAG_EMITS_CONFIDENCES
-            | SF_DRAFTER_FLAG_SUPPORTS_SPILL,
+            | SF_DRAFTER_FLAG_SUPPORTS_SPILL
+            | SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB,
     };
     // SAFETY: `out_drafter` is non-null.
     unsafe {

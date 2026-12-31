@@ -94,6 +94,12 @@ static void q4_evict_shard_paths(char **paths, uint32_t count) {
 
 static void *q4_ple_prefetch_main(void *arg) {
     Q4PlePool *p = (Q4PlePool *)arg;
+    /* Defer shard eviction & PLE warming while draft_load / warmup / PLE gather owns NVMe. */
+    while (atomic_load_explicit(&p->pf_busy, memory_order_acquire)
+           && !atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) {
+        usleep(2000);
+    }
+    if (atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) return NULL;
     /* Evict GPU weight shards asynchronously before warming PLE so cold boot doesn't stall. */
     if (p->evict_count > 0u) {
         if (atomic_exchange_explicit(&p->evict_claimed, 1, memory_order_acq_rel) == 0) {
@@ -295,9 +301,17 @@ void q4_ple_prefetch_start(Q4StIndex *idx) {
     }
 }
 
+void q4_ple_prefetch_pause(const Q4StIndex *idx, int pause) {
+    if (idx == NULL || idx->ple_pool == NULL) return;
+    Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
+    atomic_store_explicit(&p->pf_busy, pause ? 1 : 0, memory_order_release);
+}
+
 void q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir) {
     if (idx == NULL) return;
+#ifdef Q4_ENABLE_TP2
     for (uint32_t i = 0u; i < idx->num_entries; ++i) free(idx->entries[i].name);
+#endif
     free(idx->entries);
     idx->entries = NULL;
     idx->num_entries = 0u;
@@ -313,6 +327,11 @@ void q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir) {
     }
     for (uint32_t i = 0u; i < idx->num_shards; ++i) {
         sf_mmap_close(&idx->shards[i].mmap);
+#ifndef Q4_ENABLE_TP2
+        if (idx->shards[i].fd >= 0) { close(idx->shards[i].fd); idx->shards[i].fd = -1; }
+        free(idx->shards[i].name_arena);
+        idx->shards[i].name_arena = NULL;
+#endif
 #ifdef POSIX_FADV_DONTNEED
         if (model_dir != NULL && idx->shards[i].filename != NULL) {
             char spath[1024];

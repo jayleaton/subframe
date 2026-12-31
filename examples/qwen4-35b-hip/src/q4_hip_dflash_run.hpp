@@ -97,8 +97,8 @@ extern "C" SfStatus q4_backend_draft_load(
             if (q4_st_find(st, "candidate_selector.predecessor_codebook", &tv_p)
                 && q4_st_find(st, "candidate_selector.successor_codebook", &tv_s)) {
                 void *dp = nullptr, *ds = nullptr;
-                if ((s = fl.upload_parallel_async(tv_p.data, tv_p.nbytes, &dp, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
-                if ((s = fl.upload_parallel_async(tv_s.data, tv_s.nbytes, &ds, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
+                if ((s = fl.upload_tv_parallel_async(&tv_p, &dp, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
+                if ((s = fl.upload_tv_parallel_async(&tv_s, &ds, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
                 dr->d_pred_cb = (uint16_t *)dp;
                 dr->d_succ_cb = (uint16_t *)ds;
             }
@@ -399,7 +399,7 @@ static SfStatus q4_df_run_graphed(
         if (!dr->graphs[g].key.valid) free_idx = (int)g;
     }
     if (found >= 0) {
-        Q4_HIP_CK(hipGraphLaunch(dr->graphs[found].exec, be->stream), err, err_cap);
+        if (!be->warmup_capture_only) Q4_HIP_CK(hipGraphLaunch(dr->graphs[found].exec, be->stream), err, err_cap);
         return SF_OK;
     }
     Q4DfGraphEntry *ent = &dr->graphs[free_idx];
@@ -411,7 +411,7 @@ static SfStatus q4_df_run_graphed(
     Q4_HIP_CK(hipStreamEndCapture(be->stream, &ent->graph), err, err_cap);
     Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
     ent->key = key;
-    Q4_HIP_CK(hipGraphLaunch(ent->exec, be->stream), err, err_cap);
+    if (!be->warmup_capture_only) Q4_HIP_CK(hipGraphLaunch(ent->exec, be->stream), err, err_cap);
     return SF_OK;
 }
 
@@ -485,10 +485,18 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
             pa->pos[(size_t)b * block_rows + d] = in->pos_offsets[b] + d;
         }
     }
-    Q4_HIP_CK(hipMemcpyAsync(dr->d_prop_args, pa, sizeof(Q4DfProposeArgs), hipMemcpyHostToDevice, be->stream), err, err_cap);
+    if (!be->warmup_capture_only) {
+        Q4_HIP_CK(hipMemcpyAsync(dr->d_prop_args, pa, sizeof(Q4DfProposeArgs), hipMemcpyHostToDevice, be->stream), err, err_cap);
+    }
 
     SfStatus gs = q4_df_run_graphed(be, dr, in->num_slots, batch_w, narrow, err, err_cap);
     if (gs != SF_OK) return gs;
+    if (be->warmup_capture_only) {
+        if (out->out_widths != nullptr) {
+            for (uint32_t b = 0u; b < in->num_slots; ++b) out->out_widths[b] = 0u;
+        }
+        return SF_OK;
+    }
 
     Q4_HIP_CK(hipMemcpyAsync(dr->h_draft_out, dr->d_draft_out, (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
     Q4_HIP_CK(hipMemcpyAsync(dr->h_conf_out, dr->d_conf_out, (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);

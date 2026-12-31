@@ -17,7 +17,24 @@
 #include <vector>
 #ifdef __linux__
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+
+static inline void q4_tv_copy_bytes(const Q4TensorView *tv, size_t off, size_t len, void *dst) {
+#if defined(__linux__) && !defined(Q4_ENABLE_TP2)
+    if (tv != nullptr && tv->fd >= 0) {
+        uint8_t *p = (uint8_t *)dst;
+        size_t done = 0u;
+        while (done < len) {
+            ssize_t n = pread(tv->fd, p + done, len - done, (off_t)(tv->file_offset + off + done));
+            if (n <= 0) break;
+            done += (size_t)n;
+        }
+        if (done == len) return;
+    }
+#endif
+    memcpy(dst, tv->data + off, len);
+}
 
 struct Q4FastLoadCtx {
     uint8_t *h_pin[2], *h_stage[2], *d_raw;
@@ -49,9 +66,7 @@ struct Q4FastLoadCtx {
         if (pin_armed[bi]) { Q4_HIP_CK(hipEventSynchronize(pin_ev[bi]), err, err_cap); pin_armed[bi] = 0u; }
         if (pin_cap[bi] < need) {
             if (h_pin[bi]) { (void)hipHostFree(h_pin[bi]); h_pin[bi] = nullptr; pin_cap[bi] = 0u; }
-            size_t alloc_b = need;
-            if (need < 64u * 1024u * 1024u) alloc_b = 64u * 1024u * 1024u;
-            else if (need > 256u * 1024u * 1024u && need < 512u * 1024u * 1024u) alloc_b = 512u * 1024u * 1024u;
+            const size_t alloc_b = (need < 64u * 1024u * 1024u) ? (64u * 1024u * 1024u) : need;
             Q4_HIP_CK(hipHostMalloc((void **)&h_pin[bi], alloc_b, hipHostMallocNonCoherent), err, err_cap);
             pin_cap[bi] = alloc_b;
         }
@@ -65,65 +80,77 @@ struct Q4FastLoadCtx {
         }
         return SF_OK;
     }
-    SfStatus stage_to_dev_async(const void *src, size_t nbytes, void *d_dst, hipStream_t stream, char *err, size_t err_cap) {
+    SfStatus reserve_stage(size_t nbytes, uint8_t **out_dst, hipStream_t stream, char *err, size_t err_cap) {
         const size_t al = (nbytes + 255u) & ~size_t(255u);
         if (stage_cap[stage_bi] > 0u && stage_off + al > stage_cap[stage_bi]) {
             if (!stage_ev[stage_bi]) Q4_HIP_CK(hipEventCreateWithFlags(&stage_ev[stage_bi], hipEventDisableTiming), err, err_cap);
             Q4_HIP_CK(hipEventRecord(stage_ev[stage_bi], stream), err, err_cap);
-            stage_armed[stage_bi] = 1u;
-            stage_bi ^= 1u;
-            stage_off = 0u;
-            if (stage_armed[stage_bi]) {
-                Q4_HIP_CK(hipEventSynchronize(stage_ev[stage_bi]), err, err_cap);
-                stage_armed[stage_bi] = 0u;
-            }
+            stage_armed[stage_bi] = 1u; stage_bi ^= 1u; stage_off = 0u;
+            if (stage_armed[stage_bi]) { Q4_HIP_CK(hipEventSynchronize(stage_ev[stage_bi]), err, err_cap); stage_armed[stage_bi] = 0u; }
         }
         if (stage_cap[stage_bi] < al) {
-            if (h_stage[stage_bi]) {
-                Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
-                (void)hipHostFree(h_stage[stage_bi]);
-                h_stage[stage_bi] = nullptr;
-                stage_cap[stage_bi] = 0u;
-            }
+            if (h_stage[stage_bi]) { Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap); (void)hipHostFree(h_stage[stage_bi]); h_stage[stage_bi] = nullptr; stage_cap[stage_bi] = 0u; }
             const size_t alloc_b = (al > 64u * 1024u * 1024u) ? al : (64u * 1024u * 1024u);
             Q4_HIP_CK(hipHostMalloc((void **)&h_stage[stage_bi], alloc_b, hipHostMallocNonCoherent), err, err_cap);
-            stage_cap[stage_bi] = alloc_b;
-            stage_off = 0u;
+            stage_cap[stage_bi] = alloc_b; stage_off = 0u;
         }
-        uint8_t *dst_h = h_stage[stage_bi] + stage_off;
-        stage_off += al;
+        *out_dst = h_stage[stage_bi] + stage_off; stage_off += al;
+        return SF_OK;
+    }
+    SfStatus stage_to_dev_async(const void *src, size_t nbytes, void *d_dst, hipStream_t stream, char *err, size_t err_cap) {
+        uint8_t *dst_h = nullptr;
+        SfStatus s = reserve_stage(nbytes, &dst_h, stream, err, err_cap);
+        if (s != SF_OK) return s;
         memcpy(dst_h, src, nbytes);
         Q4_HIP_CK(hipMemcpyAsync(d_dst, dst_h, nbytes, hipMemcpyHostToDevice, stream), err, err_cap);
         return SF_OK;
     }
+    SfStatus stage_tv_to_dev_async(const Q4TensorView *tv, void *d_dst, hipStream_t stream, char *err, size_t err_cap) {
+        uint8_t *dst_h = nullptr;
+        SfStatus s = reserve_stage(tv->nbytes, &dst_h, stream, err, err_cap);
+        if (s != SF_OK) return s;
+        q4_tv_copy_bytes(tv, 0u, tv->nbytes, dst_h);
+        Q4_HIP_CK(hipMemcpyAsync(d_dst, dst_h, tv->nbytes, hipMemcpyHostToDevice, stream), err, err_cap);
+        return SF_OK;
+    }
     SfStatus upload_small_async(const void *src, size_t nbytes, void **out_dev, hipStream_t stream, size_t *bytes, char *err, size_t err_cap) {
-        void *d = nullptr;
-        Q4_HIP_CK(hipMalloc(&d, nbytes), err, err_cap);
+        void *d = nullptr; Q4_HIP_CK(hipMalloc(&d, nbytes), err, err_cap);
         SfStatus s = stage_to_dev_async(src, nbytes, d, stream, err, err_cap);
         if (s != SF_OK) { (void)hipFree(d); return s; }
-        *out_dev = d;
-        if (bytes) *bytes += nbytes;
+        *out_dev = d; if (bytes) *bytes += nbytes;
+        return SF_OK;
+    }
+    SfStatus upload_tv_parallel_async(const Q4TensorView *tv, void **out_dev, hipStream_t stream, size_t *bytes, char *err, size_t err_cap) {
+        const size_t nbytes = tv->nbytes;
+        void *d = nullptr; Q4_HIP_CK(hipMalloc(&d, nbytes), err, err_cap);
+        if (nbytes <= 2u * 1024u * 1024u) {
+            SfStatus s = stage_tv_to_dev_async(tv, d, stream, err, err_cap);
+            if (s != SF_OK) { (void)hipFree(d); return s; }
+            *out_dev = d; if (bytes) *bytes += nbytes;
+            return SF_OK;
+        }
+        constexpr size_t kChunk = 64u * 1024u * 1024u;
+        Q4LoadPool *lp = get_pool();
+        for (size_t off = 0u; off < nbytes; off += kChunk) {
+            const size_t clen = (nbytes - off < kChunk) ? (nbytes - off) : kChunk;
+            const uint32_t bi = next_bi & 1u; next_bi ^= 1u;
+            SfStatus s = ensure_pin(bi, clen, err, err_cap);
+            if (s != SF_OK) { (void)hipFree(d); return s; }
+            uint8_t *dp = h_pin[bi];
+            lp->run(lp->n_threads, [=](uint32_t t, uint32_t nt) {
+                const size_t b0 = (clen * t) / nt, b1 = (clen * (t + 1u)) / nt;
+                q4_tv_copy_bytes(tv, off + b0, b1 - b0, dp + b0);
+            });
+            Q4_HIP_CK(hipMemcpyAsync((uint8_t *)d + off, dp, clen, hipMemcpyHostToDevice, stream), err, err_cap);
+            Q4_HIP_CK(hipEventRecord(pin_ev[bi], stream), err, err_cap);
+            pin_armed[bi] = 1u;
+        }
+        *out_dev = d; if (bytes) *bytes += nbytes;
         return SF_OK;
     }
     SfStatus upload_parallel_async(const void *src, size_t nbytes, void **out_dev, hipStream_t stream, size_t *bytes, char *err, size_t err_cap) {
-        if (nbytes <= 2u * 1024u * 1024u) return upload_small_async(src, nbytes, out_dev, stream, bytes, err, err_cap);
-        const uint32_t bi = next_bi & 1u; next_bi ^= 1u;
-        SfStatus s = ensure_pin(bi, nbytes, err, err_cap);
-        if (s != SF_OK) return s;
-        const uint8_t *sp = (const uint8_t *)src;
-        uint8_t *dp = h_pin[bi];
-        Q4LoadPool *lp = get_pool();
-        lp->run(lp->n_threads, [=](uint32_t t, uint32_t nt) {
-            const size_t b0 = (nbytes * t) / nt, b1 = (nbytes * (t + 1u)) / nt;
-            memcpy(dp + b0, sp + b0, b1 - b0);
-        });
-        void *d = nullptr;
-        Q4_HIP_CK(hipMalloc(&d, nbytes), err, err_cap);
-        Q4_HIP_CK(hipMemcpyAsync(d, dp, nbytes, hipMemcpyHostToDevice, stream), err, err_cap);
-        Q4_HIP_CK(hipEventRecord(pin_ev[bi], stream), err, err_cap);
-        pin_armed[bi] = 1u; *out_dev = d;
-        if (bytes) *bytes += nbytes;
-        return SF_OK;
+        Q4TensorView tv{}; tv.data = (const uint8_t *)src; tv.nbytes = nbytes; tv.fd = -1;
+        return upload_tv_parallel_async(&tv, out_dev, stream, bytes, err, err_cap);
     }
 };
 
@@ -292,11 +319,11 @@ static SfStatus q4_w10_load_hc_weights_gpu(
     Q4_HIP_CK(hipMalloc(&p2, b2), err, err_cap);
     Q4_HIP_CK(hipMalloc(&p3, b3), err, err_cap);
 
-    if ((s = ctx->stage_to_dev_async(tv_dn.data, tv_dn.nbytes, ctx->d_raw + dn_off, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = ctx->stage_tv_to_dev_async(&tv_dn, ctx->d_raw + dn_off, stream, err, err_cap)) != SF_OK) return s;
     if (has_inject) {
-        if ((s = ctx->stage_to_dev_async(tv_inj.data, tv_inj.nbytes, ctx->d_raw + inj_off, stream, err, err_cap)) != SF_OK) return s;
+        if ((s = ctx->stage_tv_to_dev_async(&tv_inj, ctx->d_raw + inj_off, stream, err, err_cap)) != SF_OK) return s;
     }
-    if ((s = ctx->stage_to_dev_async(tv_up.data, tv_up.nbytes, ctx->d_raw + up_off, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = ctx->stage_tv_to_dev_async(&tv_up, ctx->d_raw + up_off, stream, err, err_cap)) != SF_OK) return s;
 
     q4_w10_hc_quant_pack_dn_kernel<<<dim3(64u, (uint32_t)n_down), 32u, 0, stream>>>(
         ctx->d_raw + dn_off, tv_dn.dtype,
@@ -363,182 +390,138 @@ static SfStatus q4_load_moe_experts_fast(
     const size_t off_dv = off_ds + al256(sz_ds);
     const size_t tot_pin = off_dv + al256(sz_dv);
 
-    const uint32_t bi = ctx->next_bi & 1u;
-    ctx->next_bi ^= 1u;
-    SfStatus s = ctx->ensure_pin(bi, tot_pin, err, err_cap);
-    if (s != SF_OK) return s;
-
-    uint8_t *base = ctx->h_pin[bi];
-    uint8_t *gt = base + off_gt, *ut = base + off_ut, *dt = base + off_dt;
-    uint8_t *gs = base + off_gs, *gv = base + off_gv;
-    uint8_t *us = base + off_us, *uv = base + off_uv;
-    uint8_t *ds = base + off_ds, *dv = base + off_dv;
-
-    std::atomic<int> fail_flag{ 0 };
-    char epfx[128];
-    const int epfx_len = snprintf(epfx, sizeof(epfx), "%slayers.%u.mlp.experts.", st->lm_prefix, layer_id);
-    auto worker = [&](uint32_t e0, uint32_t e1) {
-        char lkey[256];
-        memcpy(lkey, epfx, (size_t)epfx_len);
-        for (uint32_t e = e0; e < e1; ++e) {
-            if (fail_flag.load(std::memory_order_relaxed)) return;
-            Q4TensorView tv{};
-            const int mid = epfx_len + snprintf(lkey + epfx_len, sizeof(lkey) - (size_t)epfx_len, "%u.", e);
-            auto cp_gu = [&](const char *proj, uint8_t *dst) -> bool {
-                snprintf(lkey + mid, sizeof(lkey) - (size_t)mid, "%s.trellis", proj);
-                if (!q4_st_find(st, lkey, &tv) || tv.nbytes != g0.nbytes) return false;
-                if (tp_size == 1u) {
-                    memcpy(dst, tv.data, gu_stride);
-                } else {
-                    const size_t row_b = (size_t)nt_gu_loc * gu_tb;
-                    const size_t full_row_b = (size_t)nt_gu_full * gu_tb;
-                    const uint8_t *src = tv.data + (size_t)tp_rank * row_b;
-                    for (uint32_t k = 0u; k < kt_gu; ++k) memcpy(dst + (size_t)k * row_b, src + (size_t)k * full_row_b, row_b);
-                }
-                return true;
-            };
-            auto cp_vec = [&](const char *proj, const char *part, size_t expect, size_t off, size_t len, uint8_t *dst) -> bool {
-                snprintf(lkey + mid, sizeof(lkey) - (size_t)mid, "%s.%s", proj, part);
-                if (!q4_st_find(st, lkey, &tv) || tv.nbytes != expect) return false;
-                memcpy(dst, tv.data + off, len);
-                return true;
-            };
-            if (!cp_gu("gate_proj", gt + (size_t)e * gu_stride)
-                || !cp_vec("gate_proj", "suh", k_f16, 0u, k_f16, gs + (size_t)e * k_f16)
-                || !cp_vec("gate_proj", "svh", i_full * 2u, tp_rank * i_f16, i_f16, gv + (size_t)e * i_f16)
-                || !cp_gu("up_proj", ut + (size_t)e * gu_stride)
-                || !cp_vec("up_proj", "suh", k_f16, 0u, k_f16, us + (size_t)e * k_f16)
-                || !cp_vec("up_proj", "svh", i_full * 2u, tp_rank * i_f16, i_f16, uv + (size_t)e * i_f16)
-                || !cp_vec("down_proj", "trellis", d0.nbytes, tp_rank * dn_stride, dn_stride, dt + (size_t)e * dn_stride)
-                || !cp_vec("down_proj", "suh", i_full * 2u, tp_rank * i_f16, i_f16, ds + (size_t)e * i_f16)
-                || !cp_vec("down_proj", "svh", k_f16, 0u, k_f16, dv + (size_t)e * k_f16)) {
-                fail_flag.store(1, std::memory_order_relaxed);
-                return;
-            }
-        }
-    };
-    Q4LoadPool *lp = ctx->get_pool();
-    uint32_t n_thr = (lp->n_threads < e_count) ? lp->n_threads : e_count;
-    lp->run(n_thr, [&](uint32_t t, uint32_t nt) {
-        const uint32_t e0 = (e_count * t) / nt, e1 = (e_count * (t + 1u)) / nt;
-        worker(e0, e1);
-    });
-    if (fail_flag.load(std::memory_order_relaxed)) {
-        snprintf(err, err_cap, "missing/size-mismatch MoE expert tensor in layer %u", layer_id);
-        return SF_ERR_WEIGHTS;
-    }
-
     uint8_t *d_slab = nullptr;
     Q4_HIP_CK(hipMalloc((void **)&d_slab, tot_pin), err, err_cap);
-    Q4_HIP_CK(hipMemcpyAsync(d_slab, base, tot_pin, hipMemcpyHostToDevice, stream), err, err_cap);
     if (bytes != nullptr) *bytes += tot_pin;
     moe->exp_slab         = d_slab;
     moe->exp_gate_trellis = d_slab + off_gt; moe->exp_gate_suh = d_slab + off_gs; moe->exp_gate_svh = d_slab + off_gv;
     moe->exp_up_trellis   = d_slab + off_ut; moe->exp_up_suh   = d_slab + off_us; moe->exp_up_svh   = d_slab + off_uv;
     moe->exp_dn_trellis   = d_slab + off_dt; moe->exp_dn_suh   = d_slab + off_ds; moe->exp_dn_svh   = d_slab + off_dv;
-    Q4_HIP_CK(hipEventRecord(ctx->pin_ev[bi], stream), err, err_cap);
-    ctx->pin_armed[bi] = 1u;
+
+    char epfx[128];
+    const int epfx_len = snprintf(epfx, sizeof(epfx), "%slayers.%u.mlp.experts.", st->lm_prefix, layer_id);
+    Q4LoadPool *lp = ctx->get_pool();
+    constexpr uint32_t kExpBlk = 64u;
+    for (uint32_t c0 = 0u; c0 < e_count; c0 += kExpBlk) {
+        const uint32_t c_cnt = (e_count - c0 < kExpBlk) ? (e_count - c0) : kExpBlk;
+        const size_t c_gt = gu_stride * c_cnt, c_ut = gu_stride * c_cnt, c_dt = dn_stride * c_cnt;
+        const size_t c_gs = k_f16 * c_cnt, c_gv = i_f16 * c_cnt, c_us = k_f16 * c_cnt;
+        const size_t c_uv = i_f16 * c_cnt, c_ds = i_f16 * c_cnt, c_dv = k_f16 * c_cnt;
+        const size_t co_gt = 0u, co_ut = co_gt + al256(c_gt), co_dt = co_ut + al256(c_ut);
+        const size_t co_gs = co_dt + al256(c_dt), co_gv = co_gs + al256(c_gs), co_us = co_gv + al256(c_gv);
+        const size_t co_uv = co_us + al256(c_us), co_ds = co_uv + al256(c_uv), co_dv = co_ds + al256(c_ds);
+        const size_t c_tot = co_dv + al256(c_dv);
+        const uint32_t bi = ctx->next_bi & 1u; ctx->next_bi ^= 1u;
+        SfStatus s = ctx->ensure_pin(bi, c_tot, err, err_cap);
+        if (s != SF_OK) return s;
+        uint8_t *base = ctx->h_pin[bi];
+        uint8_t *gt = base + co_gt, *ut = base + co_ut, *dt = base + co_dt;
+        uint8_t *gs = base + co_gs, *gv = base + co_gv, *us = base + co_us;
+        uint8_t *uv = base + co_uv, *ds = base + co_ds, *dv = base + co_dv;
+        std::atomic<int> fail_flag{ 0 };
+        uint32_t n_thr = (lp->n_threads < c_cnt) ? lp->n_threads : c_cnt;
+        lp->run(n_thr, [&](uint32_t t, uint32_t nt) {
+            const uint32_t le0 = (c_cnt * t) / nt, le1 = (c_cnt * (t + 1u)) / nt;
+            char lkey[256]; memcpy(lkey, epfx, (size_t)epfx_len);
+            for (uint32_t le = le0; le < le1; ++le) {
+                if (fail_flag.load(std::memory_order_relaxed)) return;
+                Q4TensorView tv{};
+                const int mid = epfx_len + snprintf(lkey + epfx_len, sizeof(lkey) - (size_t)epfx_len, "%u.", c0 + le);
+                auto cp_gu = [&](const char *proj, uint8_t *dst) -> bool {
+                    snprintf(lkey + mid, sizeof(lkey) - (size_t)mid, "%s.trellis", proj);
+                    if (!q4_st_find(st, lkey, &tv) || tv.nbytes != g0.nbytes) return false;
+                    if (tp_size == 1u) { q4_tv_copy_bytes(&tv, 0u, gu_stride, dst); }
+                    else {
+                        const size_t row_b = (size_t)nt_gu_loc * gu_tb, full_row_b = (size_t)nt_gu_full * gu_tb;
+                        const uint8_t *src = tv.data + (size_t)tp_rank * row_b;
+                        for (uint32_t k = 0u; k < kt_gu; ++k) memcpy(dst + (size_t)k * row_b, src + (size_t)k * full_row_b, row_b);
+                    }
+                    return true;
+                };
+                auto cp_vec = [&](const char *proj, const char *part, size_t expect, size_t off, size_t len, uint8_t *dst) -> bool {
+                    snprintf(lkey + mid, sizeof(lkey) - (size_t)mid, "%s.%s", proj, part);
+                    if (!q4_st_find(st, lkey, &tv) || tv.nbytes != expect) return false;
+                    q4_tv_copy_bytes(&tv, off, len, dst);
+                    return true;
+                };
+                if (!cp_gu("gate_proj", gt + (size_t)le * gu_stride) || !cp_vec("gate_proj", "suh", k_f16, 0u, k_f16, gs + (size_t)le * k_f16)
+                    || !cp_vec("gate_proj", "svh", i_full * 2u, tp_rank * i_f16, i_f16, gv + (size_t)le * i_f16)
+                    || !cp_gu("up_proj", ut + (size_t)le * gu_stride) || !cp_vec("up_proj", "suh", k_f16, 0u, k_f16, us + (size_t)le * k_f16)
+                    || !cp_vec("up_proj", "svh", i_full * 2u, tp_rank * i_f16, i_f16, uv + (size_t)le * i_f16)
+                    || !cp_vec("down_proj", "trellis", d0.nbytes, tp_rank * dn_stride, dn_stride, dt + (size_t)le * dn_stride)
+                    || !cp_vec("down_proj", "suh", i_full * 2u, tp_rank * i_f16, i_f16, ds + (size_t)le * i_f16)
+                    || !cp_vec("down_proj", "svh", k_f16, 0u, k_f16, dv + (size_t)le * k_f16)) {
+                    fail_flag.store(1, std::memory_order_relaxed); return;
+                }
+            }
+        });
+        if (fail_flag.load(std::memory_order_relaxed)) { snprintf(err, err_cap, "missing/size-mismatch MoE expert tensor in layer %u", layer_id); return SF_ERR_WEIGHTS; }
+        Q4_HIP_CK(hipMemcpyAsync(d_slab + off_gt + (size_t)c0 * gu_stride, gt, c_gt, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(d_slab + off_ut + (size_t)c0 * gu_stride, ut, c_ut, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(d_slab + off_dt + (size_t)c0 * dn_stride, dt, c_dt, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(d_slab + off_gs + (size_t)c0 * k_f16, gs, c_gs, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(d_slab + off_gv + (size_t)c0 * i_f16, gv, c_gv, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(d_slab + off_us + (size_t)c0 * k_f16, us, c_us, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(d_slab + off_uv + (size_t)c0 * i_f16, uv, c_uv, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(d_slab + off_ds + (size_t)c0 * i_f16, ds, c_ds, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync(d_slab + off_dv + (size_t)c0 * k_f16, dv, c_dv, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipEventRecord(ctx->pin_ev[bi], stream), err, err_cap);
+        ctx->pin_armed[bi] = 1u;
+    }
     return SF_OK;
 }
 
-/* ========================================================================= */
-/* 3. GPU DFlash2 BF16 -> AFFINE4_W32_TILED / INT8_W32_TILED Quant+Pack      */
-/* ========================================================================= */
-
-/* Grid: dim3(N>>4, K>>5), 32 threads (lane16=tid&15, sub=tid>>4 handles 16 elems). */
+/* 3. GPU DFlash2 BF16 -> AFFINE4_W32_TILED / INT8_W32_TILED Quant+Pack */
 __global__ void __launch_bounds__(32) q4_df_quant_affine4_kernel(
-    const uint16_t *__restrict__ src_bf16,
-    uint32_t       *__restrict__ dst_w,
-    uint32_t       *__restrict__ dst_sc,
-    uint32_t        K,
-    uint32_t        ng
+    const uint16_t *__restrict__ src_bf16, uint32_t *__restrict__ dst_w, uint32_t *__restrict__ dst_sc, uint32_t K, uint32_t ng
 ) {
-    const uint32_t nt = blockIdx.x;
-    const uint32_t kg = blockIdx.y;
-    const uint32_t lane16 = threadIdx.x & 15u;
-    const uint32_t sub = threadIdx.x >> 4u;
+    const uint32_t nt = blockIdx.x, kg = blockIdx.y, lane16 = threadIdx.x & 15u, sub = threadIdx.x >> 4u;
     const uint16_t *sr = src_bf16 + (size_t)(nt * 16u + lane16) * K + (size_t)kg * 32u + (size_t)sub * 16u;
-
-    float vals[16];
-    float vmin = 1e30f, vmax = -1e30f;
+    float vals[16], vmin = 1e30f, vmax = -1e30f;
 #pragma unroll
     for (uint32_t j = 0u; j < 16u; ++j) {
-        const float fv = q4_bf16_to_f32(sr[j]);
-        vals[j] = fv;
-        vmin = fminf(vmin, fv);
-        vmax = fmaxf(vmax, fv);
+        const float fv = q4_bf16_to_f32(sr[j]); vals[j] = fv; vmin = fminf(vmin, fv); vmax = fmaxf(vmax, fv);
     }
-    vmin = fminf(vmin, __shfl_xor(vmin, 16, 32));
-    vmax = fmaxf(vmax, __shfl_xor(vmax, 16, 32));
-
-    const __half h_bi = __float2half(vmin);
-    const float bi_f = __half2float(h_bi);
+    vmin = fminf(vmin, __shfl_xor(vmin, 16, 32)); vmax = fmaxf(vmax, __shfl_xor(vmax, 16, 32));
+    const __half h_bi = __float2half(vmin); const float bi_f = __half2float(h_bi);
     const __half h_sc = __float2half((vmax > bi_f) ? ((vmax - bi_f) / 15.0f) : 0.0f);
-    const float sc_f = __half2float(h_sc);
-    const float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+    const float sc_f = __half2float(h_sc), inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
     const size_t tg = (size_t)nt * ng + kg;
-    if (sub == 0u) {
-        const uint16_t sc_b = __builtin_bit_cast(uint16_t, h_sc);
-        const uint16_t bi_b = __builtin_bit_cast(uint16_t, h_bi);
-        dst_sc[tg * 16u + lane16] = (uint32_t)sc_b | ((uint32_t)bi_b << 16u);
-    }
-
+    if (sub == 0u) dst_sc[tg * 16u + lane16] = (uint32_t)__builtin_bit_cast(uint16_t, h_sc) | ((uint32_t)__builtin_bit_cast(uint16_t, h_bi) << 16u);
     uint8_t q[16];
 #pragma unroll
     for (uint32_t j = 0u; j < 16u; ++j) {
-        int qi = __float2int_rn((vals[j] - bi_f) * inv);
-        if (qi < 0) qi = 0;
-        if (qi > 15) qi = 15;
-        q[j] = (uint8_t)qi;
+        int qi = __float2int_rn((vals[j] - bi_f) * inv); q[j] = (uint8_t)((qi < 0) ? 0 : ((qi > 15) ? 15 : qi));
     }
 #pragma unroll
     for (uint32_t khalf = 0u; khalf < 2u; ++khalf) {
-        const uint8_t *qp = q + khalf * 8u;
-        uint32_t p = 0u;
+        const uint8_t *qp = q + khalf * 8u; uint32_t p = 0u;
 #pragma unroll
-        for (uint32_t b = 0u; b < 4u; ++b) {
-            p |= ((uint32_t)qp[b] | ((uint32_t)qp[b + 4u] << 4u)) << (b * 8u);
-        }
+        for (uint32_t b = 0u; b < 4u; ++b) p |= ((uint32_t)qp[b] | ((uint32_t)qp[b + 4u] << 4u)) << (b * 8u);
         dst_w[(tg * 2u + sub) * 32u + khalf * 16u + lane16] = p;
     }
 }
 
-/* Grid: dim3(N>>4, K>>5), 32 threads -> directly writes Q4_PROJ_INT8_W32_TILED. */
 __global__ void __launch_bounds__(32) q4_df_quant_i8_tiled_kernel(
-    const uint16_t *__restrict__ src_bf16,
-    uint64_t       *__restrict__ dst_w,
-    uint16_t       *__restrict__ dst_sc,
-    uint32_t        K,
-    uint32_t        ng
+    const uint16_t *__restrict__ src_bf16, uint64_t *__restrict__ dst_w, uint16_t *__restrict__ dst_sc, uint32_t K, uint32_t ng
 ) {
-    const uint32_t nt = blockIdx.x;
-    const uint32_t kg = blockIdx.y;
-    const uint32_t lane16 = threadIdx.x & 15u;
-    const uint32_t sub = threadIdx.x >> 4u;
+    const uint32_t nt = blockIdx.x, kg = blockIdx.y, lane16 = threadIdx.x & 15u, sub = threadIdx.x >> 4u;
     const uint16_t *sr = src_bf16 + (size_t)(nt * 16u + lane16) * K + (size_t)kg * 32u + (size_t)sub * 16u;
-
-    float vals[16];
-    float amax = 0.0f;
+    float vals[16], amax = 0.0f;
 #pragma unroll
-    for (uint32_t j = 0u; j < 16u; ++j) {
-        const float fv = q4_bf16_to_f32(sr[j]);
-        vals[j] = fv;
-        amax = fmaxf(amax, fabsf(fv));
-    }
+    for (uint32_t j = 0u; j < 16u; ++j) { const float fv = q4_bf16_to_f32(sr[j]); vals[j] = fv; amax = fmaxf(amax, fabsf(fv)); }
     amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
     const __half hs = __float2half((amax > 0.0f) ? (amax / 127.0f) : 1.0f);
     const float inv = (amax > 0.0f) ? (1.0f / __half2float(hs)) : 0.0f;
     const size_t tg = (size_t)nt * ng + kg;
     if (sub == 0u) dst_sc[tg * 16u + lane16] = __builtin_bit_cast(uint16_t, hs);
-
 #pragma unroll
     for (uint32_t khalf = 0u; khalf < 2u; ++khalf) {
         uint64_t pack = 0u;
 #pragma unroll
         for (uint32_t b = 0u; b < 8u; ++b) {
             int qi = __float2int_rn(vals[khalf * 8u + b] * inv);
-            if (qi > 127) qi = 127;
-            if (qi < -127) qi = -127;
+            qi = (qi > 127) ? 127 : ((qi < -127) ? -127 : qi);
             pack |= ((uint64_t)(uint8_t)(int8_t)qi) << (b * 8u);
         }
         dst_w[(tg * 2u + sub) * 32u + khalf * 16u + lane16] = pack;
@@ -565,14 +548,12 @@ static inline SfStatus q4_df_upload_quant_gpu(
     void *dw = nullptr, *ds = nullptr;
     Q4_HIP_CK(hipMalloc(&dw, wb), err, err_cap);
     Q4_HIP_CK(hipMalloc(&ds, sb), err, err_cap);
-    if ((s = ctx->stage_to_dev_async(tv.data, tv.nbytes, ctx->d_raw, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = ctx->stage_tv_to_dev_async(&tv, ctx->d_raw, stream, err, err_cap)) != SF_OK) return s;
     if (is_affine4) {
-        q4_df_quant_affine4_kernel<<<dim3(nt_cnt, ng), 32u, 0, stream>>>(
-            (const uint16_t *)ctx->d_raw, (uint32_t *)dw, (uint32_t *)ds, K, ng);
+        q4_df_quant_affine4_kernel<<<dim3(nt_cnt, ng), 32u, 0, stream>>>((const uint16_t *)ctx->d_raw, (uint32_t *)dw, (uint32_t *)ds, K, ng);
         out_p->kind = Q4_PROJ_AFFINE4_W32_TILED;
     } else {
-        q4_df_quant_i8_tiled_kernel<<<dim3(nt_cnt, ng), 32u, 0, stream>>>(
-            (const uint16_t *)ctx->d_raw, (uint64_t *)dw, (uint16_t *)ds, K, ng);
+        q4_df_quant_i8_tiled_kernel<<<dim3(nt_cnt, ng), 32u, 0, stream>>>((const uint16_t *)ctx->d_raw, (uint64_t *)dw, (uint16_t *)ds, K, ng);
         out_p->kind = Q4_PROJ_INT8_W32_TILED;
     }
     out_p->K = K; out_p->N = N; out_p->w = dw; out_p->suh = ds;
@@ -580,14 +561,9 @@ static inline SfStatus q4_df_upload_quant_gpu(
     return SF_OK;
 }
 
-static inline SfStatus q4_df_upload_affine4_gpu(
-    const Q4StIndex *st, const char *name, Q4DevProj *out_p,
-    Q4FastLoadCtx *ctx, hipStream_t stream, size_t *total_bytes, char *err, size_t err_cap
-) { return q4_df_upload_quant_gpu(st, name, 1, out_p, ctx, stream, total_bytes, err, err_cap); }
-
-static inline SfStatus q4_df_upload_int8_tiled_gpu(
-    const Q4StIndex *st, const char *name, Q4DevProj *out_p,
-    Q4FastLoadCtx *ctx, hipStream_t stream, size_t *total_bytes, char *err, size_t err_cap
-) { return q4_df_upload_quant_gpu(st, name, 0, out_p, ctx, stream, total_bytes, err, err_cap); }
+static inline SfStatus q4_df_upload_affine4_gpu(const Q4StIndex *st, const char *name, Q4DevProj *out_p, Q4FastLoadCtx *ctx, hipStream_t stream, size_t *total_bytes, char *err, size_t err_cap)
+{ return q4_df_upload_quant_gpu(st, name, 1, out_p, ctx, stream, total_bytes, err, err_cap); }
+static inline SfStatus q4_df_upload_int8_tiled_gpu(const Q4StIndex *st, const char *name, Q4DevProj *out_p, Q4FastLoadCtx *ctx, hipStream_t stream, size_t *total_bytes, char *err, size_t err_cap)
+{ return q4_df_upload_quant_gpu(st, name, 0, out_p, ctx, stream, total_bytes, err, err_cap); }
 
 #endif /* Q4_HIP_FAST_LOAD_HPP */

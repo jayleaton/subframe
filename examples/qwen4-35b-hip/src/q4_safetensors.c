@@ -43,39 +43,43 @@ static uint32_t parse_dtype(const char *s, size_t len) {
 }
 
 static float f16_to_f32_host(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15u) << 31u;
-    uint32_t exp = (uint32_t)((h >> 10u) & 0x1Fu);
-    uint32_t mant = (uint32_t)(h & 0x3FFu);
-    uint32_t f = 0u;
+    uint32_t sign = (uint32_t)(h >> 15u) << 31u, exp = (uint32_t)((h >> 10u) & 0x1Fu), mant = (uint32_t)(h & 0x3FFu), f = 0u;
     if (exp == 0u) {
-        if (mant == 0u) {
-            f = sign;
-        } else {
-            exp = 127u - 14u;
-            while ((mant & 0x400u) == 0u) { mant <<= 1u; exp -= 1u; }
-            mant &= 0x3FFu;
-            f = sign | (exp << 23u) | (mant << 13u);
-        }
-    } else if (exp == 31u) {
-        f = sign | (0xFFu << 23u) | (mant << 13u);
-    } else {
-        f = sign | ((exp + 112u) << 23u) | (mant << 13u);
-    }
-    float out = 0.0f;
-    memcpy(&out, &f, sizeof(out));
-    return out;
+        if (mant == 0u) f = sign;
+        else { exp = 113u; while ((mant & 0x400u) == 0u) { mant <<= 1u; exp -= 1u; } f = sign | (exp << 23u) | ((mant & 0x3FFu) << 13u); }
+    } else if (exp == 31u) f = sign | (0xFFu << 23u) | (mant << 13u);
+    else f = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    float out = 0.0f; memcpy(&out, &f, sizeof(out)); return out;
 }
 
 static float bf16_to_f32_host(uint16_t b) {
-    uint32_t f = ((uint32_t)b) << 16u;
-    float out = 0.0f;
-    memcpy(&out, &f, sizeof(out));
-    return out;
+    uint32_t f = ((uint32_t)b) << 16u; float out = 0.0f; memcpy(&out, &f, sizeof(out)); return out;
 }
 
 static const char *skip_ws(const char *p, const char *end) {
-    while (p < end && isspace((unsigned char)*p)) ++p;
+    while (p < end && ((unsigned char)*p <= ' ')) ++p;
     return p;
+}
+
+static const char *parse_u64(const char *p, const char *end, uint64_t *out) {
+    uint64_t v = 0ull;
+    while (p < end && (unsigned char)(*p - '0') <= 9u) {
+        v = v * 10ull + (uint64_t)(*p - '0');
+        ++p;
+    }
+    *out = v;
+    return p;
+}
+
+static int is_unused_tensor(const char *k, size_t kl) {
+    if (kl >= 13u && memcmp(k, "model.visual.", 13) == 0) return 1;
+    if (kl >= 4u && memcmp(k, "mtp.", 4) == 0) return 1;
+    if (kl >= 8u) {
+        for (size_t i = 0u; i + 8u <= kl; ++i) {
+            if (k[i] == '.' && memcmp(k + i, ".visual.", 8) == 0) return 1;
+        }
+    }
+    return 0;
 }
 
 static const char *parse_jstr(const char *p, const char *end, const char **out_s, size_t *out_len) {
@@ -96,33 +100,23 @@ static const char *parse_jstr(const char *p, const char *end, const char **out_s
 static const char *skip_jval(const char *p, const char *end) {
     p = skip_ws(p, end);
     if (p >= end) return NULL;
-    if (*p == '"') {
-        const char *s = NULL; size_t l = 0u;
-        return parse_jstr(p, end, &s, &l);
-    }
+    if (*p == '"') { const char *s = NULL; size_t l = 0u; return parse_jstr(p, end, &s, &l); }
     if (*p == '{' || *p == '[') {
         char open = *p++, close = (open == '{') ? '}' : ']';
-        int depth = 1;
-        while (p < end && depth > 0) {
-            if (*p == '"') {
-                const char *s = NULL; size_t l = 0u;
-                p = parse_jstr(p, end, &s, &l);
-                if (p == NULL) return NULL;
-                continue;
-            }
-            if (*p == open) ++depth;
-            else if (*p == close) --depth;
+        for (int depth = 1; p < end && depth > 0; ) {
+            if (*p == '"') { const char *s = NULL; size_t l = 0u; if ((p = parse_jstr(p, end, &s, &l)) == NULL) return NULL; continue; }
+            if (*p == open) ++depth; else if (*p == close) --depth;
             ++p;
         }
-        return (depth == 0) ? p : NULL;
+        return (p <= end) ? p : NULL;
     }
-    while (p < end && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) ++p;
+    while (p < end && *p != ',' && *p != '}' && *p != ']' && (unsigned char)*p > ' ') ++p;
     return p;
 }
 
 static SfStatus add_entry(Q4StIndex *idx, const Q4StEntry *ent) {
     if (idx->num_entries >= idx->cap_entries) {
-        uint32_t ncap = (idx->cap_entries == 0u) ? 4096u : (idx->cap_entries * 2u);
+        uint32_t ncap = (idx->cap_entries == 0u) ? 65536u : (idx->cap_entries * 2u);
         Q4StEntry *ne = (Q4StEntry *)realloc(idx->entries, (size_t)ncap * sizeof(Q4StEntry));
         if (ne == NULL) return SF_ERR_OUT_OF_MEMORY;
         idx->entries = ne;
@@ -134,16 +128,19 @@ static SfStatus add_entry(Q4StIndex *idx, const Q4StEntry *ent) {
 
 static SfStatus parse_shard_header(Q4StIndex *idx, uint32_t shard_idx, char *err, size_t err_cap) {
     const SfMmapFile *mf = &idx->shards[shard_idx].mmap;
-    if (mf->size < 8u) {
-        set_err(err, err_cap, "safetensors shard smaller than 8 bytes");
-        return SF_ERR_WEIGHTS;
-    }
+    if (mf->size < 8u) { set_err(err, err_cap, "safetensors shard smaller than 8 bytes"); return SF_ERR_WEIGHTS; }
     uint64_t hlen = 0ull;
     memcpy(&hlen, mf->data, 8u);
     if (hlen == 0ull || (8ull + hlen) > mf->size) {
         set_err(err, err_cap, "safetensors header length exceeds file size");
         return SF_ERR_WEIGHTS;
     }
+#ifndef Q4_ENABLE_TP2
+    char *arena = (char *)malloc((size_t)hlen + 1u);
+    if (arena == NULL) return SF_ERR_OUT_OF_MEMORY;
+    idx->shards[shard_idx].name_arena = arena;
+    size_t arena_off = 0u;
+#endif
     uint64_t data_base = 8ull + hlen;
     const char *p = (const char *)mf->data + 8u;
     const char *end = p + hlen;
@@ -159,7 +156,7 @@ static SfStatus parse_shard_header(Q4StIndex *idx, uint32_t shard_idx, char *err
         p = skip_ws(p, end);
         if (p >= end || *p != ':') return SF_ERR_WEIGHTS;
         ++p;
-        if (klen == 12u && memcmp(k, "__metadata__", 12) == 0) {
+        if ((klen == 12u && memcmp(k, "__metadata__", 12) == 0) || is_unused_tensor(k, klen)) {
             p = skip_jval(p, end);
             if (p == NULL) return SF_ERR_WEIGHTS;
         } else {
@@ -190,11 +187,10 @@ static SfStatus parse_shard_header(Q4StIndex *idx, uint32_t shard_idx, char *err
                     ++p;
                     while (p < end && *p != ']') {
                         p = skip_ws(p, end);
-                        if (p < end && isdigit((unsigned char)*p)) {
-                            char *ne = NULL;
-                            unsigned long long d = strtoull(p, &ne, 10);
-                            if (ent.ndim < Q4_ST_MAX_DIMS) ent.shape[ent.ndim++] = (uint64_t)d;
-                            p = ne;
+                        if (p < end && (unsigned char)(*p - '0') <= 9u) {
+                            uint64_t d = 0ull;
+                            p = parse_u64(p, end, &d);
+                            if (ent.ndim < Q4_ST_MAX_DIMS) ent.shape[ent.ndim++] = d;
                         }
                         p = skip_ws(p, end);
                         if (p < end && *p == ',') ++p;
@@ -203,15 +199,10 @@ static SfStatus parse_shard_header(Q4StIndex *idx, uint32_t shard_idx, char *err
                 } else if (flen == 12u && memcmp(fk, "data_offsets", 12) == 0) {
                     if (p >= end || *p != '[') return SF_ERR_WEIGHTS;
                     ++p;
-                    p = skip_ws(p, end);
-                    char *ne = NULL;
-                    off0 = (uint64_t)strtoull(p, &ne, 10);
-                    p = skip_ws(ne, end);
-                    if (p < end && *p == ',') ++p;
-                    p = skip_ws(p, end);
-                    off1 = (uint64_t)strtoull(p, &ne, 10);
-                    p = skip_ws(ne, end);
-                    if (p < end && *p == ']') ++p;
+                    p = skip_ws(p, end); p = parse_u64(p, end, &off0);
+                    p = skip_ws(p, end); if (p < end && *p == ',') ++p;
+                    p = skip_ws(p, end); p = parse_u64(p, end, &off1);
+                    p = skip_ws(p, end); if (p < end && *p == ']') ++p;
                 } else {
                     p = skip_jval(p, end);
                     if (p == NULL) return SF_ERR_WEIGHTS;
@@ -223,17 +214,29 @@ static SfStatus parse_shard_header(Q4StIndex *idx, uint32_t shard_idx, char *err
                 set_err(err, err_cap, "safetensors tensor offset out of bounds");
                 return SF_ERR_WEIGHTS;
             }
+#ifndef Q4_ENABLE_TP2
+            ent.name = arena + arena_off;
+            memcpy(ent.name, k, klen);
+            ent.name[klen] = '\0';
+            arena_off += klen + 1u;
+#else
             ent.name = (char *)malloc(klen + 1u);
             if (ent.name == NULL) return SF_ERR_OUT_OF_MEMORY;
             memcpy(ent.name, k, klen);
             ent.name[klen] = '\0';
+#endif
             ent.hash = fnv1a_str(ent.name);
             ent.data_offset = data_base + off0;
             ent.nbytes = off1 - off0;
             if (klen > 8u && memcmp(ent.name + klen - 8u, ".trellis", 8) == 0) idx->has_exl3 = 1u;
             if (klen > 9u && memcmp(ent.name + klen - 9u, ".int8_w32", 9) == 0) idx->has_int8_w32 = 1u;
             SfStatus st = add_entry(idx, &ent);
-            if (st != SF_OK) { free(ent.name); return st; }
+            if (st != SF_OK) {
+#ifdef Q4_ENABLE_TP2
+                free(ent.name);
+#endif
+                return st;
+            }
         }
         p = skip_ws(p, end);
         if (p < end && *p == ',') ++p;
@@ -332,7 +335,7 @@ SfStatus q4_st_open(const char *dir, Q4StIndex **out_idx, char *err, size_t err_
                 ++p;
                 p = parse_jstr(p, end, &v, &vl);
                 if (p == NULL) break;
-                if (add_unique_shard_name(&shard_names, &nshards, v, vl) != 0) {
+                if (!is_unused_tensor(k, kl) && add_unique_shard_name(&shard_names, &nshards, v, vl) != 0) {
                     free(buf); q4_st_close(idx); return SF_ERR_OUT_OF_MEMORY;
                 }
                 p = skip_ws(p, end);
@@ -362,6 +365,9 @@ SfStatus q4_st_open(const char *dir, Q4StIndex **out_idx, char *err, size_t err_
 
     for (uint32_t i = 0u; i < nshards; ++i) {
         idx->shards[i].filename = shard_names[i];
+#ifndef Q4_ENABLE_TP2
+        idx->shards[i].fd = -1;
+#endif
         char spath[1024];
         snprintf(spath, sizeof(spath), "%s/%s", dir, shard_names[i]);
         SfStatus st = sf_mmap_open(spath, &idx->shards[i].mmap);
@@ -371,6 +377,14 @@ SfStatus q4_st_open(const char *dir, Q4StIndex **out_idx, char *err, size_t err_
             set_err(err, err_cap, "failed to mmap safetensors shard");
             return st;
         }
+#ifndef Q4_ENABLE_TP2
+        idx->shards[i].fd = open(spath, O_RDONLY);
+#ifdef POSIX_FADV_WILLNEED
+        if (i == 0u && idx->shards[i].fd >= 0) {
+            (void)posix_fadvise(idx->shards[i].fd, 0, (off_t)(128ull * 1024ull * 1024ull), POSIX_FADV_WILLNEED);
+        }
+#endif
+#endif
         st = parse_shard_header(idx, i, err, err_cap);
         if (st != SF_OK) {
             free(shard_names);
@@ -467,26 +481,18 @@ SfStatus q4_st_open_ple(Q4StIndex *idx, const char *model_dir, char *err, size_t
                 ++p;
                 p = skip_ws(p, end);
                 if (fl == 5u && memcmp(fk, "shape", 5) == 0 && p < end && *p == '[') {
-                    ++p;
-                    char *ne = NULL;
-                    s0 = (uint64_t)strtoull(p, &ne, 10);
-                    p = skip_ws(ne, end);
-                    if (p < end && *p == ',') ++p;
-                    s1 = (uint64_t)strtoull(p, &ne, 10);
+                    ++p; p = skip_ws(p, end); p = parse_u64(p, end, &s0);
+                    p = skip_ws(p, end); if (p < end && *p == ',') ++p;
+                    p = skip_ws(p, end); p = parse_u64(p, end, &s1);
                     while (p < end && *p != ']') ++p;
                     if (p < end) ++p;
                 } else if (fl == 12u && memcmp(fk, "data_offsets", 12) == 0 && p < end && *p == '[') {
-                    ++p;
-                    char *ne = NULL;
-                    o0 = (uint64_t)strtoull(p, &ne, 10);
-                    p = skip_ws(ne, end);
-                    if (p < end && *p == ',') ++p;
-                    o1 = (uint64_t)strtoull(p, &ne, 10);
+                    ++p; p = skip_ws(p, end); p = parse_u64(p, end, &o0);
+                    p = skip_ws(p, end); if (p < end && *p == ',') ++p;
+                    p = skip_ws(p, end); p = parse_u64(p, end, &o1);
                     while (p < end && *p != ']') ++p;
                     if (p < end) ++p;
-                } else {
-                    p = skip_jval(p, end);
-                }
+                } else { p = skip_jval(p, end); }
                 p = skip_ws(p, end);
                 if (p < end && *p == ',') ++p;
             }
@@ -518,11 +524,17 @@ SfStatus q4_st_open_ple(Q4StIndex *idx, const char *model_dir, char *err, size_t
 
 void q4_st_close(Q4StIndex *idx) {
     if (idx == NULL) return;
+#ifdef Q4_ENABLE_TP2
     for (uint32_t i = 0u; i < idx->num_entries; ++i) free(idx->entries[i].name);
+#endif
     free(idx->entries);
     free(idx->buckets);
     for (uint32_t i = 0u; i < idx->num_shards; ++i) {
         sf_mmap_close(&idx->shards[i].mmap);
+#ifndef Q4_ENABLE_TP2
+        if (idx->shards[i].fd >= 0) close(idx->shards[i].fd);
+        free(idx->shards[i].name_arena);
+#endif
         free(idx->shards[i].filename);
     }
     free(idx->shards);
@@ -544,6 +556,13 @@ int q4_st_find(const Q4StIndex *idx, const char *name, Q4TensorView *out_view) {
                 out_view->dtype = e->dtype;
                 out_view->ndim = e->ndim;
                 memcpy(out_view->shape, e->shape, sizeof(out_view->shape));
+#ifndef Q4_ENABLE_TP2
+                out_view->fd = idx->shards[e->shard_idx].fd;
+                out_view->file_offset = e->data_offset;
+#else
+                out_view->fd = -1;
+                out_view->file_offset = 0ull;
+#endif
             }
             return 1;
         }
@@ -568,16 +587,11 @@ SfStatus q4_st_read_f32(const Q4TensorView *view, float *dst, size_t count, int 
         for (size_t i = 0u; i < count; ++i) dst[i] = src[i] + bias;
         return SF_OK;
     }
-    if (view->dtype == Q4_DTYPE_F16) {
+    if (view->dtype == Q4_DTYPE_F16 || view->dtype == Q4_DTYPE_BF16) {
         if (view->nbytes < count * 2u) return SF_ERR_WEIGHTS;
         const uint16_t *src = (const uint16_t *)view->data;
-        for (size_t i = 0u; i < count; ++i) dst[i] = f16_to_f32_host(src[i]) + bias;
-        return SF_OK;
-    }
-    if (view->dtype == Q4_DTYPE_BF16) {
-        if (view->nbytes < count * 2u) return SF_ERR_WEIGHTS;
-        const uint16_t *src = (const uint16_t *)view->data;
-        for (size_t i = 0u; i < count; ++i) dst[i] = bf16_to_f32_host(src[i]) + bias;
+        if (view->dtype == Q4_DTYPE_F16) for (size_t i = 0u; i < count; ++i) dst[i] = f16_to_f32_host(src[i]) + bias;
+        else for (size_t i = 0u; i < count; ++i) dst[i] = bf16_to_f32_host(src[i]) + bias;
         return SF_OK;
     }
     return SF_ERR_WEIGHTS;

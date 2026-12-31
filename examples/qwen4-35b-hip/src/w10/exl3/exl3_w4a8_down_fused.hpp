@@ -388,8 +388,8 @@ __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArg
                 fwht128(v, lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    reg[p][j] = v[j] * kHadScale;
-                    mg = fmaxf(mg, fabsf(reg[p][j]));
+                    reg[p][j] = v[j];
+                    mg = fmaxf(mg, fabsf(v[j]));
                 }
             }
         }
@@ -400,7 +400,7 @@ __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArg
             prev_xsm[prev_dst] = prev_sc * static_cast<float>(s_sum[prev_sb][prev_mi][0] + s_sum[prev_sb][prev_mi][1]);
         }
         const float am = fmaxf(s_max[sb][m_idx][0], s_max[sb][m_idx][1]);
-        const float sc = am > 0.f ? (am * (1.f / 127.f)) : 0.f;
+        const float sc = am > 0.f ? (am * (kHadScale * (1.f / 127.f))) : 0.f;
         const float inv = am > 0.f ? (127.f / am) : 0.f;
         int qs = 0;
 #pragma unroll
@@ -482,7 +482,7 @@ __device__ __forceinline__ void moe_silu_rot_in_body(const Exl3W4A8MoeSiluRotArg
                 for (int j = 0; j < 4; ++j) v[j] = swiglu_act(gv[j], uv[j], a.limit, a.act_mode) * sv[j];
                 fwht128(v, lane);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) { reg[c][j] = v[j] * kHadScale; amax = fmaxf(amax, fabsf(reg[c][j])); }
+                for (int j = 0; j < 4; ++j) { reg[c][j] = v[j]; amax = fmaxf(amax, fabsf(v[j])); }
             }
         }
     } else {
@@ -494,11 +494,11 @@ __device__ __forceinline__ void moe_silu_rot_in_body(const Exl3W4A8MoeSiluRotArg
             for (int j = 0; j < 4; ++j) v[j] = swiglu_act(gv[j], uv[j], a.limit, a.act_mode) * sv[j];
             fwht128(v, lane);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(v[j] * kHadScale));
+            for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(v[j]));
         }
     }
     amax = wave_max_f32(amax);
-    const float sc = amax > 0.f ? (amax * (1.f / 127.f)) : 0.f, inv = amax > 0.f ? (127.f / amax) : 0.f;
+    const float sc = amax > 0.f ? (amax * (kHadScale * (1.f / 127.f))) : 0.f, inv = amax > 0.f ? (127.f / amax) : 0.f;
     int qs = 0;
     if (chunks <= 4) {
 #pragma unroll
@@ -512,8 +512,7 @@ __device__ __forceinline__ void moe_silu_rot_in_body(const Exl3W4A8MoeSiluRotArg
 #pragma unroll
             for (int j = 0; j < 4; ++j) v[j] = swiglu_act(gv[j], uv[j], a.limit, a.act_mode) * sv[j];
             fwht128(v, lane);
-            float o4[4] = {v[0] * kHadScale, v[1] * kHadScale, v[2] * kHadScale, v[3] * kHadScale};
-            *reinterpret_cast<uint32_t*>(a.dst_q + base + col) = quant4_i8(o4, inv, qs);
+            *reinterpret_cast<uint32_t*>(a.dst_q + base + col) = quant4_i8(v, inv, qs);
         }
     }
     qs = wave_sum_i32(qs);

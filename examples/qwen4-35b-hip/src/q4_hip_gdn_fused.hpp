@@ -418,14 +418,14 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
             if (lane == 0) part_ss[((size_t)(b * v_heads + vh) * 8u + (uint32_t)wave) * 4u + bx] = ps;
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-        __syncthreads();
+        q4_lds_barrier();
         if (tid == 0u) {
             const uint32_t gidx = 256u + b * v_heads + vh;
             const uint32_t prev = __scoped_atomic_fetch_add(qk_flags + gidx, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
             s_gn_last = (prev == (uint32_t)(BX_N - 1)) ? 1 : 0;
             if (s_gn_last) __scoped_atomic_store_n(qk_flags + gidx, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         }
-        __syncthreads();
+        q4_lds_barrier();
         if (s_gn_last) {
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
             if ((uint32_t)wave < rc) {
@@ -460,11 +460,7 @@ __global__ void __launch_bounds__(256) q4_gdn_fused_conv_ab_recur_meta_kernel(
                 );
                 *reinterpret_cast<uint2 *>(attn_out + base + d0) = ob;
                 if (out_q_u32 != nullptr) {
-                    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
-                    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
-                    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-                    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-                    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                    amax = q4_wave_max(amax);
                     const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
                     if (lane == 0) out_q_sc[(size_t)gr * v_heads + vh] = amax * (1.0f / 127.0f);
                     const uint32_t ng = v_heads * 4u;

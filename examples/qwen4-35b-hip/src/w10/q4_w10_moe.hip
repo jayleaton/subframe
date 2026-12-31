@@ -391,7 +391,7 @@ void q4_w10_moe_decode_verify(
         const uint32_t chunk = (rows > 16u) ? 16u : 0u;
         const uint32_t xcap = (chunk != 0u) ? (pairs / chunk + 1u) : 0u;
         const uint32_t grid_y = max_u + xcap;
-        uint32_t sk_gu = (rows <= 24u) ? 4u : ((rows <= 48u) ? 2u : 1u);
+        uint32_t sk_gu = (rows <= 48u) ? 2u : 1u;
         while (sk_gu > 1u && (d % (sk_gu * 128u)) != 0u) sk_gu >>= 1u;
 
         size_t off = 0u;

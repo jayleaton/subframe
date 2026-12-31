@@ -426,8 +426,10 @@ static SfStatus core_draft_load(
     memset(out_desc, 0, sizeof(*out_desc));
     out_desc->struct_size = (uint32_t)sizeof(SfDrafterDesc);
     out_desc->abi_version = SF_ABI_VERSION;
+    q4_ple_prefetch_pause(core->st, 1);
     SfStatus st = q4_backend_draft_load(core->be, params, &dr->be, out_desc,
                                         core->last_error, sizeof(core->last_error));
+    q4_ple_prefetch_pause(core->st, 0);
     if (st != SF_OK) { free(dr); return st; }
     *out_drafter = dr;
     return SF_OK;
@@ -510,8 +512,11 @@ static SfStatus core_warmup(SfCore *core, SfDrafter *opt_drafter, const SfWarmup
     if ((params->flags & ~SF_WARMUP_FLAG_DETERMINISTIC) != 0u)
         return fail_core(core, SF_ERR_INVALID_ARG, "core_warmup unknown flags");
     if (!core->weights_loaded) return fail_core(core, SF_ERR_WEIGHTS, "core_warmup before core_load_weights");
-    return q4_backend_warmup(core->be, (opt_drafter != NULL) ? opt_drafter->be : NULL, params,
-                             core->last_error, sizeof(core->last_error));
+    q4_ple_prefetch_pause(core->st, 1);
+    SfStatus st = q4_backend_warmup(core->be, (opt_drafter != NULL) ? opt_drafter->be : NULL, params,
+                                    core->last_error, sizeof(core->last_error));
+    q4_ple_prefetch_pause(core->st, 0);
+    return st;
 }
 
 static SfStatus core_query_limits(const SfCore *core, SfCoreLimitsV1 *out_limits) {

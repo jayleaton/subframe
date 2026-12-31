@@ -23,11 +23,11 @@ static __device__ __forceinline__ void q4_fwht128(float (&v)[4], int lane) {
     v[0] = a + c; v[1] = b + d; v[2] = a - c; v[3] = b - d;
 #if defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
     auto bfly = [&](int mask, auto xchg) {
-        const bool neg = (lane & mask) != 0;
+        const float s = (lane & mask) ? -1.0f : 1.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float o = __uint_as_float(xchg(__float_as_uint(v[j])));
-            v[j] = neg ? (o - v[j]) : (v[j] + o);
+            v[j] = __builtin_fmaf(v[j], s, o);
         }
     };
     bfly(1, [](uint32_t u) { return (uint32_t)__builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true); });

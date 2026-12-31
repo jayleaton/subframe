@@ -33,14 +33,13 @@ extern "C" SfStatus q4_backend_warmup(
         for (uint32_t i = 0u; i < 64u; ++i) toks[i] = 100u + (i & 7u);
         for (uint32_t i = 0u; i < 8u; ++i) pos[i] = 1u;
 
-        const uint32_t batches[4] = { 1u, 2u, 4u, 8u };
         const int has_dr = (opt_dr != nullptr && opt_dr->active);
         const uint32_t max_w = has_dr
             ? ((opt_dr->cfg.block_size > 1u) ? (opt_dr->cfg.block_size - 1u) : 7u) : 0u;
         const uint32_t v_rows = has_dr ? (max_w + 1u) : 1u;
         const uint32_t mode = has_dr ? SF_STEP_VERIFY_REPLAY : SF_STEP_DECODE;
 
-        auto warm_step = [&](uint32_t nb, uint32_t top_k) -> SfStatus {
+        auto warm_step = [&](uint32_t nb, uint32_t top_k, uint8_t cap_only) -> SfStatus {
             for (uint32_t b = 0u; b < nb; ++b) rcs[b] = v_rows;
             SfStepInput in{};
             in.struct_size = (uint32_t)sizeof(in);
@@ -66,30 +65,31 @@ extern "C" SfStatus q4_backend_warmup(
                 out.out_row_lse = out_lse;
                 out.out_topk_rows_cap = 64u;
             }
+            be->warmup_capture_only = cap_only;
             SfStatus st = q4_backend_step(be, &in, &out, nullptr, err, err_cap);
-            if (st == SF_OK && mode == SF_STEP_VERIFY_REPLAY) {
+            be->warmup_capture_only = 0u;
+            if (st == SF_OK && !cap_only && mode == SF_STEP_VERIFY_REPLAY) {
                 uint32_t zeros[8] = {0};
                 (void)q4_backend_slot_commit_batch(be, sids, zeros, nb);
             }
             return st;
         };
 
-        /* Warm canonical greedy (top_k=0) and sampled (top_k=64) verify/decode graphs across c=1,2,4,8
-         * so cold_warm & BetterBench (--decode + --concurrency) hit zero capture stalls. */
-        for (int bi = 0; bi < 4; ++bi) {
-            const uint32_t nb = batches[bi];
-            if (nb > n_alloc || nb * v_rows > 64u) continue;
-            if ((s = warm_step(nb, 0u)) != SF_OK) goto cleanup;
-            if ((s = warm_step(nb, 64u)) != SF_OK) goto cleanup;
+        /* Execute c=1 greedy once to warm GPU shader/driver state, then capture+instantiate-only
+         * across all c=1..n_warm greedy + sampled shapes (0 wasted GPU launches, 0 mid-flight stalls). */
+        for (uint32_t nb = 1u; nb <= n_alloc; ++nb) {
+            if (nb * v_rows > 64u) continue;
+            const uint8_t co0 = (nb == 1u) ? 0u : 1u;
+            if ((s = warm_step(nb, 0u, co0)) != SF_OK) goto cleanup;
+            if ((s = warm_step(nb, 64u, 1u)) != SF_OK) goto cleanup;
         }
 
         if (has_dr && max_w > 0u) {
             uint32_t anchors[8], widths[8], draft_toks[64], out_w[8];
             float confs[64];
             for (uint32_t b = 0u; b < 8u; ++b) { anchors[b] = 100u; widths[b] = max_w; }
-            for (int bi = 0; bi < 4; ++bi) {
-                const uint32_t nb = batches[bi];
-                if (nb > n_alloc || nb * max_w > 64u) continue;
+            for (uint32_t nb = 1u; nb <= n_alloc; ++nb) {
+                if (nb * max_w > 64u) continue;
                 SfDraftProposeInput din{};
                 din.struct_size = (uint32_t)sizeof(din);
                 din.abi_version = SF_ABI_VERSION;
@@ -105,12 +105,16 @@ extern "C" SfStatus q4_backend_warmup(
                 dout.out_confidences = confs;
                 dout.out_widths = out_w;
                 dout.out_tokens_cap = 64u;
-                if ((s = q4_backend_draft_propose(be, opt_dr, &din, &dout, err, err_cap)) != SF_OK) goto cleanup;
+                be->warmup_capture_only = (nb == 1u) ? 0u : 1u;
+                s = q4_backend_draft_propose(be, opt_dr, &din, &dout, err, err_cap);
+                be->warmup_capture_only = 0u;
+                if (s != SF_OK) goto cleanup;
             }
         }
     }
 
 cleanup:
+    be->warmup_capture_only = 0u;
     for (uint32_t i = 0u; i < n_alloc; ++i) {
         if (opt_dr != nullptr) (void)q4_backend_draft_reset_slot(be, opt_dr, sids[i]);
         (void)q4_backend_slot_free(be, sids[i]);

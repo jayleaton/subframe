@@ -162,6 +162,7 @@ struct Q4Backend {
     /* Single-graph HIP graph cache for decode & verify */
     Q4GraphEntry   graphs[Q4_GRAPH_CACHE_CAP];
     uint32_t       graph_evict_next;
+    uint8_t        warmup_capture_only;
     uint64_t       total_graphs_replayed;
     uint64_t       total_steps;
 };
@@ -357,12 +358,12 @@ static SfStatus q4_hip_load_all_weights(
     if (q4_st_find_lm(st, "embed_tokens.int8_w32", &tv_emb)
         && q4_st_find_lm(st, "embed_tokens.int8_w32_scales", &tv_esc)) {
         be->embed_kind = Q4_PROJ_INT8_W32;
-        SfStatus s = fl.upload_parallel_async(tv_emb.data, tv_emb.nbytes, &be->embed_w, be->stream, vb, err, err_cap);
+        SfStatus s = fl.upload_tv_parallel_async(&tv_emb, &be->embed_w, be->stream, vb, err, err_cap);
         if (s != SF_OK) return s;
-        if ((s = fl.upload_small_async(tv_esc.data, tv_esc.nbytes, &be->embed_scales, be->stream, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = fl.upload_tv_parallel_async(&tv_esc, &be->embed_scales, be->stream, vb, err, err_cap)) != SF_OK) return s;
     } else if (q4_st_find_lm(st, "embed_tokens.weight", &tv_emb)) {
         be->embed_kind = Q4_PROJ_BF16;
-        SfStatus s = fl.upload_parallel_async(tv_emb.data, tv_emb.nbytes, &be->embed_w, be->stream, vb, err, err_cap);
+        SfStatus s = fl.upload_tv_parallel_async(&tv_emb, &be->embed_w, be->stream, vb, err, err_cap);
         if (s != SF_OK) return s;
     } else { snprintf(err, err_cap, "missing embed_tokens"); return SF_ERR_WEIGHTS; }
 

@@ -44,8 +44,8 @@ static __device__ __forceinline__ int q4_hcp_i8_off256(int r, int u) {
 static __device__ __forceinline__ float q4_hcp_max_xor16(float am) {
     am = fmaxf(am, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(am), 0xb1, 0xf, 0xf, true)));
     am = fmaxf(am, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(am), 0x4e, 0xf, 0xf, true)));
-    am = fmaxf(am, __shfl_xor(am, 4, 16));
-    am = fmaxf(am, __shfl_xor(am, 8, 16));
+    am = fmaxf(am, __uint_as_float(__builtin_amdgcn_permlane16(__float_as_uint(am), __float_as_uint(am), 0x32107654u, 0xba98fedcu, false, false)));
+    am = fmaxf(am, __uint_as_float(__builtin_amdgcn_permlane16(__float_as_uint(am), __float_as_uint(am), 0xfedcba98u, 0x76543210u, false, false)));
     return am;
 }
 static __device__ __forceinline__ uint32_t q4_hcp_q4(float v0, float v1, float v2, float v3, float inv) {
@@ -138,7 +138,7 @@ q4_w10_hc_gates_i8_planar_b(
         const int rr = tid >> 2, ss = tid & 3;
         s_rinv[rr][ss] = rinv[(long long)(g_m0 + min(rr, R - 1)) * 4 + ss];
     }
-    __syncthreads();
+    lds_barrier();
 
     const int wm_m = lane & 15, wm_c = lane & 15, wm_h = lane >> 4;
     const int xr0 = tid >> 4, xc8 = tid & 15;
@@ -198,10 +198,17 @@ q4_w10_hc_gates_i8_planar_b(
 #pragma unroll
         for (int mt = 0; mt < BM_TILES; ++mt) { d0[mt] = q4_hcp_i32x8{}; d1[mt] = q4_hcp_i32x8{}; }
         const int k32_base = kb * 4;
+        const u32x4 *p0_cur = dn_p0 + k32_base * 32 + lane;
+        const u32x4 *p1_cur = dn_p1 + k32_base * 32 + lane;
+        u32x4 w0 = *gl(p0_cur);
+        u32x4 w1 = *gl(p1_cur);
 #pragma unroll
         for (int c32 = 0; c32 < 4; ++c32) {
-            const u32x4 w0 = *gl(dn_p0 + (k32_base + c32) * 32 + lane);
-            const u32x4 w1 = *gl(dn_p1 + (k32_base + c32) * 32 + lane);
+            u32x4 w0_n{}, w1_n{};
+            if (c32 + 1 < 4) {
+                w0_n = *gl(p0_cur + (c32 + 1) * 32);
+                w1_n = *gl(p1_cur + (c32 + 1) * 32);
+            }
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 const int u = c32 * 4 + kk * 2 + wm_h;
@@ -216,6 +223,8 @@ q4_w10_hc_gates_i8_planar_b(
                     d1[1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa1, true, wb1, d1[1], false);
                 }
             }
+            w0 = w0_n;
+            w1 = w1_n;
         }
         const float wsc0 = dn_sc[(long long)(col0 + wm_c) * N_KB + kb];
         const float wsc1 = dn_sc[(long long)(col1 + wm_c) * N_KB + kb];
@@ -252,20 +261,20 @@ q4_w10_hc_gates_i8_planar_b(
 
     fetch128(0);
     stash128(0);
-    __syncthreads();
+    lds_barrier();
 
 #pragma clang loop unroll(disable)
     for (int kb = 0; kb < N_KB; kb += 2) {
         fetch128(kb + 1);
         compute128(0, kb);
         stash128(1);
-        __syncthreads();
+        lds_barrier();
 
         if (kb + 2 < N_KB) fetch128(kb + 2);
         compute128(1, kb + 1);
         if (kb + 2 < N_KB) {
             stash128(0);
-            __syncthreads();
+            lds_barrier();
         }
     }
 
@@ -273,13 +282,13 @@ q4_w10_hc_gates_i8_planar_b(
     for (int mt = 0; mt < BM_TILES; ++mt) {
         const int r_off = mt * 16;
         if (r_off >= R) break;
-        __syncthreads();
+        lds_barrier();
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             sm.epi[8 * wm_h + e][col0 + wm_c] = q4_hcp_fast_silu(acc0[mt][e] * 0.25f);
             sm.epi[8 * wm_h + e][col1 + wm_c] = q4_hcp_fast_silu(acc1[mt][e] * 0.25f);
         }
-        __syncthreads();
+        lds_barrier();
         if (r_off + xr0 < R) {
             const long long lrow = loc_m0 + r_off + xr0;
 #pragma unroll
@@ -370,7 +379,7 @@ q4_w10_hc_mix_i8_planar_b(
             const uint2 v = *gl(reinterpret_cast<const uint2 *>(act_q + (long long)(loc_m0 + r) * LOW + a_u * 8));
             *reinterpret_cast<uint2 *>(&sm.in.act_s[q4_hcp_i8_off256(r, a_u)]) = v;
         }
-        __syncthreads();
+        lds_barrier();
 
         hc_f32x8 pair_a[2] = {hc_f32x8{}, hc_f32x8{}};
         hc_f32x8 pair_b[2] = {hc_f32x8{}, hc_f32x8{}};
@@ -380,19 +389,21 @@ q4_w10_hc_mix_i8_planar_b(
             const int s = s_i ^ (by & 3);
             hc_f32x8 ga[2] = {hc_f32x8{}, hc_f32x8{}};
             hc_f32x8 gb[2] = {hc_f32x8{}, hc_f32x8{}};
+            const long long s_base = ((long long)q * 16 * 65536) + ((long long)s * 32 + d_pair) * 512;
+            const uint16_t *h_s = static_cast<const uint16_t *>(h_planar) + (long long)s * h_ss + d0_w;
+            q4_hcp_i16x8 xta[2], xtb[2];
 #pragma unroll
             for (int kb = 0; kb < N_KB; ++kb) {
                 q4_hcp_i32x8 da[2] = {q4_hcp_i32x8{}, q4_hcp_i32x8{}};
                 q4_hcp_i32x8 db[2] = {q4_hcp_i32x8{}, q4_hcp_i32x8{}};
                 const int p0 = kb * 8;
+                const u32x4 *up_p = reinterpret_cast<const u32x4 *>(up_q + s_base + (long long)p0 * 65536) + lane;
 #pragma unroll 4
                 for (int pp = 0; pp < 8; ++pp) {
-                    const int p = p0 + pp;
-                    const long long off = (((long long)q * 16 + p) * 65536) + ((long long)s * 32 + d_pair) * 512;
-                    const u32x4 u = *gl(reinterpret_cast<const u32x4 *>(up_q + off) + lane);
+                    const u32x4 u = *gl(up_p + (long long)pp * 4096);
                     const q4_hcp_i32x2 wa = {(int)u[0], (int)u[1]};
                     const q4_hcp_i32x2 wb = {(int)u[2], (int)u[3]};
-                    const int u8 = p * 2 + wm_h;
+                    const int u8 = (p0 + pp) * 2 + wm_h;
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt) {
                         const int rm = r_base + mt * 16 + wm_m;
@@ -400,6 +411,17 @@ q4_w10_hc_mix_i8_planar_b(
                         const q4_hcp_i32x2 xa = *reinterpret_cast<const q4_hcp_i32x2 *>(&sm.in.act_s[q4_hcp_i8_off256(mr, u8)]);
                         da[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wa, da[mt], false);
                         db[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb, db[mt], false);
+                    }
+                }
+                if (kb == 1) {
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        const int rloc_tr = min(r_base + mt * 16 + 8 * wm_h + vj, R - 1);
+                        const uint16_t *hr = h_s + (long long)(g_m0 + rloc_tr) * h_rs + 8 * cg;
+                        xta[mt] = __builtin_amdgcn_global_load_tr_b128_v8i16(
+                            (__attribute__((address_space(1))) q4_hcp_i16x8 *)(uintptr_t)hr);
+                        xtb[mt] = __builtin_amdgcn_global_load_tr_b128_v8i16(
+                            (__attribute__((address_space(1))) q4_hcp_i16x8 *)(uintptr_t)(hr + 16));
                     }
                 }
                 const float sc_a = up_sc[((long long)s * DIMS + d0_w + wm_c) * N_KB + kb];
@@ -417,17 +439,6 @@ q4_w10_hc_mix_i8_planar_b(
             }
             const float sc_na = hc_norm[(long long)s * DIMS + d0_w + wm_c];
             const float sc_nb = hc_norm[(long long)s * DIMS + d0_w + 16 + wm_c];
-            const uint16_t *h_s = static_cast<const uint16_t *>(h_planar) + (long long)s * h_ss + d0_w;
-            q4_hcp_i16x8 xta[2], xtb[2];
-#pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                const int rloc_tr = min(r_base + mt * 16 + 8 * wm_h + vj, R - 1);
-                const uint16_t *hr = h_s + (long long)(g_m0 + rloc_tr) * h_rs + 8 * cg;
-                xta[mt] = __builtin_amdgcn_global_load_tr_b128_v8i16(
-                    (__attribute__((address_space(1))) q4_hcp_i16x8 *)(uintptr_t)hr);
-                xtb[mt] = __builtin_amdgcn_global_load_tr_b128_v8i16(
-                    (__attribute__((address_space(1))) q4_hcp_i16x8 *)(uintptr_t)(hr + 16));
-            }
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
@@ -442,7 +453,7 @@ q4_w10_hc_mix_i8_planar_b(
             }
         }
 
-        __syncthreads();
+        lds_barrier();
         const int col_l = dp_loc * 32 + wm_c;
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
@@ -453,12 +464,12 @@ q4_w10_hc_mix_i8_planar_b(
                 sm.out_s[r][col_l + 16] = hc_fuse_to_u16<2>(pair_b[mt][e] * 0.25f);
             }
         }
-        __syncthreads();
+        lds_barrier();
         for (int r = st_r0; r < R; r += 16) {
             uint16_t *mr = static_cast<uint16_t *>(mixed) + (long long)(g_m0 + r) * DIMS + bx * 128 + st_c8;
             *reinterpret_cast<uint4 *>(mr) = *reinterpret_cast<const uint4 *>(&sm.out_s[r][st_c8]);
         }
-        if (by + (int)gridDim.y < n_by) __syncthreads();
+        if (by + (int)gridDim.y < n_by) lds_barrier();
     }
 #else
     (void)act_q; (void)act_sc; (void)up_q; (void)up_sc; (void)h_planar;

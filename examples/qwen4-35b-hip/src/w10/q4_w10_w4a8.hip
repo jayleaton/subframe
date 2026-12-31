@@ -293,10 +293,10 @@ void q4_w10_w4a8_moe_prefill(
     off += q4_w4a8_align256((size_t)M * D * sizeof(uint16_t));
 
     const uint32_t nb_d = D >> 7u;
-    uint32_t nb_slice = (M <= 2048u) ? 16u : (M <= 4096u) ? 8u : 4u;
+    uint32_t nb_slice = (M <= 2048u) ? 16u : (M <= 8192u) ? 8u : 4u;
     if (nb_slice > nb_d) nb_slice = nb_d;
     const uint32_t n_slices = (nb_d + nb_slice - 1u) / nb_slice;
-    const int use_pp = (use_acc && sc->aux_stream != nullptr && n_slices >= 2u) ? 1 : 0;
+    const int use_pp = (use_acc && sc->aux_stream != nullptr && n_slices >= 2u && (size_t)nb_slice * M <= 32768u) ? 1 : 0;
     const uint32_t n_slabs = use_pp ? 2u : 1u;
     int *acc_i32[2] = { nullptr, nullptr };
     uint8_t *ovf_row[2] = { nullptr, nullptr };

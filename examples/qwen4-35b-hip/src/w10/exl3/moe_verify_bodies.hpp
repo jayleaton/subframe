@@ -39,6 +39,17 @@ __device__ __forceinline__ void gu_exec_mat(
     }
 
     const int m = lane & 15, h = lane >> 4;
+    if (it.sub == 1) {
+        lds_barrier();
+        if (h == 0) red[0][wave * 16 + m] = acc[0];
+        lds_barrier();
+        if (wave == 0) {
+            const float4 u0 = *reinterpret_cast<const float4 *>(&red[0][4 * lane]);
+            float v[4] = { u0.x, u0.y, u0.z, u0.w };
+            emit_row(0, v);
+        }
+        return;
+    }
     const int n_hp = (it.sub + 7) >> 3;
 #pragma unroll
     for (int hp = 0; hp < 2; ++hp) {
@@ -192,27 +203,43 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     }
 
     const int m = lane & 15, h = lane >> 4;
-    const int n_hp = (it.sub + 7) >> 3;
+    if (it.sub == 1) {
+        lds_barrier();
+        if (h == 0) sm.red[0][wave * 16 + m] = acc[0];
+        lds_barrier();
+        if (wave == 0) {
+            const float4 u0 = *reinterpret_cast<const float4 *>(&sm.red[0][4 * lane]);
+            float v[4] = { u0.x, u0.y, u0.z, u0.w };
+            fwht128(v, lane);
+            const int pm = __shfl(my_p, 0, 32);
+            const long long out_off = (long long)pm * a.D + col;
+            *reinterpret_cast<float4 *>(a.y_out + out_off) = make_float4(
+                v[0] * kHadScale * sv[0], v[1] * kHadScale * sv[1],
+                v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]);
+        }
+    } else {
+        const int n_hp = (it.sub + 7) >> 3;
 #pragma unroll
-    for (int hp = 0; hp < 2; ++hp) {
-        if (hp < n_hp) {
-            lds_barrier();
-            if (h == hp) {
-                const int c = wave * 16 + m;
+        for (int hp = 0; hp < 2; ++hp) {
+            if (hp < n_hp) {
+                lds_barrier();
+                if (h == hp) {
+                    const int c = wave * 16 + m;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) sm.red[i][c] = acc[i];
-            }
-            lds_barrier();
-            const int r = hp * 8 + wave;
-            if (r < it.sub) {
-                const float4 u0 = *reinterpret_cast<const float4 *>(&sm.red[wave][4 * lane]);
-                float v[4] = { u0.x, u0.y, u0.z, u0.w };
-                fwht128(v, lane);
-                const int pm = __shfl(my_p, r, 32);
-                const long long out_off = (long long)pm * a.D + col;
-                *reinterpret_cast<float4 *>(a.y_out + out_off) = make_float4(
-                    v[0] * kHadScale * sv[0], v[1] * kHadScale * sv[1],
-                    v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]);
+                    for (int i = 0; i < 8; ++i) sm.red[i][c] = acc[i];
+                }
+                lds_barrier();
+                const int r = hp * 8 + wave;
+                if (r < it.sub) {
+                    const float4 u0 = *reinterpret_cast<const float4 *>(&sm.red[wave][4 * lane]);
+                    float v[4] = { u0.x, u0.y, u0.z, u0.w };
+                    fwht128(v, lane);
+                    const int pm = __shfl(my_p, r, 32);
+                    const long long out_off = (long long)pm * a.D + col;
+                    *reinterpret_cast<float4 *>(a.y_out + out_off) = make_float4(
+                        v[0] * kHadScale * sv[0], v[1] * kHadScale * sv[1],
+                        v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]);
+                }
             }
         }
     }

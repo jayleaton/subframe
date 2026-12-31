@@ -58,7 +58,7 @@ __global__ void __launch_bounds__(2 * NW_K * 32) q4_tiled_i8_w128_m64_kernel(
 
     uint32_t buf = 0u;
     for (uint32_t kb0 = 0u; kb0 < nkb; kb0 += (uint32_t)NW_K, buf ^= 1u) {
-        __syncthreads();
+        q4_lds_barrier();
         const uint32_t kb_nxt = kb0 + (uint32_t)NW_K + (uint32_t)kw;
         uint4 rn0{}, rn1{};
         if (kb_nxt < nkb) {
@@ -104,10 +104,10 @@ __global__ void __launch_bounds__(2 * NW_K * 32) q4_tiled_i8_w128_m64_kernel(
     void *y_out = args.y[pi];
     const int r0 = khalf * 8;
     auto emit_tile = [&](const q4_f32x8 &acc, uint32_t row_off) {
-        __syncthreads();
+        q4_lds_barrier();
 #pragma unroll
         for (int e = 0; e < 8; ++e) sm.red[mw][kw][r0 + e][lane16] = acc[e];
-        __syncthreads();
+        q4_lds_barrier();
         if (kw == 0) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(2 * NW_K * 32) q4_tiled_i8_w128_m64_nt2_kernel
 
     uint32_t buf = 0u;
     for (uint32_t kb0 = 0u; kb0 < nkb; kb0 += (uint32_t)NW_K, buf ^= 1u) {
-        __syncthreads();
+        q4_lds_barrier();
         const uint32_t kb_nxt = kb0 + (uint32_t)NW_K + (uint32_t)kw;
         uint4 ra0{}, ra1{}, rb0{}, rb1{};
         if (kb_nxt < nkb) {
@@ -255,13 +255,13 @@ __global__ void __launch_bounds__(2 * NW_K * 32) q4_tiled_i8_w128_m64_nt2_kernel
     void *y_out = args.y[pi];
     const int r0 = khalf * 8;
     auto emit_pair = [&](const q4_f32x8 &acca, const q4_f32x8 &accb, uint32_t row_off) {
-        __syncthreads();
+        q4_lds_barrier();
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             sm.red[mw][kw][r0 + e][lane16] = acca[e];
             sm.red[mw][kw][r0 + e][16 + lane16] = accb[e];
         }
-        __syncthreads();
+        q4_lds_barrier();
         if (kw < 2) {
             const uint32_t c_loc = (uint32_t)(kw * 16 + lane16);
             const uint32_t col = col0 + c_loc;

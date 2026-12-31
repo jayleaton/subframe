@@ -176,20 +176,20 @@ static inline SfStatus q4_upload_proj_fast(
         out_p->N = (uint32_t)tv_tr.shape[1] * 16u;
         out_p->k_bits = (uint32_t)(tv_tr.shape[2] / 16u);
         out_p->mul1_code = 0x83DCD12Du;
-        SfStatus s = fl->upload_parallel_async(tv_tr.data, tv_tr.nbytes, &out_p->w, stream, total_bytes, err, err_cap);
+        SfStatus s = fl->upload_tv_parallel_async(&tv_tr, &out_p->w, stream, total_bytes, err, err_cap);
         if (s != SF_OK) return s;
-        s = fl->upload_small_async(tv_suh.data, (size_t)out_p->K * 2u, &out_p->suh, stream, total_bytes, err, err_cap);
+        s = fl->upload_tv_parallel_async(&tv_suh, &out_p->suh, stream, total_bytes, err, err_cap);
         if (s != SF_OK) return s;
-        return fl->upload_small_async(tv_svh.data, (size_t)out_p->N * 2u, &out_p->svh, stream, total_bytes, err, err_cap);
+        return fl->upload_tv_parallel_async(&tv_svh, &out_p->svh, stream, total_bytes, err, err_cap);
     }
     Q4TensorView tv_i8{}, tv_sc{};
     if (find_sub("int8_w32", &tv_i8) && find_sub("int8_w32_scales", &tv_sc)) {
         out_p->kind = Q4_PROJ_INT8_W32;
         out_p->N = (uint32_t)tv_i8.shape[0];
         out_p->K = (uint32_t)tv_i8.shape[1];
-        SfStatus s = fl->upload_parallel_async(tv_i8.data, tv_i8.nbytes, &out_p->w, stream, total_bytes, err, err_cap);
+        SfStatus s = fl->upload_tv_parallel_async(&tv_i8, &out_p->w, stream, total_bytes, err, err_cap);
         if (s != SF_OK) return s;
-        return fl->upload_small_async(tv_sc.data, tv_sc.nbytes, &out_p->suh, stream, total_bytes, err, err_cap);
+        return fl->upload_tv_parallel_async(&tv_sc, &out_p->suh, stream, total_bytes, err, err_cap);
     }
     Q4TensorView tv_w{};
     if (!find_sub("weight", &tv_w)) {
@@ -199,7 +199,7 @@ static inline SfStatus q4_upload_proj_fast(
     out_p->kind = (tv_w.dtype == Q4_DTYPE_F16) ? Q4_PROJ_F16 : Q4_PROJ_BF16;
     out_p->N = (uint32_t)tv_w.shape[0];
     out_p->K = (uint32_t)tv_w.shape[1];
-    return fl->upload_parallel_async(tv_w.data, tv_w.nbytes, &out_p->w, stream, total_bytes, err, err_cap);
+    return fl->upload_tv_parallel_async(&tv_w, &out_p->w, stream, total_bytes, err, err_cap);
 }
 
 static inline SfStatus q4_upload_stacked_f16_proj_fast(
@@ -228,8 +228,8 @@ static inline SfStatus q4_upload_stacked_f16_proj_fast(
     const size_t tot_raw = va.nbytes + vb.nbytes;
     SfStatus s = fl->ensure_dev(tot_raw, err, err_cap);
     if (s != SF_OK) return s;
-    if ((s = fl->stage_to_dev_async(va.data, va.nbytes, fl->d_raw, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = fl->stage_to_dev_async(vb.data, vb.nbytes, fl->d_raw + va.nbytes, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = fl->stage_tv_to_dev_async(&va, fl->d_raw, stream, err, err_cap)) != SF_OK) return s;
+    if ((s = fl->stage_tv_to_dev_async(&vb, fl->d_raw + va.nbytes, stream, err, err_cap)) != SF_OK) return s;
 
     const uint32_t nt = N >> 4u, ng = K >> 5u;
     const size_t wb = (size_t)N * K;

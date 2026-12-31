@@ -67,11 +67,7 @@ __global__ void __launch_bounds__(256) q4_row_amax_f32_to_f16_kernel(
     for (uint32_t k = threadIdx.x; k < K; k += 256u) {
         amax = fmaxf(amax, fabsf(rp[k]));
     }
-    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    amax = q4_wave_max(amax);
     __shared__ float sm[8];
     if ((threadIdx.x & 31u) == 0u) sm[threadIdx.x >> 5u] = amax;
     __syncthreads();
@@ -220,14 +216,10 @@ __global__ void __launch_bounds__(256) q4_quant_x_i8_w128_kernel(
     } else {
         for (uint32_t i = tid; i < n8; i += 256u) amax = u4_amax(*reinterpret_cast<const uint4 *>(row + (size_t)i * 8u), amax);
     }
-    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    amax = q4_wave_max(amax);
     __shared__ float sm[8];
     if ((tid & 31u) == 0u) sm[tid >> 5u] = amax;
-    __syncthreads();
+    q4_lds_barrier();
     if (tid == 0u) {
         float m = 0.0f;
 #pragma unroll
@@ -235,7 +227,7 @@ __global__ void __launch_bounds__(256) q4_quant_x_i8_w128_kernel(
         sm[0] = m;
         x_sc[r] = m * (1.0f / 127.0f);
     }
-    __syncthreads();
+    q4_lds_barrier();
     const float inv = (sm[0] > 1e-12f) ? (127.0f / sm[0]) : 0.0f;
 
     auto emit = [&](uint32_t i, uint4 u) {
@@ -331,7 +323,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_w128_fp16_kernel(
     if constexpr (M1) {
         __shared__ float s_red1[NW_K][16];
         if (khalf == 0) s_red1[wave][lane16] = acc[0][0];
-        __syncthreads();
+        q4_lds_barrier();
         if (wave == 0 && khalf == 0) {
             float tot = s_red1[0][lane16];
 #pragma unroll
@@ -345,12 +337,12 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_w128_fp16_kernel(
     __shared__ float s_red[NW_K][M8 ? 8 : 16][16];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
-        if (mt > 0) __syncthreads();
+        if (mt > 0) q4_lds_barrier();
         if (!M8 || khalf == 0) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) s_red[wave][r0 + e][lane16] = acc[mt][e];
         }
-        __syncthreads();
+        q4_lds_barrier();
         if (wave == 0 && (!M8 || khalf == 0)) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -444,7 +436,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_w128_fp16_nt2_kernel(
     if constexpr (M1) {
         __shared__ float s_red1[NW_K][32];
         if (khalf == 0) { s_red1[wave][lane16] = acc0[0]; s_red1[wave][16 + lane16] = acc1[0]; }
-        __syncthreads();
+        q4_lds_barrier();
         if (wave == 0) {
             float tot = s_red1[0][lane];
 #pragma unroll
@@ -464,7 +456,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_w128_fp16_nt2_kernel(
             s_red[wave][r0 + e][16 + lane16] = acc1[e];
         }
     }
-    __syncthreads();
+    q4_lds_barrier();
     if constexpr (M8) {
         if (wave == 0) {
             const uint32_t col = col0 + (uint32_t)lane;

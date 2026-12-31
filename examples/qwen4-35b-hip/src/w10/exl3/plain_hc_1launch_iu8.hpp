@@ -40,6 +40,29 @@ __device__ __forceinline__ void hc_unpack_bf16x4(uint2 r, float (&v)[4]) {
     v[3] = __uint_as_float(r.y & 0xFFFF0000u);
 }
 
+__device__ __forceinline__ float hc_dpp_sum32(float v) {
+    v += __uint_as_float(static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0xb1, 0xf, 0xf, true)));
+    v += __uint_as_float(static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x4e, 0xf, 0xf, true)));
+    v += __uint_as_float(__builtin_amdgcn_permlane16(__float_as_uint(v), __float_as_uint(v), 0x32107654u, 0xba98fedcu, false, false));
+    v += __uint_as_float(__builtin_amdgcn_permlane16(__float_as_uint(v), __float_as_uint(v), 0xfedcba98u, 0x76543210u, false, false));
+    v += __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0x76543210u, 0xfedcba98u, false, false));
+    return v;
+}
+
+__device__ __forceinline__ float hc_dpp_max16(float v) {
+    v = fmaxf(v, __uint_as_float(static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0xb1, 0xf, 0xf, true))));
+    v = fmaxf(v, __uint_as_float(static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x4e, 0xf, 0xf, true))));
+    v = fmaxf(v, __uint_as_float(__builtin_amdgcn_permlane16(__float_as_uint(v), __float_as_uint(v), 0x32107654u, 0xba98fedcu, false, false)));
+    v = fmaxf(v, __uint_as_float(__builtin_amdgcn_permlane16(__float_as_uint(v), __float_as_uint(v), 0xfedcba98u, 0x76543210u, false, false)));
+    return v;
+}
+
+__device__ __forceinline__ float hc_dpp_max32(float v) {
+    v = hc_dpp_max16(v);
+    v = fmaxf(v, __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0x76543210u, 0xfedcba98u, false, false)));
+    return v;
+}
+
 template <int M_CAP>
 __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args& a) {
     constexpr int DIMS = 2048, STREAMS = 4, LOW = 256, K = DIMS * STREAMS;
@@ -75,15 +98,16 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
     const int n_norm_wgs = (n_norm < 64) ? n_norm : 64;
     if (wg < n_norm_wgs) {
         const int d0 = tid * 4;
+        const int s_wg = wg & 3;
+        const float4 sc = *gl(reinterpret_cast<const float4*>(a.scale + (long long)s_wg * 2048 + d0));
         for (int wi = wg; wi < n_norm; wi += 64) {
             const int r = wi >> 2;
-            const int s = wi & 3;
-            const long long base = ((long long)r * 4 + s) * 2048 + d0;
+            const long long base = ((long long)r * 4 + s_wg) * 2048 + d0;
             const uint2 rh = *gl(reinterpret_cast<const uint2*>(a.h + base));
             float vals[4];
             hc_unpack_bf16x4(rh, vals);
             if (a.branch != nullptr) {
-                const float inj = bf16_to_float(a.inj_in[(long long)r * 4 + s]);
+                const float inj = bf16_to_float(a.inj_in[(long long)r * 4 + s_wg]);
                 const uint2 rb = *gl(reinterpret_cast<const uint2*>(a.branch + (long long)r * 2048 + d0));
                 float bf[4];
                 hc_unpack_bf16x4(rb, bf);
@@ -98,16 +122,14 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                 *reinterpret_cast<uint2*>(a.h + base) = ho;
             }
             float sum = fmaf(vals[0], vals[0], fmaf(vals[1], vals[1], fmaf(vals[2], vals[2], vals[3] * vals[3])));
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+            sum = hc_dpp_sum32(sum);
             if (lane == 0) sm.norm[wave] = sum;
-            __syncthreads();
+            lds_barrier();
             const float tot = ((sm.norm[0] + sm.norm[1]) + (sm.norm[2] + sm.norm[3]))
                             + ((sm.norm[4] + sm.norm[5]) + (sm.norm[6] + sm.norm[7]))
                             + ((sm.norm[8] + sm.norm[9]) + (sm.norm[10] + sm.norm[11]))
                             + ((sm.norm[12] + sm.norm[13]) + (sm.norm[14] + sm.norm[15]));
             const float rinv = rsqrtf(tot * (1.0f / 2048.0f) + a.eps);
-            const float4 sc = *gl(reinterpret_cast<const float4*>(a.scale + (long long)s * 2048 + d0));
             const float y0 = round_k<2>((vals[0] * rinv) * sc.x);
             const float y1 = round_k<2>((vals[1] * rinv) * sc.y);
             const float y2 = round_k<2>((vals[2] * rinv) * sc.z);
@@ -119,14 +141,14 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
             *reinterpret_cast<uint2*>(a.x_out + base) = xo;
 
             float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+            amax = hc_dpp_max32(amax);
             const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
-            const int kb_w = s * 16 + wave;
+            const int kb_w = s_wg * 16 + wave;
             if (lane == 0) a.x_sc[(long long)r * 64 + kb_w] = amax * (1.0f / 127.0f);
             *reinterpret_cast<uint32_t*>(a.x_q + ((long long)kb_w * R + r) * 128 + lane * 4) = hc_iu8_pack4(y0, y1, y2, y3, inv);
-            if (wi + 64 < n_norm) __syncthreads();
+            if (wi + 64 < n_norm) lds_barrier();
         }
+        __syncthreads();
         if (tid == 0) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             __scoped_atomic_fetch_add(flags + 16, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -222,7 +244,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
             run_c64(0, w0, w1);
             run_c64(1, w2, w3);
 
-            __syncthreads();
+            lds_barrier();
 #pragma unroll
             for (int tl = 0; tl < MT_STEP; ++tl) {
                 const int r_base = (mh * 2 + tl) * 16;
@@ -239,7 +261,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                     }
                 }
             }
-            __syncthreads();
+            lds_barrier();
             if (rr < MT_STEP * M_G) {
                 const int tl = rr >> 4;
                 const int rl = rr & 15;
@@ -264,8 +286,9 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                     dst_p[mt * kTileStride + 256 + rl] = (s0 + s1) + (s2 + s3);
                 }
             }
-            __syncthreads();
+            if (mh + 1 < N_MH) lds_barrier();
         }
+        __syncthreads();
 
         if (tid == 0) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -273,7 +296,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
             sh_last = (prev == (unsigned int)(KS - 1)) ? 1 : 0;
             if (sh_last) __scoped_atomic_store_n(flags + nt, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         }
-        __syncthreads();
+        lds_barrier();
         if (sh_last) {
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
             const float* base_p = part + (long long)nt * KS * s_stride;
@@ -353,10 +376,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                 float amax = 0.0f;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(af[j]));
-                amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
-                amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-                amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-                amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                amax = hc_dpp_max16(amax);
                 const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
                 if (u16 == 0) sh_act_sc[rl][kb_q] = amax * (1.0f / 127.0f);
                 const uint2 qv = make_uint2(
@@ -365,7 +385,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                 );
                 *reinterpret_cast<uint2*>(&sm.act_q[rl][kb_q * 128 + ((u16 ^ (rl & 15)) * 8)]) = qv;
             }
-            __syncthreads();
+            lds_barrier();
 
             hc_iu8_i32x8 da[MT_STEP], db[MT_STEP];
 #pragma unroll
@@ -390,7 +410,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
             for (int tl = 0; tl < MT_STEP; ++tl) {
                 const int mt = mh * 2 + tl;
                 const int r_base = mt * 16;
-                __syncthreads();
+                lds_barrier();
                 if (!(M_CAP == 8 && wm_h != 0) && r_base + 8 * wm_h < R) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
@@ -402,7 +422,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                         }
                     }
                 }
-                __syncthreads();
+                lds_barrier();
                 if (wave < M_G) {
                     const int r = r_base + wave;
                     if (r < R) {
@@ -416,7 +436,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                     }
                 }
             }
-            if (mh + 1 < N_MH) __syncthreads();
+            if (mh + 1 < N_MH) lds_barrier();
         }
     }
 }

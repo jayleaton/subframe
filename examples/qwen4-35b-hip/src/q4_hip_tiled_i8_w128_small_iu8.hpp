@@ -56,7 +56,7 @@ __global__ void __launch_bounds__(4 * NW_K * 32) q4_tiled_i8_w128_m64_4mw_nt2_ke
 
     uint32_t buf = 0u;
     for (uint32_t kb0 = 0u; kb0 < nkb; kb0 += (uint32_t)NW_K, buf ^= 1u) {
-        __syncthreads();
+        q4_lds_barrier();
         const uint32_t kb_nxt = kb0 + (uint32_t)NW_K + (uint32_t)kw;
         uint4 ra{}, rb{};
         if (kb_nxt < nkb) {
@@ -95,14 +95,14 @@ __global__ void __launch_bounds__(4 * NW_K * 32) q4_tiled_i8_w128_m64_4mw_nt2_ke
     const float wscb = (float)__builtin_bit_cast(_Float16, args.sc[pi][col0 + 16u + (uint32_t)lane16]);
     const float xs = (mv && khalf == 0) ? x_sc[m_base + (uint32_t)lane16] : 0.0f;
     const int r0 = khalf * 8;
-    __syncthreads();
+    q4_lds_barrier();
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
         const float xr = __shfl(xs, r0 + e, 32);
         sm.red[mw][kw][r0 + e][lane16] = (float)da[e] * (xr * wsca);
         sm.red[mw][kw][r0 + e][16 + lane16] = (float)db[e] * (xr * wscb);
     }
-    __syncthreads();
+    q4_lds_barrier();
     if (kw < 2) {
         void *y_out = args.y[pi];
         const uint32_t c_loc = (uint32_t)(kw * 16 + lane16);
@@ -173,7 +173,7 @@ __global__ void __launch_bounds__(4 * NW_K * 32) q4_tiled_i8_w128_m64_4mw_kernel
 
     uint32_t buf = 0u;
     for (uint32_t kb0 = 0u; kb0 < nkb; kb0 += (uint32_t)NW_K, buf ^= 1u) {
-        __syncthreads();
+        q4_lds_barrier();
         const uint32_t kb_nxt = kb0 + (uint32_t)NW_K + (uint32_t)kw;
         uint4 rn{};
         if (kb_nxt < nkb) {
@@ -203,13 +203,13 @@ __global__ void __launch_bounds__(4 * NW_K * 32) q4_tiled_i8_w128_m64_4mw_kernel
     const float wsc = (float)__builtin_bit_cast(_Float16, args.sc[pi][col]);
     const float xs = (mv && khalf == 0) ? x_sc[m_base + (uint32_t)lane16] : 0.0f;
     const int r0 = khalf * 8;
-    __syncthreads();
+    q4_lds_barrier();
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
         const float xr = __shfl(xs, r0 + e, 32);
         sm.red[mw][kw][r0 + e][lane16] = (float)d[e] * (xr * wsc);
     }
-    __syncthreads();
+    q4_lds_barrier();
     if (kw == 0) {
         void *y_out = args.y[pi];
 #pragma unroll
@@ -293,7 +293,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_w128_m16_iu8_nt2_kernel
             s_red[wave][r0 + e][16 + lane16] = (float)d1[e] * (xr * wsc1);
         }
     }
-    __syncthreads();
+    q4_lds_barrier();
     void *y_out = args.y[pi];
     if constexpr (M8) {
         if (wave == 0) {
@@ -379,7 +379,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tiled_i8_w128_m16_iu8_kernel(
 #pragma unroll
         for (int e = 0; e < 8; ++e) s_red[wave][r0 + e][lane16] = (float)d[e] * (__shfl(xs, r0 + e, 32) * wsc);
     }
-    __syncthreads();
+    q4_lds_barrier();
     if (wave == 0 && (!M8 || khalf == 0)) {
         void *y_out = args.y[pi];
 #pragma unroll

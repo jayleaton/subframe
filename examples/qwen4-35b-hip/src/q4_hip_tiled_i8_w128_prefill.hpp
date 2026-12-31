@@ -127,7 +127,7 @@ static inline void q4_launch_quant_x_i8_perrow(
 }
 
 static __device__ __forceinline__ int q4_w128_a_off(int r, int h) {
-    return r * 32 + 16 * (h ^ ((r >> 3) & 1));
+    return r * 32 + 16 * (h ^ ((r >> 2) & 1));
 }
 
 static __device__ __forceinline__ void q4_w128_wmma_4x4(
@@ -227,7 +227,8 @@ static __device__ __forceinline__ void q4_w128_tile_256x256_bk64(
 #if defined(__gfx1200__) || defined(__gfx1201__)
     union StageMem {
         struct { int8_t xs[2][2][256 * 32]; uint32_t ws[2][2][2][1024]; } k;
-        struct { float epi[2][32][132]; float xsc[256]; } e;
+        struct { float xsc[256]; float epi[2][32][132]; } e;
+        struct { float xsc[256]; uint16_t epi16[2][64][132]; } e16;
     };
     __shared__ __attribute__((aligned(16))) StageMem sm;
 
@@ -295,36 +296,60 @@ static __device__ __forceinline__ void q4_w128_tile_256x256_bk64(
 
     const int e_nb_sel = wave >> 3, e_w8 = wave & 7;
     const uint32_t col_base = (e_nb_sel ? nb1 : nb0) * 128u + (uint32_t)(4 * lane), nb_n = N >> 7u;
-#pragma unroll
-    for (int half_wm = 0; half_wm < 2; ++half_wm) {
-        if ((uint32_t)(half_wm * 128) >= cnt) break;
+    if constexpr (!OUT_F32 && !FUSE_HC) {
 #pragma unroll
         for (int ti = 0; ti < 4; ++ti) {
-            if ((uint32_t)(half_wm * 128 + 16 * ti) >= cnt) break;
-            if (half_wm > 0 || ti > 0) q4_lds_barrier();
-            if ((wm >> 1) == half_wm) {
-                const int rbase = (wm & 1) * 16 + 8 * h;
+            if (ti > 0) q4_lds_barrier();
+            const int rbase = wm * 16 + 8 * h;
 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    const float xs = sm.e.xsc[wm * 64 + 16 * ti + 8 * h + r];
+            for (int r = 0; r < 8; ++r) {
+                const float xs = sm.e16.xsc[wm * 64 + 16 * ti + 8 * h + r];
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int col = (wn & 1) * 64 + j * 16 + l15;
-                        sm.e.epi[b_nb_w][rbase + r][col] = (float)acc[ti][j][r] * (xs * wsc[j]);
-                    }
-                }
+                for (int j = 0; j < 4; ++j)
+                    sm.e16.epi16[b_nb_w][rbase + r][(wn & 1) * 64 + j * 16 + l15] = q4_f32_to_bf16((float)acc[ti][j][r] * (xs * wsc[j]));
             }
             q4_lds_barrier();
             if (e_nb_sel == 0 || has_nb1) {
 #pragma clang loop unroll(disable)
-                for (int p = 0; p < 4; ++p) {
+                for (int p = 0; p < 8; ++p) {
                     const int rloc = e_w8 + 8 * p;
-                    const uint32_t row = (uint32_t)((half_wm * 2 + (rloc >> 4)) * 64 + 16 * ti + (rloc & 15));
-                    if (row < cnt) {
-                        const q4_p128_f32x4 u4 = *reinterpret_cast<const q4_p128_f32x4 *>(&sm.e.epi[e_nb_sel][rloc][4 * lane]);
-                        const size_t g_row = (size_t)row0 + row;
-                        if constexpr (FUSE_HC) q4_w128_hc_emit4(h_planar, inj_in, part_sq, nb_n, h_rs, h_ss, g_row, col_base, u4, lane);
-                        else q4_w128_store4_nt<OUT_F32>(y_out, g_row * N + col_base, u4);
+                    const uint32_t row = (uint32_t)((rloc >> 4) * 64 + 16 * ti + (rloc & 15));
+                    if (row < cnt)
+                        __builtin_nontemporal_store(*reinterpret_cast<const q4_p128_u32x2 *>(&sm.e16.epi16[e_nb_sel][rloc][4 * lane]),
+                            reinterpret_cast<q4_p128_u32x2 *>(static_cast<uint16_t *>(y_out) + ((size_t)row0 + row) * N + col_base));
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int half_wm = 0; half_wm < 2; ++half_wm) {
+            if ((uint32_t)(half_wm * 128) >= cnt) break;
+#pragma unroll
+            for (int ti = 0; ti < 4; ++ti) {
+                if ((uint32_t)(half_wm * 128 + 16 * ti) >= cnt) break;
+                if (half_wm > 0 || ti > 0) q4_lds_barrier();
+                if ((wm >> 1) == half_wm) {
+                    const int rbase = (wm & 1) * 16 + 8 * h;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const float xs = sm.e.xsc[wm * 64 + 16 * ti + 8 * h + r];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            sm.e.epi[b_nb_w][rbase + r][(wn & 1) * 64 + j * 16 + l15] = (float)acc[ti][j][r] * (xs * wsc[j]);
+                    }
+                }
+                q4_lds_barrier();
+                if (e_nb_sel == 0 || has_nb1) {
+#pragma clang loop unroll(disable)
+                    for (int p = 0; p < 4; ++p) {
+                        const int rloc = e_w8 + 8 * p;
+                        const uint32_t row = (uint32_t)((half_wm * 2 + (rloc >> 4)) * 64 + 16 * ti + (rloc & 15));
+                        if (row < cnt) {
+                            const q4_p128_f32x4 u4 = *reinterpret_cast<const q4_p128_f32x4 *>(&sm.e.epi[e_nb_sel][rloc][4 * lane]);
+                            const size_t g_row = (size_t)row0 + row;
+                            if constexpr (FUSE_HC) q4_w128_hc_emit4(h_planar, inj_in, part_sq, nb_n, h_rs, h_ss, g_row, col_base, u4, lane);
+                            else q4_w128_store4_nt<OUT_F32>(y_out, g_row * N + col_base, u4);
+                        }
                     }
                 }
             }
@@ -363,12 +388,10 @@ static __device__ __forceinline__ void q4_w128_tile_256x128_bk32(
     const int8_t *x_tile = x_q + (size_t)row0 * K;
     const size_t x_off = (size_t)((tid < (int)cnt) ? (uint32_t)tid : (cnt - 1u)) * K;
     const uint4 *w_base = w_tiled + ((size_t)(nb * 8u + (uint32_t)(tid >> 5)) * n_k32) * 32u + (tid & 31);
-
     uint4 rx0{}, rx1{}, rw{};
     auto fetch_step = [&](uint32_t k32) __attribute__((always_inline)) {
         const int8_t *xc = x_tile + x_off + (size_t)k32 * 32u;
-        rx0 = *reinterpret_cast<const uint4 *>(xc);
-        rx1 = *reinterpret_cast<const uint4 *>(xc + 16);
+        rx0 = *reinterpret_cast<const uint4 *>(xc); rx1 = *reinterpret_cast<const uint4 *>(xc + 16);
         rw = w_base[(size_t)k32 * 32u];
     };
     auto stash_step = [&](int buf) __attribute__((always_inline)) {
@@ -376,36 +399,28 @@ static __device__ __forceinline__ void q4_w128_tile_256x128_bk32(
         *reinterpret_cast<uint4 *>(sm.k.xs[buf] + q4_w128_a_off(tid, 1)) = make_uint4(rx0.z, rx0.w, rx1.z, rx1.w);
         *reinterpret_cast<uint4 *>(sm.k.ws[buf] + tid * 4) = rw;
     };
-
     q4_p128_i32x8 acc[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[i][j] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-    const int a_lane = q4_w128_a_off(wm * 64 + l15, h);
-    const int b_lane_lds = ((wn * 4) * 32 + lane) * 4;
+    const int a_lane = q4_w128_a_off(wm * 64 + l15, h), b_lane_lds = ((wn * 4) * 32 + lane) * 4;
     auto compute_buf = [&](int buf) __attribute__((always_inline)) {
         q4_w128_wmma_4x4(sm.k.xs[buf] + a_lane, sm.k.ws[buf] + b_lane_lds, acc);
     };
-
     fetch_step(0u); stash_step(0); q4_lds_barrier();
     for (uint32_t k32 = 0u; k32 < n_k32; k32 += 2u) {
-        fetch_step(k32 + 1u);
-        compute_buf(0);
-        stash_step(1); q4_lds_barrier();
+        fetch_step(k32 + 1u); compute_buf(0); stash_step(1); q4_lds_barrier();
         if (k32 + 2u < n_k32) fetch_step(k32 + 2u);
         compute_buf(1);
         if (k32 + 2u < n_k32) { stash_step(0); q4_lds_barrier(); }
     }
     q4_lds_barrier();
-
     sm.e.xsc[tid] = (tid < (int)cnt) ? x_sc[row0 + (uint32_t)tid] : 0.f;
     float wsc[4];
     const uint32_t wsc_base = nb * 128u + (uint32_t)(wn * 64 + l15);
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
-        wsc[j] = (float)__builtin_bit_cast(_Float16, sc_chan[wsc_base + (uint32_t)(j * 16)]);
+    for (int j = 0; j < 4; ++j) wsc[j] = (float)__builtin_bit_cast(_Float16, sc_chan[wsc_base + (uint32_t)(j * 16)]);
     q4_lds_barrier();
 
     const uint32_t col_base = nb * 128u + (uint32_t)(4 * lane), nb_n = N >> 7u;
@@ -488,8 +503,7 @@ __global__ void Q4_W128_LB256 q4_w128_group_256x128_kernel(
     while (pi + 1u < args.count && bx >= args.nb_off[pi + 1u]) ++pi;
     const uint32_t row0 = by * 256u;
     if (row0 >= M) return;
-    q4_w128_tile_256x128_bk32<OUT_F32, 0>(
-        x_q, x_sc, args.w[pi], args.sc[pi], args.y[pi], nullptr, nullptr, nullptr,
+    q4_w128_tile_256x128_bk32<OUT_F32, 0>(x_q, x_sc, args.w[pi], args.sc[pi], args.y[pi], nullptr, nullptr, nullptr,
         row0, (M - row0 < 256u) ? (M - row0) : 256u, bx - args.nb_off[pi], K, args.N[pi], 0u, 0u);
 }
 
@@ -497,33 +511,28 @@ __global__ void Q4_W128_LB512 q4_w128_hc_256x256_kernel(
     const int8_t *__restrict__ x_q, const float *__restrict__ x_sc,
     const uint4 *__restrict__ w_tiled, const uint16_t *__restrict__ sc_chan,
     uint16_t *__restrict__ h_planar, const uint16_t *__restrict__ inj_in,
-    float *__restrict__ part_sq, uint32_t M, uint32_t K, uint32_t N,
-    uint32_t h_rs, size_t h_ss
+    float *__restrict__ part_sq, uint32_t M, uint32_t K, uint32_t N, uint32_t h_rs, size_t h_ss
 ) {
     uint32_t bx, by;
     q4_band_tile(bx, by);
     const uint32_t nb_m = N >> 7u, nb0 = bx * 2u, row0 = by * 256u;
     if (nb0 >= nb_m || row0 >= M) return;
     const bool has_nb1 = (nb0 + 1u < nb_m);
-    q4_w128_tile_256x256_bk64<0, 1>(
-        x_q, x_sc, w_tiled, sc_chan, nullptr, h_planar, inj_in, part_sq,
-        row0, (M - row0 < 256u) ? (M - row0) : 256u, nb0, has_nb1 ? (nb0 + 1u) : nb0, has_nb1,
-        K, N, h_rs, h_ss);
+    q4_w128_tile_256x256_bk64<0, 1>(x_q, x_sc, w_tiled, sc_chan, nullptr, h_planar, inj_in, part_sq,
+        row0, (M - row0 < 256u) ? (M - row0) : 256u, nb0, has_nb1 ? (nb0 + 1u) : nb0, has_nb1, K, N, h_rs, h_ss);
 }
 
 __global__ void Q4_W128_LB256 q4_w128_hc_256x128_kernel(
     const int8_t *__restrict__ x_q, const float *__restrict__ x_sc,
     const uint4 *__restrict__ w_tiled, const uint16_t *__restrict__ sc_chan,
     uint16_t *__restrict__ h_planar, const uint16_t *__restrict__ inj_in,
-    float *__restrict__ part_sq, uint32_t M, uint32_t K, uint32_t N,
-    uint32_t h_rs, size_t h_ss
+    float *__restrict__ part_sq, uint32_t M, uint32_t K, uint32_t N, uint32_t h_rs, size_t h_ss
 ) {
     uint32_t bx, by;
     q4_band_tile(bx, by);
     const uint32_t row0 = by * 256u;
     if (bx >= (N >> 7u) || row0 >= M) return;
-    q4_w128_tile_256x128_bk32<0, 1>(
-        x_q, x_sc, w_tiled, sc_chan, nullptr, h_planar, inj_in, part_sq,
+    q4_w128_tile_256x128_bk32<0, 1>(x_q, x_sc, w_tiled, sc_chan, nullptr, h_planar, inj_in, part_sq,
         row0, (M - row0 < 256u) ? (M - row0) : 256u, bx, K, N, h_rs, h_ss);
 }
 
@@ -563,7 +572,6 @@ static inline int q4_project_tiled_i8_w128_prefill(
         q4_w128_group_256x128_kernel<OUT_F32><<<dim3(tot_nb, my), 256, 0, stream>>>(x_q, x_sc, args, M, K);
     return 1;
 }
-
 static inline int q4_project_tiled_i8_w128_hc(
     const uint16_t *x_bf16, const Q4DevProj *p, uint16_t *h_planar,
     const uint16_t *inj_in, float *part_sq, uint32_t M,
@@ -572,23 +580,18 @@ static inline int q4_project_tiled_i8_w128_hc(
     if (p == nullptr || p->kind != Q4_PROJ_INT8_W128_TILED || sc == nullptr || sc->arena == nullptr) return 0;
     const uint32_t K = p->K, N = p->N;
     if ((K & 127u) != 0u || (N & 127u) != 0u) return 0;
-    const size_t q_bytes = ((size_t)M * K + 255u) & ~size_t(255u);
-    const size_t sc_bytes = ((size_t)M * sizeof(float) + 255u) & ~size_t(255u);
+    const size_t q_bytes = ((size_t)M * K + 255u) & ~size_t(255u), sc_bytes = ((size_t)M * sizeof(float) + 255u) & ~size_t(255u);
     if (q_bytes + sc_bytes > sc->arena_bytes) return 0;
-
     int8_t *x_q = reinterpret_cast<int8_t *>(sc->arena);
     float *x_sc = reinterpret_cast<float *>(sc->arena + q_bytes);
     q4_launch_quant_x_i8_perrow(x_bf16, x_q, x_sc, M, K, stream);
     const uint32_t nb_n = N >> 7u, pairs = (nb_n + 1u) >> 1u, my = (M + 255u) >> 8u;
-    if (M >= 512u && pairs * my >= 64u) {
+    if (M >= 512u && pairs * my >= 64u)
         q4_w128_hc_256x256_kernel<<<dim3(pairs, my), 512, 0, stream>>>(
-            x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh,
-            h_planar, inj_in, part_sq, M, K, N, h_rs, (size_t)h_ss);
-    } else {
+            x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, h_planar, inj_in, part_sq, M, K, N, h_rs, (size_t)h_ss);
+    else
         q4_w128_hc_256x128_kernel<<<dim3(nb_n, my), 256, 0, stream>>>(
-            x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh,
-            h_planar, inj_in, part_sq, M, K, N, h_rs, (size_t)h_ss);
-    }
+            x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, h_planar, inj_in, part_sq, M, K, N, h_rs, (size_t)h_ss);
     return 1;
 }
 

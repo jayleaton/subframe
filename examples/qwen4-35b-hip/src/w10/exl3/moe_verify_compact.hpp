@@ -129,19 +129,32 @@ __device__ __forceinline__ void router_select_group_compact(
         const float my_ev = (lane < top_k) ? expf(my_top - top0) : 0.f;
         float total = my_ev;
         if (top_k <= 8) {
+#if defined(__GFX11__) || defined(__GFX12__)
+            total += __uint_as_float(__builtin_amdgcn_permlane16(__float_as_uint(total), __float_as_uint(total), 0x32107654u, 0xba98fedcu, false, false));
+            total += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0x4e, 0xf, 0xf, true));
+            total += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0xb1, 0xf, 0xf, true));
+#else
             total += __shfl_xor(total, 4, 32);
             total += __shfl_xor(total, 2, 32);
             total += __shfl_xor(total, 1, 32);
+#endif
         } else {
             total = 0.f;
             for (int k = 0; k < top_k; ++k) total += rt_readlane(my_ev, k);
         }
         uint32_t b_lo = (lane < 4 && lane < top_k) ? ((uint32_t)my_idx << (lane * 8)) : 0u;
         uint32_t b_hi = (lane >= 4 && lane < top_k) ? ((uint32_t)my_idx << ((lane - 4) * 8)) : 0u;
+#if defined(__GFX11__) || defined(__GFX12__)
+        b_lo |= __builtin_amdgcn_mov_dpp(b_lo, 0x4e, 0xf, 0xf, true);
+        b_lo |= __builtin_amdgcn_mov_dpp(b_lo, 0xb1, 0xf, 0xf, true);
+        b_hi |= __builtin_amdgcn_mov_dpp(b_hi, 0x4e, 0xf, 0xf, true);
+        b_hi |= __builtin_amdgcn_mov_dpp(b_hi, 0xb1, 0xf, 0xf, true);
+#else
         b_lo |= __shfl_xor(b_lo, 2, 32);
         b_lo |= __shfl_xor(b_lo, 1, 32);
         b_hi |= __shfl_xor(b_hi, 2, 32);
         b_hi |= __shfl_xor(b_hi, 1, 32);
+#endif
         if (lane == 0) sm.row_exp_lo[row] = b_lo;
         if (lane == 4) sm.row_exp_hi[row] = b_hi;
         if (lane < top_k) {
@@ -175,14 +188,15 @@ __device__ __forceinline__ void router_select_group_compact(
                 mcnt = cnt;
             }
         }
-        sg_inc = is_sg; hv_inc = nch; mem_inc = mcnt;
+        uint32_t pk_inc = (uint32_t)is_sg | ((uint32_t)nch << 8) | ((uint32_t)mcnt << 18);
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int ps = __shfl_up(sg_inc, o, 32);
-            const int ph = __shfl_up(hv_inc, o, 32);
-            const int pm = __shfl_up(mem_inc, o, 32);
-            if (lane >= o) { sg_inc += ps; hv_inc += ph; mem_inc += pm; }
+            const uint32_t pp = __shfl_up(pk_inc, o, 32);
+            if (lane >= o) pk_inc += pp;
         }
+        sg_inc = (int)(pk_inc & 0xffu);
+        hv_inc = (int)((pk_inc >> 8) & 0x3ffu);
+        mem_inc = (int)(pk_inc >> 18);
         if (lane == 31) {
             sm.w_sg[wave] = sg_inc;
             sm.w_hv[wave] = hv_inc;
@@ -443,16 +457,13 @@ __device__ __forceinline__ tf::exl3::f32x8 run_wmma_chunked(
 }
 
 __device__ __forceinline__ tf::exl3::f16x8 r257_bf16x8_to_f16x8(uint4 u) {
-    tf::exl3::f16x8 out;
-    out[0] = static_cast<_Float16>(__uint_as_float((u.x & 0xFFFFu) << 16u));
-    out[1] = static_cast<_Float16>(__uint_as_float(u.x & 0xFFFF0000u));
-    out[2] = static_cast<_Float16>(__uint_as_float((u.y & 0xFFFFu) << 16u));
-    out[3] = static_cast<_Float16>(__uint_as_float(u.y & 0xFFFF0000u));
-    out[4] = static_cast<_Float16>(__uint_as_float((u.z & 0xFFFFu) << 16u));
-    out[5] = static_cast<_Float16>(__uint_as_float(u.z & 0xFFFF0000u));
-    out[6] = static_cast<_Float16>(__uint_as_float((u.w & 0xFFFFu) << 16u));
-    out[7] = static_cast<_Float16>(__uint_as_float(u.w & 0xFFFF0000u));
-    return out;
+    const tf::exl3::u32x4 packed = {
+        __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float((u.x & 0xFFFFu) << 16u), __uint_as_float(u.x & 0xFFFF0000u))),
+        __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float((u.y & 0xFFFFu) << 16u), __uint_as_float(u.y & 0xFFFF0000u))),
+        __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float((u.z & 0xFFFFu) << 16u), __uint_as_float(u.z & 0xFFFF0000u))),
+        __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__uint_as_float((u.w & 0xFFFFu) << 16u), __uint_as_float(u.w & 0xFFFF0000u))),
+    };
+    return __builtin_bit_cast(tf::exl3::f16x8, packed);
 }
 
 /* Low-VGPR 16x16 GFX12 FP16 WMMA router257 GEMM (M=2..64, K=2048): 8 waves split K=2048. */

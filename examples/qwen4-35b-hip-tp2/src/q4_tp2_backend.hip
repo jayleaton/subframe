@@ -4,6 +4,7 @@
  * 8192-token prefill chunking (4x fewer MoE weight reads), and 3-launch verify MoE.
  */
 #include "q4_tp2_forward.hpp"
+#include "q4_tp2_shard_prefetch.hpp"
 #include "q4_hip_prefill_planar.hpp"
 #define Q4_HIP_FORWARD_HPP
 
@@ -32,14 +33,15 @@ struct Q4Tp2StepHostBuf {
 };
 
 extern "C" void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_dir, int start_ple_prefetch);
-static SfStatus q4_tp2_post_alloc_scratch(
-    Q4Backend *be, Q4StIndex *st, const char *model_dir, char *err, size_t err_cap
-);
-static inline void q4_tp2_clear_all_graphs(Q4Backend *be) {
-    q4_hip_clear_graphs(be);
-    q4_tp2_clear_graph_cache(be);
-}
+extern "C" int q4_tp2_df_build_r1_hi(
+    const Q4W10HeadScreen *h, Q4Tp2DfR1Hi *out,
+    void *peer_recv, const void *local_recv, uint32_t *peer_flag, const uint32_t *local_flag,
+    size_t slot_bytes, uint32_t rank, size_t *vram_bytes, hipStream_t stream);
+static SfStatus q4_tp2_load_all_weights(Q4Backend *be, const char *model_dir, const Q4StIndex *st, char *err, size_t err_cap);
+static SfStatus q4_tp2_post_alloc_scratch(Q4Backend *be, Q4StIndex *st, const char *model_dir, char *err, size_t err_cap);
+static inline void q4_tp2_clear_all_graphs(Q4Backend *be) { q4_hip_clear_graphs(be); q4_tp2_clear_graph_cache(be); }
 #define q4_hip_clear_graphs(be_) q4_tp2_clear_all_graphs(be_)
+#define q4_hip_load_all_weights(be_, md_, st_, err_, cap_) q4_tp2_load_all_weights((be_), (md_), (st_), (err_), (cap_))
 #define q4_hip_alloc_scratch(be_, err_, cap_) q4_tp2_post_alloc_scratch((be_), st, model_dir, (err_), (cap_))
 #define q4_backend_slot_commit_batch q4_hip_backend_slot_commit_batch_orig
 #define q4_backend_step q4_hip_backend_step_orig
@@ -49,9 +51,18 @@ static inline void q4_tp2_clear_all_graphs(Q4Backend *be) {
 
 #ifdef Q4_ENABLE_TP2
 #undef q4_hip_clear_graphs
+#undef q4_hip_load_all_weights
 #undef q4_hip_alloc_scratch
 #undef q4_backend_slot_commit_batch
 #undef q4_backend_step
+
+static SfStatus q4_tp2_load_all_weights(Q4Backend *be, const char *model_dir, const Q4StIndex *st, char *err, size_t err_cap) {
+    Q4Tp2ShardPfState pf;
+    q4_tp2_shard_pf_start(&pf, st, model_dir, (be->topo.tp_rank == 0u) ? 1 : 0);
+    SfStatus s = q4_hip_load_all_weights(be, model_dir, st, err, err_cap);
+    q4_tp2_shard_pf_stop(&pf);
+    return s;
+}
 
 extern "C" SfStatus q4_backend_slot_commit_batch(
     Q4Backend *be, const uint32_t *slot_ids, const uint32_t *accepted_tokens, uint32_t num_slots
@@ -210,14 +221,28 @@ static SfStatus q4_tp2_post_alloc_scratch(
     if (be->has_real_weights) {
         float *d_wtmp = nullptr;
         size_t d_wtmp_cap = 0u;
+        void *old_ptrs[48];
+        int n_old = 0;
+        auto flush_old = [&]() -> SfStatus {
+            if (n_old == 0) return SF_OK;
+            Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
+            for (int k = 0; k < n_old; ++k) if (old_ptrs[k] != nullptr) (void)hipFree(old_ptrs[k]);
+            n_old = 0;
+            return SF_OK;
+        };
         for (uint32_t i = 0u; i < be->cfg.num_layers && s == SF_OK; ++i) {
             Q4DevLayer *L = &be->layers[i];
             Q4DevProj *ps[5]; int np = 0;
             if (!L->is_full_attn) { ps[np++] = &L->gdn.in_qkv; ps[np++] = &L->gdn.in_z; ps[np++] = &L->gdn.out_proj; }
             else { ps[np++] = &L->qsa.q_proj; ps[np++] = &L->qsa.k_proj; ps[np++] = &L->qsa.v_proj; ps[np++] = &L->qsa.o_proj; ps[np++] = &L->qsa.idx_qkv; }
-            for (int j = 0; j < np && s == SF_OK; ++j)
-                s = q4_tp2_convert_proj_to_w128(ps[j], &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+            for (int j = 0; j < np && s == SF_OK; ++j) {
+                if (n_old > 42) s = flush_old();
+                if (s == SF_OK)
+                    s = q4_tp2_convert_proj_to_w128(ps[j], &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes,
+                        be->stream, err, err_cap, old_ptrs, &n_old);
+            }
         }
+        if (s == SF_OK) s = flush_old();
         if (s == SF_OK && be->ple.enabled)
             s = q4_tp2_convert_tiled_i8_to_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
         if (s == SF_OK && be->comm.enabled && be->cfg.num_layers <= 64u) {
@@ -255,8 +280,14 @@ static SfStatus q4_tp2_post_alloc_scratch(
                                 &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
                     }
                 }
+                if (s == SF_OK && be->head_screen.ready && be->head_screen.N == 124160u && be->head_screen.K == 2048u && be->head_screen.halves == 16u) {
+                    (void)q4_tp2_df_build_r1_hi(&be->head_screen, &p4->df_r1_hi,
+                        be->comm.peer_recv, be->comm.local_recv, be->comm.peer_flag, be->comm.local_flag,
+                        be->comm.slot_bytes, be->comm.rank, &be->weight_vram_bytes, be->stream);
+                }
             }
         }
+        if (s == SF_OK && d_wtmp != nullptr) Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
         if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
         if (s != SF_OK) return s;
     }
@@ -371,6 +402,7 @@ extern "C" SfStatus q4_backend_step(
         if (use_in64) {
             if (!is_verify) q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
             q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, is_verify ? 1 : 0, &p4->h_in64->slot_meta);
+            p4->h_in64->req_top_k = c_topk;
             if (need_ple_io)
                 q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, M * Q4_NGRAM_HEADS, p4->h_in64->ple_emb);
             const size_t h2d_b = offsetof(Q4Tp2StepIn64, ple_emb) + (need_ple_io ? (size_t)M * be->cfg.hidden_size * 2u : 0u);
@@ -395,13 +427,17 @@ extern "C" SfStatus q4_backend_step(
         }
 
         const int is_sparse = (max_pos >= be->cfg.indexer_budget) ? 1 : 0;
-        const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 8u && (!c_want_logits || M <= be->max_logit_rows));
+        const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 8u
+                               && (in->mode != SF_STEP_PREFILL || M == 1u)
+                               && (!c_want_logits || M <= be->max_logit_rows));
         Q4Tp2GraphCache *gc = can_graph ? q4_tp2_get_graph_cache(be) : nullptr;
         if (can_graph && gc != nullptr) {
             const uint32_t key_ns = (is_verify && c_nslots >= 3u) ? 8u : c_nslots;
+            const uint32_t key_tk = (use_in64 && c_topk > 0u && c_topk <= 64u) ? 1u : c_topk;
             Q4GraphKey key{};
-            key.mode = in->mode; key.num_slots = key_ns; key.total_tokens = M;
-            key.flags = in->flags & Q4_TP2_GRAPH_FLAG_MASK; key.top_k = c_topk;
+            key.mode = (in->mode == SF_STEP_PREFILL) ? SF_STEP_DECODE : in->mode;
+            key.num_slots = key_ns; key.total_tokens = M;
+            key.flags = in->flags & Q4_TP2_GRAPH_FLAG_MASK; key.top_k = key_tk;
             key.is_sparse = (uint8_t)is_sparse; key.valid = 1u;
             int found = -1, free_idx = -1;
             for (uint32_t g = 0u; g < Q4_TP2_GRAPH_CACHE_CAP; ++g) {

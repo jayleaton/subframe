@@ -173,7 +173,7 @@ static void q4_tp2_moe_decode_verify_impl(
     const uint32_t chunk = (rows > 16u) ? 16u : 0u;
     const uint32_t xcap = (chunk != 0u) ? (pairs / chunk + 1u) : 0u;
     const uint32_t grid_y = max_u + xcap;
-    uint32_t sk_gu = (rows <= 24u) ? 4u : 1u;
+    uint32_t sk_gu = (rows <= 24u) ? 4u : ((rows <= 48u) ? 2u : 1u);
     while (sk_gu > 1u && (d % (sk_gu * 128u)) != 0u) sk_gu >>= 1u;
 
     size_t off = 0u;
@@ -185,16 +185,23 @@ static void q4_tp2_moe_decode_verify_impl(
     __half *xd = (__half *)(sc->arena + off); off += q4_w10_align256((size_t)pairs * inter * sizeof(__half));
     float *y_out = (float *)(sc->arena + off);
 
-    if (w_router_f16 != nullptr && router_out_f32 != nullptr && d == 2048u && rows <= 16u
+    if (w_router_f16 != nullptr && router_out_f32 != nullptr && d == 2048u && rows <= 64u
         && experts == 256u && top_k == 8u && inter >= 128u && sc->exl3_flags != nullptr) {
         const uint32_t gx = (experts + 1u + 15u) / 16u;
+        const uint32_t gy = (rows + 15u) / 16u;
         unsigned int *rf = &sc->exl3_flags[16383u];
         const uint16_t *xb = static_cast<const uint16_t *>(x_bf16);
         if (rows <= 8u) {
             q4_tp2_moe::q4_tp2_router257_select_k<1024, 1, 2><<<dim3(gx, 1u, 1u), 1024u, 0, stream>>>(
                 xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
-        } else {
+        } else if (rows <= 16u) {
             q4_tp2_moe::q4_tp2_router257_select_k<1024, 1, 4><<<dim3(gx, 1u, 1u), 1024u, 0, stream>>>(
+                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
+        } else if (rows <= 32u) {
+            q4_tp2_moe::q4_tp2_router257_select_k<1024, 1, 8><<<dim3(gx, gy, 1u), 1024u, 0, stream>>>(
+                xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
+        } else {
+            q4_tp2_moe::q4_tp2_router257_select_k<1024, 1, 16><<<dim3(gx, gy, 1u), 1024u, 0, stream>>>(
                 xb, w_router_f16, router_out_f32, wts, members, work_items, work_meta, rf, rows, experts, top_k, (int)chunk);
         }
     } else {

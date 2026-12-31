@@ -9,6 +9,7 @@
 
 #include "q4_w10_api.hpp"
 #include "exl3/mm32.hpp"
+#include "q4_tp2_df_r1hi.hpp"
 
 namespace {
 
@@ -267,12 +268,13 @@ __global__ void __launch_bounds__(256) q4_tp2_df_2b_w12_m64_k(const Q4Tp2Df2bArg
 
 /* 1-barrier 2-stage wave top-K block selector (replaces 32-barrier 16-wave loop; 10x faster!). */
 __global__ void __launch_bounds__(256)
-q4_tp2_df_pick_k(const float *__restrict__ bmax, int *__restrict__ list, int nb, int hot) {
+q4_tp2_df_pick_k(const float *__restrict__ bmax, int *__restrict__ list, int nb, int hot, int tail3_blk0 = -1) {
     __shared__ float s_wv[8][kTp2DfMaxHot];
     __shared__ int   s_wi[8][kTp2DfMaxHot];
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const float *row = bmax + (long long)blockIdx.x * nb;
-    int *out = list + (long long)blockIdx.x * hot;
+    const int out_hot = hot + ((tail3_blk0 >= 0) ? 3 : 0);
+    int *out = list + (long long)blockIdx.x * out_hot;
 
     float vals[8];
     int   ids[8];
@@ -327,6 +329,9 @@ q4_tp2_df_pick_k(const float *__restrict__ bmax, int *__restrict__ list, int nb,
                 }
             }
         }
+        if (lane == 0 && tail3_blk0 >= 0) {
+            out[hot + 0] = tail3_blk0 + 0; out[hot + 1] = tail3_blk0 + 1; out[hot + 2] = tail3_blk0 + 2;
+        }
     }
 }
 
@@ -355,6 +360,7 @@ __global__ void __launch_bounds__(256)
 q4_tp2_df_list_topk_k(
     const float *__restrict__ y, const int *__restrict__ list0,
     int vocab, int nb, int hot, uint32_t top_k, uint32_t vocab_start,
+    uint32_t split_col, uint32_t tail_vocab_start,
     float *__restrict__ out_max, uint32_t *__restrict__ out_top_ids, float *__restrict__ out_top_vals
 ) {
     __shared__ uint8_t dup[kTp2DfMaxHot];
@@ -417,65 +423,50 @@ q4_tp2_df_list_topk_k(
             }
             if (bw >= 0) ptr[bw]++;
             if (k == 0 && out_max != nullptr) out_max[row] = bv;
-            out_top_ids[(size_t)row * top_k + k] = (bi >= 0) ? ((uint32_t)bi + vocab_start) : vocab_start;
+            uint32_t gid = vocab_start;
+            if (bi >= 0) {
+                const uint32_t ub = (uint32_t)bi;
+                gid = (split_col > 0u && ub >= split_col) ? (tail_vocab_start + (ub - split_col)) : (ub + vocab_start);
+            }
+            out_top_ids[(size_t)row * top_k + k] = gid;
             out_top_vals[(size_t)row * top_k + k] = bv;
         }
     }
 }
 
-template <int K2>
-__global__ void __launch_bounds__(256)
+template <int K2> __global__ void __launch_bounds__(256)
 q4_tp2_df_mm16_list_k(const tf_exl3::Exl3MmArgs a, const int *__restrict__ list) {
-    const int blk = list[blockIdx.x];
-    if (blk < 0) return;
-    tf_exl3::mm16_body<K2, false, 4>(a, blk);
+    const int blk = list[blockIdx.x]; if (blk >= 0) tf_exl3::mm16_body<K2, false, 4>(a, blk);
 }
-
-template <int K2>
-__global__ void __launch_bounds__(256)
+template <int K2> __global__ void __launch_bounds__(256)
 q4_tp2_df_mm32_list_k(const tf_exl3::Exl3MmArgs a, const int *__restrict__ list) {
-    const int blk = list[blockIdx.x];
-    if (blk < 0) return;
-    tf_exl3::mm32_body<K2, false, 4>(a, blk);
+    const int blk = list[blockIdx.x]; if (blk >= 0) tf_exl3::mm32_body<K2, false, 4>(a, blk);
 }
 
 static inline void q4_tp2_df_launch_mm_list(
     uint32_t k2, uint32_t cnt, const tf_exl3::Exl3MmArgs &a, const int *list, uint32_t grid_n, hipStream_t s
 ) {
     if (cnt <= 16u) {
-        switch (k2) {
-            case 8u:  q4_tp2_df_mm16_list_k<8><<<grid_n, 256u, 0, s>>>(a, list); break;
-            case 10u: q4_tp2_df_mm16_list_k<10><<<grid_n, 256u, 0, s>>>(a, list); break;
-            case 12u: q4_tp2_df_mm16_list_k<12><<<grid_n, 256u, 0, s>>>(a, list); break;
-            case 16u: q4_tp2_df_mm16_list_k<16><<<grid_n, 256u, 0, s>>>(a, list); break;
-            default: break;
-        }
+        if (k2 == 8u)       q4_tp2_df_mm16_list_k<8><<<grid_n, 256u, 0, s>>>(a, list);
+        else if (k2 == 10u) q4_tp2_df_mm16_list_k<10><<<grid_n, 256u, 0, s>>>(a, list);
+        else if (k2 == 12u) q4_tp2_df_mm16_list_k<12><<<grid_n, 256u, 0, s>>>(a, list);
+        else if (k2 == 16u) q4_tp2_df_mm16_list_k<16><<<grid_n, 256u, 0, s>>>(a, list);
     } else {
         dim3 g(grid_n, 1u, (cnt + 31u) >> 5u);
-        switch (k2) {
-            case 8u:  q4_tp2_df_mm32_list_k<8><<<g, 256u, 0, s>>>(a, list); break;
-            case 10u: q4_tp2_df_mm32_list_k<10><<<g, 256u, 0, s>>>(a, list); break;
-            case 12u: q4_tp2_df_mm32_list_k<12><<<g, 256u, 0, s>>>(a, list); break;
-            case 16u: q4_tp2_df_mm32_list_k<16><<<g, 256u, 0, s>>>(a, list); break;
-            default: break;
-        }
+        if (k2 == 8u)       q4_tp2_df_mm32_list_k<8><<<g, 256u, 0, s>>>(a, list);
+        else if (k2 == 10u) q4_tp2_df_mm32_list_k<10><<<g, 256u, 0, s>>>(a, list);
+        else if (k2 == 12u) q4_tp2_df_mm32_list_k<12><<<g, 256u, 0, s>>>(a, list);
+        else if (k2 == 16u) q4_tp2_df_mm32_list_k<16><<<g, 256u, 0, s>>>(a, list);
     }
 }
 
 /* Single-launch bidirectional P2P AllGather of split DFlash2 df_out halves (Rank 0 <-> Rank 1). */
 __global__ void __launch_bounds__(512)
 q4_tp2_ag_split_bf16_k(
-    const uint16_t *__restrict__ my_src,
-    uint16_t *__restrict__ dst_full,
-    uint16_t *__restrict__ peer_recv_base,
-    const uint16_t *__restrict__ local_recv_base,
-    uint32_t *__restrict__ peer_flag,
-    uint32_t *__restrict__ local_flag,
-    uint32_t *__restrict__ dev_epoch,
-    uint32_t rank,
-    size_t slot_u16,
-    size_t n0_u16,
-    size_t n1_u16
+    const uint16_t *__restrict__ my_src, uint16_t *__restrict__ dst_full,
+    uint16_t *__restrict__ peer_recv_base, const uint16_t *__restrict__ local_recv_base,
+    uint32_t *__restrict__ peer_flag, uint32_t *__restrict__ local_flag,
+    uint32_t *__restrict__ dev_epoch, uint32_t rank, size_t slot_u16, size_t n0_u16, size_t n1_u16
 ) {
     __shared__ uint32_t s_ep;
     if (threadIdx.x == 0u) {
@@ -497,7 +488,7 @@ q4_tp2_ag_split_bf16_k(
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (threadIdx.x == 0u) {
-        __atomic_store_n(peer_flag + 96u, ep, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE); __atomic_store_n(peer_flag + 96u, ep, __ATOMIC_RELEASE);
         while (__atomic_load_n(local_flag + 96u, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
@@ -512,7 +503,8 @@ q4_tp2_ag_split_bf16_k(
 int q4_tp2_head_screen_draft_topk(
     const Q4W10HeadScreen *h, const void *x_bf16, float *y_scratch,
     float *out_max, uint32_t *out_top_ids, float *out_top_vals,
-    uint32_t rows, uint32_t top_k, uint32_t vocab_start, int narrow, hipStream_t stream
+    uint32_t rows, uint32_t top_k, uint32_t vocab_start, int narrow,
+    const void *opt_r1_hi, hipStream_t stream
 ) {
     if (h == nullptr || !h->ready || y_scratch == nullptr) return 0;
     if (rows == 0u || rows > h->max_rows || top_k == 0u || top_k > 16u) return 0;
@@ -526,45 +518,64 @@ int q4_tp2_head_screen_draft_topk(
         x_bf16, (const __half *)h->suh, (__half *)h->xh, K, rows);
 
     const bool is_rank1 = (vocab_start == 124160u);
+#ifdef Q4_ENABLE_TP2
+    const Q4Tp2DfR1Hi *r1h = static_cast<const Q4Tp2DfR1Hi *>(opt_r1_hi);
+    const bool balanced = (r1h != nullptr && r1h->ready != 0u);
+#else
+    (void)opt_r1_hi;
+    const bool balanced = false;
+#endif
     for (uint32_t r0 = 0u; r0 < rows; r0 += 64u) {
         const uint32_t cnt = (rows - r0 < 64u) ? (rows - r0) : 64u;
         const __half *xh_c = (const __half *)h->xh + (size_t)r0 * K;
         tf_exl3::Exl3MmArgs ma{};
-        ma.x[0] = xh_c; ma.suh[0] = nullptr; ma.T[0] = (const uint32_t *)h->trellis;
-        ma.stride_k[0] = (long long)((N / 4u) * h->halves);
-        ma.stride_nb[0] = (long long)(32u * h->halves);
-        ma.svh[0] = (const __half *)h->svh; ma.y[0] = y_scratch;
-        ma.N[0] = (int)N; ma.nb_prefix[0] = 0; ma.nb_prefix[1] = (int)nb;
+        ma.x[0] = xh_c; ma.suh[0] = nullptr; ma.y[0] = y_scratch;
         ma.x_kind = 1; ma.y_kind = 0; ma.M = (int)cnt; ma.K = (int)K; ma.SK = 1; ma.count = 1;
 
-        if (is_rank1) {
-            /* Rank 1 shortlist is strictly the last 3 blocks [967..970) = tokens [247936..248320). */
+        if (is_rank1 && !balanced) {
+            ma.T[0] = (const uint32_t *)h->trellis; ma.svh[0] = (const __half *)h->svh;
+            ma.stride_k[0] = (long long)((N / 4u) * h->halves); ma.stride_nb[0] = (long long)(32u * h->halves);
+            ma.N[0] = (int)N; ma.nb_prefix[0] = 0; ma.nb_prefix[1] = (int)nb;
             q4_tp2_df_fill_tail3_k<<<1u, 256u, 0, stream>>>(h->list, h->uniq_list, (int)cnt, (int)(nb - 3u));
             q4_tp2_df_launch_mm_list(h->halves, cnt, ma, h->uniq_list, 3u, stream);
             q4_tp2_df_list_topk_k<<<cnt, 256u, 0, stream>>>(
-                y_scratch, h->list, (int)N, (int)nb, 3, top_k, vocab_start,
+                y_scratch, h->list, (int)N, (int)nb, 3, top_k, vocab_start, 0u, 0u,
                 (out_max != nullptr) ? (out_max + r0) : nullptr,
                 out_top_ids + (size_t)r0 * top_k, out_top_vals + (size_t)r0 * top_k);
         } else {
-            /* Rank 0 shortlist is blocks [0..768) = tokens [0..98304); single-pass up to 64 rows! */
-            constexpr int kDraftHot = 16;
-            const uint32_t nb_grid = 768u;
+            const bool use_r1 = (is_rank1 && balanced);
+            const int kPick = use_r1 ? 12 : 16;
+            const int kHotTot = use_r1 ? (kPick + 3) : kPick;
+            const uint32_t nb_grid = balanced ? 384u : 768u;
+            const uint32_t eff_n = use_r1 ? 49536u : N;
+            const uint32_t eff_nb = use_r1 ? 387u : nb;
             float *bmax_buf = (cnt > 32u) ? y_scratch : h->bmax;
             Q4Tp2Df2bArgs sa{};
-            sa.xh = xh_c; sa.codes = (const tf_exl3::u32x4 *)h->codes2b;
-            sa.scales = (const __half *)h->scales2b; sa.bmax = bmax_buf;
-            sa.M = (int)cnt; sa.K = (int)K; sa.N = (int)N; sa.nb_out = (int)nb_grid;
+            sa.xh = xh_c; sa.bmax = bmax_buf; sa.M = (int)cnt; sa.K = (int)K; sa.nb_out = (int)nb_grid;
+#ifdef Q4_ENABLE_TP2
+            sa.codes = (const tf_exl3::u32x4 *)(use_r1 ? r1h->codes2b : h->codes2b);
+            sa.scales = (const __half *)(use_r1 ? r1h->scales2b : h->scales2b);
+            sa.N = use_r1 ? 49152 : (int)N;
+            ma.T[0] = (const uint32_t *)(use_r1 ? r1h->trellis : h->trellis);
+            ma.svh[0] = (const __half *)(use_r1 ? r1h->svh : h->svh);
+#else
+            sa.codes = (const tf_exl3::u32x4 *)h->codes2b; sa.scales = (const __half *)h->scales2b; sa.N = (int)N;
+            ma.T[0] = (const uint32_t *)h->trellis; ma.svh[0] = (const __half *)h->svh;
+#endif
+            ma.stride_k[0] = (long long)((eff_n / 4u) * h->halves); ma.stride_nb[0] = (long long)(32u * h->halves);
+            ma.N[0] = (int)eff_n; ma.nb_prefix[0] = 0; ma.nb_prefix[1] = (int)eff_nb;
             if (cnt == 1u)       q4_tp2_df_2b_m1_k<<<nb_grid, 128u, 0, stream>>>(sa);
             else if (cnt <= 4u)  q4_tp2_df_2b_m4_k<<<nb_grid, 128u, 0, stream>>>(sa);
             else if (cnt <= 16u) q4_tp2_df_2b_w12_m16_k<<<nb_grid, 128u, 0, stream>>>(sa);
             else if (cnt <= 32u) q4_tp2_df_2b_w12_m32_k<<<nb_grid, 128u, 0, stream>>>(sa);
             else                 q4_tp2_df_2b_w12_m64_k<<<nb_grid, 256u, 0, stream>>>(sa);
 
-            q4_tp2_df_pick_k<<<cnt, 256u, 0, stream>>>(bmax_buf, h->list, (int)nb_grid, kDraftHot);
-            q4_tp2_df_dedup_k<<<1u, 256u, 0, stream>>>(h->list, h->uniq_list, (int)(cnt * kDraftHot), (int)nb);
-            q4_tp2_df_launch_mm_list(h->halves, cnt, ma, h->uniq_list, cnt * (uint32_t)kDraftHot, stream);
+            q4_tp2_df_pick_k<<<cnt, 256u, 0, stream>>>(bmax_buf, h->list, (int)nb_grid, kPick, use_r1 ? 384 : -1);
+            q4_tp2_df_dedup_k<<<1u, 256u, 0, stream>>>(h->list, h->uniq_list, (int)(cnt * kHotTot), (int)eff_nb);
+            q4_tp2_df_launch_mm_list(h->halves, cnt, ma, h->uniq_list, cnt * (uint32_t)kHotTot, stream);
             q4_tp2_df_list_topk_k<<<cnt, 256u, 0, stream>>>(
-                y_scratch, h->list, (int)N, (int)nb, kDraftHot, top_k, vocab_start,
+                y_scratch, h->list, (int)eff_n, (int)eff_nb, kHotTot, top_k,
+                use_r1 ? 49152u : vocab_start, use_r1 ? 49152u : 0u, use_r1 ? 247936u : 0u,
                 (out_max != nullptr) ? (out_max + r0) : nullptr,
                 out_top_ids + (size_t)r0 * top_k, out_top_vals + (size_t)r0 * top_k);
         }
@@ -572,15 +583,7 @@ int q4_tp2_head_screen_draft_topk(
     return 1;
 }
 
-int q4_tp2_head2b_topk16(
-    const Q4W10HeadScreen *hs, const void *x_bf16, uint32_t rows, uint32_t vocab_start,
-    uint32_t top_k, float *d_out_max, uint32_t *d_out_top_ids, float *d_out_top_vals,
-    Q4W10Scratch *sc, hipStream_t stream
-) {
-    (void)hs; (void)x_bf16; (void)rows; (void)vocab_start; (void)top_k;
-    (void)d_out_max; (void)d_out_top_ids; (void)d_out_top_vals; (void)sc; (void)stream;
-    return 0;
-}
+int q4_tp2_head2b_topk16(const Q4W10HeadScreen *, const void *, uint32_t, uint32_t, uint32_t, float *, uint32_t *, float *, Q4W10Scratch *, hipStream_t) { return 0; }
 
 void q4_tp2_allgather_split_bf16(
     const uint16_t *my_src, uint16_t *dst_full,

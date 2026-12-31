@@ -30,7 +30,10 @@ static inline SfStatus q4_tp2_clone_exl3_to_w128(
     const uint32_t chunk_n = (src->N < 4096u) ? src->N : 4096u;
     const size_t need = (size_t)chunk_n * src->K;
     if (*d_wtmp_cap < need) {
-        if (*d_wtmp_cache != nullptr) (void)hipFree(*d_wtmp_cache);
+        if (*d_wtmp_cache != nullptr) {
+            Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
+            (void)hipFree(*d_wtmp_cache);
+        }
         Q4_HIP_CK(hipMalloc((void **)d_wtmp_cache, need * sizeof(float)), err, err_cap);
         *d_wtmp_cap = need;
     }
@@ -54,7 +57,6 @@ static inline SfStatus q4_tp2_clone_exl3_to_w128(
             *d_wtmp_cache, (uint4 *)nw, (const uint16_t *)ns, n_base, src->K
         );
     }
-    Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
     if (total_bytes != nullptr) *total_bytes += w_bytes + s_bytes;
     *out_w = nw; *out_sc = ns;
     return SF_OK;

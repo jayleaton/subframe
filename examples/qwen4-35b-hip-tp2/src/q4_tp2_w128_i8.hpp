@@ -134,7 +134,8 @@ __global__ void __launch_bounds__(128) q4_tp2_pack_f32_to_w128_k(
 
 static inline SfStatus q4_tp2_convert_proj_to_w128(
     Q4DevProj *p, float **d_wtmp_cache, size_t *d_wtmp_cap,
-    size_t *total_bytes, hipStream_t stream, char *err, size_t err_cap
+    size_t *total_bytes, hipStream_t stream, char *err, size_t err_cap,
+    void **defer_free = nullptr, int *n_defer = nullptr
 ) {
     if (p == nullptr || p->kind != Q4_PROJ_EXL3 || p->k_bits != 8u
         || (p->N & 127u) != 0u || (p->K & 127u) != 0u) return SF_OK;
@@ -142,7 +143,10 @@ static inline SfStatus q4_tp2_convert_proj_to_w128(
     const uint32_t chunk_n = (p->N < 4096u) ? p->N : 4096u;
     const size_t need = (size_t)chunk_n * p->K;
     if (*d_wtmp_cap < need) {
-        if (*d_wtmp_cache != nullptr) (void)hipFree(*d_wtmp_cache);
+        if (*d_wtmp_cache != nullptr) {
+            Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
+            (void)hipFree(*d_wtmp_cache);
+        }
         Q4_HIP_CK(hipMalloc((void **)d_wtmp_cache, need * sizeof(float)), err, err_cap);
         *d_wtmp_cap = need;
     }
@@ -166,10 +170,16 @@ static inline SfStatus q4_tp2_convert_proj_to_w128(
             *d_wtmp_cache, (uint4 *)nw, (const uint16_t *)ns, n_base, p->K
         );
     }
-    Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
     const size_t old_bytes = w_bytes + (size_t)p->K * 2u + (size_t)p->N * 2u;
     if (total_bytes != nullptr) *total_bytes = *total_bytes + w_bytes + s_bytes - old_bytes;
-    (void)hipFree(p->w); (void)hipFree(p->suh); (void)hipFree(p->svh);
+    if (defer_free != nullptr && n_defer != nullptr) {
+        defer_free[(*n_defer)++] = p->w;
+        defer_free[(*n_defer)++] = p->suh;
+        defer_free[(*n_defer)++] = p->svh;
+    } else {
+        Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
+        (void)hipFree(p->w); (void)hipFree(p->suh); (void)hipFree(p->svh);
+    }
     p->w = nw; p->suh = ns; p->svh = nullptr; p->k_bits = 0u;
     p->kind = Q4_TP2_PROJ_INT8_W128;
     return SF_OK;

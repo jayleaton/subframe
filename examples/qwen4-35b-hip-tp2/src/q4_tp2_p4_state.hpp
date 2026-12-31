@@ -16,6 +16,8 @@ struct Q4Tp2StepIn64 {
     uint32_t       pos[64];
     uint16_t      *rings[64];
     Q4SlotExecMeta slot_meta;
+    uint32_t       req_top_k;
+    uint32_t       _pad_tk;
     uint16_t       ple_emb[64u * 2048u];
 };
 
@@ -31,6 +33,14 @@ struct Q4Tp2DfOut64 {
     float    confs[64];
 };
 
+struct Q4Tp2DfR1Hi {
+    void    *codes2b;  /* [32, 49152] u32x4 */
+    void    *scales2b; /* [16, 49152] f16 */
+    void    *trellis;  /* [128, 387, 512] u32 */
+    void    *svh;      /* [49536] f16 */
+    uint32_t ready;
+};
+
 struct Q4Tp2P4State {
     uint32_t        num_layers;
     const void     *sh_w128[64][6]; /* [layer][g_w, g_sc, u_w, u_sc, d_w, d_sc] */
@@ -40,6 +50,7 @@ struct Q4Tp2P4State {
     Q4Tp2StepOut64 *h_out64;
     Q4Tp2DfOut64   *d_df_out;
     Q4Tp2DfOut64   *h_df_out;
+    Q4Tp2DfR1Hi     df_r1_hi;
 };
 
 static inline void q4_tp2_p4_state_destroy(void *ptr) {
@@ -56,6 +67,10 @@ static inline void q4_tp2_p4_state_destroy(void *ptr) {
     if (st->h_out64 != nullptr) (void)hipHostFree(st->h_out64);
     if (st->d_df_out != nullptr) (void)hipFree(st->d_df_out);
     if (st->h_df_out != nullptr) (void)hipHostFree(st->h_df_out);
+    if (st->df_r1_hi.codes2b != nullptr) (void)hipFree(st->df_r1_hi.codes2b);
+    if (st->df_r1_hi.scales2b != nullptr) (void)hipFree(st->df_r1_hi.scales2b);
+    if (st->df_r1_hi.trellis != nullptr) (void)hipFree(st->df_r1_hi.trellis);
+    if (st->df_r1_hi.svh != nullptr) (void)hipFree(st->df_r1_hi.svh);
     free(st);
 }
 #endif

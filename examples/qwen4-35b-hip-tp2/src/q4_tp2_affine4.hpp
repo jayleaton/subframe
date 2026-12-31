@@ -9,9 +9,53 @@
 
 static constexpr uint32_t Q4_TP2_PROJ_AFFINE4 = 99u;
 
-/* Direct host BF16 [N, K] -> coalesced WMMA-tiled affine-4bit (g32, fp16 scale + fp16 bias). */
+/* GPU BF16 [N, K] -> coalesced WMMA-tiled affine-4bit (g32, fp16 scale + fp16 bias). */
+__global__ void __launch_bounds__(128)
+q4_tp2_quant_bf16_to_a4_k(
+    const uint16_t *__restrict__ src, uint32_t *__restrict__ w_out,
+    uint32_t *__restrict__ sc_out, uint32_t nt_cnt, uint32_t ng, uint32_t K
+) {
+    const uint32_t idx = blockIdx.x * 128u + threadIdx.x;
+    if (idx >= nt_cnt * ng * 16u) return;
+    const uint32_t lane16 = idx & 15u, tg = idx >> 4u;
+    const uint32_t nt = tg / ng, kg = tg - nt * ng;
+    const uint16_t *sr = src + (size_t)(nt * 16u + lane16) * K + (size_t)kg * 32u;
+    float vals[32], vmin = 1e30f, vmax = -1e30f;
+#pragma unroll
+    for (uint32_t j = 0u; j < 32u; ++j) {
+        const float fv = __uint_as_float((uint32_t)sr[j] << 16u);
+        vals[j] = fv;
+        vmin = fminf(vmin, fv);
+        vmax = fmaxf(vmax, fv);
+    }
+    const __half h_bi = __float2half(vmin);
+    const float bi_f = __half2float(h_bi);
+    const __half h_sc = __float2half((vmax > bi_f) ? ((vmax - bi_f) / 15.0f) : 0.0f);
+    const float sc_f = __half2float(h_sc), inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+    sc_out[(size_t)tg * 16u + lane16] = (uint32_t)__half_as_ushort(h_sc) | ((uint32_t)__half_as_ushort(h_bi) << 16u);
+    uint8_t q[32];
+#pragma unroll
+    for (uint32_t j = 0u; j < 32u; ++j) {
+        int qi = __float2int_rn((vals[j] - bi_f) * inv);
+        q[j] = (uint8_t)((qi < 0) ? 0 : ((qi > 15) ? 15 : qi));
+    }
+#pragma unroll
+    for (uint32_t sub = 0u; sub < 2u; ++sub) {
+#pragma unroll
+        for (uint32_t khalf = 0u; khalf < 2u; ++khalf) {
+            const uint8_t *qp = q + sub * 16u + khalf * 8u;
+            uint32_t p = 0u;
+#pragma unroll
+            for (uint32_t b = 0u; b < 4u; ++b)
+                p |= ((uint32_t)qp[b] | ((uint32_t)qp[b + 4u] << 4u)) << (b * 8u);
+            w_out[((size_t)tg * 2u + sub) * 32u + khalf * 16u + lane16] = p;
+        }
+    }
+}
+
 static SfStatus q4_tp2_df_upload_affine4(
     const Q4StIndex *st, const char *name, Q4DevProj *out_p,
+    uint16_t **d_tmp, size_t *d_tmp_cap, hipStream_t stream,
     size_t *total_bytes, char *err, size_t err_cap
 ) {
     memset(out_p, 0, sizeof(*out_p));
@@ -23,49 +67,23 @@ static SfStatus q4_tp2_df_upload_affine4(
     const uint32_t N = (uint32_t)tv.shape[0], K = (uint32_t)tv.shape[1];
     if ((N & 15u) != 0u || (K & 31u) != 0u) return q4_df_upload_int8(st, name, out_p, total_bytes, err, err_cap);
     const uint32_t nt_cnt = N >> 4u, ng = K >> 5u;
-    std::vector<uint32_t> w_buf((size_t)nt_cnt * ng * 64u), sc_buf((size_t)nt_cnt * ng * 16u);
-    const uint16_t *src = reinterpret_cast<const uint16_t *>(tv.data);
-    for (uint32_t nt = 0u; nt < nt_cnt; ++nt) {
-        for (uint32_t lane16 = 0u; lane16 < 16u; ++lane16) {
-            const uint16_t *sr = src + (size_t)(nt * 16u + lane16) * K;
-            for (uint32_t kg = 0u; kg < ng; ++kg) {
-                float vals[32], vmin = 1e30f, vmax = -1e30f;
-                for (uint32_t j = 0u; j < 32u; ++j) {
-                    uint32_t bits = (uint32_t)sr[(size_t)kg * 32u + j] << 16u;
-                    float fv = 0.0f; memcpy(&fv, &bits, 4u); vals[j] = fv;
-                    if (fv < vmin) vmin = fv;
-                    if (fv > vmax) vmax = fv;
-                }
-                const __half h_bi = __float2half(vmin); const float bi_f = __half2float(h_bi);
-                const __half h_sc = __float2half((vmax > bi_f) ? ((vmax - bi_f) / 15.0f) : 0.0f);
-                const float sc_f = __half2float(h_sc), inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
-                uint16_t sc_b = 0u, bi_b = 0u; memcpy(&sc_b, &h_sc, 2u); memcpy(&bi_b, &h_bi, 2u);
-                const size_t tg = (size_t)nt * ng + kg;
-                sc_buf[tg * 16u + lane16] = (uint32_t)sc_b | ((uint32_t)bi_b << 16u);
-                uint8_t q[32];
-                for (uint32_t j = 0u; j < 32u; ++j) {
-                    int qi = (int)lrintf((vals[j] - bi_f) * inv);
-                    q[j] = (uint8_t)((qi < 0) ? 0 : ((qi > 15) ? 15 : qi));
-                }
-                for (uint32_t sub = 0u; sub < 2u; ++sub) {
-                    for (uint32_t khalf = 0u; khalf < 2u; ++khalf) {
-                        const uint8_t *qp = q + sub * 16u + khalf * 8u; uint32_t p = 0u;
-                        for (uint32_t b = 0u; b < 4u; ++b)
-                            p |= ((uint32_t)qp[b] | ((uint32_t)qp[b + 4u] << 4u)) << (b * 8u);
-                        w_buf[(tg * 2u + sub) * 32u + khalf * 16u + lane16] = p;
-                    }
-                }
-            }
-        }
+    const size_t src_bytes = (size_t)N * K * 2u;
+    if (*d_tmp_cap < src_bytes) {
+        if (*d_tmp != nullptr) { (void)hipStreamSynchronize(stream); (void)hipFree(*d_tmp); *d_tmp = nullptr; }
+        Q4_HIP_CK(hipMalloc((void **)d_tmp, src_bytes), err, err_cap);
+        *d_tmp_cap = src_bytes;
     }
-    out_p->kind = Q4_TP2_PROJ_AFFINE4; out_p->K = K; out_p->N = N;
+    const size_t w_bytes = (size_t)nt_cnt * ng * 64u * 4u, sc_bytes = (size_t)nt_cnt * ng * 16u * 4u;
     void *dw = nullptr, *ds = nullptr;
-    Q4_HIP_CK(hipMalloc(&dw, w_buf.size() * 4u), err, err_cap);
-    Q4_HIP_CK(hipMemcpy(dw, w_buf.data(), w_buf.size() * 4u, hipMemcpyHostToDevice), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&ds, sc_buf.size() * 4u), err, err_cap);
-    Q4_HIP_CK(hipMemcpy(ds, sc_buf.data(), sc_buf.size() * 4u, hipMemcpyHostToDevice), err, err_cap);
+    Q4_HIP_CK(hipMalloc(&dw, w_bytes), err, err_cap);
+    Q4_HIP_CK(hipMalloc(&ds, sc_bytes), err, err_cap);
+    Q4_HIP_CK(hipMemcpyAsync(*d_tmp, tv.data, src_bytes, hipMemcpyHostToDevice, stream), err, err_cap);
+    const uint32_t total_t = nt_cnt * ng * 16u;
+    q4_tp2_quant_bf16_to_a4_k<<<(total_t + 127u) / 128u, 128u, 0, stream>>>(
+        *d_tmp, (uint32_t *)dw, (uint32_t *)ds, nt_cnt, ng, K);
+    out_p->kind = Q4_TP2_PROJ_AFFINE4; out_p->K = K; out_p->N = N;
     out_p->w = dw; out_p->suh = ds;
-    *total_bytes += w_buf.size() * 4u + sc_buf.size() * 4u;
+    *total_bytes += w_bytes + sc_bytes;
     return SF_OK;
 }
 

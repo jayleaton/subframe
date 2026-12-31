@@ -147,10 +147,9 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
     constexpr int DIMS = 2048, STREAMS = 4, LOW = 256, K = DIMS * STREAMS;
     constexpr int N_KB = 64, KS = 4, NW = 16, kTileStride = 272;
     constexpr int MT = (M_CAP == 64) ? 4 : ((M_CAP == 32) ? 2 : 1);
-    constexpr int N_MH = (M_CAP == 64) ? 2 : 1;
-    constexpr int MT_STEP = (M_CAP == 64) ? 2 : MT;
+    constexpr int N_MH = MT;
     constexpr int M_G = (M_CAP == 8) ? 8 : 16;
-    constexpr int HALF_ROWS = (M_CAP == 64) ? 32 : M_CAP;
+    constexpr int HALF_ROWS = (M_CAP == 8) ? 8 : 16;
     constexpr int s_stride = MT * kTileStride;
 
     const int wg = static_cast<int>(blockIdx.x);
@@ -161,7 +160,6 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
 
     __shared__ union {
         float norm[NW];
-        float norm4[STREAMS][NW];
         __attribute__((aligned(16))) int8_t xs_q[NW][HALF_ROWS * 64];
         struct {
             __attribute__((aligned(16))) float red[NW][HALF_ROWS][16];
@@ -226,17 +224,19 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
         const int d0 = tid * 4;
         for (int wi = wg; wi < n_norm; wi += 64) {
             const int r = wi / WPR, s0 = (wi % WPR) * SPW;
-            float lv[4], pv[4], br[4], vals[SPW][4];
+            float lv[4], pv[4], br[4];
             hc_unpack_f16_u2(hc_pack_f32x4_to_f16_u2(*reinterpret_cast<const float4 *>(a.local_branch_f32 + (size_t)r * DIMS + (size_t)d0)), lv);
             hc_unpack_f16_u2(*reinterpret_cast<const uint2 *>(a.local_recv_base + p2p_off + (size_t)r * DIMS + (size_t)d0), pv);
 #pragma unroll
             for (int j = 0; j < 4; ++j) br[j] = round_k<2>((a.rank == 0u) ? (lv[j] + pv[j]) : (pv[j] + lv[j]));
 #pragma unroll
-            for (int k = 0; k < SPW; ++k) hc_inject_stream(a, br, vals[k], &sm.norm4[k][wave], r, s0 + k, d0, lane);
-            __syncthreads();
-#pragma unroll
-            for (int k = 0; k < SPW; ++k) hc_norm_quant_stream(a, vals[k], sm.norm4[k], r, s0 + k, d0, wave, lane);
-            if (wi + 64 < n_norm) __syncthreads();
+            for (int k = 0; k < SPW; ++k) {
+                float vals[4];
+                hc_inject_stream(a, br, vals, &sm.norm[wave], r, s0 + k, d0, lane);
+                __syncthreads();
+                hc_norm_quant_stream(a, vals, sm.norm, r, s0 + k, d0, wave, lane);
+                if (k + 1 < SPW || wi + 64 < n_norm) __syncthreads();
+            }
         }
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
@@ -264,13 +264,12 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
         const int cc = tid & 15;
 
         for (int mh = 0; mh < N_MH; ++mh) {
-            const int r_lo = mh * 32;
-            const int r_hi = ((r_lo + 32) < R) ? (r_lo + 32) : R;
-            const float xsl = (r_lo + lane < R) ? a.x_sc[(long long)(r_lo + lane) * N_KB + kb_g] : 0.0f;
+            const int r_lo = mh * 16;
+            if (r_lo >= R) break;
+            const int r_hi = ((r_lo + 16) < R) ? (r_lo + 16) : R;
+            const float xsl = (lane < 16 && r_lo + lane < R) ? a.x_sc[(long long)(r_lo + lane) * N_KB + kb_g] : 0.0f;
 
-            hc_iu8_i32x8 d_blk[MT_STEP];
-#pragma unroll
-            for (int tl = 0; tl < MT_STEP; ++tl) d_blk[tl] = hc_iu8_i32x8{};
+            hc_iu8_i32x8 d_blk = hc_iu8_i32x8{};
             int acc_inj = 0;
 
             auto run_c64 = [&](int hh, const u32x4 &c0, const u32x4 &c1) __attribute__((always_inline)) {
@@ -287,20 +286,16 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
                     { (int)c0[0], (int)c0[1] }, { (int)c0[2], (int)c0[3] },
                     { (int)c1[0], (int)c1[1] }, { (int)c1[2], (int)c1[3] },
                 };
+                const int mr = (r_lo + wm_m < r_hi) ? wm_m : 0;
 #pragma unroll
                 for (int kk = 0; kk < 4; ++kk) {
                     const int u = 2 * kk + wm_h;
-#pragma unroll
-                    for (int tl = 0; tl < MT_STEP; ++tl) {
-                        const int rr_l = tl * 16 + wm_m;
-                        const int mr = (r_lo + rr_l < r_hi) ? rr_l : 0;
-                        const hc_iu8_i32x2 xa = *reinterpret_cast<const hc_iu8_i32x2 *>(
-                            &sm.xs_q[wave][mr * 64 + ((u ^ (mr & 7)) * 8)]);
-                        d_blk[tl] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb[kk], d_blk[tl], false);
-                    }
+                    const hc_iu8_i32x2 xa = *reinterpret_cast<const hc_iu8_i32x2 *>(
+                        &sm.xs_q[wave][mr * 64 + ((u ^ (mr & 7)) * 8)]);
+                    d_blk = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb[kk], d_blk, false);
                 }
                 if (do_inj) {
-                    const int rl = (r_lo + lane < r_hi) ? lane : 0;
+                    const int rl = (lane < HALF_ROWS && r_lo + lane < r_hi) ? lane : 0;
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
                         const uint2 x2 = *reinterpret_cast<const uint2 *>(&sm.xs_q[wave][rl * 64 + ((u ^ (rl & 7)) * 8)]);
@@ -317,17 +312,13 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             run_c64(1, w2, w3);
 
             __syncthreads();
+            if (!(M_CAP == 8 && wm_h != 0)) {
 #pragma unroll
-            for (int tl = 0; tl < MT_STEP; ++tl) {
-                const int r_base = (mh * 2 + tl) * 16;
-                if (!(M_CAP == 8 && wm_h != 0)) {
-#pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        const int r = 8 * wm_h + e;
-                        const int rg = r_base + r;
-                        const float xs_r = __shfl(xsl, (rg < R) ? (rg & 31) : 0, 32);
-                        if (rg < R) sm.p1.red[wave][tl * 16 + r][wm_c] = ((float)d_blk[tl][e] * xs_r) * wsc;
-                    }
+                for (int e = 0; e < 8; ++e) {
+                    const int r = 8 * wm_h + e;
+                    const int rg = r_lo + r;
+                    const float xs_r = __shfl(xsl, (rg < R) ? r : 0, 32);
+                    if (rg < R) sm.p1.red[wave][r][wm_c] = ((float)d_blk[e] * xs_r) * wsc;
                 }
             }
             if (do_inj && lane < HALF_ROWS && r_lo + lane < R) {
@@ -335,24 +326,20 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             }
             __syncthreads();
             if (rr < HALF_ROWS && r_lo + rr < R) {
-                const int tl = rr >> 4, lr = rr & 15;
-                const int mt = mh * 2 + tl;
                 const float s0 = (sm.p1.red[0][rr][cc] + sm.p1.red[1][rr][cc]) + (sm.p1.red[2][rr][cc] + sm.p1.red[3][rr][cc]);
                 const float s1 = (sm.p1.red[4][rr][cc] + sm.p1.red[5][rr][cc]) + (sm.p1.red[6][rr][cc] + sm.p1.red[7][rr][cc]);
                 const float s2 = (sm.p1.red[8][rr][cc] + sm.p1.red[9][rr][cc]) + (sm.p1.red[10][rr][cc] + sm.p1.red[11][rr][cc]);
                 const float s3 = (sm.p1.red[12][rr][cc] + sm.p1.red[13][rr][cc]) + (sm.p1.red[14][rr][cc] + sm.p1.red[15][rr][cc]);
-                dst_p[mt * kTileStride + lr * 16 + cc] = (s0 + s1) + (s2 + s3);
+                dst_p[mh * kTileStride + rr * 16 + cc] = (s0 + s1) + (s2 + s3);
             }
             if (do_inj && tid < HALF_ROWS && r_lo + tid < R) {
-                const int tl = tid >> 4, lr = tid & 15;
-                const int mt = mh * 2 + tl;
                 const float s0 = (sm.p1.inj_red[0][tid] + sm.p1.inj_red[1][tid]) + (sm.p1.inj_red[2][tid] + sm.p1.inj_red[3][tid]);
                 const float s1 = (sm.p1.inj_red[4][tid] + sm.p1.inj_red[5][tid]) + (sm.p1.inj_red[6][tid] + sm.p1.inj_red[7][tid]);
                 const float s2 = (sm.p1.inj_red[8][tid] + sm.p1.inj_red[9][tid]) + (sm.p1.inj_red[10][tid] + sm.p1.inj_red[11][tid]);
                 const float s3 = (sm.p1.inj_red[12][tid] + sm.p1.inj_red[13][tid]) + (sm.p1.inj_red[14][tid] + sm.p1.inj_red[15][tid]);
-                dst_p[mt * kTileStride + 256 + lr] = (s0 + s1) + (s2 + s3);
+                dst_p[mh * kTileStride + 256 + tid] = (s0 + s1) + (s2 + s3);
             }
-            if (mh + 1 < N_MH) __syncthreads();
+            if (mh + 1 < N_MH && (mh + 1) * 16 < R) __syncthreads();
         }
 
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
@@ -432,10 +419,12 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
         const int d = lane;
 
         for (int mh = 0; mh < N_MH; ++mh) {
-            const int r_lo = mh * 32;
-            const int r_hi = ((r_lo + 32) < R) ? (r_lo + 32) : R;
-            for (int r = r_lo + wave; r < r_hi; r += NW) {
-                const int rl = r - r_lo;
+            const int r_lo = mh * 16;
+            if (r_lo >= R) break;
+            const int r_hi = ((r_lo + 16) < R) ? (r_lo + 16) : R;
+            if (r_lo + wave < r_hi) {
+                const int r = r_lo + wave;
+                const int rl = wave;
                 const u32x4 v = *gl(reinterpret_cast<const u32x4 *>(
                     a.act + (long long)r * LOW + kb_q * 128 + u16 * 8));
                 float af[8];
@@ -457,57 +446,46 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
             }
             __syncthreads();
 
-            hc_iu8_i32x8 da[MT_STEP], db[MT_STEP];
-#pragma unroll
-            for (int tl = 0; tl < MT_STEP; ++tl) { da[tl] = hc_iu8_i32x8{}; db[tl] = hc_iu8_i32x8{}; }
+            hc_iu8_i32x8 da = hc_iu8_i32x8{}, db = hc_iu8_i32x8{};
+            const int mr = (r_lo + wm_m < r_hi) ? wm_m : 0;
 #pragma unroll
             for (int pp = 0; pp < 4; ++pp) {
                 const hc_iu8_i32x2 wa = { (int)uw[pp][0], (int)uw[pp][1] };
                 const hc_iu8_i32x2 wb = { (int)uw[pp][2], (int)uw[pp][3] };
                 const int p_in_kb = half * 4 + pp;
-#pragma unroll
-                for (int tl = 0; tl < MT_STEP; ++tl) {
-                    const int rr_l = tl * 16 + wm_m;
-                    const int mr = (r_lo + rr_l < r_hi) ? rr_l : 0;
-                    const int u_sw = (p_in_kb * 2 + wm_h) ^ (mr & 15);
-                    const hc_iu8_i32x2 xa = *reinterpret_cast<const hc_iu8_i32x2 *>(&sm.act_q[mr][kb * 128 + u_sw * 8]);
-                    da[tl] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wa, da[tl], false);
-                    db[tl] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb, db[tl], false);
-                }
+                const int u_sw = (p_in_kb * 2 + wm_h) ^ (mr & 15);
+                const hc_iu8_i32x2 xa = *reinterpret_cast<const hc_iu8_i32x2 *>(&sm.act_q[mr][kb * 128 + u_sw * 8]);
+                da = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wa, da, false);
+                db = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, wb, db, false);
             }
 
+            __syncthreads();
+            if (!(M_CAP == 8 && wm_h != 0) && r_lo + 8 * wm_h < R) {
 #pragma unroll
-            for (int tl = 0; tl < MT_STEP; ++tl) {
-                const int mt = mh * 2 + tl;
-                const int r_base = mt * 16;
-                __syncthreads();
-                if (!(M_CAP == 8 && wm_h != 0) && r_base + 8 * wm_h < R) {
-#pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        const int r = 8 * wm_h + e;
-                        const int rg = r_base + r;
-                        if (rg < R) {
-                            const float sf = sh_act_sc[tl * 16 + r][kb];
-                            sm.g[s][sub][r][wm_c] = (float)da[tl][e] * (sf * sc_a);
-                            sm.g[s][sub][r][16 + wm_c] = (float)db[tl][e] * (sf * sc_b);
-                        }
-                    }
-                }
-                __syncthreads();
-                if (wave < M_G) {
-                    const int r = r_base + wave;
-                    if (r < R) {
-                        const uint16_t *xr = a.x_out + (long long)r * K + d0 + d;
-                        const float g0 = (sm.g[0][0][wave][d] + sm.g[0][1][wave][d]) + (sm.g[0][2][wave][d] + sm.g[0][3][wave][d]);
-                        const float g1 = (sm.g[1][0][wave][d] + sm.g[1][1][wave][d]) + (sm.g[1][2][wave][d] + sm.g[1][3][wave][d]);
-                        const float g2 = (sm.g[2][0][wave][d] + sm.g[2][1][wave][d]) + (sm.g[2][2][wave][d] + sm.g[2][3][wave][d]);
-                        const float g3 = (sm.g[3][0][wave][d] + sm.g[3][1][wave][d]) + (sm.g[3][2][wave][d] + sm.g[3][3][wave][d]);
-                        a.mixed[(long long)r * DIMS + d0 + d] =
-                            hc_fuse_mix_one<2>(g0, g1, g2, g3, xr[0 * DIMS], xr[1 * DIMS], xr[2 * DIMS], xr[3 * DIMS]);
+                for (int e = 0; e < 8; ++e) {
+                    const int r = 8 * wm_h + e;
+                    const int rg = r_lo + r;
+                    if (rg < R) {
+                        const float sf = sh_act_sc[r][kb];
+                        sm.g[s][sub][r][wm_c] = (float)da[e] * (sf * sc_a);
+                        sm.g[s][sub][r][16 + wm_c] = (float)db[e] * (sf * sc_b);
                     }
                 }
             }
-            if (N_MH > 1) __syncthreads();
+            __syncthreads();
+            if (wave < M_G) {
+                const int r = r_lo + wave;
+                if (r < R) {
+                    const uint16_t *xr = a.x_out + (long long)r * K + d0 + d;
+                    const float g0 = (sm.g[0][0][wave][d] + sm.g[0][1][wave][d]) + (sm.g[0][2][wave][d] + sm.g[0][3][wave][d]);
+                    const float g1 = (sm.g[1][0][wave][d] + sm.g[1][1][wave][d]) + (sm.g[1][2][wave][d] + sm.g[1][3][wave][d]);
+                    const float g2 = (sm.g[2][0][wave][d] + sm.g[2][1][wave][d]) + (sm.g[2][2][wave][d] + sm.g[2][3][wave][d]);
+                    const float g3 = (sm.g[3][0][wave][d] + sm.g[3][1][wave][d]) + (sm.g[3][2][wave][d] + sm.g[3][3][wave][d]);
+                    a.mixed[(long long)r * DIMS + d0 + d] =
+                        hc_fuse_mix_one<2>(g0, g1, g2, g3, xr[0 * DIMS], xr[1 * DIMS], xr[2 * DIMS], xr[3 * DIMS]);
+                }
+            }
+            if (mh + 1 < N_MH && (mh + 1) * 16 < R) __syncthreads();
         }
     }
 }

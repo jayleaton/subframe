@@ -148,14 +148,16 @@ __global__ void __launch_bounds__(512)
 q4_tp2_logits_p1_topk_k(
     const float *__restrict__ logits, float *__restrict__ part_max, uint32_t *__restrict__ part_idx,
     double *__restrict__ part_sum, float *__restrict__ part_top_v, uint32_t *__restrict__ part_top_i,
-    uint32_t *__restrict__ part_ok, uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k
+    uint32_t *__restrict__ part_ok, uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k,
+    const uint32_t *__restrict__ d_top_k, uint32_t part_stride
 ) {
     __shared__ float s_val[16]; __shared__ uint32_t s_id[16]; __shared__ double s_sum[16];
     __shared__ uint32_t s_hist[256]; __shared__ float s_cv[256]; __shared__ uint32_t s_ci[256];
     __shared__ uint32_t s_cnt, s_ok; __shared__ float s_thr;
 
     const uint32_t sp = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
-    const uint32_t K = (top_k > 64u) ? 64u : top_k;
+    const uint32_t eff_k = (d_top_k != nullptr) ? *d_top_k : top_k;
+    const uint32_t K = (eff_k > 64u) ? 64u : eff_k;
     const uint32_t n4 = vocab_local >> 2u;
     const uint32_t c4 = (n4 + Q4_TK_FSPLITS - 1u) / Q4_TK_FSPLITS;
     const uint32_t s4 = sp * c4, e4 = (s4 + c4 < n4) ? (s4 + c4) : n4;
@@ -164,7 +166,7 @@ q4_tp2_logits_p1_topk_k(
     float vals[16], best_v = -INFINITY;
     uint32_t cnt = 0u, best_i = 0xFFFFFFFFu;
     for (uint32_t i4 = s4 + tid; i4 < e4; i4 += 512u) {
-        const q4_tk_f32x4 v4 = __builtin_nontemporal_load(reinterpret_cast<const q4_tk_f32x4 *>(L4 + i4));
+        const q4_tk_f32x4 v4 = *reinterpret_cast<const q4_tk_f32x4 *>(L4 + i4);
         const uint32_t base_id = vocab_offset + (i4 << 2u);
 #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
@@ -243,8 +245,8 @@ q4_tp2_logits_p1_topk_k(
     __syncthreads();
     q4_tk_bitonic_desc<512>(s_cv, s_ci, N);
     if (tid < K) {
-        part_top_v[p_at * K + tid] = s_cv[tid];
-        part_top_i[p_at * K + tid] = s_ci[tid];
+        part_top_v[p_at * part_stride + tid] = s_cv[tid];
+        part_top_i[p_at * part_stride + tid] = s_ci[tid];
     }
     if (tid == 0u) part_ok[p_at] = 1u;
 }
@@ -256,14 +258,16 @@ q4_tp2_logits_p2_topk_k(
     const double *__restrict__ part_sum, const float *__restrict__ part_top_v, const uint32_t *__restrict__ part_top_i,
     const uint32_t *__restrict__ part_ok, uint32_t *__restrict__ out_tok, float *__restrict__ out_max,
     float *__restrict__ out_lse, uint32_t *__restrict__ out_ids, float *__restrict__ out_vals,
-    uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k
+    uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k,
+    const uint32_t *__restrict__ d_top_k, uint32_t part_stride
 ) {
     __shared__ float s_vals[1024]; __shared__ uint32_t s_ids[1024];
     __shared__ uint32_t s_hist[256]; __shared__ uint32_t s_wcnt[8];
     __shared__ uint32_t s_cnt, s_bthr, s_strict, s_all_ok;
 
     const uint32_t row = blockIdx.x, tid = threadIdx.x;
-    const uint32_t K = (top_k > 64u) ? 64u : top_k;
+    const uint32_t eff_k = (d_top_k != nullptr) ? *d_top_k : top_k;
+    const uint32_t K = (eff_k > 64u) ? 64u : eff_k;
     const size_t p_base = (size_t)row * Q4_TK_FSPLITS;
     if (tid < 32u) {
         const bool in_sp = (tid < Q4_TK_FSPLITS);
@@ -293,21 +297,24 @@ q4_tp2_logits_p2_topk_k(
     if (s_all_ok != 0u) {
         const uint32_t cnt = Q4_TK_FSPLITS * K;
         const uint32_t N = (cnt <= 64u) ? 64u : ((cnt <= 128u) ? 128u : ((cnt <= 256u) ? 256u : ((cnt <= 512u) ? 512u : 1024u)));
-        const float *pv = part_top_v + p_base * K;
-        const uint32_t *pi = part_top_i + p_base * K;
+        const float *pv = part_top_v + p_base * part_stride;
+        const uint32_t *pi = part_top_i + p_base * part_stride;
         for (uint32_t i = tid; i < N; i += 256u) {
-            if (i < cnt) { s_vals[i] = pv[i]; s_ids[i] = pi[i]; }
-            else { s_vals[i] = -INFINITY; s_ids[i] = 0xFFFFFFFFu; }
+            if (i < cnt) {
+                const uint32_t sp = i / K, j = i - sp * K;
+                const uint32_t sidx = sp * part_stride + j;
+                s_vals[i] = pv[sidx]; s_ids[i] = pi[sidx];
+            } else { s_vals[i] = -INFINITY; s_ids[i] = 0xFFFFFFFFu; }
         }
         __syncthreads();
         q4_tk_bitonic_desc<256>(s_vals, s_ids, N);
         if (tid < K) {
-            out_ids[(size_t)row * top_k + tid] = s_ids[tid];
-            out_vals[(size_t)row * top_k + tid] = s_vals[tid];
+            out_ids[(size_t)row * eff_k + tid] = s_ids[tid];
+            out_vals[(size_t)row * eff_k + tid] = s_vals[tid];
         }
         return;
     }
-    q4_tk_radix_fallback_256(logits + (size_t)row * vocab_local, vocab_local, vocab_offset, top_k,
+    q4_tk_radix_fallback_256(logits + (size_t)row * vocab_local, vocab_local, vocab_offset, eff_k,
         out_ids, out_vals, row, s_vals, s_ids, s_hist, s_cnt, s_bthr, s_strict, s_wcnt);
 }
 
@@ -327,7 +334,7 @@ q4_tp2_logits_p1_k(
     float vals[16], best_v = -INFINITY;
     uint32_t cnt = 0u, best_i = 0xFFFFFFFFu;
     for (uint32_t i4 = s4 + tid; i4 < e4; i4 += 256u) {
-        const q4_tk_f32x4 v4 = __builtin_nontemporal_load(reinterpret_cast<const q4_tk_f32x4 *>(L4 + i4));
+        const q4_tk_f32x4 v4 = *reinterpret_cast<const q4_tk_f32x4 *>(L4 + i4);
         const uint32_t base_id = vocab_offset + (i4 << 2u);
 #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
@@ -425,13 +432,14 @@ q4_tp2_logits_p2_k(
 __global__ void __launch_bounds__(256)
 q4_tp2_logits_topk_radix_k(
     const float *__restrict__ logits, uint32_t *__restrict__ out_ids, float *__restrict__ out_vals,
-    uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k
+    uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k, const uint32_t *__restrict__ d_top_k
 ) {
     __shared__ float s_vals[64]; __shared__ uint32_t s_ids[64];
     __shared__ uint32_t s_hist[256]; __shared__ uint32_t s_wcnt[8];
     __shared__ uint32_t s_cnt, s_bthr, s_strict;
     const uint32_t row = blockIdx.x;
-    q4_tk_radix_fallback_256(logits + (size_t)row * vocab_local, vocab_local, vocab_offset, top_k,
+    const uint32_t eff_k = (d_top_k != nullptr) ? *d_top_k : top_k;
+    q4_tk_radix_fallback_256(logits + (size_t)row * vocab_local, vocab_local, vocab_offset, eff_k,
         out_ids, out_vals, row, s_vals, s_ids, s_hist, s_cnt, s_bthr, s_strict, s_wcnt);
 }
 
@@ -439,17 +447,17 @@ static inline size_t q4_tk_align256(size_t n) { return (n + 255u) & ~size_t(255u
 
 } /* anonymous namespace */
 
-void q4_tp2_fast_logits_topk(
+void q4_tp2_fast_logits_topk_devk(
     const float *logits, float *part_max, uint32_t *part_idx, double *part_sum,
     uint32_t *out_tok, float *out_max, float *out_lse,
     uint32_t *out_ids, float *out_vals,
     uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k,
-    Q4W10Scratch *sc, hipStream_t stream
+    const uint32_t *d_top_k, Q4W10Scratch *sc, hipStream_t stream
 ) {
     if (rows == 0u || vocab_local == 0u) return;
-    const bool do_tk = (top_k > 0u && out_ids != nullptr && out_vals != nullptr);
-    const uint32_t K = (top_k > 64u) ? 64u : top_k;
-    const size_t pt_b = q4_tk_align256((size_t)rows * Q4_TK_FSPLITS * K * sizeof(float));
+    const bool do_tk = ((top_k > 0u || d_top_k != nullptr) && out_ids != nullptr && out_vals != nullptr);
+    const uint32_t p_stride = (d_top_k != nullptr) ? 64u : ((top_k > 64u) ? 64u : top_k);
+    const size_t pt_b = q4_tk_align256((size_t)rows * Q4_TK_FSPLITS * p_stride * sizeof(float));
     const size_t ok_b = q4_tk_align256((size_t)rows * Q4_TK_FSPLITS * sizeof(uint32_t));
     const bool use_fused = do_tk && (top_k <= 64u) && ((vocab_local & 3u) == 0u) && (vocab_local <= 131072u)
                         && (sc != nullptr && sc->arena != nullptr && (2u * pt_b + ok_b <= sc->arena_bytes));
@@ -459,12 +467,12 @@ void q4_tp2_fast_logits_topk(
         uint32_t *d_pok = (uint32_t *)(sc->arena + 2u * pt_b);
         q4_tp2_logits_p1_topk_k<<<dim3(Q4_TK_FSPLITS, rows, 1u), 512u, 0, stream>>>(
             logits, part_max, part_idx, (out_lse != nullptr) ? part_sum : nullptr,
-            d_ptv, d_pti, d_pok, vocab_local, vocab_offset, top_k
+            d_ptv, d_pti, d_pok, vocab_local, vocab_offset, top_k, d_top_k, p_stride
         );
         q4_tp2_logits_p2_topk_k<<<rows, 256u, 0, stream>>>(
             logits, part_max, part_idx, (out_lse != nullptr) ? part_sum : nullptr,
             d_ptv, d_pti, d_pok, out_tok, out_max, out_lse, out_ids, out_vals,
-            vocab_local, vocab_offset, top_k
+            vocab_local, vocab_offset, top_k, d_top_k, p_stride
         );
         return;
     }
@@ -478,7 +486,21 @@ void q4_tp2_fast_logits_topk(
     );
     if (do_tk) {
         q4_tp2_logits_topk_radix_k<<<rows, 256u, 0, stream>>>(
-            logits, out_ids, out_vals, vocab_local, vocab_offset, top_k
+            logits, out_ids, out_vals, vocab_local, vocab_offset, top_k, d_top_k
         );
     }
 }
+
+void q4_tp2_fast_logits_topk(
+    const float *logits, float *part_max, uint32_t *part_idx, double *part_sum,
+    uint32_t *out_tok, float *out_max, float *out_lse,
+    uint32_t *out_ids, float *out_vals,
+    uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k,
+    Q4W10Scratch *sc, hipStream_t stream
+) {
+    q4_tp2_fast_logits_topk_devk(
+        logits, part_max, part_idx, part_sum, out_tok, out_max, out_lse,
+        out_ids, out_vals, rows, vocab_local, vocab_offset, top_k, nullptr, sc, stream);
+}
+
+#include "q4_tp2_head_screen.hpp"

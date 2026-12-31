@@ -307,7 +307,7 @@ __global__ void __launch_bounds__(512) q4_tp2_ar_f32_to_bf16_kernel(
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (threadIdx.x == 0) {
-        __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE); __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
         while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
@@ -355,6 +355,7 @@ __global__ void __launch_bounds__(32) q4_tp2_sync_epoch_kernel(
     if (threadIdx.x == 0) {
         uint32_t ep = (*dev_epoch) + 1u;
         *dev_epoch = ep;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
         while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -431,33 +432,24 @@ static inline void q4_tp2_allreduce_f32_to_bf16(
 
 /* Single-block graph-capturable P2P merge of sharded lm_head summaries (Rank 0 <-> Rank 1). */
 __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
-    uint32_t       *__restrict__ out_tok,
-    const float    *__restrict__ local_max,
-    float          *__restrict__ out_lse,
-    uint32_t       *__restrict__ out_ids,
-    float          *__restrict__ out_vals,
-    uint32_t       *__restrict__ peer_recv_base,
-    const uint32_t *__restrict__ local_recv_base,
-    uint32_t       *__restrict__ peer_flag,
-    uint32_t       *__restrict__ local_flag,
-    uint32_t       *__restrict__ dev_epoch,
-    size_t          slot_u32,
-    uint32_t        rows,
-    uint32_t        top_k
+    uint32_t *__restrict__ out_tok, const float *__restrict__ local_max, float *__restrict__ out_lse,
+    uint32_t *__restrict__ out_ids, float *__restrict__ out_vals,
+    uint32_t *__restrict__ peer_recv_base, const uint32_t *__restrict__ local_recv_base,
+    uint32_t *__restrict__ peer_flag, uint32_t *__restrict__ local_flag, uint32_t *__restrict__ dev_epoch,
+    size_t slot_u32, uint32_t rows, uint32_t top_k, const uint32_t *__restrict__ d_top_k, uint32_t in_stride
 ) {
     __shared__ uint32_t s_ep;
-    if (threadIdx.x == 0) {
-        s_ep = (*dev_epoch) + 1u;
-        *dev_epoch = s_ep;
-    }
+    if (threadIdx.x == 0) { s_ep = (*dev_epoch) + 1u; *dev_epoch = s_ep; }
     __syncthreads();
     const uint32_t ep = s_ep;
     const size_t off = (size_t)(ep & 1u) * slot_u32;
     uint32_t *__restrict__ p_dst = peer_recv_base + off;
     const uint32_t *__restrict__ l_rcv = local_recv_base + off;
 
-    const uint32_t K = (out_ids != nullptr && out_vals != nullptr && top_k > 0u)
-        ? ((top_k > 64u) ? 64u : top_k) : 0u;
+    const uint32_t eff_k = (d_top_k != nullptr) ? *d_top_k : top_k;
+    const uint32_t K = (out_ids != nullptr && out_vals != nullptr && eff_k > 0u)
+        ? ((eff_k > 64u) ? 64u : eff_k) : 0u;
+    const uint32_t rd_s = (in_stride > 0u) ? in_stride : eff_k;
     const uint32_t stride = 4u + 2u * K;
 
     __shared__ uint32_t s_ids[64][64];
@@ -469,13 +461,13 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
         else if (w == 1u) dst2[1] = make_uint2((out_lse != nullptr) ? __float_as_uint(out_lse[r]) : 0u, 0u);
         else {
             const uint32_t k = w - 2u;
-            dst2[w] = make_uint2(out_ids[(size_t)r * top_k + k], __float_as_uint(out_vals[(size_t)r * top_k + k]));
+            dst2[w] = make_uint2(out_ids[(size_t)r * rd_s + k], __float_as_uint(out_vals[(size_t)r * rd_s + k]));
         }
     }
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (threadIdx.x == 0) {
-        __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE); __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
         while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
@@ -502,16 +494,22 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
             }
             if (K > 0u) {
                 uint32_t i = 0u, j = 0u;
-                const size_t base = (size_t)r * top_k;
+                const size_t rbase = (size_t)r * rd_s;
                 for (uint32_t o = 0u; o < K; ++o) {
-                    const uint32_t li = out_ids[base + i]; const float lv = out_vals[base + i];
+                    const uint32_t li = out_ids[rbase + i]; const float lv = out_vals[rbase + i];
                     const uint32_t pi = rcv[4u + 2u * j + 0u]; const float pv = __uint_as_float(rcv[4u + 2u * j + 1u]);
                     if (lv > pv || (lv == pv && li < pi)) { s_ids[threadIdx.x][o] = li; s_vals[threadIdx.x][o] = lv; ++i; }
                     else { s_ids[threadIdx.x][o] = pi; s_vals[threadIdx.x][o] = pv; ++j; }
                 }
+            }
+        }
+        if (K > 0u) {
+            __syncthreads();
+            if (threadIdx.x < 64u && r < rows) {
+                const size_t wbase = (size_t)r * eff_k;
                 for (uint32_t o = 0u; o < K; ++o) {
-                    out_ids[base + o] = s_ids[threadIdx.x][o];
-                    out_vals[base + o] = s_vals[threadIdx.x][o];
+                    out_ids[wbase + o] = s_ids[threadIdx.x][o];
+                    out_vals[wbase + o] = s_vals[threadIdx.x][o];
                 }
             }
         }
@@ -537,7 +535,7 @@ __global__ void __launch_bounds__(256) q4_tp2_bcast_bf16_kernel(
         for (size_t i = threadIdx.x; i < n8; i += blockDim.x) p_dst[i] = l_src[i];
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
-        if (threadIdx.x == 0) __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
+        if (threadIdx.x == 0) { __atomic_thread_fence(__ATOMIC_RELEASE); __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE); }
     } else {
         if (threadIdx.x == 0) {
             while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
@@ -552,14 +550,15 @@ __global__ void __launch_bounds__(256) q4_tp2_bcast_bf16_kernel(
 
 static inline void q4_tp2_merge_logits(
     const Q4Tp2Comm *comm, uint32_t *out_tok, const float *local_max, float *out_lse,
-    uint32_t *out_ids, float *out_vals, uint32_t rows, uint32_t top_k, hipStream_t stream
+    uint32_t *out_ids, float *out_vals, uint32_t rows, uint32_t top_k, hipStream_t stream,
+    const uint32_t *d_top_k = nullptr, uint32_t in_stride = 0u
 ) {
     if (comm == nullptr || !comm->enabled) return;
     q4_tp2_merge_logits_kernel<<<1, 256, 0, stream>>>(
         out_tok, local_max, out_lse, out_ids, out_vals,
         (uint32_t *)comm->peer_recv, (const uint32_t *)comm->local_recv,
         comm->peer_flag, comm->local_flag, comm->dev_epoch,
-        comm->slot_bytes / sizeof(uint32_t), rows, top_k);
+        comm->slot_bytes / sizeof(uint32_t), rows, top_k, d_top_k, in_stride);
 }
 
 static inline void q4_tp2_bcast_bf16(
@@ -585,8 +584,9 @@ static inline void q4_tp2_allreduce_f32_to_bf16(
 ) { (void)c; (void)in; (void)out; (void)r; (void)h; (void)s; }
 static inline void q4_tp2_merge_logits(
     const Q4Tp2Comm *c, uint32_t *t, const float *m, float *l,
-    uint32_t *i, float *v, uint32_t r, uint32_t k, hipStream_t s
-) { (void)c; (void)t; (void)m; (void)l; (void)i; (void)v; (void)r; (void)k; (void)s; }
+    uint32_t *i, float *v, uint32_t r, uint32_t k, hipStream_t s,
+    const uint32_t *dk = nullptr, uint32_t is = 0u
+) { (void)c; (void)t; (void)m; (void)l; (void)i; (void)v; (void)r; (void)k; (void)s; (void)dk; (void)is; }
 static inline void q4_tp2_bcast_bf16(
     const Q4Tp2Comm *c, const uint16_t *src, uint16_t *dst, size_t n, hipStream_t s, uint32_t sr = 0u
 ) { (void)c; (void)src; (void)dst; (void)n; (void)s; (void)sr; }

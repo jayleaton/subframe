@@ -22,7 +22,7 @@
 #define Q4_TP2_PLE_WORKERS    16u
 #define Q4_TP2_PLE_BLOCK      64u
 #define Q4_TP2_PLE_PF_THREADS 4u
-#define Q4_TP2_PLE_PF_CHUNK   (2ull * 1024ull * 1024ull)
+#define Q4_TP2_PLE_PF_CHUNK   (512ull * 1024ull)
 #define Q4_TP2_PLE_HEADROOM   (4ull * 1024ull * 1024ull * 1024ull)
 
 typedef struct Q4PlePool {
@@ -48,6 +48,7 @@ typedef struct Q4PlePool {
     const uint32_t  *row_ids;
     uint16_t        *dst_bf16;
     uint32_t         total_heads;
+    uint32_t         block_sz;
     _Atomic uint32_t next_item;
 } Q4PlePool;
 
@@ -173,13 +174,14 @@ static void *q4_ple_worker_main(void *arg) {
         const uint32_t *row_ids = p->row_ids;
         uint16_t *dst = p->dst_bf16;
         uint32_t total = p->total_heads;
+        uint32_t bsz = (p->block_sz > 0u) ? p->block_sz : Q4_TP2_PLE_BLOCK;
         uint32_t dim = (idx->ple_dim > 0u) ? idx->ple_dim : 128u;
         pthread_mutex_unlock(&p->mu);
 
         for (;;) {
-            uint32_t start = atomic_fetch_add_explicit(&p->next_item, Q4_TP2_PLE_BLOCK, memory_order_relaxed);
+            uint32_t start = atomic_fetch_add_explicit(&p->next_item, bsz, memory_order_relaxed);
             if (start >= total) break;
-            uint32_t end = start + Q4_TP2_PLE_BLOCK;
+            uint32_t end = start + bsz;
             if (end > total) end = total;
             for (uint32_t i = start; i < end; ++i) {
                 q4_ple_read_one(idx, p, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
@@ -270,10 +272,15 @@ void q4_st_gather_ple_bf16(
         return;
     }
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
-    if (p == NULL || total_heads < 16u || (p->ple_mmap != NULL && total_heads <= 1024u)) {
+    int pf_warming = (p != NULL && p->pf_started > 0u
+        && atomic_load_explicit(&p->pf_next_chunk, memory_order_relaxed) < p->pf_total_chunks);
+    if (p == NULL || total_heads < 8u
+        || (!pf_warming && (total_heads < 16u || (p->ple_mmap != NULL && total_heads <= 1024u)))) {
+        if (pf_warming) atomic_store_explicit(&p->pf_busy, 1, memory_order_relaxed);
         for (uint32_t i = 0u; i < total_heads; ++i) {
             q4_ple_read_one(idx, p, (uint64_t)row_ids[i], dim, dst_bf16 + (size_t)i * dim);
         }
+        if (pf_warming) atomic_store_explicit(&p->pf_busy, 0, memory_order_relaxed);
         return;
     }
     pthread_mutex_lock(&p->mu);
@@ -282,6 +289,7 @@ void q4_st_gather_ple_bf16(
     p->row_ids = row_ids;
     p->dst_bf16 = dst_bf16;
     p->total_heads = total_heads;
+    p->block_sz = (total_heads <= 128u) ? 1u : Q4_TP2_PLE_BLOCK;
     atomic_store_explicit(&p->next_item, 0u, memory_order_relaxed);
     p->active_workers = Q4_TP2_PLE_WORKERS;
     p->gen += 1u;
@@ -311,10 +319,20 @@ void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_dir, int sta
     free(idx->buckets);
     idx->buckets = NULL;
     idx->bucket_mask = 0u;
+    Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
+    int need_evict = 0;
+#ifdef POSIX_FADV_DONTNEED
+    if (start_ple_prefetch && p != NULL && p->ple_file_size > 0ull) {
+        uint64_t shard_bytes = 0ull;
+        for (uint32_t i = 0u; i < idx->num_shards; ++i) shard_bytes += idx->shards[i].mmap.size;
+        uint64_t avail0 = q4_tp2_read_mem_available_bytes();
+        if (avail0 < p->ple_file_size + shard_bytes + Q4_TP2_PLE_HEADROOM) need_evict = 1;
+    }
+#endif
     for (uint32_t i = 0u; i < idx->num_shards; ++i) {
         sf_mmap_close(&idx->shards[i].mmap);
 #ifdef POSIX_FADV_DONTNEED
-        if (model_dir != NULL && idx->shards[i].filename != NULL) {
+        if (need_evict && model_dir != NULL && idx->shards[i].filename != NULL) {
             char spath[1024];
             int n = snprintf(spath, sizeof(spath), "%s/%s", model_dir, idx->shards[i].filename);
             if (n > 0 && (size_t)n < sizeof(spath)) {
@@ -327,6 +345,7 @@ void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_dir, int sta
         }
 #else
         (void)model_dir;
+        (void)need_evict;
 #endif
         free(idx->shards[i].filename);
     }
@@ -334,8 +353,7 @@ void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_dir, int sta
     idx->shards = NULL;
     idx->num_shards = 0u;
 
-    if (!start_ple_prefetch || idx->ple_pool == NULL || idx->ple_fd < 0) return;
-    Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
+    if (!start_ple_prefetch || p == NULL || idx->ple_fd < 0) return;
     if (p->pf_started > 0u || p->ple_mmap == NULL || p->ple_file_size == 0ull) return;
     uint64_t avail = q4_tp2_read_mem_available_bytes();
     if (avail <= Q4_TP2_PLE_HEADROOM) return;

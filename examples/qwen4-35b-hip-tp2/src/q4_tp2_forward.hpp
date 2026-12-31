@@ -21,6 +21,8 @@ extern void q4_tp2_w10_qsa_prep_and_decode_meta(const void *q_in, const void *k_
 #ifdef Q4_ENABLE_TP2
 extern void q4_tp2_w10_moe_router_verify(const uint16_t *w_router_f16, float *router_out_f32, const void *x_bf16, const Q4W10MoeTable *tbl, void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k, Q4W10Scratch *sc, uint16_t *p2p_peer_recv, uint32_t *p2p_peer_flag, uint32_t *p2p_dev_epoch, uint32_t *p2p_block_done, size_t p2p_slot_u16, hipStream_t stream);
 extern void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out, int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed, void *hc_work, float eps, uint16_t *peer_recv_base, const uint16_t *local_recv_base, uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done, uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, hipStream_t stream);
+extern void q4_tp2_fast_logits_topk_devk(const float *logits, float *part_max, uint32_t *part_idx, double *part_sum, uint32_t *out_tok, float *out_max, float *out_lse, uint32_t *out_ids, float *out_vals, uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k, const uint32_t *d_top_k, Q4W10Scratch *sc, hipStream_t stream);
+extern int q4_tp2_head_screen_step_devk(const Q4W10HeadScreen *h, const void *x_bf16, float *y_scratch, uint32_t *out_tokens, float *out_max, float *out_lse, uint32_t *out_top_ids, float *out_top_vals, uint32_t rows, uint32_t top_k, const uint32_t *d_top_k, uint32_t vocab_start, const Q4W10HeadTp2Peer *tp2, hipStream_t stream);
 #endif
 
 static constexpr uint32_t Q4_TP2_PREFILL_CHUNK = 8192u;
@@ -551,11 +553,13 @@ static void q4_launch_forward_chunk(
     }
 #ifdef Q4_ENABLE_TP2
     const bool use_out64 = (use_in64 && p4->d_out64 != nullptr && logit_rows <= 64u && top_k <= 64u);
+    const uint32_t *d_tk_p = (use_in64 && top_k > 0u && top_k <= 64u) ? &p4->d_in64->req_top_k : nullptr;
     uint32_t *d_otok_p = use_out64 ? p4->d_out64->out_tokens : be->d_out_tokens;
     float    *d_olse_p = use_out64 ? p4->d_out64->out_lse : be->d_out_lse;
     uint32_t *d_oids_p = use_out64 ? p4->d_out64->out_top_ids : be->d_out_top_ids;
     float    *d_ovals_p = use_out64 ? p4->d_out64->out_top_vals : be->d_out_top_vals;
 #else
+    const uint32_t *d_tk_p = nullptr;
     uint32_t *d_otok_p = be->d_out_tokens; float *d_olse_p = be->d_out_lse;
     uint32_t *d_oids_p = be->d_out_top_ids; float *d_ovals_p = be->d_out_top_vals;
 #endif
@@ -564,8 +568,8 @@ static void q4_launch_forward_chunk(
         be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.slot_bytes / sizeof(float)
     } : Q4W10HeadTp2Peer{};
     const bool used_hs = (!all_row_logits && be->head_screen.ready && top_k == 0u && logit_rows <= 16u
-        && q4_w10_head_screen_step(&be->head_screen, lm_in, be->d_logits, d_otok_p, be->d_out_max,
-            nullptr, nullptr, nullptr, logit_rows, 0u, be->vocab_start, is_tp2 ? &tp2_h : nullptr, stream) != 0);
+        && q4_tp2_head_screen_step_devk(&be->head_screen, lm_in, be->d_logits, d_otok_p, be->d_out_max,
+            nullptr, nullptr, nullptr, logit_rows, 0u, nullptr, be->vocab_start, is_tp2 ? &tp2_h : nullptr, stream) != 0);
     if (!used_hs) {
         const bool i4_screen = (top_k == 0u && logit_rows <= 16u && be->lm_head_i4_ref != nullptr
             && be->lm_head_i4_ref->kind == Q4_PROJ_INT4_W32_TILED && be->lm_head.kind == Q4_PROJ_INT8_W32_TILED);
@@ -574,10 +578,10 @@ static void q4_launch_forward_chunk(
         void *lmo = be->d_logits;
         if (!q4_tp2_try_dense_exl3<1>(lm_in, &lmp, &lmo, 1u, logit_rows, &be->w10, stream))
             q4_project_exl3_multi<1>(lm_in, &lmp, &lmo, 1u, be->d_xh, logit_rows, stream);
-        q4_tp2_fast_logits_topk(be->d_logits, be->d_part_max, be->d_part_idx, (top_k > 0u) ? be->d_part_sum : nullptr,
+        q4_tp2_fast_logits_topk_devk(be->d_logits, be->d_part_max, be->d_part_idx, (top_k > 0u) ? be->d_part_sum : nullptr,
             d_otok_p, be->d_out_max, (top_k > 0u) ? d_olse_p : nullptr,
             (scr_k > 0u) ? d_oids_p : nullptr, (scr_k > 0u) ? d_ovals_p : nullptr,
-            logit_rows, be->vocab_local, be->vocab_start, scr_k, &be->w10, stream);
+            logit_rows, be->vocab_local, be->vocab_start, scr_k, (i4_screen ? nullptr : d_tk_p), &be->w10, stream);
         if (i4_screen)
             q4_lm_head_rescore_i8_kernel<<<logit_rows, 256u, 0, stream>>>(
                 lm_in, (const uint64_t *)be->lm_head.w, (const uint16_t *)be->lm_head.suh,
@@ -586,7 +590,7 @@ static void q4_launch_forward_chunk(
     if (is_tp2)
         q4_tp2_merge_logits(&be->comm, d_otok_p, be->d_out_max, (top_k > 0u) ? d_olse_p : nullptr,
             (top_k > 0u) ? d_oids_p : nullptr, (top_k > 0u) ? d_ovals_p : nullptr,
-            logit_rows, top_k, stream);
+            logit_rows, top_k, stream, d_tk_p);
     ep.mark(Q4_PH_LM_HEAD, stream);
     ep.finish(ph_ns);
 }

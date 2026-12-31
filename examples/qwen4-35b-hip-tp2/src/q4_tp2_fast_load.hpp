@@ -1,241 +1,16 @@
 #pragma once
 /*
  * q4_tp2_fast_load.hpp — Multi-threaded, double-buffered pinned-DMA TP=2 weight loader
- * with parallel HC INT8 packing, parallel MoE expert slicing, and progressive
- * weight-shard page-cache eviction (POSIX_FADV_DONTNEED).
+ * with GPU HC INT8 quant+W12-pack, pre-allocated MoE staging, async projection uploads,
+ * and progressive weight-shard page-cache eviction (POSIX_FADV_DONTNEED).
  */
 
 #include "q4_hip_loader.hpp"
 #include "q4_tp2_shard_prefetch.hpp"
-
-#include <atomic>
-#include <pthread.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
+#include "q4_tp2_hc_load.hpp"
 
 extern "C" void q4_tp2_evict_shard_file(const char *model_dir, const char *filename);
 extern "C" void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_dir, int start_ple_prefetch);
-
-static constexpr uint32_t Q4_TP2_LD_THREADS = 8u;
-
-struct Q4Tp2LoadPool {
-    pthread_t        threads[Q4_TP2_LD_THREADS];
-    uint32_t         started, gen, active, n_items;
-    int              stop;
-    pthread_mutex_t  mu;
-    pthread_cond_t   cv_work, cv_done;
-    void           (*fn)(void *, uint32_t, uint32_t);
-    void            *ctx;
-    std::atomic<uint32_t> next_item;
-
-    static void *worker(void *arg) {
-        Q4Tp2LoadPool *p = static_cast<Q4Tp2LoadPool *>(arg);
-        uint32_t seen = 0u;
-        for (;;) {
-            pthread_mutex_lock(&p->mu);
-            while (!p->stop && p->gen == seen) pthread_cond_wait(&p->cv_work, &p->mu);
-            if (p->stop) { pthread_mutex_unlock(&p->mu); return nullptr; }
-            seen = p->gen;
-            auto f = p->fn; void *c = p->ctx; uint32_t n = p->n_items;
-            pthread_mutex_unlock(&p->mu);
-            for (;;) {
-                uint32_t i = p->next_item.fetch_add(1u, std::memory_order_relaxed);
-                if (i >= n) break;
-                f(c, i, n);
-            }
-            pthread_mutex_lock(&p->mu);
-            if (--p->active == 0u) pthread_cond_signal(&p->cv_done);
-            pthread_mutex_unlock(&p->mu);
-        }
-    }
-
-    void init() {
-        memset(this, 0, sizeof(*this));
-        pthread_mutex_init(&mu, nullptr);
-        pthread_cond_init(&cv_work, nullptr);
-        pthread_cond_init(&cv_done, nullptr);
-        for (uint32_t i = 0u; i < Q4_TP2_LD_THREADS; ++i) {
-            if (pthread_create(&threads[i], nullptr, worker, this) != 0) break;
-            ++started;
-        }
-    }
-
-    void run(uint32_t n, void (*f)(void *, uint32_t, uint32_t), void *c) {
-        if (n == 0u) return;
-        if (started == 0u || n == 1u) {
-            for (uint32_t i = 0u; i < n; ++i) f(c, i, n);
-            return;
-        }
-        pthread_mutex_lock(&mu);
-        fn = f; ctx = c; n_items = n;
-        next_item.store(0u, std::memory_order_relaxed);
-        active = started; ++gen;
-        pthread_cond_broadcast(&cv_work);
-        while (active > 0u) pthread_cond_wait(&cv_done, &mu);
-        pthread_mutex_unlock(&mu);
-    }
-
-    void destroy() {
-        if (started > 0u) {
-            pthread_mutex_lock(&mu);
-            stop = 1; pthread_cond_broadcast(&cv_work);
-            pthread_mutex_unlock(&mu);
-            for (uint32_t i = 0u; i < started; ++i) pthread_join(threads[i], nullptr);
-            started = 0u;
-        }
-        pthread_cond_destroy(&cv_done);
-        pthread_cond_destroy(&cv_work);
-        pthread_mutex_destroy(&mu);
-    }
-};
-
-static inline float q4_tp2_read_elem_f32(const uint8_t *data, uint32_t dtype, size_t idx) {
-    if (dtype == Q4_DTYPE_BF16) {
-        uint16_t raw; memcpy(&raw, data + idx * 2u, 2u);
-        uint32_t bits = (uint32_t)raw << 16u;
-        float fv; memcpy(&fv, &bits, 4u); return fv;
-    }
-    if (dtype == Q4_DTYPE_F16) {
-        __half hh; memcpy(&hh, data + idx * 2u, 2u);
-        return __half2float(hh);
-    }
-    float fv; memcpy(&fv, data + idx * 4u, 4u); return fv;
-}
-
-static inline void q4_tp2_quant_row_128(
-    const uint8_t *src, uint32_t dt, size_t base, size_t n_blocks, int8_t *qp, float *sp
-) {
-    for (size_t kb = 0u; kb < n_blocks; ++kb) {
-        float vals[128], mx = 0.0f;
-        for (size_t k = 0u; k < 128u; ++k) {
-            float fv = q4_tp2_read_elem_f32(src, dt, base + kb * 128u + k);
-            vals[k] = fv; float af = fabsf(fv); if (af > mx) mx = af;
-        }
-        const float sc = (mx > 0.0f) ? (mx / 127.0f) : 0.0f;
-        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-        sp[kb] = sc;
-        for (size_t k = 0u; k < 128u; ++k) {
-            int v = (int)lrintf(vals[k] * inv);
-            qp[kb * 128u + k] = (int8_t)((v > 127) ? 127 : ((v < -127) ? -127 : v));
-        }
-    }
-}
-
-struct Q4Tp2HcScratch {
-    int8_t    *dn_q_raw, *up_q_raw;
-    int8_t    *dn_q_pk[2], *up_q_pk[2];
-    float     *dn_sc[2], *up_sc[2];
-    uint8_t   *tbl_buf[2];
-    hipEvent_t ev[2], tbl_ev[2];
-    uint8_t    armed[2], tbl_armed[2];
-    uint32_t   cur, tbl_cur;
-    void init() {
-        memset(this, 0, sizeof(*this));
-        dn_q_raw = (int8_t *)malloc(260u * 8192u);
-        up_q_raw = (int8_t *)malloc(8192u * 256u);
-        for (int b = 0; b < 2; ++b) {
-            (void)hipHostMalloc((void **)&dn_q_pk[b], 260u * 8192u, 0);
-            (void)hipHostMalloc((void **)&dn_sc[b], 260u * 64u * sizeof(float), 0);
-            (void)hipHostMalloc((void **)&up_q_pk[b], 8192u * 256u, 0);
-            (void)hipHostMalloc((void **)&up_sc[b], 8192u * 2u * sizeof(float), 0);
-            (void)hipHostMalloc((void **)&tbl_buf[b], 2u * 1024u * 1024u, 0);
-            (void)hipEventCreateWithFlags(&ev[b], hipEventDisableTiming);
-            (void)hipEventCreateWithFlags(&tbl_ev[b], hipEventDisableTiming);
-        }
-    }
-    void destroy() {
-        for (int b = 0; b < 2; ++b) {
-            if (armed[b]) (void)hipEventSynchronize(ev[b]);
-            if (tbl_armed[b]) (void)hipEventSynchronize(tbl_ev[b]);
-            if (ev[b] != nullptr) (void)hipEventDestroy(ev[b]);
-            if (tbl_ev[b] != nullptr) (void)hipEventDestroy(tbl_ev[b]);
-            if (dn_q_pk[b] != nullptr) (void)hipHostFree(dn_q_pk[b]);
-            if (dn_sc[b] != nullptr) (void)hipHostFree(dn_sc[b]);
-            if (up_q_pk[b] != nullptr) (void)hipHostFree(up_q_pk[b]);
-            if (up_sc[b] != nullptr) (void)hipHostFree(up_sc[b]);
-            if (tbl_buf[b] != nullptr) (void)hipHostFree(tbl_buf[b]);
-        }
-        free(dn_q_raw); free(up_q_raw);
-        memset(this, 0, sizeof(*this));
-    }
-};
-
-static SfStatus q4_tp2_fast_upload_async(
-    const void *src, size_t nbytes, void **out_dev, size_t *total_bytes,
-    hipStream_t stream, char *err, size_t err_cap
-) {
-    void *d = nullptr;
-    Q4_HIP_CK(hipMalloc(&d, nbytes), err, err_cap);
-    Q4_HIP_CK(hipMemcpyAsync(d, src, nbytes, hipMemcpyHostToDevice, stream), err, err_cap);
-    *out_dev = d;
-    if (total_bytes != nullptr) *total_bytes += nbytes;
-    return SF_OK;
-}
-
-static SfStatus q4_tp2_fast_load_hc(
-    Q4Tp2LoadPool *pool, Q4Tp2HcScratch *hs, const Q4StIndex *st, const char *prefix,
-    int has_inject, Q4DevHc *hc, size_t *bytes, hipStream_t stream, char *err, size_t err_cap
-) {
-    char key[256];
-    memset(&hc->w10, 0, sizeof(hc->w10));
-    hc->has_inject = (uint32_t)has_inject;
-    snprintf(key, sizeof(key), "%s.hc_norm.weight", prefix);
-    SfStatus s = q4_upload_f32_vec(st, key, 0u, 8192u, 1, &hc->hc_norm, bytes, err, err_cap);
-    if (s != SF_OK) return s;
-
-    Q4TensorView tv_dn{}, tv_up{}, tv_inj{};
-    snprintf(key, sizeof(key), "%s.input_mix_weight_down.weight", prefix);
-    if (!q4_st_find_lm(st, key, &tv_dn) || tv_dn.ndim != 2u || tv_dn.shape[0] != 256u || tv_dn.shape[1] != 8192u)
-        return q4_load_hc(st, prefix, has_inject, hc, bytes, err, err_cap);
-    snprintf(key, sizeof(key), "%s.input_mix_weight_up.weight", prefix);
-    if (!q4_st_find_lm(st, key, &tv_up) || tv_up.ndim != 2u || tv_up.shape[0] != 8192u || tv_up.shape[1] != 256u)
-        return q4_load_hc(st, prefix, has_inject, hc, bytes, err, err_cap);
-    if (has_inject) {
-        snprintf(key, sizeof(key), "%s.block_inject_weight.weight", prefix);
-        if (!q4_st_find_lm(st, key, &tv_inj) || tv_inj.ndim != 2u || tv_inj.shape[0] != 4u || tv_inj.shape[1] != 8192u)
-            return q4_load_hc(st, prefix, has_inject, hc, bytes, err, err_cap);
-    }
-
-    const uint32_t sl = hs->cur; hs->cur ^= 1u;
-    if (hs->armed[sl]) { Q4_HIP_CK(hipEventSynchronize(hs->ev[sl]), err, err_cap); hs->armed[sl] = 0u; }
-    const uint32_t n_down = has_inject ? 260u : 256u;
-    struct HcJob { Q4TensorView dn, inj, up; Q4Tp2HcScratch *hs; uint32_t n_down, sl; } job{ tv_dn, tv_inj, tv_up, hs, n_down, sl };
-    pool->run(16u, [](void *c, uint32_t idx, uint32_t) {
-        HcJob *j = static_cast<HcJob *>(c);
-        if (idx < 8u) {
-            const uint32_t r0 = (j->n_down * idx) / 8u, r1 = (j->n_down * (idx + 1u)) / 8u;
-            for (uint32_t r = r0; r < r1; ++r) {
-                const uint8_t *src = (r < 256u) ? j->dn.data : j->inj.data;
-                const uint32_t dt = (r < 256u) ? j->dn.dtype : j->inj.dtype;
-                const size_t base = (size_t)((r < 256u) ? r : (r - 256u)) * 8192u;
-                q4_tp2_quant_row_128(src, dt, base, 64u, j->hs->dn_q_raw + (size_t)r * 8192u, j->hs->dn_sc[j->sl] + (size_t)r * 64u);
-            }
-        } else {
-            const uint32_t r0 = (idx - 8u) * 1024u, r1 = r0 + 1024u;
-            for (uint32_t r = r0; r < r1; ++r)
-                q4_tp2_quant_row_128(j->up.data, j->up.dtype, (size_t)r * 256u, 2u, j->hs->up_q_raw + (size_t)r * 256u, j->hs->up_sc[j->sl] + (size_t)r * 2u);
-        }
-    }, &job);
-
-    pool->run(2u, [](void *c, uint32_t idx, uint32_t) {
-        HcJob *j = static_cast<HcJob *>(c);
-        if (idx == 0u) q4_w10_pack_down_w12(j->hs->dn_q_raw, j->hs->dn_q_pk[j->sl], j->n_down);
-        else q4_w10_pack_up_w12(j->hs->up_q_raw, j->hs->up_q_pk[j->sl]);
-    }, &job);
-
-    void *p0 = nullptr, *p1 = nullptr, *p2 = nullptr, *p3 = nullptr;
-    if ((s = q4_tp2_fast_upload_async(hs->dn_q_pk[sl], (size_t)n_down * 8192u, &p0, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(hs->dn_sc[sl], (size_t)n_down * 64u * 4u, &p1, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(hs->up_q_pk[sl], 8192u * 256u, &p2, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(hs->up_sc[sl], 8192u * 2u * 4u, &p3, bytes, stream, err, err_cap)) != SF_OK) return s;
-    Q4_HIP_CK(hipEventRecord(hs->ev[sl], stream), err, err_cap);
-    hs->armed[sl] = 1u;
-    hc->w10.dn_q = (int8_t *)p0; hc->w10.dn_sc = (float *)p1;
-    hc->w10.up_q = (int8_t *)p2; hc->w10.up_sc = (float *)p3;
-    hc->w10.n_down = n_down;
-    return SF_OK;
-}
 
 struct Q4Tp2MoeStage {
     uint8_t   *buf[2];
@@ -349,14 +124,12 @@ static SfStatus q4_tp2_fast_build_moe_table(
     Q4Tp2HcScratch *hs, const Q4StIndex *st, uint32_t layer_id, uint32_t inter_local,
     Q4DevMoe *moe, size_t *bytes, hipStream_t stream, char *err, size_t err_cap
 ) {
-    const uint32_t sl = hs->tbl_cur; hs->tbl_cur ^= 1u;
-    if (hs->tbl_armed[sl]) { Q4_HIP_CK(hipEventSynchronize(hs->tbl_ev[sl]), err, err_cap); hs->tbl_armed[sl] = 0u; }
-    uint8_t *tcur = hs->tbl_buf[sl];
     auto stage_up = [&](const void *src, size_t nb, void **out_dev) -> SfStatus {
+        uint8_t *tcur = nullptr;
+        SfStatus st_u = hs->tbl.acquire(nb, stream, &tcur, err, err_cap);
+        if (st_u != SF_OK) return st_u;
         memcpy(tcur, src, nb);
-        SfStatus st_u = q4_tp2_fast_upload_async(tcur, nb, out_dev, bytes, stream, err, err_cap);
-        tcur += (nb + 63u) & ~size_t(63u);
-        return st_u;
+        return q4_tp2_fast_upload_async(tcur, nb, out_dev, bytes, stream, err, err_cap);
     };
     char kr[256], ks[256];
     snprintf(kr, sizeof(kr), "layers.%u.mlp.gate.weight", layer_id);
@@ -366,21 +139,18 @@ static SfStatus q4_tp2_fast_build_moe_table(
         && vr.dtype == vs.dtype && vr.shape[1] == vs.shape[1]) {
         const size_t n_real = (size_t)(vr.shape[0] + vs.shape[0]), n_pad = (n_real + 15u) & ~size_t(15u);
         const size_t rsz = n_pad * (size_t)vr.shape[1] * 2u;
+        uint8_t *tcur = nullptr;
+        SfStatus s = hs->tbl.acquire(rsz, stream, &tcur, err, err_cap);
+        if (s != SF_OK) return s;
         memset(tcur, 0, rsz);
         memcpy(tcur, vr.data, vr.nbytes);
         memcpy(tcur + vr.nbytes, vs.data, vs.nbytes);
         moe->router257.kind = (vr.dtype == Q4_DTYPE_F16) ? Q4_PROJ_F16 : Q4_PROJ_BF16;
         moe->router257.K = (uint32_t)vr.shape[1]; moe->router257.N = (uint32_t)n_real;
-        SfStatus s = q4_tp2_fast_upload_async(tcur, rsz, &moe->router257.w, bytes, stream, err, err_cap);
-        tcur += (rsz + 63u) & ~size_t(63u);
-        if (s != SF_OK) return s;
+        if ((s = q4_tp2_fast_upload_async(tcur, rsz, &moe->router257.w, bytes, stream, err, err_cap)) != SF_OK) return s;
     }
     if (moe->sh_gate_proj.kind != Q4_PROJ_EXL3 || moe->sh_up_proj.kind != Q4_PROJ_EXL3
-        || moe->sh_down_proj.kind != Q4_PROJ_EXL3) {
-        Q4_HIP_CK(hipEventRecord(hs->tbl_ev[sl], stream), err, err_cap);
-        hs->tbl_armed[sl] = 1u;
-        return SF_OK;
-    }
+        || moe->sh_down_proj.kind != Q4_PROJ_EXL3) return SF_OK;
 
     const uint32_t E = moe->expert_count, N257 = E + 1u, D = 2048u;
     std::vector<uint64_t> tp_g(N257), tp_u(N257), tp_d(N257);
@@ -412,8 +182,6 @@ static SfStatus q4_tp2_fast_build_moe_table(
     if ((s = stage_up(k2_g.data(), N257 * 4u, &p)) != SF_OK) return s; t->k2_g = (int32_t *)p;
     if ((s = stage_up(k2_u.data(), N257 * 4u, &p)) != SF_OK) return s; t->k2_u = (int32_t *)p;
     if ((s = stage_up(k2_d.data(), N257 * 4u, &p)) != SF_OK) return s; t->k2_d = (int32_t *)p;
-    Q4_HIP_CK(hipEventRecord(hs->tbl_ev[sl], stream), err, err_cap);
-    hs->tbl_armed[sl] = 1u;
     if ((s = cat_f16(moe->exp_gate_suh, moe->sh_gate_proj.suh, D, &t->suh_g)) != SF_OK) return s;
     if ((s = cat_f16(moe->exp_up_suh,   moe->sh_up_proj.suh,   D, &t->suh_u)) != SF_OK) return s;
     if ((s = cat_f16(moe->exp_gate_svh, moe->sh_gate_proj.svh, inter_local, &t->svh_g)) != SF_OK) return s;
@@ -441,26 +209,47 @@ static SfStatus q4_tp2_fast_load_all_weights(
     size_t *vb = &be->weight_vram_bytes; *vb = 0u;
 
     Q4Tp2LoadPool pool; pool.init();
-    Q4Tp2HcScratch hs{}; hs.init();
+    Q4Tp2HcScratch hs{};
     Q4Tp2MoeStage mstage{};
-    SfStatus s = SF_OK;
-    float *d_wtmp = nullptr; size_t d_wtmp_cap = 0u;
+    SfStatus s = hs.init(err, err_cap);
+    if (s != SF_OK) goto done;
     if (hipEventCreateWithFlags(&mstage.ev[0], hipEventDisableTiming) != hipSuccess
         || hipEventCreateWithFlags(&mstage.ev[1], hipEventDisableTiming) != hipSuccess) { s = SF_ERR_BACKEND; goto done; }
 
-    {   /* 1. Embeddings */
+    {   /* Pre-scan max MoE staging size across all layers to avoid mid-loop realloc stall! */
+        size_t max_moe_need = 0u;
+        const size_t e_c = be->cfg.num_experts;
+        for (uint32_t i = be->layer_start; i < be->layer_end; ++i) {
+            char kbuf[256]; Q4TensorView g0{}, d0{};
+            snprintf(kbuf, sizeof(kbuf), "layers.%u.mlp.experts.0.gate_proj.trellis", i);
+            if (!q4_st_find_lm(st, kbuf, &g0)) continue;
+            snprintf(kbuf, sizeof(kbuf), "layers.%u.mlp.experts.0.down_proj.trellis", i);
+            if (!q4_st_find_lm(st, kbuf, &d0)) continue;
+            const size_t gu_s = g0.nbytes / tp, dn_s = d0.nbytes / tp;
+            const size_t i_f16 = ((size_t)g0.shape[1] * 16u / tp) * 2u;
+            const size_t need = (gu_s * 2u + dn_s + (2048u * 2u) * 3u + i_f16 * 3u) * e_c;
+            if (need > max_moe_need) max_moe_need = need;
+        }
+        if (max_moe_need > 0u) {
+            for (int b = 0; b < 2; ++b)
+                if (hipHostMalloc((void **)&mstage.buf[b], max_moe_need, 0) != hipSuccess) { s = SF_ERR_BACKEND; goto done; }
+            mstage.cap = max_moe_need;
+        }
+    }
+
+    {   /* 1. Embeddings (async chunked pinned DMA) */
         Q4TensorView tv_emb{}, tv_esc{};
         if (q4_st_find_lm(st, "embed_tokens.int8_w32", &tv_emb) && q4_st_find_lm(st, "embed_tokens.int8_w32_scales", &tv_esc)) {
             be->embed_kind = Q4_PROJ_INT8_W32;
-            if ((s = q4_upload_raw(tv_emb.data, tv_emb.nbytes, &be->embed_w, vb, err, err_cap)) != SF_OK) goto done;
-            if ((s = q4_upload_raw(tv_esc.data, tv_esc.nbytes, &be->embed_scales, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_raw_chunked(&pool, &hs.proj, tv_emb.data, tv_emb.nbytes, &be->embed_w, vb, be->stream, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_raw_chunked(&pool, &hs.proj, tv_esc.data, tv_esc.nbytes, &be->embed_scales, vb, be->stream, err, err_cap)) != SF_OK) goto done;
         } else if (q4_st_find_lm(st, "embed_tokens.weight", &tv_emb)) {
             be->embed_kind = Q4_PROJ_BF16;
-            if ((s = q4_upload_raw(tv_emb.data, tv_emb.nbytes, &be->embed_w, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_raw_chunked(&pool, &hs.proj, tv_emb.data, tv_emb.nbytes, &be->embed_w, vb, be->stream, err, err_cap)) != SF_OK) goto done;
         } else { snprintf(err, err_cap, "missing embed_tokens"); s = SF_ERR_WEIGHTS; goto done; }
     }
 
-    {   /* 2. PLE */
+    {   /* 2. PLE (upload raw BF16/F16 async; direct GPU -> INT8_W32_TILED in init_w128_and_p4!) */
         uint32_t ple_lid = be->cfg.ple.layer_id;
         char k1[256], k2[256]; Q4TensorView probe{};
         snprintf(k1, sizeof(k1), "layers.%u.ple.key_proj.weight", ple_lid);
@@ -471,15 +260,47 @@ static SfStatus q4_tp2_fast_load_all_weights(
         if (be->topo.pp_rank == 0u && st->ple_num_shards > 0u && q4_st_find_lm(st, k1, &probe)) {
             be->ple.enabled = 1u; be->ple.layer_id = ple_lid;
             snprintf(k2, sizeof(k2), "layers.%u.ple.value_proj.weight", ple_lid);
-            if ((s = q4_upload_stacked_f16_proj(st, k1, k2, &be->ple.kv_proj, vb, err, err_cap)) != SF_OK) goto done;
+            Q4TensorView va{}, vb_tv{};
+            if (!q4_st_find_lm(st, k1, &va) || !q4_st_find_lm(st, k2, &vb_tv) || va.dtype != vb_tv.dtype || va.shape[1] != vb_tv.shape[1]) {
+                snprintf(err, err_cap, "missing/mismatched PLE kv_proj"); s = SF_ERR_WEIGHTS; goto done;
+            }
+            const size_t tot_kv = va.nbytes + vb_tv.nbytes;
+            void *dkv = nullptr;
+            if (hipMalloc(&dkv, tot_kv) != hipSuccess) { s = SF_ERR_BACKEND; goto done; }
+            auto up_part = [&](const uint8_t *src_p, size_t nb_p, size_t dst_off) -> SfStatus {
+                const size_t max_ch = hs.proj.cap >> 1u;
+                for (size_t o = 0u; o < nb_p; ) {
+                    const size_t tk = ((nb_p - o) < max_ch) ? (nb_p - o) : max_ch;
+                    uint8_t *stg = nullptr;
+                    SfStatus st_a = hs.proj.acquire(tk, be->stream, &stg, err, err_cap);
+                    if (st_a != SF_OK) return st_a;
+                    struct Pj { const uint8_t *s; uint8_t *d; size_t n; } pj{ src_p + o, stg, tk };
+                    pool.run(8u, [](void *c, uint32_t i, uint32_t n) {
+                        Pj *j = static_cast<Pj *>(c);
+                        const size_t b0 = (j->n * i) / n, b1 = (j->n * (i + 1u)) / n;
+                        if (b1 > b0) memcpy(j->d + b0, j->s + b0, b1 - b0);
+                    }, &pj);
+                    Q4_HIP_CK(hipMemcpyAsync((uint8_t *)dkv + dst_off + o, stg, tk, hipMemcpyHostToDevice, be->stream), err, err_cap);
+                    o += tk;
+                }
+                return SF_OK;
+            };
+            if ((s = up_part(va.data, va.nbytes, 0u)) != SF_OK
+                || (s = up_part(vb_tv.data, vb_tv.nbytes, va.nbytes)) != SF_OK) { (void)hipFree(dkv); goto done; }
+            memset(&be->ple.kv_proj, 0, sizeof(be->ple.kv_proj));
+            be->ple.kv_proj.kind = (va.dtype == Q4_DTYPE_F16) ? Q4_PROJ_F16 : Q4_PROJ_BF16;
+            be->ple.kv_proj.K = (uint32_t)va.shape[1];
+            be->ple.kv_proj.N = (uint32_t)(va.shape[0] + vb_tv.shape[0]);
+            be->ple.kv_proj.w = dkv;
+            *vb += tot_kv;
             snprintf(k1, sizeof(k1), "layers.%u.ple.norm_key.weight", ple_lid);
-            if ((s = q4_upload_f32_vec(st, k1, 0u, 8192u, 1, &be->ple.key_norm, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, k1, 0u, 8192u, 1, &be->ple.key_norm, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             snprintf(k1, sizeof(k1), "layers.%u.ple.norm_query.weight", ple_lid);
-            if ((s = q4_upload_f32_vec(st, k1, 0u, 8192u, 1, &be->ple.query_norm, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, k1, 0u, 8192u, 1, &be->ple.query_norm, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             snprintf(k1, sizeof(k1), "layers.%u.ple.norm_conv.weight", ple_lid);
-            if ((s = q4_upload_f32_vec(st, k1, 0u, 8192u, 1, &be->ple.conv_norm, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, k1, 0u, 8192u, 1, &be->ple.conv_norm, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             snprintf(k1, sizeof(k1), "layers.%u.ple.conv1d.weight", ple_lid);
-            if ((s = q4_upload_f32_vec(st, k1, 0u, 8192u * 4u, 0, &be->ple.conv_w, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, k1, 0u, 8192u * 4u, 0, &be->ple.conv_w, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             be->st_ref = st;
         }
     }
@@ -500,67 +321,71 @@ static SfStatus q4_tp2_fast_load_all_weights(
                 Q4SliceSpan qkv_sp[3] = { { rank * be->gdn_kw, be->gdn_kw }, { 2048u + rank * be->gdn_kw, be->gdn_kw }, { 4096u + rank * be->gdn_vw, be->gdn_vw } };
                 Q4SliceSpan z_sp = { rank * be->gdn_vw, be->gdn_vw }, ab_sp = { rank * be->gdn_v_heads, be->gdn_v_heads };
                 snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.in_proj_qkv", i);
-                if ((s = q4_upload_proj(st, pfx, 1, qkv_sp, 3u, 0u, 0u, &L->gdn.in_qkv, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, qkv_sp, 3u, 0u, 0u, &L->gdn.in_qkv, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.in_proj_z", i);
-                if ((s = q4_upload_proj(st, pfx, 1, &z_sp, 1u, 0u, 0u, &L->gdn.in_z, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, &z_sp, 1u, 0u, 0u, &L->gdn.in_z, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.in_proj_a", i);
-                if ((s = q4_upload_proj(st, pfx, 1, &ab_sp, 1u, 0u, 0u, &L->gdn.in_a, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, &ab_sp, 1u, 0u, 0u, &L->gdn.in_a, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.in_proj_b", i);
-                if ((s = q4_upload_proj(st, pfx, 1, &ab_sp, 1u, 0u, 0u, &L->gdn.in_b, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, &ab_sp, 1u, 0u, 0u, &L->gdn.in_b, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.out_proj", i);
-                if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, rank * be->gdn_vw, be->gdn_vw, &L->gdn.out_proj, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, nullptr, 0u, rank * be->gdn_vw, be->gdn_vw, &L->gdn.out_proj, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.conv1d.weight", i);
                 Q4TensorView tv_c{};
                 if (!q4_st_find_lm(st, pfx, &tv_c)) { snprintf(err, err_cap, "missing %s", pfx); s = SF_ERR_WEIGHTS; goto done; }
-                std::vector<float> cf(8192u * 4u), cl((size_t)be->gdn_conv_ch * 4u);
+                std::vector<float> cf(8192u * 4u);
                 if ((s = q4_st_read_f32(&tv_c, cf.data(), 8192u * 4u, 0)) != SF_OK) goto done;
+                uint8_t *cstg = nullptr;
+                const size_t cbytes = (size_t)be->gdn_conv_ch * 4u * sizeof(float);
+                if ((s = hs.tbl.acquire(cbytes, be->stream, &cstg, err, err_cap)) != SF_OK) goto done;
+                float *cl = reinterpret_cast<float *>(cstg);
                 size_t dst = 0u;
                 for (int b = 0; b < 3; ++b) {
-                    memcpy(cl.data() + dst * 4u, cf.data() + (size_t)qkv_sp[b].start * 4u, (size_t)qkv_sp[b].count * 4u * sizeof(float));
+                    memcpy(cl + dst * 4u, cf.data() + (size_t)qkv_sp[b].start * 4u, (size_t)qkv_sp[b].count * 4u * sizeof(float));
                     dst += qkv_sp[b].count;
                 }
                 void *dc = nullptr;
-                if ((s = q4_upload_raw(cl.data(), cl.size() * sizeof(float), &dc, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_async(cstg, cbytes, &dc, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 L->gdn.conv_w = (float *)dc;
                 snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.A_log", i);
-                if ((s = q4_upload_f32_vec(st, pfx, rank * be->gdn_v_heads, be->gdn_v_heads, 0, &L->gdn.a_log, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, pfx, rank * be->gdn_v_heads, be->gdn_v_heads, 0, &L->gdn.a_log, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.dt_bias", i);
-                if ((s = q4_upload_f32_vec(st, pfx, rank * be->gdn_v_heads, be->gdn_v_heads, 0, &L->gdn.dt_bias, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, pfx, rank * be->gdn_v_heads, be->gdn_v_heads, 0, &L->gdn.dt_bias, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.norm.weight", i);
-                if ((s = q4_upload_f32_vec(st, pfx, 0u, 128u, 0, &L->gdn.norm_w, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, pfx, 0u, 128u, 0, &L->gdn.norm_w, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             } else {
                 Q4SliceSpan q_sp = { rank * be->qsa_q_heads * 512u, be->qsa_q_heads * 512u }, kv_sp = { rank * be->qsa_kv_heads * 256u, be->qsa_kv_heads * 256u };
                 snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.q_proj", i);
-                if ((s = q4_upload_proj(st, pfx, 1, &q_sp, 1u, 0u, 0u, &L->qsa.q_proj, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, &q_sp, 1u, 0u, 0u, &L->qsa.q_proj, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.k_proj", i);
-                if ((s = q4_upload_proj(st, pfx, 1, &kv_sp, 1u, 0u, 0u, &L->qsa.k_proj, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, &kv_sp, 1u, 0u, 0u, &L->qsa.k_proj, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.v_proj", i);
-                if ((s = q4_upload_proj(st, pfx, 1, &kv_sp, 1u, 0u, 0u, &L->qsa.v_proj, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, &kv_sp, 1u, 0u, 0u, &L->qsa.v_proj, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.o_proj", i);
-                if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, rank * be->qsa_q_heads * 256u, be->qsa_q_heads * 256u, &L->qsa.o_proj, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, nullptr, 0u, rank * be->qsa_q_heads * 256u, be->qsa_q_heads * 256u, &L->qsa.o_proj, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.indexer.index_qk_proj", i);
-                if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, 0u, 0u, &L->qsa.idx_qkv, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, nullptr, 0u, 0u, 0u, &L->qsa.idx_qkv, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.q_norm.weight", i);
-                if ((s = q4_upload_f32_vec(st, pfx, 0u, 256u, 1, &L->qsa.q_norm, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, pfx, 0u, 256u, 1, &L->qsa.q_norm, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.k_norm.weight", i);
-                if ((s = q4_upload_f32_vec(st, pfx, 0u, 256u, 1, &L->qsa.k_norm, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, pfx, 0u, 256u, 1, &L->qsa.k_norm, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.indexer.q_layernorm.weight", i);
-                if ((s = q4_upload_f32_vec(st, pfx, 0u, 128u, 1, &L->qsa.iq_norm, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, pfx, 0u, 128u, 1, &L->qsa.iq_norm, vb, be->stream, err, err_cap)) != SF_OK) goto done;
                 snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.indexer.k_layernorm.weight", i);
-                if ((s = q4_upload_f32_vec(st, pfx, 0u, 128u, 1, &L->qsa.ik_norm, vb, err, err_cap)) != SF_OK) goto done;
+                if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, pfx, 0u, 128u, 1, &L->qsa.ik_norm, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             }
 
             snprintf(pfx, sizeof(pfx), "layers.%u.mlp.gate", i);
-            if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, 0u, 0u, &L->moe.router, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, nullptr, 0u, 0u, 0u, &L->moe.router, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             snprintf(pfx, sizeof(pfx), "layers.%u.mlp.shared_expert_gate", i);
-            if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, 0u, 0u, &L->moe.sh_gate, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, nullptr, 0u, 0u, 0u, &L->moe.sh_gate, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             Q4SliceSpan sh_sp = { rank * be->sh_inter_local, be->sh_inter_local };
             snprintf(pfx, sizeof(pfx), "layers.%u.mlp.shared_expert.gate_proj", i);
-            if ((s = q4_upload_proj(st, pfx, 1, &sh_sp, 1u, 0u, 0u, &L->moe.sh_gate_proj, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, &sh_sp, 1u, 0u, 0u, &L->moe.sh_gate_proj, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             snprintf(pfx, sizeof(pfx), "layers.%u.mlp.shared_expert.up_proj", i);
-            if ((s = q4_upload_proj(st, pfx, 1, &sh_sp, 1u, 0u, 0u, &L->moe.sh_up_proj, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, &sh_sp, 1u, 0u, 0u, &L->moe.sh_up_proj, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             snprintf(pfx, sizeof(pfx), "layers.%u.mlp.shared_expert.down_proj", i);
-            if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, rank * be->sh_inter_local, be->sh_inter_local, &L->moe.sh_down_proj, vb, err, err_cap)) != SF_OK) goto done;
+            if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, nullptr, 0u, rank * be->sh_inter_local, be->sh_inter_local, &L->moe.sh_down_proj, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             if ((s = q4_tp2_fast_load_moe_experts(&pool, &mstage, st, i, be->cfg.num_experts, tp, rank, &L->moe, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             if ((s = q4_tp2_fast_build_moe_table(&hs, st, i, be->sh_inter_local, &L->moe, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             q4_tp2_shard_pf_step(&pf, i, is_r0);
@@ -570,14 +395,12 @@ static SfStatus q4_tp2_fast_load_all_weights(
     if (be->has_lm_head) {
         if ((s = q4_tp2_fast_load_hc(&pool, &hs, st, "hyper_connection_mixer", 0, &be->final_hc, vb, be->stream, err, err_cap)) != SF_OK) goto done;
         Q4SliceSpan lm_sp = { be->vocab_start, be->vocab_local };
-        if ((s = q4_upload_proj(st, "lm_head", 0, &lm_sp, 1u, 0u, 0u, &be->lm_head, vb, err, err_cap)) != SF_OK) goto done;
+        if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, "lm_head", 0, &lm_sp, 1u, 0u, 0u, &be->lm_head, vb, be->stream, err, err_cap)) != SF_OK) goto done;
     }
 
-    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto done;
     if (hipStreamSynchronize(be->stream) != hipSuccess) s = SF_ERR_BACKEND;
 
 done:
-    if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     for (int b = 0; b < 2; ++b) {
         if (mstage.armed[b]) (void)hipEventSynchronize(mstage.ev[b]);
         if (mstage.ev[b] != nullptr) (void)hipEventDestroy(mstage.ev[b]);

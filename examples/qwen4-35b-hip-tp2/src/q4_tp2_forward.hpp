@@ -343,11 +343,11 @@ static void q4_launch_forward_chunk(
             int8_t *gdn_pre_xq = nullptr; float *gdn_pre_xsc = nullptr;
             if (use_wy_w10) {
 #ifdef Q4_ENABLE_TP2
-                if (is_tp2 && sp_active && sp_planar && M >= 256u && (M & 1u) == 0u
+                if (is_tp2 && sp_active && sp_planar && M >= 256u && ((M + 1u) & ~1u) <= Q4_TP2_PREFILL_CHUNK
                     && L.gdn.out_proj.kind == Q4_TP2_PROJ_INT8_W128 && be->gdn_v_heads == 16u && be->gdn_k_heads == 8u) {
                     gdn_pre_xq = reinterpret_cast<int8_t *>(be->d_attn_out);
-                    gdn_pre_xsc = reinterpret_cast<float *>(
-                        reinterpret_cast<uint8_t *>(be->d_attn_out) + (((size_t)M * be->gdn_vw + 255u) & ~size_t(255u)));
+                    gdn_pre_xsc = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(be->d_attn_out)
+                        + (((size_t)((M + 1u) & ~1u) * be->gdn_vw + 255u) & ~size_t(255u)));
                 }
 #endif
                 uint32_t ro = 0u;

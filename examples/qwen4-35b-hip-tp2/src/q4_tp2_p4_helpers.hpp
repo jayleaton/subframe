@@ -129,17 +129,26 @@ static inline const void *const *q4_tp2_get_sh_w128(const Q4Tp2Comm *, uint32_t)
 
 static inline int q4_tp2_launch_attn_out(
     Q4Backend *be, const Q4DevProj *op, const Q4DevHc &next_hc, uint32_t M,
-    int is_tp2, int sp_active, int sp_planar, const int8_t *pre_xq, const float *pre_xsc, hipStream_t stream
+    int is_tp2, int sp_active, int sp_planar, int8_t *pre_xq, float *pre_xsc, hipStream_t stream
 ) {
     void *oo = is_tp2 ? (void *)be->d_branch_f32 : (void *)be->d_branch_bf16;
     if (is_tp2) {
 #ifdef Q4_ENABLE_TP2
-        if (sp_active && sp_planar && M >= 256u && (M & 1u) == 0u && op->kind == Q4_TP2_PROJ_INT8_W128) {
+        const uint32_t m_ev = (M + 1u) & ~1u;
+        if (sp_active && sp_planar && M >= 256u && m_ev <= be->scratch_cap && op->kind == Q4_TP2_PROJ_INT8_W128) {
+            if ((M & 1u) != 0u) {
+                if (pre_xq != nullptr && pre_xsc != nullptr) {
+                    (void)hipMemsetAsync(pre_xq + (size_t)M * op->K, 0, op->K, stream);
+                    (void)hipMemsetAsync(pre_xsc + M, 0, sizeof(float), stream);
+                } else {
+                    (void)hipMemsetAsync(be->d_attn_out + (size_t)M * op->K, 0, (size_t)op->K * sizeof(uint16_t), stream);
+                }
+            }
             const Q4Tp2W128PrefillRs rs{
                 (uint16_t *)be->comm.peer_recv, be->comm.peer_flag, be->comm.local_flag,
                 be->comm.dev_epoch, be->comm.dev_block_done, be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t)
             };
-            if (q4_tp2_w128_prefill_rs_dispatch(be->d_attn_out, pre_xq, pre_xsc, op, be->d_branch_f32, rs, M, &be->w10, stream))
+            if (q4_tp2_w128_prefill_rs_dispatch(be->d_attn_out, pre_xq, pre_xsc, op, be->d_branch_f32, rs, m_ev, &be->w10, stream))
                 return 1;
         }
         if (M >= 2u && M <= 64u && op->kind == Q4_TP2_PROJ_INT8_W128 && be->comm.hc_x_q != nullptr
@@ -274,40 +283,56 @@ __global__ void __launch_bounds__(256) q4_tp2_slot_snapshot_in64_k(
     }
 }
 
-static SfStatus q4_tp2_convert_tiled_i8_to_w128(
-    Q4DevProj *p, float **d_wtmp_cache, size_t *d_wtmp_cap,
-    size_t *total_bytes, hipStream_t stream, char *err, size_t err_cap
+/* Direct GPU BF16/F16 -> Q4_PROJ_INT8_W32_TILED (group-32 scales preserve PLE outlier accuracy). */
+__global__ void __launch_bounds__(128) q4_tp2_pack_half_to_tiled_i8_k(
+    const uint16_t *__restrict__ w_half, uint64_t *__restrict__ dst_w,
+    uint16_t *__restrict__ dst_sc, uint32_t K, int is_f16
 ) {
-    if (p == nullptr || p->kind != Q4_PROJ_INT8_W32_TILED
-        || (p->N & 127u) != 0u || (p->K & 127u) != 0u) return SF_OK;
-    const uint32_t nkb = p->K >> 7u;
-    const uint32_t chunk_n = (p->N < 4096u) ? p->N : 4096u;
-    const size_t need = (size_t)chunk_n * p->K;
-    if (*d_wtmp_cap < need) {
-        if (*d_wtmp_cache != nullptr) (void)hipFree(*d_wtmp_cache);
-        Q4_HIP_CK(hipMalloc((void **)d_wtmp_cache, need * sizeof(float)), err, err_cap);
-        *d_wtmp_cap = need;
+    const uint32_t nt = blockIdx.x, kb = blockIdx.y, ng = K >> 5u;
+    const uint32_t lane = threadIdx.x & 31u, wave = threadIdx.x >> 5u;
+    const uint32_t lane16 = lane & 15u, khalf = lane >> 4u;
+    const uint32_t kg = kb * 4u + wave, row = nt * 16u + lane16;
+    const size_t tg = (size_t)nt * ng + kg;
+    const uint16_t *rp = w_half + (size_t)row * K + (size_t)kg * 32u + (size_t)khalf * 8u;
+    float v0[8], v1[8], amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v0[i] = is_f16 ? q4_f16_to_f32(rp[i]) : q4_bf16_to_f32(rp[i]);
+        v1[i] = is_f16 ? q4_f16_to_f32(rp[16 + i]) : q4_bf16_to_f32(rp[16 + i]);
+        amax = fmaxf(amax, fmaxf(fabsf(v0[i]), fabsf(v1[i])));
     }
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    const _Float16 hs = (amax > 0.0f) ? (_Float16)(amax / 127.0f) : (_Float16)1.0f;
+    const float sc_f = (float)hs;
+    const float inv = (amax > 0.0f && sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+    if (khalf == 0u) dst_sc[tg * 16u + lane16] = __builtin_bit_cast(uint16_t, hs);
+    const uint32_t a0 = q4_tp2_pack_i8x4(v0[0], v0[1], v0[2], v0[3], inv);
+    const uint32_t a1 = q4_tp2_pack_i8x4(v0[4], v0[5], v0[6], v0[7], inv);
+    const uint32_t b0 = q4_tp2_pack_i8x4(v1[0], v1[1], v1[2], v1[3], inv);
+    const uint32_t b1 = q4_tp2_pack_i8x4(v1[4], v1[5], v1[6], v1[7], inv);
+    dst_w[(tg * 2u + 0u) * 32u + lane] = (uint64_t)a0 | ((uint64_t)a1 << 32u);
+    dst_w[(tg * 2u + 1u) * 32u + lane] = (uint64_t)b0 | ((uint64_t)b1 << 32u);
+}
+
+static SfStatus q4_tp2_convert_half_to_tiled_i8(
+    Q4DevProj *p, size_t *total_bytes, hipStream_t stream, char *err, size_t err_cap
+) {
+    if (p == nullptr || (p->kind != Q4_PROJ_BF16 && p->kind != Q4_PROJ_F16)
+        || (p->N & 15u) != 0u || (p->K & 127u) != 0u) return SF_OK;
     void *nw = nullptr, *ns = nullptr;
     const size_t w_bytes = (size_t)p->N * p->K;
-    const size_t s_bytes = (size_t)p->N * 2u;
+    const size_t s_bytes = (size_t)p->N * (p->K >> 5u) * 2u;
     Q4_HIP_CK(hipMalloc(&nw, w_bytes), err, err_cap);
     Q4_HIP_CK(hipMalloc(&ns, s_bytes), err, err_cap);
-    for (uint32_t n_base = 0u; n_base < p->N; n_base += chunk_n) {
-        const uint32_t cur_n = ((p->N - n_base) < chunk_n) ? (p->N - n_base) : chunk_n;
-        q4_tp2_tiled_i8_w32_deq_k<<<dim3(cur_n >> 4u, p->K >> 5u), 32, 0, stream>>>(
-            (const uint64_t *)p->w, (const uint16_t *)p->suh, *d_wtmp_cache, n_base, p->K);
-        q4_tp2_row_amax_f32_to_f16_k<<<cur_n, 256, 0, stream>>>(
-            *d_wtmp_cache, (uint16_t *)ns, n_base, p->K);
-        q4_tp2_pack_f32_to_w128_k<<<dim3(cur_n >> 4u, nkb), 128, 0, stream>>>(
-            *d_wtmp_cache, (uint4 *)nw, (const uint16_t *)ns, n_base, p->K);
-    }
+    const int is_f16 = (p->kind == Q4_PROJ_F16) ? 1 : 0;
+    q4_tp2_pack_half_to_tiled_i8_k<<<dim3(p->N >> 4u, p->K >> 7u), 128, 0, stream>>>(
+        (const uint16_t *)p->w, (uint64_t *)nw, (uint16_t *)ns, p->K, is_f16);
     Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
-    const size_t old_bytes = w_bytes + ((size_t)p->N * (p->K >> 5u) * 2u);
+    const size_t old_bytes = w_bytes * 2u;
     if (total_bytes != nullptr) *total_bytes = *total_bytes + w_bytes + s_bytes - old_bytes;
-    (void)hipFree(p->w); (void)hipFree(p->suh);
+    (void)hipFree(p->w);
     p->w = nw; p->suh = ns; p->svh = nullptr; p->k_bits = 0u;
-    p->kind = Q4_TP2_PROJ_INT8_W128;
+    p->kind = Q4_PROJ_INT8_W32_TILED;
     return SF_OK;
 }
 
@@ -342,8 +367,10 @@ static SfStatus q4_tp2_init_w128_and_p4(Q4Backend *be, char *err, size_t err_cap
         }
     }
     if (s == SF_OK) s = flush_old();
-    if (s == SF_OK && be->ple.enabled)
-        s = q4_tp2_convert_tiled_i8_to_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+    if (s == SF_OK && be->ple.enabled
+        && (be->ple.kv_proj.kind == Q4_PROJ_BF16 || be->ple.kv_proj.kind == Q4_PROJ_F16)) {
+        s = q4_tp2_convert_half_to_tiled_i8(&be->ple.kv_proj, &be->weight_vram_bytes, be->stream, err, err_cap);
+    }
     if (s == SF_OK && be->comm.enabled && be->cfg.num_layers <= 64u) {
         Q4Tp2P4State *p4 = (Q4Tp2P4State *)calloc(1u, sizeof(Q4Tp2P4State));
         if (p4 != nullptr) {

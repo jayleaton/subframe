@@ -55,6 +55,7 @@ typedef struct Q4PlePool {
     uint16_t        *dst_bf16;
     uint32_t         total_heads;
     uint32_t         block_sz;
+    uint32_t         hot_fast;
     _Atomic uint32_t next_item;
 } Q4PlePool;
 
@@ -271,6 +272,38 @@ static inline void q4_ple_read_one(
     memset(dst, 0, row_bytes);
 }
 
+static inline void q4_ple_read_hot_range(
+    const Q4StIndex *idx, const Q4PlePool *pool, const uint32_t *row_ids,
+    uint32_t start, uint32_t end, uint32_t dim, uint16_t *dst
+) {
+    const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
+    const uint8_t *base = pool->ple_mmap;
+    const uint32_t pf_dist = 8u;
+    const uint32_t pf_init = (start + pf_dist < end) ? (start + pf_dist) : end;
+    for (uint32_t i = start; i < pf_init; ++i) {
+        int ok = 0;
+        uint64_t off = q4_ple_row_offset(idx, (uint64_t)row_ids[i], dim, &ok);
+        if (ok) {
+            __builtin_prefetch(base + off, 0, 0);
+            if (row_bytes > 128u) __builtin_prefetch(base + off + 128u, 0, 0);
+        }
+    }
+    for (uint32_t i = start; i < end; ++i) {
+        if (i + pf_dist < end) {
+            int ok_p = 0;
+            uint64_t off_p = q4_ple_row_offset(idx, (uint64_t)row_ids[i + pf_dist], dim, &ok_p);
+            if (ok_p) {
+                __builtin_prefetch(base + off_p, 0, 0);
+                if (row_bytes > 128u) __builtin_prefetch(base + off_p + 128u, 0, 0);
+            }
+        }
+        int ok = 0;
+        uint64_t off = q4_ple_row_offset(idx, (uint64_t)row_ids[i], dim, &ok);
+        if (ok) memcpy(dst + (size_t)i * dim, base + off, row_bytes);
+        else memset(dst + (size_t)i * dim, 0, row_bytes);
+    }
+}
+
 static void *q4_ple_worker_main(void *arg) {
     Q4PlePool *p = (Q4PlePool *)arg;
     uint32_t seen_gen = 0u;
@@ -284,6 +317,7 @@ static void *q4_ple_worker_main(void *arg) {
         uint16_t *dst = p->dst_bf16;
         uint32_t total = p->total_heads;
         uint32_t bsz = (p->block_sz > 0u) ? p->block_sz : Q4_TP2_PLE_BLOCK;
+        uint32_t hot_fast = p->hot_fast;
         uint32_t dim = (idx->ple_dim > 0u) ? idx->ple_dim : 128u;
         pthread_mutex_unlock(&p->mu);
 
@@ -292,8 +326,12 @@ static void *q4_ple_worker_main(void *arg) {
             if (start >= total) break;
             uint32_t end = start + bsz;
             if (end > total) end = total;
-            for (uint32_t i = start; i < end; ++i) {
-                q4_ple_read_one(idx, p, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
+            if (hot_fast) {
+                q4_ple_read_hot_range(idx, p, row_ids, start, end, dim, dst);
+            } else {
+                for (uint32_t i = start; i < end; ++i) {
+                    q4_ple_read_one(idx, p, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
+                }
             }
         }
 
@@ -387,10 +425,8 @@ void q4_st_gather_ple_bf16(
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
     int all_hot = (p != NULL && total_heads <= 1024u
         && q4_ple_batch_all_pte_ready(idx, p, row_ids, total_heads, dim));
-    if (all_hot) {
-        for (uint32_t i = 0u; i < total_heads; ++i) {
-            q4_ple_read_one(idx, p, (uint64_t)row_ids[i], dim, dst_bf16 + (size_t)i * dim);
-        }
+    if (all_hot && total_heads <= 256u) {
+        q4_ple_read_hot_range(idx, p, row_ids, 0u, total_heads, dim, dst_bf16);
         return;
     }
     int pf_warming = (p != NULL && p->pf_started > 0u);
@@ -408,7 +444,8 @@ void q4_st_gather_ple_bf16(
     p->row_ids = row_ids;
     p->dst_bf16 = dst_bf16;
     p->total_heads = total_heads;
-    p->block_sz = (total_heads <= 256u) ? 4u : Q4_TP2_PLE_BLOCK;
+    p->hot_fast = all_hot ? 1u : 0u;
+    p->block_sz = all_hot ? 32u : ((total_heads <= 256u) ? 4u : Q4_TP2_PLE_BLOCK);
     atomic_store_explicit(&p->next_item, 0u, memory_order_relaxed);
     p->active_workers = Q4_TP2_PLE_WORKERS;
     p->gen += 1u;

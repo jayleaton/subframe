@@ -258,7 +258,7 @@ static void q4_df_launch_propose_body(
 ) {
     const uint32_t block_rows = batch_w + 1u;
     const uint32_t draft_rows = num_slots * batch_w;
-    const uint32_t D = dr->cfg.hidden_size, I = dr->cfg.intermediate_size, win = dr->cfg.sliding_window;
+    const uint32_t D = dr->cfg.hidden_size, win = dr->cfg.sliding_window;
     const size_t layer_kv_elems = (size_t)2u * win * 128u;
     const uint32_t tk = dr->cfg.selector_top_k;
     const bool is_tp2 = (be->comm.enabled != 0u);
@@ -301,16 +301,7 @@ static void q4_df_launch_propose_body(
 
             q4_tp2_df_kp_dyn_conv(dr->d_xn, L.mlp_kp, L.mlp_base_k, dr->d_dyn, dr->d_conv_out,
                 my_total_rows, D, dr->cfg.conv_group_size, block_rows, stream);
-            const Q4DevProj *gup[2] = { &L.gate_proj, &L.up_proj };
-            void *guo[2] = { dr->d_g, dr->d_u };
-            q4_tp2_df_project_multi<0>(dr->d_conv_out, gup, guo, 2u, my_total_rows, stream);
-            if ((I & 7u) == 0u) {
-                const size_t sn8 = ((size_t)my_total_rows * I) >> 3u;
-                q4_tp2_swiglu_bf16_vec_k<<<(uint32_t)((sn8 + 255u) / 256u), 256, 0, stream>>>(dr->d_g, dr->d_u, dr->d_g, sn8);
-            } else {
-                const size_t sn = (size_t)my_total_rows * I;
-                q4_swiglu_bf16_kernel<<<(uint32_t)((sn + 255u) / 256u), 256, 0, stream>>>(dr->d_g, dr->d_u, dr->d_g, sn);
-            }
+            q4_tp2_df_gate_up_swiglu(dr->d_conv_out, L.gate_proj, L.up_proj, dr->d_g, dr->d_u, my_total_rows, stream);
             const Q4DevProj *dp = &L.down_proj; void *do_ = dr->d_conv_out;
             q4_tp2_df_project_multi<0>(dr->d_g, &dp, &do_, 1u, my_total_rows, stream);
             const uint32_t is_last_l = (l + 1u == dr->cfg.num_layers) ? 1u : 0u;

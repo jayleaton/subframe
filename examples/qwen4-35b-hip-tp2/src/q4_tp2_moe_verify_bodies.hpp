@@ -307,8 +307,6 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
 
     const int n_kt = a.I >> 4;
     const int n_blks = a.I >> 7;
-    float sv[4];
-    load4_h(svh, 0, sv);
 
     auto stage = [&](int /*c0*/) {
         for (int idx = wave; idx < it.sub * n_blks; idx += 8) {
@@ -325,6 +323,8 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     } else {
         acc = run_wmma_chunked_pp<K2_R>(T, a.D, nb, wave, lane, 0, n_kt, n_kt, sm.xs, kLdx, ws[0][wave], ws[1][wave], it.sub, stage);
     }
+    float sv[4];
+    load4_h(svh, 0, sv);
     const int m = lane & 15, h = lane >> 4;
     const int n_hp = (it.sub + 7) >> 3;
 #pragma unroll

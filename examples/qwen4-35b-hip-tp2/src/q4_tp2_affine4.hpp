@@ -260,47 +260,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_multi_m32_k(
 #endif
 }
 
-template <int OUT_F32>
-static inline void q4_tp2_df_project_multi(
-    const uint16_t *x_bf16, const Q4DevProj *const *ps, void *const *ys,
-    uint32_t count, uint32_t M, hipStream_t stream
-) {
-    if (M == 0u || count == 0u) return;
-    if (ps[0]->kind != Q4_TP2_PROJ_AFFINE4) {
-        q4_project_exl3_multi<OUT_F32>(x_bf16, ps, ys, count, nullptr, M, stream);
-        return;
-    }
-    Q4TiledI8MultiArgs args{};
-    args.count = count;
-    uint32_t tot_nt = 0u;
-    for (uint32_t i = 0u; i < count; ++i) {
-        args.w[i] = ps[i]->w; args.sc[i] = (const uint16_t *)ps[i]->suh;
-        args.y[i] = ys[i]; args.N[i] = ps[i]->N; args.nt_off[i] = tot_nt;
-        tot_nt += (ps[i]->N >> 4u);
-    }
-    args.nt_off[count] = tot_nt;
-    const uint32_t K = ps[0]->K;
-    const bool use_8w = (tot_nt <= 128u && (K >> 5u) >= 32u);
-    if (M > 32u) {
-        bool all_n64 = true;
-        for (uint32_t i = 0u; i < count && all_n64; ++i) if ((args.N[i] & 63u) != 0u) all_n64 = false;
-        if (all_n64) {
-            q4_tp2_a4_multi_m64_k<OUT_F32><<<dim3(tot_nt >> 2u, (M + 63u) >> 6u), 256, 0, stream>>>(x_bf16, args, M, K);
-            return;
-        }
-    }
-    if (M <= 8u) {
-        if (use_8w) q4_tp2_a4_multi_m16_k<OUT_F32, 8, 8><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K);
-        else        q4_tp2_a4_multi_m16_k<OUT_F32, 4, 8><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K);
-    } else if (M <= 16u) {
-        if (use_8w) q4_tp2_a4_multi_m16_k<OUT_F32, 8, 16><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K);
-        else        q4_tp2_a4_multi_m16_k<OUT_F32, 4, 16><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K);
-    } else {
-        dim3 g(tot_nt, (M + 31u) >> 5u);
-        if (use_8w) q4_tp2_a4_multi_m32_k<OUT_F32, 8><<<g, 256, 0, stream>>>(x_bf16, args, M, K);
-        else        q4_tp2_a4_multi_m32_k<OUT_F32, 4><<<g, 128, 0, stream>>>(x_bf16, args, M, K);
-    }
-}
+#include "q4_tp2_affine4_fused.hpp"
 
 /* Fused branch-1 dyn_conv + residual update + next RMSNorm (1 launch instead of 2; D=2048). */
 __global__ void __launch_bounds__(256) q4_tp2_df_dyn_conv_rms_k(

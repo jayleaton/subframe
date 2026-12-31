@@ -171,7 +171,7 @@ static void q4_tp2_moe_decode_verify_impl(
     const uint32_t e_tot = experts + 1u;
     const uint32_t max_u = (e_tot < pairs) ? e_tot : pairs;
     const uint32_t chunk = (rows > 16u) ? 16u : 0u;
-    const uint32_t xcap = (chunk != 0u) ? (pairs / chunk + 1u) : 0u;
+    const uint32_t xcap = (chunk != 0u) ? (pairs / chunk + 8u) : 8u;
     const uint32_t grid_y = max_u + xcap;
     uint32_t sk_gu = (rows <= 16u) ? 4u : 2u;
     while (sk_gu > 1u && (d % (sk_gu * 128u)) != 0u) sk_gu >>= 1u;

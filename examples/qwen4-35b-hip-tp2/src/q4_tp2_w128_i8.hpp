@@ -473,11 +473,11 @@ static inline int q4_tp2_w128_dispatch(
         else if (use_8w)        q4_tp2_w128_fp16_k<OUT_F32, 8, 2, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
         else                    q4_tp2_w128_fp16_k<OUT_F32, 4, 2, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     } else if (M <= 48u) {
-        if (all_n32 && !use_8w) q4_tp2_w128_m64_nt2_bf16_k<OUT_F32, 4, 3><<<tot_nt >> 1u, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        if (all_n32)            q4_tp2_w128_m64_nt2_bf16_k<OUT_F32, 4, 3><<<tot_nt >> 1u, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
         else if (use_8w)        q4_tp2_w128_m64_bf16_k<OUT_F32, 4><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
         else                    q4_tp2_w128_m64_bf16_k<OUT_F32, 2><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     } else {
-        if (all_n32 && !use_8w) q4_tp2_w128_m64_nt2_bf16_k<OUT_F32, 4, 4><<<tot_nt >> 1u, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        if (all_n32)            q4_tp2_w128_m64_nt2_bf16_k<OUT_F32, 4, 4><<<tot_nt >> 1u, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
         else if (use_8w)        q4_tp2_w128_m64_bf16_k<OUT_F32, 4><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
         else                    q4_tp2_w128_m64_bf16_k<OUT_F32, 2><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     }

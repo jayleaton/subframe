@@ -14,9 +14,10 @@
 #include "q4_hip_moe.hpp"
 #include "q4_hip_dflash.hpp"
 #include "q4_w10_setup.hpp"
+#include "q4_hip_fast_proj.hpp"
+#include "q4_hip_logits_pruned.hpp"
 #include "q4_hip_pp2.hpp"
 #include "../../qwen4-35b-hip-tp2/src/q4_tp2_comm.hpp"
-#include "../../qwen4-35b-hip-tp2/src/q4_tp2_shard.hpp"
 
 #include <chrono>
 #include <vector>
@@ -182,17 +183,42 @@ static void q4_hip_clear_graphs(Q4Backend *be) {
     }
 }
 
+/* Lookup cached graph or allocate eviction slot (1-shot prefills excluded upstream via graph_ok). */
+static inline int q4_graph_lookup_or_plan(
+    Q4Backend *be, const Q4GraphKey &key, int *out_found, int *out_slot
+) {
+    int found = -1, free_idx = -1;
+    for (uint32_t g = 0u; g < Q4_GRAPH_CACHE_CAP; ++g) {
+        if (be->graphs[g].key.valid && memcmp(&be->graphs[g].key, &key, sizeof(key)) == 0) { found = (int)g; break; }
+        if (free_idx < 0 && !be->graphs[g].key.valid) free_idx = (int)g;
+    }
+    *out_found = found;
+    if (found >= 0) { *out_slot = found; return 1; }
+    if (free_idx < 0) {
+        free_idx = (int)(be->graph_evict_next % Q4_GRAPH_CACHE_CAP);
+        be->graph_evict_next = (be->graph_evict_next + 1u) % Q4_GRAPH_CACHE_CAP;
+    }
+    *out_slot = free_idx;
+    return 1;
+}
+
 static SfStatus q4_load_hc(
     const Q4StIndex *st, const char *prefix, int has_inject,
-    Q4DevHc *hc, size_t *bytes, char *err, size_t err_cap
+    Q4DevHc *hc, Q4FastLoadCtx *fl, hipStream_t stream,
+    size_t *bytes, char *err, size_t err_cap
 ) {
     char key[256];
     hc->has_inject = (uint32_t)has_inject;
     snprintf(key, sizeof(key), "%s.hc_norm.weight", prefix);
-    SfStatus s = q4_upload_f32_vec(st, key, 0u, 8192u, 1, &hc->hc_norm, bytes, err, err_cap);
+    SfStatus s = q4_upload_f32_vec_fast(st, key, 0u, 8192u, 1, &hc->hc_norm, fl, stream, bytes, err, err_cap);
     if (s != SF_OK) return s;
 
-    /* Prefer Wave 10 packed INT8 WMMA HC weights (zero duplicate VRAM when present) */
+    /* Prefer GPU-quantized Wave 10 packed INT8 WMMA HC weights (zero duplicate VRAM). */
+    if (fl != nullptr && stream != nullptr) {
+        s = q4_w10_load_hc_weights_gpu(st, prefix, has_inject, &hc->w10, fl, stream, bytes, err, err_cap);
+        if (s != SF_OK) return s;
+        if (hc->w10.dn_q != nullptr) return SF_OK;
+    }
     s = q4_w10_load_hc_weights(st, prefix, has_inject, &hc->w10, bytes, err, err_cap);
     if (s != SF_OK) return s;
     if (hc->w10.dn_q != nullptr) return SF_OK;
@@ -207,101 +233,6 @@ static SfStatus q4_load_hc(
     }
     snprintf(key, sizeof(key), "%s.input_mix_weight_up", prefix);
     return q4_upload_proj_hc_i8(st, key, &hc->up, bytes, err, err_cap);
-}
-
-static SfStatus q4_load_moe_experts(
-    const Q4StIndex *st, uint32_t layer_id, uint32_t e_count, uint32_t tp_size, uint32_t tp_rank,
-    Q4DevMoe *moe, size_t *bytes, char *err, size_t err_cap
-) {
-    char key[256];
-    Q4TensorView g0{}, d0{};
-    snprintf(key, sizeof(key), "layers.%u.mlp.experts.0.gate_proj.trellis", layer_id);
-    if (!q4_st_find_lm(st, key, &g0)) {
-        snprintf(err, err_cap, "missing %s", key);
-        return SF_ERR_WEIGHTS;
-    }
-    snprintf(key, sizeof(key), "layers.%u.mlp.experts.0.down_proj.trellis", layer_id);
-    if (!q4_st_find_lm(st, key, &d0)) {
-        snprintf(err, err_cap, "missing %s", key);
-        return SF_ERR_WEIGHTS;
-    }
-    const uint32_t kt_gu = (uint32_t)g0.shape[0];
-    const uint32_t nt_gu_full = (uint32_t)g0.shape[1];
-    const uint32_t nt_gu_loc = nt_gu_full / tp_size;
-    const size_t gu_tb = (size_t)g0.shape[2] * 2u;
-    const size_t gu_stride = g0.nbytes / tp_size;
-    const size_t dn_stride = d0.nbytes / tp_size;
-    const size_t k_f16 = 2048u * 2u;
-    const size_t i_full = (size_t)nt_gu_full * 16u;
-    const size_t i_loc = i_full / tp_size;
-    const size_t i_f16 = i_loc * 2u;
-
-    moe->expert_start = 0u;
-    moe->expert_count = e_count;
-    moe->gu_k_bits = (uint32_t)(g0.shape[2] / 16u);
-    moe->dn_k_bits = (uint32_t)(d0.shape[2] / 16u);
-    moe->gu_trellis_stride = gu_stride;
-    moe->dn_trellis_stride = dn_stride;
-
-    std::vector<uint8_t> gt(gu_stride * e_count), ut(gu_stride * e_count), dt(dn_stride * e_count);
-    std::vector<uint8_t> gs(k_f16 * e_count), gv(i_f16 * e_count);
-    std::vector<uint8_t> us(k_f16 * e_count), uv(i_f16 * e_count);
-    std::vector<uint8_t> ds(i_f16 * e_count), dv(k_f16 * e_count);
-
-    for (uint32_t e = 0u; e < e_count; ++e) {
-        Q4TensorView tv{};
-        auto find_part = [&](const char *proj, const char *part, size_t expect) -> SfStatus {
-            snprintf(key, sizeof(key), "layers.%u.mlp.experts.%u.%s.%s", layer_id, e, proj, part);
-            if (!q4_st_find_lm(st, key, &tv) || tv.nbytes != expect) {
-                snprintf(err, err_cap, "missing/size-mismatch %s", key);
-                return SF_ERR_WEIGHTS;
-            }
-            return SF_OK;
-        };
-        auto copy_gu = [&](const char *proj, uint8_t *dst) -> SfStatus {
-            SfStatus st_f = find_part(proj, "trellis", g0.nbytes);
-            if (st_f != SF_OK) return st_f;
-            if (tp_size == 1u) {
-                memcpy(dst, tv.data, gu_stride);
-            } else {
-                for (uint32_t kt = 0u; kt < kt_gu; ++kt) {
-                    const uint8_t *src = tv.data + ((size_t)kt * nt_gu_full + tp_rank * nt_gu_loc) * gu_tb;
-                    memcpy(dst + (size_t)kt * nt_gu_loc * gu_tb, src, (size_t)nt_gu_loc * gu_tb);
-                }
-            }
-            return SF_OK;
-        };
-        SfStatus s;
-        if ((s = copy_gu("gate_proj", gt.data() + (size_t)e * gu_stride)) != SF_OK) return s;
-        if ((s = find_part("gate_proj", "suh", k_f16)) != SF_OK) return s;
-        memcpy(gs.data() + (size_t)e * k_f16, tv.data, k_f16);
-        if ((s = find_part("gate_proj", "svh", i_full * 2u)) != SF_OK) return s;
-        memcpy(gv.data() + (size_t)e * i_f16, tv.data + tp_rank * i_f16, i_f16);
-
-        if ((s = copy_gu("up_proj", ut.data() + (size_t)e * gu_stride)) != SF_OK) return s;
-        if ((s = find_part("up_proj", "suh", k_f16)) != SF_OK) return s;
-        memcpy(us.data() + (size_t)e * k_f16, tv.data, k_f16);
-        if ((s = find_part("up_proj", "svh", i_full * 2u)) != SF_OK) return s;
-        memcpy(uv.data() + (size_t)e * i_f16, tv.data + tp_rank * i_f16, i_f16);
-
-        if ((s = find_part("down_proj", "trellis", d0.nbytes)) != SF_OK) return s;
-        memcpy(dt.data() + (size_t)e * dn_stride, tv.data + tp_rank * dn_stride, dn_stride);
-        if ((s = find_part("down_proj", "suh", i_full * 2u)) != SF_OK) return s;
-        memcpy(ds.data() + (size_t)e * i_f16, tv.data + tp_rank * i_f16, i_f16);
-        if ((s = find_part("down_proj", "svh", k_f16)) != SF_OK) return s;
-        memcpy(dv.data() + (size_t)e * k_f16, tv.data, k_f16);
-    }
-
-    SfStatus s;
-    if ((s = q4_upload_raw(gt.data(), gt.size(), &moe->exp_gate_trellis, bytes, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_upload_raw(gs.data(), gs.size(), &moe->exp_gate_suh, bytes, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_upload_raw(gv.data(), gv.size(), &moe->exp_gate_svh, bytes, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_upload_raw(ut.data(), ut.size(), &moe->exp_up_trellis, bytes, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_upload_raw(us.data(), us.size(), &moe->exp_up_suh, bytes, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_upload_raw(uv.data(), uv.size(), &moe->exp_up_svh, bytes, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_upload_raw(dt.data(), dt.size(), &moe->exp_dn_trellis, bytes, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_upload_raw(ds.data(), ds.size(), &moe->exp_dn_suh, bytes, err, err_cap)) != SF_OK) return s;
-    return q4_upload_raw(dv.data(), dv.size(), &moe->exp_dn_svh, bytes, err, err_cap);
 }
 
 static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
@@ -340,7 +271,7 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
         || (s = am(&be->d_hc_act, (size_t)M * 256u)) != SF_OK
         || (s = am(&be->d_hc_inj, (size_t)2u * M * 4u)) != SF_OK
         || (s = am(&be->d_hc_done, 32u)) != SF_OK) return s;
-    Q4_HIP_CK(hipMemset(be->d_hc_done, 0, 32u * sizeof(uint32_t)), err, err_cap);
+    Q4_HIP_CK(hipMemsetAsync(be->d_hc_done, 0, 32u * sizeof(uint32_t), be->stream), err, err_cap);
     if ((s = am(&be->d_hc_up, (size_t)64u * 4u * D)) != SF_OK || (s = am(&be->d_mixed, (size_t)M * D)) != SF_OK
         || (s = am(&be->d_branch_bf16, (size_t)M * D)) != SF_OK || (s = am(&be->d_branch_f32, (size_t)M_f32 * D)) != SF_OK
         || (s = am(&be->d_xh, (size_t)64u * 8192u)) != SF_OK) return s;
@@ -349,7 +280,7 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     for (int bi = 0; bi < 2; ++bi) {
         Q4_HIP_CK(hipHostMalloc((void **)&be->h_ple_pinned_buf[bi], (size_t)M * D * 2u, 0), err, err_cap);
         if ((s = am(&be->d_ple_emb_buf[bi], (size_t)M * D)) != SF_OK) return s;
-        Q4_HIP_CK(hipMemset(be->d_ple_emb_buf[bi], 0, (size_t)M * D * 2u), err, err_cap);
+        Q4_HIP_CK(hipMemsetAsync(be->d_ple_emb_buf[bi], 0, (size_t)M * D * 2u, be->stream), err, err_cap);
     }
     be->h_ple_pinned = be->h_ple_pinned_buf[0];
     be->d_ple_emb = be->d_ple_emb_buf[0];
@@ -409,21 +340,29 @@ static SfStatus q4_hip_load_all_weights(
 ) {
     const uint32_t tp = (be->topo.tp_size > 1u) ? be->topo.tp_size : 1u;
     const uint32_t rank = be->topo.tp_rank;
-    (void)model_dir;
     size_t *vb = &be->weight_vram_bytes;
     *vb = 0u;
+    q4_fast_load_madvise(st);
+    Q4ShardWarmer warmer;
+    warmer.start(model_dir, st);
+    Q4FastLoadCtx fl;
+    fl.init();
+    struct Q4FlGuard {
+        Q4FastLoadCtx *p; hipStream_t s;
+        ~Q4FlGuard() { p->destroy(s); }
+    } fl_guard{ &fl, be->stream };
 
     /* 1. Embeddings (BF16 or INT8_W32) */
     Q4TensorView tv_emb{}, tv_esc{};
     if (q4_st_find_lm(st, "embed_tokens.int8_w32", &tv_emb)
         && q4_st_find_lm(st, "embed_tokens.int8_w32_scales", &tv_esc)) {
         be->embed_kind = Q4_PROJ_INT8_W32;
-        SfStatus s = q4_upload_raw(tv_emb.data, tv_emb.nbytes, &be->embed_w, vb, err, err_cap);
+        SfStatus s = fl.upload_parallel_async(tv_emb.data, tv_emb.nbytes, &be->embed_w, be->stream, vb, err, err_cap);
         if (s != SF_OK) return s;
-        if ((s = q4_upload_raw(tv_esc.data, tv_esc.nbytes, &be->embed_scales, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = fl.upload_small_async(tv_esc.data, tv_esc.nbytes, &be->embed_scales, be->stream, vb, err, err_cap)) != SF_OK) return s;
     } else if (q4_st_find_lm(st, "embed_tokens.weight", &tv_emb)) {
         be->embed_kind = Q4_PROJ_BF16;
-        SfStatus s = q4_upload_raw(tv_emb.data, tv_emb.nbytes, &be->embed_w, vb, err, err_cap);
+        SfStatus s = fl.upload_parallel_async(tv_emb.data, tv_emb.nbytes, &be->embed_w, be->stream, vb, err, err_cap);
         if (s != SF_OK) return s;
     } else { snprintf(err, err_cap, "missing embed_tokens"); return SF_ERR_WEIGHTS; }
 
@@ -440,16 +379,16 @@ static SfStatus q4_hip_load_all_weights(
         be->ple.enabled = 1u;
         be->ple.layer_id = ple_lid;
         snprintf(k2, sizeof(k2), "layers.%u.ple.value_proj.weight", ple_lid);
-        SfStatus s = q4_upload_stacked_f16_proj(st, k1, k2, &be->ple.kv_proj, vb, err, err_cap);
+        SfStatus s = q4_upload_stacked_f16_proj_fast(st, k1, k2, &be->ple.kv_proj, &fl, be->stream, vb, err, err_cap);
         if (s != SF_OK) return s;
         snprintf(k1, sizeof(k1), "layers.%u.ple.norm_key.weight", ple_lid);
-        if ((s = q4_upload_f32_vec(st, k1, 0u, 8192u, 1, &be->ple.key_norm, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_upload_f32_vec_fast(st, k1, 0u, 8192u, 1, &be->ple.key_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         snprintf(k1, sizeof(k1), "layers.%u.ple.norm_query.weight", ple_lid);
-        if ((s = q4_upload_f32_vec(st, k1, 0u, 8192u, 1, &be->ple.query_norm, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_upload_f32_vec_fast(st, k1, 0u, 8192u, 1, &be->ple.query_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         snprintf(k1, sizeof(k1), "layers.%u.ple.norm_conv.weight", ple_lid);
-        if ((s = q4_upload_f32_vec(st, k1, 0u, 8192u, 1, &be->ple.conv_norm, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_upload_f32_vec_fast(st, k1, 0u, 8192u, 1, &be->ple.conv_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         snprintf(k1, sizeof(k1), "layers.%u.ple.conv1d.weight", ple_lid);
-        if ((s = q4_upload_f32_vec(st, k1, 0u, 8192u * 4u, 0, &be->ple.conv_w, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_upload_f32_vec_fast(st, k1, 0u, 8192u * 4u, 0, &be->ple.conv_w, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         be->st_ref = st;
     }
 
@@ -462,9 +401,9 @@ static SfStatus q4_hip_load_all_weights(
         char pfx[128];
         SfStatus s;
         snprintf(pfx, sizeof(pfx), "layers.%u.attn_hyper_connection", i);
-        if ((s = q4_load_hc(st, pfx, 1, &L->ahc, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_load_hc(st, pfx, 1, &L->ahc, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp_hyper_connection", i);
-        if ((s = q4_load_hc(st, pfx, 1, &L->mhc, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_load_hc(st, pfx, 1, &L->mhc, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
 
         if (!L->is_full_attn) {
             /* GDN: TP=2 shards Q[2048]->1024, K[2048]->1024, V[4096]->2048, Z[4096]->2048, A/B[32]->16 */
@@ -476,15 +415,15 @@ static SfStatus q4_hip_load_all_weights(
             Q4SliceSpan z_sp = { rank * be->gdn_vw, be->gdn_vw };
             Q4SliceSpan ab_sp = { rank * be->gdn_v_heads, be->gdn_v_heads };
             snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.in_proj_qkv", i);
-            if ((s = q4_upload_proj(st, pfx, 1, (tp > 1u) ? qkv_sp : nullptr, (tp > 1u) ? 3u : 0u, 0u, 0u, &L->gdn.in_qkv, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, (tp > 1u) ? qkv_sp : nullptr, (tp > 1u) ? 3u : 0u, 0u, 0u, &L->gdn.in_qkv, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.in_proj_z", i);
-            if ((s = q4_upload_proj(st, pfx, 1, (tp > 1u) ? &z_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->gdn.in_z, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, (tp > 1u) ? &z_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->gdn.in_z, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.in_proj_a", i);
-            if ((s = q4_upload_proj(st, pfx, 1, (tp > 1u) ? &ab_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->gdn.in_a, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, (tp > 1u) ? &ab_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->gdn.in_a, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.in_proj_b", i);
-            if ((s = q4_upload_proj(st, pfx, 1, (tp > 1u) ? &ab_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->gdn.in_b, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, (tp > 1u) ? &ab_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->gdn.in_b, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.out_proj", i);
-            if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, rank * be->gdn_vw, (tp > 1u) ? be->gdn_vw : 0u, &L->gdn.out_proj, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, nullptr, 0u, rank * be->gdn_vw, (tp > 1u) ? be->gdn_vw : 0u, &L->gdn.out_proj, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
 
             /* Slice conv1d.weight [8192, 4] matching Q|K|V spans */
             snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.conv1d.weight", i);
@@ -503,69 +442,84 @@ static SfStatus q4_hip_load_all_weights(
                 }
             }
             void *dc = nullptr;
-            if ((s = q4_upload_raw(cl.data(), cl.size() * sizeof(float), &dc, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = fl.upload_small_async(cl.data(), cl.size() * sizeof(float), &dc, be->stream, vb, err, err_cap)) != SF_OK) return s;
             L->gdn.conv_w = (float *)dc;
 
             snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.A_log", i);
-            if ((s = q4_upload_f32_vec(st, pfx, rank * be->gdn_v_heads, be->gdn_v_heads, 0, &L->gdn.a_log, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_f32_vec_fast(st, pfx, rank * be->gdn_v_heads, be->gdn_v_heads, 0, &L->gdn.a_log, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.dt_bias", i);
-            if ((s = q4_upload_f32_vec(st, pfx, rank * be->gdn_v_heads, be->gdn_v_heads, 0, &L->gdn.dt_bias, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_f32_vec_fast(st, pfx, rank * be->gdn_v_heads, be->gdn_v_heads, 0, &L->gdn.dt_bias, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.linear_attn.norm.weight", i);
-            if ((s = q4_upload_f32_vec(st, pfx, 0u, 128u, 0 /* direct, NOT +1 */, &L->gdn.norm_w, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_f32_vec_fast(st, pfx, 0u, 128u, 0 /* direct, NOT +1 */, &L->gdn.norm_w, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         } else {
             /* QSA: TP=2 shards Q[8192]->4096 (8 heads+gates), K/V[512]->256 (1 KV head), O row-sliced */
             Q4SliceSpan q_sp = { rank * be->qsa_q_heads * 512u, be->qsa_q_heads * 512u };
             Q4SliceSpan kv_sp = { rank * be->qsa_kv_heads * 256u, be->qsa_kv_heads * 256u };
             snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.q_proj", i);
-            if ((s = q4_upload_proj(st, pfx, 1, (tp > 1u) ? &q_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->qsa.q_proj, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, (tp > 1u) ? &q_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->qsa.q_proj, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.k_proj", i);
-            if ((s = q4_upload_proj(st, pfx, 1, (tp > 1u) ? &kv_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->qsa.k_proj, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, (tp > 1u) ? &kv_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->qsa.k_proj, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.v_proj", i);
-            if ((s = q4_upload_proj(st, pfx, 1, (tp > 1u) ? &kv_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->qsa.v_proj, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, (tp > 1u) ? &kv_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->qsa.v_proj, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.o_proj", i);
-            if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, rank * be->qsa_q_heads * 256u, (tp > 1u) ? (be->qsa_q_heads * 256u) : 0u, &L->qsa.o_proj, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, nullptr, 0u, rank * be->qsa_q_heads * 256u, (tp > 1u) ? (be->qsa_q_heads * 256u) : 0u, &L->qsa.o_proj, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.indexer.index_qk_proj", i);
-            if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, 0u, 0u, &L->qsa.idx_qkv, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_proj_fast(st, pfx, 1, nullptr, 0u, 0u, 0u, &L->qsa.idx_qkv, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.q_norm.weight", i);
-            if ((s = q4_upload_f32_vec(st, pfx, 0u, 256u, 1, &L->qsa.q_norm, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_f32_vec_fast(st, pfx, 0u, 256u, 1, &L->qsa.q_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.k_norm.weight", i);
-            if ((s = q4_upload_f32_vec(st, pfx, 0u, 256u, 1, &L->qsa.k_norm, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_f32_vec_fast(st, pfx, 0u, 256u, 1, &L->qsa.k_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.indexer.q_layernorm.weight", i);
-            if ((s = q4_upload_f32_vec(st, pfx, 0u, 128u, 1, &L->qsa.iq_norm, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_f32_vec_fast(st, pfx, 0u, 128u, 1, &L->qsa.iq_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
             snprintf(pfx, sizeof(pfx), "layers.%u.self_attn.indexer.k_layernorm.weight", i);
-            if ((s = q4_upload_f32_vec(st, pfx, 0u, 128u, 1, &L->qsa.ik_norm, vb, err, err_cap)) != SF_OK) return s;
+            if ((s = q4_upload_f32_vec_fast(st, pfx, 0u, 128u, 1, &L->qsa.ik_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         }
 
         /* MoE: Router replicated, shared_expert split 512->256 on TP=2, routed experts EP2 (128/rank) */
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp.gate", i);
-        if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, 0u, 0u, &L->moe.router, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_upload_proj_fast(st, pfx, 1, nullptr, 0u, 0u, 0u, &L->moe.router, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp.shared_expert_gate", i);
-        if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, 0u, 0u, &L->moe.sh_gate, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_upload_proj_fast(st, pfx, 1, nullptr, 0u, 0u, 0u, &L->moe.sh_gate, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         Q4SliceSpan sh_sp = { rank * be->sh_inter_local, be->sh_inter_local };
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp.shared_expert.gate_proj", i);
-        if ((s = q4_upload_proj(st, pfx, 1, (tp > 1u) ? &sh_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->moe.sh_gate_proj, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_upload_proj_fast(st, pfx, 1, (tp > 1u) ? &sh_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->moe.sh_gate_proj, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp.shared_expert.up_proj", i);
-        if ((s = q4_upload_proj(st, pfx, 1, (tp > 1u) ? &sh_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->moe.sh_up_proj, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_upload_proj_fast(st, pfx, 1, (tp > 1u) ? &sh_sp : nullptr, (tp > 1u) ? 1u : 0u, 0u, 0u, &L->moe.sh_up_proj, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         snprintf(pfx, sizeof(pfx), "layers.%u.mlp.shared_expert.down_proj", i);
-        if ((s = q4_upload_proj(st, pfx, 1, nullptr, 0u, rank * be->sh_inter_local, (tp > 1u) ? be->sh_inter_local : 0u, &L->moe.sh_down_proj, vb, err, err_cap)) != SF_OK) return s;
-
-        if ((s = q4_load_moe_experts(st, i, be->cfg.num_experts, tp, rank, &L->moe, vb, err, err_cap)) != SF_OK) return s;
-        if ((s = q4_w10_build_moe_table(st, i, be->sh_inter_local, &L->moe, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_upload_proj_fast(st, pfx, 1, nullptr, 0u, rank * be->sh_inter_local, (tp > 1u) ? be->sh_inter_local : 0u, &L->moe.sh_down_proj, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
     }
 
     /* 4. Final HC mixer + lm_head (terminal PP stage only; 50/50 column-sharded on TP=2) */
     SfStatus s = SF_OK;
     if (be->has_lm_head) {
-        if ((s = q4_load_hc(st, "hyper_connection_mixer", 0, &be->final_hc, vb, err, err_cap)) != SF_OK) return s;
+        if ((s = q4_load_hc(st, "hyper_connection_mixer", 0, &be->final_hc, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
         Q4SliceSpan lm_sp = { be->vocab_start, be->vocab_local };
-        s = q4_upload_proj(st, "lm_head", 0, (tp > 1u) ? &lm_sp : nullptr, (tp > 1u) ? 1u : 0u,
-                           0u, 0u, &be->lm_head, vb, err, err_cap);
+        s = q4_upload_proj_fast(st, "lm_head", 0, (tp > 1u) ? &lm_sp : nullptr, (tp > 1u) ? 1u : 0u,
+                                0u, 0u, &be->lm_head, &fl, be->stream, vb, err, err_cap);
         if (s != SF_OK) return s;
     }
+
+    /* 5. Pure uninterrupted 40-layer double-buffered pinned async MoE slab stream (zero stream-0 stalls!) */
+    for (uint32_t i = be->layer_start; i < be->layer_end; ++i) {
+        if ((s = q4_load_moe_experts_fast(st, i, be->cfg.num_experts, tp, rank, &be->layers[i].moe, &fl, be->stream, vb, err, err_cap)) != SF_OK) return s;
+    }
+    for (uint32_t i = be->layer_start; i < be->layer_end; ++i) {
+        if ((s = q4_w10_build_moe_table(st, i, be->sh_inter_local, &be->layers[i].moe, vb, err, err_cap, be->stream, &fl)) != SF_OK) return s;
+    }
+    warmer.finish();
+    fl.destroy(be->stream);
 
     /* 5. Convert 8-bit EXL3 GDN/QSA/PLE dense projections to W128 uint4 tiled INT8; fallbacks to W32. */
     float *d_wtmp = nullptr;
     size_t d_wtmp_cap = 0u;
+    std::vector<void *> defer_free;
+    auto flush_defer = [&]() -> SfStatus {
+        if (defer_free.empty()) return SF_OK;
+        Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
+        for (void *ptr : defer_free) (void)hipFree(ptr);
+        defer_free.clear();
+        return SF_OK;
+    };
     for (uint32_t i = be->layer_start; i < be->layer_end; ++i) {
         Q4DevLayer *L = &be->layers[i];
         Q4DevProj *ps[8];
@@ -574,7 +528,8 @@ static SfStatus q4_hip_load_all_weights(
         Q4DevProj *p128[8]; int n128 = 0;
         if (!L->is_full_attn) { p128[n128++] = &L->gdn.in_qkv; p128[n128++] = &L->gdn.in_z; p128[n128++] = &L->gdn.out_proj; }
         else { p128[n128++] = &L->qsa.q_proj; p128[n128++] = &L->qsa.k_proj; p128[n128++] = &L->qsa.v_proj; p128[n128++] = &L->qsa.o_proj; p128[n128++] = &L->qsa.idx_qkv; }
-        for (int j = 0; j < n128; ++j) if ((s = q4_convert_proj_to_tiled_i8_w128(p128[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+        for (int j = 0; j < n128; ++j) if ((s = q4_convert_proj_to_tiled_i8_w128(p128[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto cvt_done;
+        if (((i - be->layer_start) & 7u) == 7u && (s = flush_defer()) != SF_OK) goto cvt_done;
 #endif
         if (!L->ahc.w10.dn_q) { ps[np++] = &L->ahc.down; ps[np++] = &L->ahc.up; }
         if (!L->mhc.w10.dn_q) { ps[np++] = &L->mhc.down; ps[np++] = &L->mhc.up; }
@@ -584,11 +539,13 @@ static SfStatus q4_hip_load_all_weights(
 #ifdef Q4_ENABLE_TP2
     if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
 #else
-    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto cvt_done;
+    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto cvt_done;
 #endif
     if (be->has_lm_head && !be->final_hc.w10.dn_q && ((s = q4_convert_proj_to_tiled_i8(&be->final_hc.down, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
         || (s = q4_convert_proj_to_tiled_i8(&be->final_hc.up, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK)) goto cvt_done;
+    s = flush_defer();
 cvt_done:
+    if (!defer_free.empty()) { (void)hipStreamSynchronize(be->stream); for (void *ptr : defer_free) (void)hipFree(ptr); }
     if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     return s;
 }

@@ -40,6 +40,10 @@ typedef struct Q4PlePool {
     const uint8_t  *pf_mmap;
     uint64_t        pf_file_size;
     int             pf_fd;
+    char          **evict_paths;
+    uint32_t        evict_count;
+    _Atomic int     evict_claimed;
+    _Atomic int     evict_done;
     pthread_mutex_t mu;
     pthread_cond_t  cv_work;
     pthread_cond_t  cv_done;
@@ -72,8 +76,36 @@ static uint64_t q4_read_mem_available_bytes(void) {
     return avail_kb * 1024ull;
 }
 
+static void q4_evict_shard_paths(char **paths, uint32_t count) {
+#ifdef POSIX_FADV_DONTNEED
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (paths[i] == NULL) continue;
+        int fd = open(paths[i], O_RDONLY);
+        if (fd >= 0) {
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            close(fd);
+        }
+    }
+#else
+    (void)paths;
+    (void)count;
+#endif
+}
+
 static void *q4_ple_prefetch_main(void *arg) {
     Q4PlePool *p = (Q4PlePool *)arg;
+    /* Evict GPU weight shards asynchronously before warming PLE so cold boot doesn't stall. */
+    if (p->evict_count > 0u) {
+        if (atomic_exchange_explicit(&p->evict_claimed, 1, memory_order_acq_rel) == 0) {
+            q4_evict_shard_paths(p->evict_paths, p->evict_count);
+            atomic_store_explicit(&p->evict_done, 1, memory_order_release);
+        } else {
+            while (!atomic_load_explicit(&p->evict_done, memory_order_acquire)
+                   && !atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) {
+                usleep(2000);
+            }
+        }
+    }
     uint8_t *buf = (uint8_t *)malloc((size_t)Q4_PLE_PF_CHUNK);
     if (buf == NULL) return NULL;
     const long pg = sysconf(_SC_PAGESIZE);
@@ -273,6 +305,12 @@ void q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir) {
     free(idx->buckets);
     idx->buckets = NULL;
     idx->bucket_mask = 0u;
+    Q4PlePool *pool = (Q4PlePool *)idx->ple_pool;
+    char **deferred = NULL;
+    uint32_t def_n = 0u;
+    if (pool != NULL && model_dir != NULL && idx->num_shards > 0u) {
+        deferred = (char **)calloc(idx->num_shards, sizeof(char *));
+    }
     for (uint32_t i = 0u; i < idx->num_shards; ++i) {
         sf_mmap_close(&idx->shards[i].mmap);
 #ifdef POSIX_FADV_DONTNEED
@@ -280,10 +318,18 @@ void q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir) {
             char spath[1024];
             int n = snprintf(spath, sizeof(spath), "%s/%s", model_dir, idx->shards[i].filename);
             if (n > 0 && (size_t)n < sizeof(spath)) {
-                int fd = open(spath, O_RDONLY);
-                if (fd >= 0) {
-                    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-                    close(fd);
+                if (deferred != NULL) {
+                    char *dup = (char *)malloc((size_t)n + 1u);
+                    if (dup != NULL) {
+                        memcpy(dup, spath, (size_t)n + 1u);
+                        deferred[def_n++] = dup;
+                    }
+                } else {
+                    int fd = open(spath, O_RDONLY);
+                    if (fd >= 0) {
+                        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                        close(fd);
+                    }
                 }
             }
         }
@@ -291,6 +337,16 @@ void q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir) {
         (void)model_dir;
 #endif
         free(idx->shards[i].filename);
+    }
+    if (deferred != NULL) {
+        if (def_n > 0u) {
+            pool->evict_paths = deferred;
+            pool->evict_count = def_n;
+            atomic_store_explicit(&pool->evict_claimed, 0, memory_order_relaxed);
+            atomic_store_explicit(&pool->evict_done, 0, memory_order_relaxed);
+        } else {
+            free(deferred);
+        }
     }
     free(idx->shards);
     idx->shards = NULL;
@@ -304,6 +360,12 @@ void q4_ple_pool_destroy(Q4StIndex *idx) {
         atomic_store_explicit(&p->pf_stop, 1, memory_order_relaxed);
         for (uint32_t i = 0u; i < p->pf_started; ++i) {
             pthread_join(p->pf_threads[i], NULL);
+        }
+        if (p->evict_paths != NULL) {
+            for (uint32_t i = 0u; i < p->evict_count; ++i) free(p->evict_paths[i]);
+            free(p->evict_paths);
+            p->evict_paths = NULL;
+            p->evict_count = 0u;
         }
         q4_st_gather_ple_wait(idx);
         pthread_mutex_lock(&p->mu);

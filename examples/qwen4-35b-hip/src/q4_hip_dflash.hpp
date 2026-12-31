@@ -54,6 +54,9 @@ struct Q4DfProposeArgs {
     uint32_t  anchors[8];
     uint32_t  slot_pos0[8];
     float     slot_temp[8];
+    float     slot_top_p[8];
+    float     slot_min_p[8];
+    uint32_t  slot_top_k[8];
     uint64_t  slot_seed[8];
     uint16_t *k_cache[8];
     uint16_t *v_cache[8];
@@ -234,7 +237,7 @@ static SfStatus q4_df_upload_int8(
     return SF_OK;
 }
 
-static SfStatus q4_df_upload_norm(
+static inline SfStatus q4_df_upload_norm(
     const Q4StIndex *st, const char *name, uint32_t n, float **out_dev,
     size_t *total_bytes, char *err, size_t err_cap
 ) {

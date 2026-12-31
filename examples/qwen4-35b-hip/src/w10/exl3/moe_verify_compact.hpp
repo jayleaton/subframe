@@ -17,7 +17,10 @@ namespace tf_exl3 {
 
 template <int NWORDS>
 struct RouterCompactSm {
-    __attribute__((aligned(8))) uint32_t mask[256][NWORDS];
+    uint32_t row_mask_lo[256];
+    uint32_t row_mask_hi[256];
+    uint32_t row_exp_lo[64];
+    uint32_t row_exp_hi[64];
     uint32_t active_bits[8];
     uint32_t sh_items[8];
     uint32_t heavy_items[320];
@@ -62,12 +65,8 @@ __device__ __forceinline__ void router_select_group_compact(
     const int slots = top_k + include_shared;
 
     for (int e = tid; e < E; e += THREADS) {
-        if constexpr (NWORDS == 2) {
-            *reinterpret_cast<uint64_t *>(&sm.mask[e][0]) = 0ull;
-        } else {
-#pragma unroll
-            for (int w = 0; w < NWORDS; ++w) sm.mask[e][w] = 0u;
-        }
+        sm.row_mask_lo[e] = 0u;
+        sm.row_mask_hi[e] = 0u;
     }
     if (tid < 8) sm.active_bits[tid] = 0u;
     if (tid == 0) {
@@ -127,10 +126,19 @@ __device__ __forceinline__ void router_select_group_compact(
             total = 0.f;
             for (int k = 0; k < top_k; ++k) total += rt_readlane(my_ev, k);
         }
+        uint32_t b_lo = (lane < 4 && lane < top_k) ? ((uint32_t)my_idx << (lane * 8)) : 0u;
+        uint32_t b_hi = (lane >= 4 && lane < top_k) ? ((uint32_t)my_idx << ((lane - 4) * 8)) : 0u;
+        b_lo |= __shfl_xor(b_lo, 2, 32);
+        b_lo |= __shfl_xor(b_lo, 1, 32);
+        b_hi |= __shfl_xor(b_hi, 2, 32);
+        b_hi |= __shfl_xor(b_hi, 1, 32);
+        if (lane == 0) sm.row_exp_lo[row] = b_lo;
+        if (lane == 4) sm.row_exp_hi[row] = b_hi;
         if (lane < top_k) {
             const int q = row * slots + lane;
             wts[q] = round_bf16(my_ev / total);
-            atomicOr(&sm.mask[my_idx][q >> 5], 1u << (q & 31));
+            if (row < 32) atomicOr(&sm.row_mask_lo[my_idx], 1u << row);
+            else          atomicOr(&sm.row_mask_hi[my_idx], 1u << (row - 32));
             atomicOr(&sm.active_bits[my_idx >> 5], 1u << (my_idx & 31));
         }
         if (lane == top_k && include_shared) {
@@ -141,33 +149,38 @@ __device__ __forceinline__ void router_select_group_compact(
     }
     __syncthreads();
 
-    const int w_hi = (M * slots + 31) >> 5;
     if (tid < E) {
         const int e = tid;
         const uint32_t abw = sm.active_bits[e >> 5];
         if (abw & (1u << (e & 31))) {
-            int cnt = 0;
-            int first_p = 0;
-            for (int w = 0; w < w_hi && w < NWORDS; ++w) {
-                const uint32_t m = sm.mask[e][w];
-                if (m) {
-                    if (cnt == 0) first_p = (w << 5) + (__ffs(m) - 1);
-                    cnt += __popc(m);
-                }
-            }
+            uint32_t m0 = sm.row_mask_lo[e];
+            uint32_t m1 = (M > 32) ? sm.row_mask_hi[e] : 0u;
+            const int cnt = __popc(m0) + __popc(m1);
+            const uint32_t pat = 0x01010101u * (uint32_t)e;
+            auto find_q = [&](int r) -> int {
+                const uint32_t x0 = sm.row_exp_lo[r] ^ pat;
+                const uint32_t z0 = (x0 - 0x01010101u) & ~x0 & 0x80808080u;
+                if (z0) return r * slots + ((__ffs(z0) - 1) >> 3);
+                const uint32_t x1 = sm.row_exp_hi[r] ^ pat;
+                const uint32_t z1 = (x1 - 0x01010101u) & ~x1 & 0x80808080u;
+                return r * slots + 4 + ((__ffs(z1) - 1) >> 3);
+            };
             if (cnt == 1) {
+                const int r = m0 ? (__ffs(m0) - 1) : (32 + __ffs(m1) - 1);
                 const int at = atomicAdd(&sm.n_single, 1);
-                sm.single_items[at] = pack_work_item(e, first_p, 1, 0);
+                sm.single_items[at] = pack_work_item(e, find_q(r), 1, 0);
             } else if (cnt > 1) {
                 const int off = atomicAdd(&sm.mem_tot, cnt);
                 int j = 0;
-                for (int w = 0; w < w_hi && w < NWORDS; ++w) {
-                    uint32_t m = sm.mask[e][w];
-                    while (m) {
-                        const int b = __ffs(m) - 1;
-                        members[off + j++] = (w << 5) + b;
-                        m &= m - 1u;
-                    }
+                while (m0) {
+                    const int r = __ffs(m0) - 1;
+                    members[off + j++] = find_q(r);
+                    m0 &= m0 - 1u;
+                }
+                while (m1) {
+                    const int r = 32 + (__ffs(m1) - 1);
+                    members[off + j++] = find_q(r);
+                    m1 &= m1 - 1u;
                 }
                 const int ch = (chunk > 0) ? chunk : cnt;
                 const int nch = (cnt + ch - 1) / ch;

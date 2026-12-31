@@ -175,8 +175,9 @@ static void q4_launch_forward_chunk(
     ep.begin(ph_ns != nullptr, stream);
     const uint32_t D = be->cfg.hidden_size;
     const int is_tp2 = (be->comm.enabled != 0u), tp2_f32 = (is_tp2 && M <= 64u) ? 1 : 0;
-    const bool use_meta = (M <= 64u && num_slots <= 8u);
-    const bool use_planar = (!use_meta && !is_tp2 && !is_verify && M >= 128u
+    const bool use_meta = (M <= 64u && num_slots <= 8u && (is_verify || M == num_slots));
+    const bool use_planar = (!use_meta && !is_tp2 && !is_verify && M > 64u
+        && (M >= 128u || be->layers[be->layer_start].gdn.out_proj.kind == Q4_PROJ_INT8_W128_TILED)
         && be->cfg.hc_count == 4u && D == 2048u && be->w10.arena != nullptr
         && be->layers[be->layer_start].ahc.w10.dn_q != nullptr
         && be->layers[be->layer_start].moe.w10.ready != 0u);
@@ -536,7 +537,7 @@ static void q4_launch_forward_chunk(
         }
     }
     if (!all_row_logits && be->head_screen.ready
-        && ((top_k == 0u && logit_rows <= 16u) || (top_k > 0u && top_k <= 32u && logit_rows == 1u))) {
+        && ((top_k == 0u && logit_rows <= 8u) || (top_k > 0u && top_k <= 32u && logit_rows == 1u))) {
         const Q4W10HeadTp2Peer *tp2_hp = nullptr;
 #ifdef Q4_ENABLE_TP2
         Q4W10HeadTp2Peer tp2_h{};
@@ -551,25 +552,40 @@ static void q4_launch_forward_chunk(
             (top_k > 0u) ? be->d_out_lse : nullptr, (top_k > 0u) ? be->d_out_top_ids : nullptr,
             (top_k > 0u) ? be->d_out_top_vals : nullptr, logit_rows, top_k, be->vocab_start, tp2_hp, stream);
     } else {
-        const bool i4_screen = (top_k == 0u && logit_rows <= 16u && be->lm_head_i4_ref != nullptr
-            && be->lm_head_i4_ref->kind == Q4_PROJ_INT4_W32_TILED && be->lm_head.kind == Q4_PROJ_INT8_W32_TILED);
-        const Q4DevProj *lmp = i4_screen ? be->lm_head_i4_ref : &be->lm_head;
-        const uint32_t scr_k = i4_screen ? 32u : top_k;
-        void *lmo = be->d_logits;
-        if (!q4_w10_try_dense_exl3<1>(lm_in, &lmp, &lmo, 1u, logit_rows, &be->w10, stream))
-            q4_project_exl3_multi<1>(lm_in, &lmp, &lmo, 1u, be->d_xh, logit_rows, stream);
-        q4_logits_stage1_kernel<<<dim3(Q4_LOGIT_SPLITS, logit_rows), 256, 0, stream>>>(
-            be->d_logits, be->d_part_max, be->d_part_idx, (top_k > 0u) ? be->d_part_sum : nullptr,
-            (scr_k > 0u) ? be->d_part_top_ids : nullptr, (scr_k > 0u) ? be->d_part_top_vals : nullptr,
-            be->vocab_local, be->vocab_start, scr_k);
-        q4_logits_stage2_kernel<<<logit_rows, 256, 0, stream>>>(
-            be->d_part_max, be->d_part_idx, (top_k > 0u) ? be->d_part_sum : nullptr,
-            (scr_k > 0u) ? be->d_part_top_ids : nullptr, (scr_k > 0u) ? be->d_part_top_vals : nullptr,
-            be->d_out_tokens, be->d_out_max, (top_k > 0u) ? be->d_out_lse : nullptr,
-            (scr_k > 0u) ? be->d_out_top_ids : nullptr, (scr_k > 0u) ? be->d_out_top_vals : nullptr, scr_k);
-        if (i4_screen) q4_lm_head_rescore_i8_kernel<<<logit_rows, 256, 0, stream>>>(
-            lm_in, (const uint64_t *)be->lm_head.w, (const uint16_t *)be->lm_head.suh,
-            be->d_out_top_ids, be->d_out_tokens, be->d_out_max, D, be->vocab_start, scr_k);
+        float *pr_bmax = nullptr;
+        uint32_t *pr_bidx = nullptr;
+        double *pr_bsum = nullptr;
+        if (be->lm_head.kind == Q4_PROJ_EXL3 && logit_rows <= 64u && top_k <= 64u
+            && q4_w10_mm_pr_logits(
+                lm_in, be->lm_head.w, be->lm_head.suh, be->lm_head.svh,
+                be->d_logits, &pr_bmax, &pr_bidx, &pr_bsum, (top_k > 0u) ? 1 : 0, (top_k == 0u) ? 1 : 0,
+                be->lm_head.k_bits * 2u, logit_rows, D, be->vocab_local, &be->w10, stream)) {
+            q4_logits_pruned_reduce_kernel<<<logit_rows, 256, 0, stream>>>(
+                (top_k > 0u) ? be->d_logits : nullptr, pr_bmax, pr_bidx, pr_bsum,
+                be->d_out_tokens, be->d_out_max, (top_k > 0u) ? be->d_out_lse : nullptr,
+                (top_k > 0u) ? be->d_out_top_ids : nullptr, (top_k > 0u) ? be->d_out_top_vals : nullptr,
+                be->vocab_local, be->vocab_local >> 7u, be->vocab_start, top_k);
+        } else {
+            const bool i4_screen = (top_k == 0u && logit_rows <= 16u && be->lm_head_i4_ref != nullptr
+                && be->lm_head_i4_ref->kind == Q4_PROJ_INT4_W32_TILED && be->lm_head.kind == Q4_PROJ_INT8_W32_TILED);
+            const Q4DevProj *lmp = i4_screen ? be->lm_head_i4_ref : &be->lm_head;
+            const uint32_t scr_k = i4_screen ? 32u : top_k;
+            void *lmo = be->d_logits;
+            if (!q4_w10_try_dense_exl3<1>(lm_in, &lmp, &lmo, 1u, logit_rows, &be->w10, stream))
+                q4_project_exl3_multi<1>(lm_in, &lmp, &lmo, 1u, be->d_xh, logit_rows, stream);
+            q4_logits_stage1_kernel<<<dim3(Q4_LOGIT_SPLITS, logit_rows), 256, 0, stream>>>(
+                be->d_logits, be->d_part_max, be->d_part_idx, (top_k > 0u) ? be->d_part_sum : nullptr,
+                (scr_k > 0u) ? be->d_part_top_ids : nullptr, (scr_k > 0u) ? be->d_part_top_vals : nullptr,
+                be->vocab_local, be->vocab_start, scr_k);
+            q4_logits_stage2_kernel<<<logit_rows, 256, 0, stream>>>(
+                be->d_part_max, be->d_part_idx, (top_k > 0u) ? be->d_part_sum : nullptr,
+                (scr_k > 0u) ? be->d_part_top_ids : nullptr, (scr_k > 0u) ? be->d_part_top_vals : nullptr,
+                be->d_out_tokens, be->d_out_max, (top_k > 0u) ? be->d_out_lse : nullptr,
+                (scr_k > 0u) ? be->d_out_top_ids : nullptr, (scr_k > 0u) ? be->d_out_top_vals : nullptr, scr_k);
+            if (i4_screen) q4_lm_head_rescore_i8_kernel<<<logit_rows, 256, 0, stream>>>(
+                lm_in, (const uint64_t *)be->lm_head.w, (const uint16_t *)be->lm_head.suh,
+                be->d_out_top_ids, be->d_out_tokens, be->d_out_max, D, be->vocab_start, scr_k);
+        }
     }
     if (is_tp2) q4_tp2_merge_logits(&be->comm, be->d_out_tokens, be->d_out_max, (top_k > 0u) ? be->d_out_lse : nullptr,
         (top_k > 0u) ? be->d_out_top_ids : nullptr, (top_k > 0u) ? be->d_out_top_vals : nullptr, logit_rows, top_k, stream);

@@ -129,7 +129,8 @@ __global__ void __launch_bounds__(128) q4_pack_f32_to_tiled_i8_w128_kernel(
 
 static inline SfStatus q4_convert_proj_to_tiled_i8_w128(
     Q4DevProj *p, float **d_wtmp_cache, size_t *d_wtmp_cap,
-    size_t *total_bytes, hipStream_t stream, char *err, size_t err_cap
+    size_t *total_bytes, hipStream_t stream, char *err, size_t err_cap,
+    std::vector<void *> *defer_free = nullptr
 ) {
     if (p->kind != Q4_PROJ_EXL3 || p->k_bits != 8u || (p->N & 127u) != 0u || (p->K & 127u) != 0u)
         return q4_convert_proj_to_tiled_i8(p, d_wtmp_cache, d_wtmp_cap, total_bytes, stream, err, err_cap);
@@ -137,7 +138,10 @@ static inline SfStatus q4_convert_proj_to_tiled_i8_w128(
     const uint32_t chunk_n = (p->N < 4096u) ? p->N : 4096u;
     const size_t need = (size_t)chunk_n * p->K;
     if (*d_wtmp_cap < need) {
-        if (*d_wtmp_cache != nullptr) (void)hipFree(*d_wtmp_cache);
+        if (*d_wtmp_cache != nullptr) {
+            if (defer_free != nullptr) defer_free->push_back(*d_wtmp_cache);
+            else (void)hipFree(*d_wtmp_cache);
+        }
         Q4_HIP_CK(hipMalloc((void **)d_wtmp_cache, need * sizeof(float)), err, err_cap);
         *d_wtmp_cap = need;
     }
@@ -161,10 +165,16 @@ static inline SfStatus q4_convert_proj_to_tiled_i8_w128(
             *d_wtmp_cache, (uint4 *)nw, (const uint16_t *)ns, n_base, p->K
         );
     }
-    Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
     const size_t old_bytes = w_bytes + (size_t)p->K * 2u + (size_t)p->N * 2u;
     if (total_bytes != nullptr) *total_bytes = *total_bytes + w_bytes + s_bytes - old_bytes;
-    (void)hipFree(p->w); (void)hipFree(p->suh); (void)hipFree(p->svh);
+    if (defer_free != nullptr) {
+        if (p->w) defer_free->push_back(p->w);
+        if (p->suh) defer_free->push_back(p->suh);
+        if (p->svh) defer_free->push_back(p->svh);
+    } else {
+        Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
+        (void)hipFree(p->w); (void)hipFree(p->suh); (void)hipFree(p->svh);
+    }
     p->w = nw; p->suh = ns; p->svh = nullptr; p->k_bits = 0u;
     p->kind = Q4_PROJ_INT8_W128_TILED;
     return SF_OK;
@@ -180,18 +190,24 @@ __global__ void __launch_bounds__(256) q4_quant_x_i8_w128_kernel(
     float          *__restrict__ x_sc,
     uint32_t        K
 ) {
-    const uint32_t r = blockIdx.x;
-    const uint32_t n8 = K >> 3u;
-    const uint32_t ng = K >> 5u;
+    const uint32_t r = blockIdx.x, tid = threadIdx.x;
+    const uint32_t n8 = K >> 3u, ng = K >> 5u;
     const uint16_t *row = x_bf16 + (size_t)r * K;
+    const bool cached = (n8 <= 512u);
+    uint4 c0{}, c1{};
 
+    auto u4_amax = [](uint4 u, float a) -> float {
+        a = fmaxf(a, fmaxf(fabsf(__uint_as_float(u.x << 16u)), fabsf(__uint_as_float(u.x & 0xFFFF0000u))));
+        a = fmaxf(a, fmaxf(fabsf(__uint_as_float(u.y << 16u)), fabsf(__uint_as_float(u.y & 0xFFFF0000u))));
+        a = fmaxf(a, fmaxf(fabsf(__uint_as_float(u.z << 16u)), fabsf(__uint_as_float(u.z & 0xFFFF0000u))));
+        return fmaxf(a, fmaxf(fabsf(__uint_as_float(u.w << 16u)), fabsf(__uint_as_float(u.w & 0xFFFF0000u))));
+    };
     float amax = 0.0f;
-    for (uint32_t i = threadIdx.x; i < n8; i += 256u) {
-        const uint4 u = *reinterpret_cast<const uint4 *>(row + (size_t)i * 8u);
-        amax = fmaxf(amax, fmaxf(fabsf(__uint_as_float(u.x << 16u)), fabsf(__uint_as_float(u.x & 0xFFFF0000u))));
-        amax = fmaxf(amax, fmaxf(fabsf(__uint_as_float(u.y << 16u)), fabsf(__uint_as_float(u.y & 0xFFFF0000u))));
-        amax = fmaxf(amax, fmaxf(fabsf(__uint_as_float(u.z << 16u)), fabsf(__uint_as_float(u.z & 0xFFFF0000u))));
-        amax = fmaxf(amax, fmaxf(fabsf(__uint_as_float(u.w << 16u)), fabsf(__uint_as_float(u.w & 0xFFFF0000u))));
+    if (cached) {
+        if (tid < n8) { c0 = *reinterpret_cast<const uint4 *>(row + (size_t)tid * 8u); amax = u4_amax(c0, amax); }
+        if (tid + 256u < n8) { c1 = *reinterpret_cast<const uint4 *>(row + (size_t)(tid + 256u) * 8u); amax = u4_amax(c1, amax); }
+    } else {
+        for (uint32_t i = tid; i < n8; i += 256u) amax = u4_amax(*reinterpret_cast<const uint4 *>(row + (size_t)i * 8u), amax);
     }
     amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
     amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
@@ -199,9 +215,9 @@ __global__ void __launch_bounds__(256) q4_quant_x_i8_w128_kernel(
     amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
     amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
     __shared__ float sm[8];
-    if ((threadIdx.x & 31u) == 0u) sm[threadIdx.x >> 5u] = amax;
+    if ((tid & 31u) == 0u) sm[tid >> 5u] = amax;
     __syncthreads();
-    if (threadIdx.x == 0u) {
+    if (tid == 0u) {
         float m = 0.0f;
 #pragma unroll
         for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
@@ -211,18 +227,21 @@ __global__ void __launch_bounds__(256) q4_quant_x_i8_w128_kernel(
     __syncthreads();
     const float inv = (sm[0] > 1e-12f) ? (127.0f / sm[0]) : 0.0f;
 
-    for (uint32_t i = threadIdx.x; i < n8; i += 256u) {
-        const uint4 u = *reinterpret_cast<const uint4 *>(row + (size_t)i * 8u);
+    auto emit = [&](uint32_t i, uint4 u) {
         const uint2 qv = make_uint2(
             q4_iu8_pack_i8x4(__uint_as_float(u.x << 16u), __uint_as_float(u.x & 0xFFFF0000u),
                              __uint_as_float(u.y << 16u), __uint_as_float(u.y & 0xFFFF0000u), inv),
             q4_iu8_pack_i8x4(__uint_as_float(u.z << 16u), __uint_as_float(u.z & 0xFFFF0000u),
                              __uint_as_float(u.w << 16u), __uint_as_float(u.w & 0xFFFF0000u), inv)
         );
-        const uint32_t kg = i >> 2u;
-        const uint32_t sub = (i >> 1u) & 1u;
-        const uint32_t khalf = i & 1u;
+        const uint32_t kg = i >> 2u, sub = (i >> 1u) & 1u, khalf = i & 1u;
         x_q_u2[((((size_t)r * ng + kg) * 2u + khalf) * 2u) + sub] = qv;
+    };
+    if (cached) {
+        if (tid < n8) emit(tid, c0);
+        if (tid + 256u < n8) emit(tid + 256u, c1);
+    } else {
+        for (uint32_t i = tid; i < n8; i += 256u) emit(i, *reinterpret_cast<const uint4 *>(row + (size_t)i * 8u));
     }
 }
 

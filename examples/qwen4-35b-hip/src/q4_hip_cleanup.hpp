@@ -119,15 +119,22 @@ static inline void q4_hip_free_slots_and_weights(Q4Backend *be) {
         q4_free_proj(&L->moe.sh_up_proj);
         q4_free_proj(&L->moe.sh_down_proj);
         q4_w10_free_moe_table(&L->moe.w10);
-        df(L->moe.exp_gate_trellis); L->moe.exp_gate_trellis = nullptr;
-        df(L->moe.exp_gate_suh);     L->moe.exp_gate_suh = nullptr;
-        df(L->moe.exp_gate_svh);     L->moe.exp_gate_svh = nullptr;
-        df(L->moe.exp_up_trellis);   L->moe.exp_up_trellis = nullptr;
-        df(L->moe.exp_up_suh);       L->moe.exp_up_suh = nullptr;
-        df(L->moe.exp_up_svh);       L->moe.exp_up_svh = nullptr;
-        df(L->moe.exp_dn_trellis);   L->moe.exp_dn_trellis = nullptr;
-        df(L->moe.exp_dn_suh);       L->moe.exp_dn_suh = nullptr;
-        df(L->moe.exp_dn_svh);       L->moe.exp_dn_svh = nullptr;
+        if (L->moe.exp_slab != nullptr) {
+            df(L->moe.exp_slab); L->moe.exp_slab = nullptr;
+            L->moe.exp_gate_trellis = L->moe.exp_gate_suh = L->moe.exp_gate_svh = nullptr;
+            L->moe.exp_up_trellis   = L->moe.exp_up_suh   = L->moe.exp_up_svh   = nullptr;
+            L->moe.exp_dn_trellis   = L->moe.exp_dn_suh   = L->moe.exp_dn_svh   = nullptr;
+        } else {
+            df(L->moe.exp_gate_trellis); L->moe.exp_gate_trellis = nullptr;
+            df(L->moe.exp_gate_suh);     L->moe.exp_gate_suh = nullptr;
+            df(L->moe.exp_gate_svh);     L->moe.exp_gate_svh = nullptr;
+            df(L->moe.exp_up_trellis);   L->moe.exp_up_trellis = nullptr;
+            df(L->moe.exp_up_suh);       L->moe.exp_up_suh = nullptr;
+            df(L->moe.exp_up_svh);       L->moe.exp_up_svh = nullptr;
+            df(L->moe.exp_dn_trellis);   L->moe.exp_dn_trellis = nullptr;
+            df(L->moe.exp_dn_suh);       L->moe.exp_dn_suh = nullptr;
+            df(L->moe.exp_dn_svh);       L->moe.exp_dn_svh = nullptr;
+        }
     }
     q4_free_hc(&be->final_hc);
     q4_w10_head_screen_free(&be->head_screen);

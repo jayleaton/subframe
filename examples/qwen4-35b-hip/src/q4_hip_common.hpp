@@ -186,6 +186,7 @@ struct Q4DevMoe {
     uint32_t  gu_k_bits;    /* EXL3 k_bits for gate/up */
     uint32_t  dn_k_bits;    /* EXL3 k_bits for down */
     /* Contiguous packed arrays across local experts for zero-indirection MoE dispatch! */
+    void     *exp_slab;         /* optional single contiguous slab backing all 9 expert arrays */
     void     *exp_gate_trellis; /* [expert_count, ...] */
     void     *exp_gate_suh;     /* [expert_count, 2048] F16 */
     void     *exp_gate_svh;     /* [expert_count, 512] F16 */

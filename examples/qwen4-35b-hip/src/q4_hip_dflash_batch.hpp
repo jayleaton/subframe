@@ -187,7 +187,8 @@ __global__ void __launch_bounds__(256) q4_df_bigram_decode_kernel(
 ) {
     __shared__ float    s_wp[256];
     __shared__ float    s_raw[Q4_DFLASH_TOPK];
-    __shared__ float    s_scores[Q4_DFLASH_TOPK];
+    __shared__ float    s_gumbel[Q4_DFLASH_TOPK];
+    __shared__ uint32_t s_cids[Q4_DFLASH_TOPK];
     __shared__ uint32_t s_parent;
 
     const uint32_t b = blockIdx.x;
@@ -196,9 +197,12 @@ __global__ void __launch_bounds__(256) q4_df_bigram_decode_kernel(
     const uint32_t wave = tid >> 5u;
     const uint32_t K = (top_k <= Q4_DFLASH_TOPK) ? top_k : Q4_DFLASH_TOPK;
     const float temp = args->slot_temp[b];
+    const float top_p = args->slot_top_p[b];
+    const float min_p = args->slot_min_p[b];
+    const uint32_t sl_tk = args->slot_top_k[b];
     const uint64_t seed = args->slot_seed[b];
     const uint64_t pos0 = (uint64_t)args->slot_pos0[b];
-    const bool sampled = (temp > 0.0f);
+    const bool sampled = (temp > 0.0f && isfinite(temp));
     const float inv_temp = sampled ? (1.0f / fmaxf(temp, 1e-6f)) : 1.0f;
 
     if (pred_cb == nullptr || succ_cb == nullptr) {
@@ -232,27 +236,85 @@ __global__ void __launch_bounds__(256) q4_df_bigram_decode_kernel(
             }
             const float edge = q4_wave_sum(prod);
             if (lane == 0u) {
-                const float raw = cand_vals[(size_t)row * top_k + k] + edge;
-                s_raw[k] = raw;
-                s_scores[k] = sampled ? (raw * inv_temp + 0.7f * q4_gumbel_keyed(key_base, tok)) : raw;
+                s_raw[k] = cand_vals[(size_t)row * top_k + k] + edge;
+                s_cids[k] = tok;
+                s_gumbel[k] = sampled ? q4_gumbel_keyed(key_base, tok) : 0.0f;
             }
         }
         __syncthreads();
 
         if (tid == 0u) {
-            float best_sc = -1e30f;
-            uint32_t best_tok = cand_ids[(size_t)row * top_k];
-            for (uint32_t k = 0u; k < K; ++k) {
-                if (s_scores[k] > best_sc) {
-                    best_sc = s_scores[k];
-                    best_tok = cand_ids[(size_t)row * top_k + k];
+            uint32_t ord[Q4_DFLASH_TOPK];
+            for (uint32_t i = 0u; i < K; ++i) ord[i] = i;
+            /* Sort candidate indices descending by raw score (K <= 16). */
+            for (uint32_t i = 1u; i < K; ++i) {
+                const uint32_t cur = ord[i];
+                const float rv = s_raw[cur];
+                uint32_t j = i;
+                while (j > 0u && s_raw[ord[j - 1u]] < rv) {
+                    ord[j] = ord[j - 1u];
+                    --j;
+                }
+                ord[j] = cur;
+            }
+            uint32_t best_tok = s_cids[ord[0]];
+            float conf = 1.0f;
+            if (!sampled || K <= 1u) {
+                const float top0 = s_raw[ord[0]];
+                float sum_exp = 0.0f;
+                for (uint32_t i = 0u; i < K; ++i) sum_exp += expf(s_raw[ord[i]] - top0);
+                conf = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+            } else {
+                /* Exact (top_k, min_p, top_p) nucleus matching rk-scheduler sampler.rs, then keyed Gumbel-Max! */
+                const uint32_t k_lim = (sl_tk > 0u && sl_tk < K) ? sl_tk : K;
+                const float r0 = s_raw[ord[0]];
+                const bool use_minp = (min_p > 0.0f && isfinite(min_p));
+                float ws[Q4_DFLASH_TOPK];
+                float wsum = 0.0f;
+                uint32_t kept = 0u;
+                for (uint32_t i = 0u; i < k_lim; ++i) {
+                    const float diff = s_raw[ord[i]] - r0;
+                    if (i > 0u && use_minp && expf(diff) < min_p) break;
+                    const float w = expf(diff * inv_temp);
+                    ws[i] = w;
+                    wsum += w;
+                    kept = i + 1u;
+                }
+                uint32_t nuc = 1u;
+                if (kept > 1u && wsum > 0.0f && isfinite(wsum)) {
+                    const float inv_w = 1.0f / wsum;
+                    const float cp = (top_p > 0.0f && top_p < 1.0f && isfinite(top_p)) ? top_p : 1.0f;
+                    float csum = 0.0f;
+                    nuc = 0u;
+                    for (uint32_t i = 0u; i < kept; ++i) {
+                        csum += ws[i] * inv_w;
+                        ++nuc;
+                        if (csum >= cp) break;
+                    }
+                    if (nuc < 1u) nuc = 1u;
+                }
+                if (nuc == 1u) {
+                    best_tok = s_cids[ord[0]];
+                    conf = 1.0f;
+                } else {
+                    float sc_n[Q4_DFLASH_TOPK];
+                    float best_sc = -1e30f;
+                    for (uint32_t i = 0u; i < nuc; ++i) {
+                        const uint32_t idx = ord[i];
+                        const float sc = s_raw[idx] * inv_temp + 0.7f * s_gumbel[idx];
+                        sc_n[i] = sc;
+                        if (sc > best_sc) {
+                            best_sc = sc;
+                            best_tok = s_cids[idx];
+                        }
+                    }
+                    float sum_exp = 0.0f;
+                    for (uint32_t i = 0u; i < nuc; ++i) sum_exp += expf(sc_n[i] - best_sc);
+                    conf = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
                 }
             }
-            /* Post-Gumbel margin confidence (matches shared-keyed target sampling space). */
-            float sum_exp = 0.0f;
-            for (uint32_t k = 0u; k < K; ++k) sum_exp += expf(s_scores[k] - best_sc);
             out_tokens[row] = best_tok;
-            out_confs[row] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+            out_confs[row] = conf;
             s_parent = best_tok;
         }
         __syncthreads();

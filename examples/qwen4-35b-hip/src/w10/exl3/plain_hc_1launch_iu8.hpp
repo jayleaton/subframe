@@ -123,7 +123,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
             const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
             if (lane == 0) a.x_sc[(long long)r * 64 + s * 16 + wave] = amax * (1.0f / 127.0f);
             *reinterpret_cast<uint32_t*>(a.x_q + base) = hc_iu8_pack4(y0, y1, y2, y3, inv);
-            __syncthreads();
+            if (wi + 64 < n_norm) __syncthreads();
         }
         if (tid == 0) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -309,7 +309,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                 __builtin_amdgcn_s_sleep(1);
             }
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-            if (__scoped_atomic_fetch_add(flags + 18, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) == 63u) {
+            if (__scoped_atomic_fetch_add(flags + 18, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) == 63u) {
                 __scoped_atomic_store_n(flags + 16, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                 __scoped_atomic_store_n(flags + 17, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                 __scoped_atomic_store_n(flags + 18, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -406,7 +406,7 @@ __device__ __forceinline__ void hc_1launch_iu8_wmma_body(const Hc1LaunchIu8Args&
                     }
                 }
             }
-            if (N_MH > 1) __syncthreads();
+            if (mh + 1 < N_MH) __syncthreads();
         }
     }
 }

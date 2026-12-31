@@ -203,7 +203,7 @@ __device__ __forceinline__ void mm_rot_f16_group_body(const Exl3PrRotArgs& a) {
 #endif
 }
 
-template <int K2, int MT>
+template <int K2, int MT, bool EMIT_BLK = false>
 __device__ __forceinline__ void mm_pr_body(const Exl3MmArgs& a, int gnb) {
 #if TF_DEVICE_WMMA_GFX12
     constexpr int TW = 4 * K2;
@@ -320,6 +320,7 @@ __device__ __forceinline__ void mm_pr_body(const Exl3MmArgs& a, int gnb) {
     if (a.SK == 1) {
         float sv[4];
         load4_h(a.svh[mat], col, sv);
+        const int nb_tot = N >> 7;
 #pragma unroll
         for (int hp = 0; hp < MT * 2; ++hp) {
             if (hp < n_hp) {
@@ -339,7 +340,36 @@ __device__ __forceinline__ void mm_pr_body(const Exl3MmArgs& a, int gnb) {
                     float o[4];
 #pragma unroll
                     for (int j = 0; j < 4; ++j) o[j] = v[j] * kHadScale * sv[j];
-                    store4_y(a.y[mat], a.y_kind, (long long)r * N + col, o);
+                    if constexpr (EMIT_BLK) {
+                        if (!a.skip_y_store) store4_y(a.y[mat], a.y_kind, (long long)r * N + col, o);
+                        float bm = o[0];
+                        uint32_t bi = (uint32_t)col;
+#pragma unroll
+                        for (int j = 1; j < 4; ++j) {
+                            const uint32_t cj = (uint32_t)(col + j);
+                            if (o[j] > bm || (o[j] == bm && cj < bi)) { bm = o[j]; bi = cj; }
+                        }
+#pragma unroll
+                        for (int mask = 16; mask > 0; mask >>= 1) {
+                            const float ov = __shfl_xor(bm, mask, 32);
+                            const uint32_t oi = __shfl_xor(bi, mask, 32);
+                            if (ov > bm || (ov == bm && oi < bi)) { bm = ov; bi = oi; }
+                        }
+                        const long long boff = (long long)r * nb_tot + nb;
+                        if (lane == 0) {
+                            a.bmax_out[boff] = bm;
+                            a.bidx_out[boff] = bi;
+                        }
+                        if (a.bsum_out != nullptr) {
+                            float bs = __expf(o[0] - bm) + __expf(o[1] - bm)
+                                     + __expf(o[2] - bm) + __expf(o[3] - bm);
+#pragma unroll
+                            for (int mask = 16; mask > 0; mask >>= 1) bs += __shfl_xor(bs, mask, 32);
+                            if (lane == 0) a.bsum_out[boff] = (double)bs;
+                        }
+                    } else {
+                        store4_y(a.y[mat], a.y_kind, (long long)r * N + col, o);
+                    }
                 }
             }
         }

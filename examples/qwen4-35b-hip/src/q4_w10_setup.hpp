@@ -9,6 +9,7 @@
 #include "q4_w10_api.hpp"
 #include "q4_hip_tiled_i8_w128_prefill.hpp"
 #include "q4_safetensors.h"
+#include "q4_hip_fast_load.hpp"
 #include "../../qwen4-35b-hip-tp2/src/q4_tp2_shard.hpp"
 
 #include <vector>
@@ -118,8 +119,15 @@ static SfStatus q4_w10_load_hc_weights(
 
 static SfStatus q4_w10_build_moe_table(
     const Q4StIndex *st, uint32_t layer_id, uint32_t inter_local,
-    Q4DevMoe *moe, size_t *bytes, char *err, size_t err_cap
+    Q4DevMoe *moe, size_t *bytes, char *err, size_t err_cap,
+    hipStream_t stream = nullptr, Q4FastLoadCtx *fl = nullptr
 ) {
+    auto up_tbl = [&](const void *src, size_t nb, void **dst) -> SfStatus {
+        if (fl != nullptr && stream != nullptr) {
+            return fl->upload_small_async(src, nb, dst, stream, bytes, err, err_cap);
+        }
+        return q4_upload_raw(src, nb, dst, bytes, err, err_cap);
+    };
     /* Stack router[256, 2048] + shared_expert_gate[1, 2048] -> router257[257, 2048] F16/BF16 */
     char kr[256], ks[256];
     snprintf(kr, sizeof(kr), "layers.%u.mlp.gate.weight", layer_id);
@@ -136,7 +144,7 @@ static SfStatus q4_w10_build_moe_table(
         moe->router257.kind = (vr.dtype == Q4_DTYPE_F16) ? Q4_PROJ_F16 : Q4_PROJ_BF16;
         moe->router257.K = (uint32_t)vr.shape[1];
         moe->router257.N = (uint32_t)n_real;
-        SfStatus s = q4_upload_raw(buf.data(), buf.size(), &moe->router257.w, bytes, err, err_cap);
+        SfStatus s = up_tbl(buf.data(), buf.size(), &moe->router257.w);
         if (s != SF_OK) return s;
     }
 
@@ -169,20 +177,25 @@ static SfStatus q4_w10_build_moe_table(
         const size_t rb = row_elems * 2u;
         void *d = nullptr;
         Q4_HIP_CK(hipMalloc(&d, (size_t)N257 * rb), err, err_cap);
-        Q4_HIP_CK(hipMemcpy(d, routed_dev, (size_t)E * rb, hipMemcpyDeviceToDevice), err, err_cap);
-        Q4_HIP_CK(hipMemcpy((uint8_t *)d + (size_t)E * rb, shared_dev, rb, hipMemcpyDeviceToDevice), err, err_cap);
+        if (stream != nullptr) {
+            Q4_HIP_CK(hipMemcpyAsync(d, routed_dev, (size_t)E * rb, hipMemcpyDeviceToDevice, stream), err, err_cap);
+            Q4_HIP_CK(hipMemcpyAsync((uint8_t *)d + (size_t)E * rb, shared_dev, rb, hipMemcpyDeviceToDevice, stream), err, err_cap);
+        } else {
+            Q4_HIP_CK(hipMemcpy(d, routed_dev, (size_t)E * rb, hipMemcpyDeviceToDevice), err, err_cap);
+            Q4_HIP_CK(hipMemcpy((uint8_t *)d + (size_t)E * rb, shared_dev, rb, hipMemcpyDeviceToDevice), err, err_cap);
+        }
         *out_dev = d;
         if (bytes) *bytes += (size_t)N257 * rb;
         return SF_OK;
     };
     SfStatus s;
     void *p = nullptr;
-    if ((s = q4_upload_raw(tp_g.data(), N257 * 8u, &p, bytes, err, err_cap)) != SF_OK) return s; t->tp_g = (uint64_t *)p;
-    if ((s = q4_upload_raw(tp_u.data(), N257 * 8u, &p, bytes, err, err_cap)) != SF_OK) return s; t->tp_u = (uint64_t *)p;
-    if ((s = q4_upload_raw(tp_d.data(), N257 * 8u, &p, bytes, err, err_cap)) != SF_OK) return s; t->tp_d = (uint64_t *)p;
-    if ((s = q4_upload_raw(k2_g.data(), N257 * 4u, &p, bytes, err, err_cap)) != SF_OK) return s; t->k2_g = (int32_t *)p;
-    if ((s = q4_upload_raw(k2_u.data(), N257 * 4u, &p, bytes, err, err_cap)) != SF_OK) return s; t->k2_u = (int32_t *)p;
-    if ((s = q4_upload_raw(k2_d.data(), N257 * 4u, &p, bytes, err, err_cap)) != SF_OK) return s; t->k2_d = (int32_t *)p;
+    if ((s = up_tbl(tp_g.data(), N257 * 8u, &p)) != SF_OK) return s; t->tp_g = (uint64_t *)p;
+    if ((s = up_tbl(tp_u.data(), N257 * 8u, &p)) != SF_OK) return s; t->tp_u = (uint64_t *)p;
+    if ((s = up_tbl(tp_d.data(), N257 * 8u, &p)) != SF_OK) return s; t->tp_d = (uint64_t *)p;
+    if ((s = up_tbl(k2_g.data(), N257 * 4u, &p)) != SF_OK) return s; t->k2_g = (int32_t *)p;
+    if ((s = up_tbl(k2_u.data(), N257 * 4u, &p)) != SF_OK) return s; t->k2_u = (int32_t *)p;
+    if ((s = up_tbl(k2_d.data(), N257 * 4u, &p)) != SF_OK) return s; t->k2_d = (int32_t *)p;
     if ((s = cat_f16(moe->exp_gate_suh, moe->sh_gate_proj.suh, D, &t->suh_g)) != SF_OK) return s;
     if ((s = cat_f16(moe->exp_up_suh,   moe->sh_up_proj.suh,   D, &t->suh_u)) != SF_OK) return s;
     if ((s = cat_f16(moe->exp_gate_svh, moe->sh_gate_proj.svh, inter_local, &t->svh_g)) != SF_OK) return s;
@@ -214,7 +227,6 @@ static inline int q4_w10_try_dense_exl3(
         for (uint32_t i = 0u; i < count; ++i) {
             if (ps[i]->K != K) return 0;
             if (ps[i]->kind == Q4_PROJ_INT8_W128_TILED) {
-                if (M < 512u) return 0;
                 w128_p[n_w128] = ps[i];
                 w128_y[n_w128] = outs[i];
                 ++n_w128;

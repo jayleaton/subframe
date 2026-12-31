@@ -311,6 +311,14 @@ int q4_w10_mm16_dense(
     Q4W10Scratch *sc, hipStream_t stream
 );
 
+int q4_w10_mm_pr_logits(
+    const void *x_bf16, const void *t_ptr, const void *suh_ptr, const void *svh_ptr,
+    float *y_f32, float **out_bmax, uint32_t **out_bidx, double **out_bsum,
+    int want_lse, int skip_y_store,
+    uint32_t halves, uint32_t M, uint32_t K, uint32_t N,
+    Q4W10Scratch *sc, hipStream_t stream
+);
+
 /* --- 6. GDN WY Chunk-64 Prefill (`q4_w10_gdn_wy.hip`) --- */
 void q4_w10_gdn_wy_prefill(
     const void *qkv_bf16, const float *conv_w, uint16_t *conv_state_bf16,

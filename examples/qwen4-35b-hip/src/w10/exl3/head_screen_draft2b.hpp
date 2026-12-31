@@ -298,6 +298,107 @@ __device__ __forceinline__ void screen_2b_w12_body(const HeadScreen2bArgs& a) {
     }
 }
 
+// 8-wave (256T) WMMA12 2-bit screen for M = 33..64 rows in a SINGLE weight pass (1 N-tile/wave, 4 M-tiles/wave).
+__device__ __forceinline__ void screen_2b_w12_m64_body(const HeadScreen2bArgs& a) {
+    __shared__ float gsum[64][kScreenMaxK / 128];
+    __shared__ float wmax[64][8];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int cl = lane & 15, rh = lane >> 4;
+    const int M = a.M, K = a.K, N = a.N, G = K >> 7;
+    const int blk = (a.head_blocks > 0 && (int)blockIdx.x >= a.head_blocks)
+        ? (a.tail_blk0 + ((int)blockIdx.x - a.head_blocks)) : (int)blockIdx.x;
+    const int j0 = blk * 128 + wave * 16 + cl;
+
+    for (int i = tid; i < M * G; i += 256) {
+        const int r = i / G, g = i % G;
+        const _Float16* xr = reinterpret_cast<const _Float16*>(a.xh) + (long long)r * K + g * 128;
+        float s = 0.f;
+        for (int k = 0; k < 128; ++k) s += static_cast<float>(xr[k]);
+        gsum[r][g] = s;
+    }
+    lds_barrier();
+
+    float out[4][8];
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[mt][i] = 0.f;
+
+    int ra[4];
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        const int r = mt * 16 + cl;
+        ra[mt] = (r < M) ? r : 0;
+    }
+
+    const u32x4* col = a.codes + j0;
+    u32x4 nxt0 = __builtin_nontemporal_load(gl(col));
+    u32x4 nxt1 = __builtin_nontemporal_load(gl(col + N));
+
+    for (int g = 0; g < G; ++g) {
+        const u32x4 cur[2] = {nxt0, nxt1};
+        const int gn = (g + 1 < G) ? (g + 1) : (G - 1);
+        nxt0 = __builtin_nontemporal_load(gl(col + (long long)(2 * gn) * N));
+        nxt1 = __builtin_nontemporal_load(gl(col + (long long)(2 * gn + 1) * N));
+
+        tf::exl3::f32x8 acc[4];
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) acc[mt] = tf::exl3::f32x8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int k0 = g * 128 + h * 64 + q * 16 + 8 * rh;
+                const uint32_t w = cur[h][q] >> (rh * 8);
+                u32x4 hb;
+                hb[0] = ((w     ) & 0x00030003u) | 0x64006400u;
+                hb[1] = ((w >> 2) & 0x00030003u) | 0x64006400u;
+                hb[2] = ((w >> 4) & 0x00030003u) | 0x64006400u;
+                hb[3] = ((w >> 6) & 0x00030003u) | 0x64006400u;
+                const tf::exl3::f16x8 b = __builtin_bit_cast(tf::exl3::f16x8, hb);
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    const tf::exl3::f16x8 xa =
+                        *reinterpret_cast<const tf::exl3::f16x8*>(a.xh + (long long)ra[mt] * K + k0);
+                    acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc[mt]);
+                }
+            }
+        }
+
+        const float s = __half2float(a.scales[(long long)g * N + j0]);
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = mt * 16 + 8 * rh + i;
+                out[mt][i] += s * (acc[mt][i] - 1025.5f * (r < M ? gsum[r][g] : 0.f));
+            }
+        }
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = mt * 16 + 8 * rh + i;
+            if (r < M) {
+                float m = out[mt][i];
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+                if (cl == 0) wmax[r][wave] = m;
+            }
+        }
+    }
+    lds_barrier();
+    if (tid < M) {
+        const float m0 = fmaxf(fmaxf(wmax[tid][0], wmax[tid][1]), fmaxf(wmax[tid][2], wmax[tid][3]));
+        const float m1 = fmaxf(fmaxf(wmax[tid][4], wmax[tid][5]), fmaxf(wmax[tid][6], wmax[tid][7]));
+        const int nb_out = (a.nb_out > 0) ? a.nb_out : (N >> 7);
+        a.bmax[(long long)tid * nb_out + blockIdx.x] = fmaxf(m0, m1);
+    }
+}
+
 #endif
 
 }  // namespace tf_exl3
@@ -333,6 +434,14 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_2b_w12_m16
 }
 extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_2b_w12_m32(const tf_exl3::HeadScreen2bArgs a) {
     TF_EXL3_SCREEN2B_W12_BODY(32)
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_head_screen_2b_w12_m64(const tf_exl3::HeadScreen2bArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf_exl3::screen_2b_w12_m64_body(a);
+#else
+    (void)a;
+    __builtin_trap();
+#endif
 }
 #undef TF_EXL3_SCREEN2B_W12_BODY
 #undef TF_EXL3_SCREEN2B_BODY

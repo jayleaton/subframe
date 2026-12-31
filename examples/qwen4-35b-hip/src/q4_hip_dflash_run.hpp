@@ -7,73 +7,6 @@
 
 #include "q4_hip_dflash_absorb.hpp"
 
-/* Direct host BF16 [N, K] -> coalesced WMMA-tiled affine-4bit (g32, scale+bias) uploader. */
-static SfStatus q4_df_upload_affine4(
-    const Q4StIndex *st, const char *name, Q4DevProj *out_p,
-    size_t *total_bytes, char *err, size_t err_cap
-) {
-    memset(out_p, 0, sizeof(*out_p));
-    Q4TensorView tv{};
-    if (!q4_st_find(st, name, &tv) || tv.ndim != 2u || tv.dtype != Q4_DTYPE_BF16) {
-        snprintf(err, err_cap, "DFlash2 missing/invalid BF16 tensor: %s", name);
-        return SF_ERR_WEIGHTS;
-    }
-    const uint32_t N = (uint32_t)tv.shape[0];
-    const uint32_t K = (uint32_t)tv.shape[1];
-    if ((N & 15u) != 0u || (K & 31u) != 0u) return q4_df_upload_int8(st, name, out_p, total_bytes, err, err_cap);
-    const uint32_t nt_cnt = N >> 4u, ng = K >> 5u;
-    std::vector<uint32_t> w_buf((size_t)nt_cnt * ng * 64u);
-    std::vector<uint32_t> sc_buf((size_t)nt_cnt * ng * 16u);
-    const uint16_t *src = reinterpret_cast<const uint16_t *>(tv.data);
-    for (uint32_t nt = 0u; nt < nt_cnt; ++nt) {
-        for (uint32_t lane16 = 0u; lane16 < 16u; ++lane16) {
-            const uint16_t *sr = src + (size_t)(nt * 16u + lane16) * K;
-            for (uint32_t kg = 0u; kg < ng; ++kg) {
-                float vals[32], vmin = 1e30f, vmax = -1e30f;
-                for (uint32_t j = 0u; j < 32u; ++j) {
-                    uint32_t bits = (uint32_t)sr[(size_t)kg * 32u + j] << 16u;
-                    float fv = 0.0f; memcpy(&fv, &bits, 4u);
-                    vals[j] = fv;
-                    if (fv < vmin) vmin = fv;
-                    if (fv > vmax) vmax = fv;
-                }
-                const __half h_bi = __float2half(vmin);
-                const float bi_f = __half2float(h_bi);
-                const __half h_sc = __float2half((vmax > bi_f) ? ((vmax - bi_f) / 15.0f) : 0.0f);
-                const float sc_f = __half2float(h_sc);
-                const float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
-                uint16_t sc_b = 0u, bi_b = 0u;
-                memcpy(&sc_b, &h_sc, 2u); memcpy(&bi_b, &h_bi, 2u);
-                const size_t tg = (size_t)nt * ng + kg;
-                sc_buf[tg * 16u + lane16] = (uint32_t)sc_b | ((uint32_t)bi_b << 16u);
-                uint8_t q[32];
-                for (uint32_t j = 0u; j < 32u; ++j) {
-                    int qi = (int)lrintf((vals[j] - bi_f) * inv);
-                    q[j] = (uint8_t)((qi < 0) ? 0 : ((qi > 15) ? 15 : qi));
-                }
-                for (uint32_t sub = 0u; sub < 2u; ++sub) {
-                    for (uint32_t khalf = 0u; khalf < 2u; ++khalf) {
-                        const uint8_t *qp = q + sub * 16u + khalf * 8u;
-                        uint32_t p = 0u;
-                        for (uint32_t b = 0u; b < 4u; ++b)
-                            p |= ((uint32_t)qp[b] | ((uint32_t)qp[b + 4u] << 4u)) << (b * 8u);
-                        w_buf[(tg * 2u + sub) * 32u + khalf * 16u + lane16] = p;
-                    }
-                }
-            }
-        }
-    }
-    out_p->kind = Q4_PROJ_AFFINE4_W32_TILED; out_p->K = K; out_p->N = N;
-    void *dw = nullptr, *ds = nullptr;
-    Q4_HIP_CK(hipMalloc(&dw, w_buf.size() * 4u), err, err_cap);
-    Q4_HIP_CK(hipMemcpy(dw, w_buf.data(), w_buf.size() * 4u, hipMemcpyHostToDevice), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&ds, sc_buf.size() * 4u), err, err_cap);
-    Q4_HIP_CK(hipMemcpy(ds, sc_buf.data(), sc_buf.size() * 4u, hipMemcpyHostToDevice), err, err_cap);
-    out_p->w = dw; out_p->suh = ds;
-    *total_bytes += w_buf.size() * 4u + sc_buf.size() * 4u;
-    return SF_OK;
-}
-
 extern "C" SfStatus q4_backend_draft_load(
     Q4Backend *be, const SfDraftLoadParams *params,
     Q4DrafterBe **out_dr, SfDrafterDesc *out_desc, char *err, size_t err_cap
@@ -81,6 +14,7 @@ extern "C" SfStatus q4_backend_draft_load(
     Q4DrafterBe *dr = (Q4DrafterBe *)calloc(1u, sizeof(Q4DrafterBe));
     if (dr == nullptr) return SF_ERR_OUT_OF_MEMORY;
     Q4StIndex *st = nullptr;
+    Q4FastLoadCtx fl{};
     float *d_wtmp = nullptr;
     size_t d_wtmp_cap = 0u;
     size_t *vb = &dr->vram_bytes;
@@ -137,72 +71,87 @@ extern "C" SfStatus q4_backend_draft_load(
         if (s == SF_OK) { snprintf(err, err_cap, "no safetensors in drafter_dir"); s = SF_ERR_WEIGHTS; }
         goto fail;
     }
-
-    if ((s = q4_df_upload_affine4(st, "fc.weight", &dr->fc, vb, err, err_cap)) != SF_OK) goto fail;
-    if ((s = q4_df_upload_norm(st, "hidden_norm.weight", dr->cfg.hidden_size, &dr->hidden_norm, vb, err, err_cap)) != SF_OK) goto fail;
-    if ((s = q4_df_upload_norm(st, "norm.weight", dr->cfg.hidden_size, &dr->final_norm, vb, err, err_cap)) != SF_OK) goto fail;
-    if ((s = q4_df_upload_int8(st, "candidate_selector.hidden_projection.weight", &dr->sel_proj, vb, err, err_cap)) != SF_OK) goto fail;
+    q4_fast_load_madvise(st);
 
     {
-        Q4TensorView tv_p{}, tv_s{};
-        if (q4_st_find(st, "candidate_selector.predecessor_codebook", &tv_p)
-            && q4_st_find(st, "candidate_selector.successor_codebook", &tv_s)) {
-            void *dp = nullptr, *ds = nullptr;
-            if ((s = q4_upload_raw(tv_p.data, tv_p.nbytes, &dp, vb, err, err_cap)) != SF_OK) goto fail;
-            if ((s = q4_upload_raw(tv_s.data, tv_s.nbytes, &ds, vb, err, err_cap)) != SF_OK) goto fail;
-            dr->d_pred_cb = (uint16_t *)dp;
-            dr->d_succ_cb = (uint16_t *)ds;
+        auto up_a4_gpu = [&](const char *tname, Q4DevProj *p) -> SfStatus {
+            SfStatus st_g = q4_df_upload_affine4_gpu(st, tname, p, &fl, be->stream, vb, err, err_cap);
+            if (st_g == SF_ERR_UNSUPPORTED) return q4_df_upload_int8(st, tname, p, vb, err, err_cap);
+            return st_g;
+        };
+        auto up_i8_gpu = [&](const char *tname, Q4DevProj *p) -> SfStatus {
+            SfStatus st_g = q4_df_upload_int8_tiled_gpu(st, tname, p, &fl, be->stream, vb, err, err_cap);
+            if (st_g == SF_ERR_UNSUPPORTED) return q4_df_upload_int8(st, tname, p, vb, err, err_cap);
+            return st_g;
+        };
+        if ((s = up_a4_gpu("fc.weight", &dr->fc)) != SF_OK) goto fail;
+        if ((s = q4_df_upload_norm_fast(st, "hidden_norm.weight", dr->cfg.hidden_size, &dr->hidden_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
+        if ((s = q4_df_upload_norm_fast(st, "norm.weight", dr->cfg.hidden_size, &dr->final_norm, &fl, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
+        if ((s = up_i8_gpu("candidate_selector.hidden_projection.weight", &dr->sel_proj)) != SF_OK) goto fail;
+
+        {
+            Q4TensorView tv_p{}, tv_s{};
+            if (q4_st_find(st, "candidate_selector.predecessor_codebook", &tv_p)
+                && q4_st_find(st, "candidate_selector.successor_codebook", &tv_s)) {
+                void *dp = nullptr, *ds = nullptr;
+                if ((s = fl.upload_parallel_async(tv_p.data, tv_p.nbytes, &dp, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
+                if ((s = fl.upload_parallel_async(tv_s.data, tv_s.nbytes, &ds, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
+                dr->d_pred_cb = (uint16_t *)dp;
+                dr->d_succ_cb = (uint16_t *)ds;
+            }
+        }
+
+        for (uint32_t i = 0u; i < dr->cfg.num_layers; ++i) {
+            Q4DfDevLayer *L = &dr->layers[i];
+            char key[256];
+            auto up_i8 = [&](const char *suf, Q4DevProj *p) -> SfStatus {
+                snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
+                return up_i8_gpu(key, p);
+            };
+            auto up_a4 = [&](const char *suf, Q4DevProj *p) -> SfStatus {
+                snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
+                return up_a4_gpu(key, p);
+            };
+            auto up_n = [&](const char *suf, uint32_t n, float **p) -> SfStatus {
+                snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
+                return q4_df_upload_norm_fast(st, key, n, p, &fl, be->stream, vb, err, err_cap);
+            };
+            if ((s = up_n("input_layernorm.weight", dr->cfg.hidden_size, &L->in_norm)) != SF_OK) goto fail;
+            if ((s = up_n("post_attention_layernorm.weight", dr->cfg.hidden_size, &L->post_norm)) != SF_OK) goto fail;
+            if ((s = up_n("self_attn.q_norm.weight", dr->cfg.head_dim, &L->q_norm)) != SF_OK) goto fail;
+            if ((s = up_n("self_attn.k_norm.weight", dr->cfg.head_dim, &L->k_norm)) != SF_OK) goto fail;
+
+            Q4TensorView tv_b{};
+            snprintf(key, sizeof(key), "layers.%u.attention_conv.base_kernel", i);
+            if (!q4_st_find(st, key, &tv_b)) { s = SF_ERR_WEIGHTS; goto fail; }
+            void *db = nullptr;
+            if ((s = fl.upload_small_async(tv_b.data, tv_b.nbytes, &db, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
+            L->attn_base_k = (uint16_t *)db;
+
+            snprintf(key, sizeof(key), "layers.%u.mlp_conv.base_kernel", i);
+            if (!q4_st_find(st, key, &tv_b)) { s = SF_ERR_WEIGHTS; goto fail; }
+            if ((s = fl.upload_small_async(tv_b.data, tv_b.nbytes, &db, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
+            L->mlp_base_k = (uint16_t *)db;
+
+            if ((s = up_i8("attention_conv.kernel_projection.weight", &L->attn_kp)) != SF_OK) goto fail;
+            if ((s = up_i8("mlp_conv.kernel_projection.weight", &L->mlp_kp)) != SF_OK) goto fail;
+            if ((s = up_a4("self_attn.q_proj.weight", &L->q_proj)) != SF_OK) goto fail;
+            if ((s = up_a4("self_attn.k_proj.weight", &L->k_proj)) != SF_OK) goto fail;
+            if ((s = up_a4("self_attn.v_proj.weight", &L->v_proj)) != SF_OK) goto fail;
+            if ((s = up_a4("self_attn.o_proj.weight", &L->o_proj)) != SF_OK) goto fail;
+            if ((s = up_a4("mlp.gate_proj.weight", &L->gate_proj)) != SF_OK) goto fail;
+            if ((s = up_a4("mlp.up_proj.weight", &L->up_proj)) != SF_OK) goto fail;
+            if ((s = up_a4("mlp.down_proj.weight", &L->down_proj)) != SF_OK) goto fail;
         }
     }
-
-    for (uint32_t i = 0u; i < dr->cfg.num_layers; ++i) {
-        Q4DfDevLayer *L = &dr->layers[i];
-        char key[256];
-        auto up_i8 = [&](const char *suf, Q4DevProj *p) -> SfStatus {
-            snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
-            return q4_df_upload_int8(st, key, p, vb, err, err_cap);
-        };
-        auto up_a4 = [&](const char *suf, Q4DevProj *p) -> SfStatus {
-            snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
-            return q4_df_upload_affine4(st, key, p, vb, err, err_cap);
-        };
-        auto up_n = [&](const char *suf, uint32_t n, float **p) -> SfStatus {
-            snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
-            return q4_df_upload_norm(st, key, n, p, vb, err, err_cap);
-        };
-        if ((s = up_n("input_layernorm.weight", dr->cfg.hidden_size, &L->in_norm)) != SF_OK) goto fail;
-        if ((s = up_n("post_attention_layernorm.weight", dr->cfg.hidden_size, &L->post_norm)) != SF_OK) goto fail;
-        if ((s = up_n("self_attn.q_norm.weight", dr->cfg.head_dim, &L->q_norm)) != SF_OK) goto fail;
-        if ((s = up_n("self_attn.k_norm.weight", dr->cfg.head_dim, &L->k_norm)) != SF_OK) goto fail;
-
-        Q4TensorView tv_b{};
-        snprintf(key, sizeof(key), "layers.%u.attention_conv.base_kernel", i);
-        if (!q4_st_find(st, key, &tv_b)) { s = SF_ERR_WEIGHTS; goto fail; }
-        void *db = nullptr;
-        if ((s = q4_upload_raw(tv_b.data, tv_b.nbytes, &db, vb, err, err_cap)) != SF_OK) goto fail;
-        L->attn_base_k = (uint16_t *)db;
-
-        snprintf(key, sizeof(key), "layers.%u.mlp_conv.base_kernel", i);
-        if (!q4_st_find(st, key, &tv_b)) { s = SF_ERR_WEIGHTS; goto fail; }
-        if ((s = q4_upload_raw(tv_b.data, tv_b.nbytes, &db, vb, err, err_cap)) != SF_OK) goto fail;
-        L->mlp_base_k = (uint16_t *)db;
-
-        if ((s = up_i8("attention_conv.kernel_projection.weight", &L->attn_kp)) != SF_OK) goto fail;
-        if ((s = up_i8("mlp_conv.kernel_projection.weight", &L->mlp_kp)) != SF_OK) goto fail;
-        if ((s = up_a4("self_attn.q_proj.weight", &L->q_proj)) != SF_OK) goto fail;
-        if ((s = up_a4("self_attn.k_proj.weight", &L->k_proj)) != SF_OK) goto fail;
-        if ((s = up_a4("self_attn.v_proj.weight", &L->v_proj)) != SF_OK) goto fail;
-        if ((s = up_a4("self_attn.o_proj.weight", &L->o_proj)) != SF_OK) goto fail;
-        if ((s = up_a4("mlp.gate_proj.weight", &L->gate_proj)) != SF_OK) goto fail;
-        if ((s = up_a4("mlp.up_proj.weight", &L->up_proj)) != SF_OK) goto fail;
-        if ((s = up_a4("mlp.down_proj.weight", &L->down_proj)) != SF_OK) goto fail;
-    }
+    fl.destroy(be->stream);
     q4_st_close(st);
     st = nullptr;
 
-    /* Pack remaining INT8 DFlash2 projections to INT8_W32_TILED (layer q/k/v/o/g/u/d are already AFFINE4_W32_TILED). */
+    /* Pack any fallback non-tiled INT8 DFlash2 projections (GPU path already produces INT8_W32_TILED). */
     {
         auto cvt8 = [&](Q4DevProj *p) -> SfStatus {
+            if (p->kind == Q4_PROJ_INT8_W32_TILED) return SF_OK;
             return q4_convert_proj_to_tiled_i8(p, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap);
         };
         if ((s = cvt8(&dr->sel_proj)) != SF_OK) goto fail;
@@ -256,6 +205,7 @@ extern "C" SfStatus q4_backend_draft_load(
     return SF_OK;
 
 fail:
+    fl.destroy(be->stream);
     if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     if (st != nullptr) q4_st_close(st);
     q4_backend_draft_destroy(be, dr);
@@ -517,6 +467,9 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
         pa->anchors[b] = in->anchor_tokens[b];
         pa->slot_pos0[b] = in->pos_offsets[b];
         pa->slot_temp[b] = (slot_sampling != nullptr) ? slot_sampling[b].temperature : 0.0f;
+        pa->slot_top_p[b] = (slot_sampling != nullptr) ? slot_sampling[b].top_p : 1.0f;
+        pa->slot_min_p[b] = (slot_sampling != nullptr) ? slot_sampling[b].min_p : 0.0f;
+        pa->slot_top_k[b] = (slot_sampling != nullptr) ? slot_sampling[b].top_k : 0u;
         pa->slot_seed[b] = (slot_sampling != nullptr) ? slot_sampling[b].seed : 0ULL;
         pa->k_cache[b] = dr->slots[sid].k_cache;
         pa->v_cache[b] = dr->slots[sid].v_cache;

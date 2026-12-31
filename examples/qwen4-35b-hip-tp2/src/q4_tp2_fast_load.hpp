@@ -40,83 +40,99 @@ static SfStatus q4_tp2_fast_load_moe_experts(
     moe->gu_k_bits = (uint32_t)(g0.shape[2] / 16u); moe->dn_k_bits = (uint32_t)(d0.shape[2] / 16u);
     moe->gu_trellis_stride = gu_stride; moe->dn_trellis_stride = dn_stride;
 
+    const uint32_t chunk_e = (e_count > 64u) ? 64u : e_count;
     const size_t sz_gt = gu_stride * e_count, sz_dt = dn_stride * e_count;
     const size_t sz_k = k_f16 * e_count, sz_i = i_f16 * e_count;
-    const size_t total_need = sz_gt * 2u + sz_dt + sz_k * 3u + sz_i * 3u;
-    if (st_buf->cap < total_need) {
+    const size_t ch_need = (gu_stride * 2u + dn_stride + k_f16 * 3u + i_f16 * 3u) * chunk_e;
+    if (st_buf->cap < ch_need) {
         for (int b = 0; b < 2; ++b) {
             if (st_buf->armed[b]) { (void)hipEventSynchronize(st_buf->ev[b]); st_buf->armed[b] = 0u; }
             if (st_buf->buf[b] != nullptr) { (void)hipHostFree(st_buf->buf[b]); st_buf->buf[b] = nullptr; }
-            Q4_HIP_CK(hipHostMalloc((void **)&st_buf->buf[b], total_need, 0), err, err_cap);
+            Q4_HIP_CK(hipHostMalloc((void **)&st_buf->buf[b], ch_need, 0), err, err_cap);
         }
-        st_buf->cap = total_need;
+        st_buf->cap = ch_need;
     }
 
-    const uint32_t slot = st_buf->cur; st_buf->cur ^= 1u;
-    if (st_buf->armed[slot]) { Q4_HIP_CK(hipEventSynchronize(st_buf->ev[slot]), err, err_cap); st_buf->armed[slot] = 0u; }
-    uint8_t *gt = st_buf->buf[slot], *ut = gt + sz_gt, *dt = ut + sz_gt;
-    uint8_t *gs = dt + sz_dt, *gv = gs + sz_k, *us = gv + sz_i, *uv = us + sz_k, *ds = uv + sz_i, *dv = ds + sz_i;
+    auto alloc_dev = [&](void **dst, size_t nb) -> SfStatus {
+        Q4_HIP_CK(hipMalloc(dst, nb), err, err_cap);
+        if (bytes != nullptr) *bytes += nb;
+        return SF_OK;
+    };
+    SfStatus s;
+    if ((s = alloc_dev(&moe->exp_gate_trellis, sz_gt)) != SF_OK || (s = alloc_dev(&moe->exp_gate_suh, sz_k)) != SF_OK
+        || (s = alloc_dev(&moe->exp_gate_svh, sz_i)) != SF_OK || (s = alloc_dev(&moe->exp_up_trellis, sz_gt)) != SF_OK
+        || (s = alloc_dev(&moe->exp_up_suh, sz_k)) != SF_OK || (s = alloc_dev(&moe->exp_up_svh, sz_i)) != SF_OK
+        || (s = alloc_dev(&moe->exp_dn_trellis, sz_dt)) != SF_OK || (s = alloc_dev(&moe->exp_dn_suh, sz_i)) != SF_OK
+        || (s = alloc_dev(&moe->exp_dn_svh, sz_k)) != SF_OK) return s;
 
     struct MoeJob {
         const Q4StIndex *st;
-        uint32_t layer_id, tp_size, tp_rank, kt_gu, nt_gu_full, nt_gu_loc;
+        uint32_t layer_id, e0, tp_size, tp_rank, kt_gu, nt_gu_full, nt_gu_loc;
         size_t gu_tb, gu_stride, dn_stride, g0_nbytes, d0_nbytes, k_f16, i_full, i_f16;
         uint8_t *gt, *ut, *dt, *gs, *gv, *us, *uv, *ds, *dv;
         std::atomic<int> err_flag;
-    } mj{ st, layer_id, tp_size, tp_rank, kt_gu, nt_gu_full, nt_gu_loc,
-          gu_tb, gu_stride, dn_stride, g0.nbytes, d0.nbytes, k_f16, i_full, i_f16,
-          gt, ut, dt, gs, gv, us, uv, ds, dv, {0} };
+    };
 
-    pool->run(e_count, [](void *c, uint32_t e, uint32_t) {
-        MoeJob *j = static_cast<MoeJob *>(c);
-        if (j->err_flag.load(std::memory_order_relaxed) != 0) return;
-        char kbuf[256]; Q4TensorView tv{};
-        auto find_p = [&](const char *proj, const char *part, size_t expect) -> bool {
-            snprintf(kbuf, sizeof(kbuf), "layers.%u.mlp.experts.%u.%s.%s", j->layer_id, e, proj, part);
-            return q4_st_find_lm(j->st, kbuf, &tv) && tv.nbytes == expect;
-        };
-        auto copy_gu = [&](const char *proj, uint8_t *dst) -> bool {
-            if (!find_p(proj, "trellis", j->g0_nbytes)) return false;
-            if (j->tp_size == 1u) { memcpy(dst, tv.data, j->gu_stride); return true; }
-            const size_t row_b = (size_t)j->nt_gu_loc * j->gu_tb;
-            for (uint32_t kt = 0u; kt < j->kt_gu; ++kt) {
-                const uint8_t *src = tv.data + ((size_t)kt * j->nt_gu_full + j->tp_rank * j->nt_gu_loc) * j->gu_tb;
-                memcpy(dst + (size_t)kt * row_b, src, row_b);
-            }
-            return true;
-        };
-        if (!copy_gu("gate_proj", j->gt + (size_t)e * j->gu_stride) || !find_p("gate_proj", "suh", j->k_f16)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
-        memcpy(j->gs + (size_t)e * j->k_f16, tv.data, j->k_f16);
-        if (!find_p("gate_proj", "svh", j->i_full * 2u)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
-        memcpy(j->gv + (size_t)e * j->i_f16, tv.data + j->tp_rank * j->i_f16, j->i_f16);
-        if (!copy_gu("up_proj", j->ut + (size_t)e * j->gu_stride) || !find_p("up_proj", "suh", j->k_f16)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
-        memcpy(j->us + (size_t)e * j->k_f16, tv.data, j->k_f16);
-        if (!find_p("up_proj", "svh", j->i_full * 2u)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
-        memcpy(j->uv + (size_t)e * j->i_f16, tv.data + j->tp_rank * j->i_f16, j->i_f16);
-        if (!find_p("down_proj", "trellis", j->d0_nbytes)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
-        memcpy(j->dt + (size_t)e * j->dn_stride, tv.data + j->tp_rank * j->dn_stride, j->dn_stride);
-        if (!find_p("down_proj", "suh", j->i_full * 2u)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
-        memcpy(j->ds + (size_t)e * j->i_f16, tv.data + j->tp_rank * j->i_f16, j->i_f16);
-        if (!find_p("down_proj", "svh", j->k_f16)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
-        memcpy(j->dv + (size_t)e * j->k_f16, tv.data, j->k_f16);
-    }, &mj);
-    if (mj.err_flag.load(std::memory_order_relaxed) != 0) {
-        snprintf(err, err_cap, "missing/size-mismatch MoE expert tensor in layer %u", layer_id);
-        return SF_ERR_WEIGHTS;
+    for (uint32_t e0 = 0u; e0 < e_count; e0 += chunk_e) {
+        const uint32_t ec = ((e_count - e0) < chunk_e) ? (e_count - e0) : chunk_e;
+        const size_t c_gt = gu_stride * ec, c_dt = dn_stride * ec, c_k = k_f16 * ec, c_i = i_f16 * ec;
+        const uint32_t slot = st_buf->cur; st_buf->cur ^= 1u;
+        if (st_buf->armed[slot]) { Q4_HIP_CK(hipEventSynchronize(st_buf->ev[slot]), err, err_cap); st_buf->armed[slot] = 0u; }
+        uint8_t *gt = st_buf->buf[slot], *ut = gt + c_gt, *dt = ut + c_gt;
+        uint8_t *gs = dt + c_dt, *gv = gs + c_k, *us = gv + c_i, *uv = us + c_k, *ds = uv + c_i, *dv = ds + c_i;
+        MoeJob mj{ st, layer_id, e0, tp_size, tp_rank, kt_gu, nt_gu_full, nt_gu_loc,
+                   gu_tb, gu_stride, dn_stride, g0.nbytes, d0.nbytes, k_f16, i_full, i_f16,
+                   gt, ut, dt, gs, gv, us, uv, ds, dv, {0} };
+        pool->run(ec, [](void *c, uint32_t idx, uint32_t) {
+            MoeJob *j = static_cast<MoeJob *>(c);
+            if (j->err_flag.load(std::memory_order_relaxed) != 0) return;
+            const uint32_t e = j->e0 + idx;
+            char kbuf[256]; Q4TensorView tv{};
+            auto find_p = [&](const char *proj, const char *part, size_t expect) -> bool {
+                snprintf(kbuf, sizeof(kbuf), "layers.%u.mlp.experts.%u.%s.%s", j->layer_id, e, proj, part);
+                return q4_st_find_lm(j->st, kbuf, &tv) && tv.nbytes == expect;
+            };
+            auto copy_gu = [&](const char *proj, uint8_t *dst) -> bool {
+                if (!find_p(proj, "trellis", j->g0_nbytes)) return false;
+                if (j->tp_size == 1u) { memcpy(dst, tv.data, j->gu_stride); return true; }
+                const size_t row_b = (size_t)j->nt_gu_loc * j->gu_tb;
+                for (uint32_t kt = 0u; kt < j->kt_gu; ++kt) {
+                    const uint8_t *src = tv.data + ((size_t)kt * j->nt_gu_full + j->tp_rank * j->nt_gu_loc) * j->gu_tb;
+                    memcpy(dst + (size_t)kt * row_b, src, row_b);
+                }
+                return true;
+            };
+            if (!copy_gu("gate_proj", j->gt + (size_t)idx * j->gu_stride) || !find_p("gate_proj", "suh", j->k_f16)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
+            memcpy(j->gs + (size_t)idx * j->k_f16, tv.data, j->k_f16);
+            if (!find_p("gate_proj", "svh", j->i_full * 2u)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
+            memcpy(j->gv + (size_t)idx * j->i_f16, tv.data + j->tp_rank * j->i_f16, j->i_f16);
+            if (!copy_gu("up_proj", j->ut + (size_t)idx * j->gu_stride) || !find_p("up_proj", "suh", j->k_f16)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
+            memcpy(j->us + (size_t)idx * j->k_f16, tv.data, j->k_f16);
+            if (!find_p("up_proj", "svh", j->i_full * 2u)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
+            memcpy(j->uv + (size_t)idx * j->i_f16, tv.data + j->tp_rank * j->i_f16, j->i_f16);
+            if (!find_p("down_proj", "trellis", j->d0_nbytes)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
+            memcpy(j->dt + (size_t)idx * j->dn_stride, tv.data + j->tp_rank * j->dn_stride, j->dn_stride);
+            if (!find_p("down_proj", "suh", j->i_full * 2u)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
+            memcpy(j->ds + (size_t)idx * j->i_f16, tv.data + j->tp_rank * j->i_f16, j->i_f16);
+            if (!find_p("down_proj", "svh", j->k_f16)) { j->err_flag.store(1, std::memory_order_relaxed); return; }
+            memcpy(j->dv + (size_t)idx * j->k_f16, tv.data, j->k_f16);
+        }, &mj);
+        if (mj.err_flag.load(std::memory_order_relaxed) != 0) {
+            snprintf(err, err_cap, "missing/size-mismatch MoE expert tensor in layer %u", layer_id);
+            return SF_ERR_WEIGHTS;
+        }
+        Q4_HIP_CK(hipMemcpyAsync((uint8_t *)moe->exp_gate_trellis + (size_t)e0 * gu_stride, gt, c_gt, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync((uint8_t *)moe->exp_gate_suh + (size_t)e0 * k_f16, gs, c_k, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync((uint8_t *)moe->exp_gate_svh + (size_t)e0 * i_f16, gv, c_i, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync((uint8_t *)moe->exp_up_trellis + (size_t)e0 * gu_stride, ut, c_gt, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync((uint8_t *)moe->exp_up_suh + (size_t)e0 * k_f16, us, c_k, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync((uint8_t *)moe->exp_up_svh + (size_t)e0 * i_f16, uv, c_i, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync((uint8_t *)moe->exp_dn_trellis + (size_t)e0 * dn_stride, dt, c_dt, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync((uint8_t *)moe->exp_dn_suh + (size_t)e0 * i_f16, ds, c_i, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipMemcpyAsync((uint8_t *)moe->exp_dn_svh + (size_t)e0 * k_f16, dv, c_k, hipMemcpyHostToDevice, stream), err, err_cap);
+        Q4_HIP_CK(hipEventRecord(st_buf->ev[slot], stream), err, err_cap);
+        st_buf->armed[slot] = 1u;
     }
-
-    SfStatus s;
-    if ((s = q4_tp2_fast_upload_async(gt, sz_gt, &moe->exp_gate_trellis, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(gs, sz_k,  &moe->exp_gate_suh, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(gv, sz_i,  &moe->exp_gate_svh, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(ut, sz_gt, &moe->exp_up_trellis, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(us, sz_k,  &moe->exp_up_suh, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(uv, sz_i,  &moe->exp_up_svh, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(dt, sz_dt, &moe->exp_dn_trellis, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(ds, sz_i,  &moe->exp_dn_suh, bytes, stream, err, err_cap)) != SF_OK) return s;
-    if ((s = q4_tp2_fast_upload_async(dv, sz_k,  &moe->exp_dn_svh, bytes, stream, err, err_cap)) != SF_OK) return s;
-    Q4_HIP_CK(hipEventRecord(st_buf->ev[slot], stream), err, err_cap);
-    st_buf->armed[slot] = 1u;
     return SF_OK;
 }
 
@@ -230,9 +246,9 @@ static SfStatus q4_tp2_fast_load_all_weights(
         }
     }
 
-    {   /* Pre-scan max MoE staging size across all layers to avoid mid-loop realloc stall! */
+    {   /* Pre-scan max 64-expert MoE staging chunk (4x smaller hipHostMalloc & intra-layer DMA overlap!). */
         size_t max_moe_need = 0u;
-        const size_t e_c = be->cfg.num_experts;
+        const size_t e_c = (be->cfg.num_experts > 64u) ? 64u : be->cfg.num_experts;
         for (uint32_t i = be->layer_start; i < be->layer_end; ++i) {
             char kbuf[256]; Q4TensorView g0{}, d0{};
             snprintf(kbuf, sizeof(kbuf), "layers.%u.mlp.experts.0.gate_proj.trellis", i);

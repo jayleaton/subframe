@@ -437,8 +437,10 @@ static SfStatus q4_tp2_init_w128_and_p4(Q4Backend *be, char *err, size_t err_cap
             }
         }
     }
-    if (s == SF_OK) Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
-    if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
+    if (d_wtmp != nullptr) {
+        if (s == SF_OK) Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
+        (void)hipFree(d_wtmp);
+    }
     return s;
 }
 #endif

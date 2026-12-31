@@ -20,7 +20,7 @@
 extern void q4_tp2_w10_qsa_prep_and_decode_meta(const void *q_in, const void *k_in, const void *v_in, const void *idx_qkv, const float *q_norm, const float *k_norm, const float *iq_norm, const float *ik_norm, const uint32_t *pos, float *q_f32, float *idx_q_f32, const void *slot_meta_ptr, size_t kv_l, size_t idx_rl, size_t idx_pl, void *out_bf16, uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t idx_heads, uint32_t rotary, uint32_t max_seq, int is_sparse, float scale, float theta, float eps, Q4W10Scratch *sc, hipStream_t stream);
 #ifdef Q4_ENABLE_TP2
 extern void q4_tp2_w10_moe_router_verify(const uint16_t *w_router_f16, float *router_out_f32, const void *x_bf16, const Q4W10MoeTable *tbl, void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k, Q4W10Scratch *sc, uint16_t *p2p_peer_recv, uint32_t *p2p_peer_flag, uint32_t *p2p_dev_epoch, uint32_t *p2p_block_done, size_t p2p_slot_u16, const uint32_t *d_actual_M, hipStream_t stream);
-extern void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out, int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed, void *hc_work, float eps, uint16_t *peer_recv_base, const uint16_t *local_recv_base, uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done, uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M, hipStream_t stream);
+extern void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out, int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed, void *hc_work, float eps, uint16_t *peer_recv_base, const uint16_t *local_recv_base, uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done, uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M, uint16_t *const *tap_rings, const uint32_t *tap_pos, uint32_t tap_slot, hipStream_t stream);
 extern void q4_tp2_fast_logits_topk_devk(const float *logits, float *part_max, uint32_t *part_idx, double *part_sum, uint32_t *out_tok, float *out_max, float *out_lse, uint32_t *out_ids, float *out_vals, uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k, const uint32_t *d_top_k, Q4W10Scratch *sc, hipStream_t stream);
 extern int q4_tp2_head_screen_step_devk(const Q4W10HeadScreen *h, const void *x_bf16, float *y_scratch, uint32_t *out_tokens, float *out_max, float *out_lse, uint32_t *out_top_ids, float *out_top_vals, uint32_t rows, uint32_t top_k, const uint32_t *d_top_k, uint32_t vocab_start, const Q4W10HeadTp2Peer *tp2, hipStream_t stream);
 #endif
@@ -66,12 +66,13 @@ static void q4_tp2_launch_hc_step_out(
         be->d_hc_up, be->d_x_norm, mixed_out, M, be->cfg.hc_count, D);
 }
 
-static inline void q4_tp2_ar_and_hc(
+static inline int q4_tp2_ar_and_hc(
     Q4Backend *be, const Q4DevHc &hc, int has_pending_ar, int rs_already_pushed, int has_pending_branch,
     uint16_t **h_cur, uint16_t **h_alt, uint16_t **inj_cur, uint16_t **inj_alt,
     uint16_t **mixed_out, uint32_t *sp_mixed_slot,
     uint32_t M, int sp_active, int sp_planar, uint32_t half_M, uint32_t r0_sp, int do_ag,
-    Q4EventProf &ep, hipStream_t stream, const uint32_t *d_actual_M = nullptr
+    Q4EventProf &ep, hipStream_t stream, const uint32_t *d_actual_M = nullptr,
+    uint16_t *const *tap_rings = nullptr, const uint32_t *tap_pos = nullptr, uint32_t tap_slot = 0u
 ) {
     const uint32_t D = be->cfg.hidden_size;
     const bool w10_ok = (hc.w10.dn_q != nullptr && be->w10.hc_work != nullptr && be->cfg.hc_count == 4u && D == 2048u);
@@ -104,8 +105,7 @@ static inline void q4_tp2_ar_and_hc(
             be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t), half_M, be->cfg.rms_norm_eps,
             has_pending_ar, stream);
         if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
-        ep.mark(Q4_PH_HC, stream);
-        return;
+        ep.mark(Q4_PH_HC, stream); return 0;
     }
     if (sp_active) {
         const size_t sp_iu8_need = (((size_t)half_M * 8192u + 255u) & ~size_t(255u)) + (size_t)half_M * 256u;
@@ -123,7 +123,7 @@ static inline void q4_tp2_ar_and_hc(
                 be->d_x_norm, be->d_hc_act, lm, pm, half_M, D, be->cfg.rms_norm_eps,
                 has_pending_ar, rs_already_pushed, do_ag, &be->w10, stream);
             if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
-            ep.mark(Q4_PH_HC, stream); return;
+            ep.mark(Q4_PH_HC, stream); return 0;
         }
         int skip = 0;
         if (has_pending_ar) {
@@ -135,7 +135,7 @@ static inline void q4_tp2_ar_and_hc(
             be->d_mixed + (size_t)r0_sp * D, half_M, skip, stream);
         ep.mark(Q4_PH_HC, stream);
         if (do_ag) { q4_tp2_allgather_bf16(&be->comm, be->d_mixed, half_M, D, stream); ep.mark(Q4_PH_TP2_AR, stream); }
-        return;
+        return 0;
     }
     if (has_pending_ar && be->comm.enabled && w10_ok && M == 1u) {
         uint16_t *inj_out = hc.has_inject ? *inj_alt : nullptr;
@@ -146,7 +146,7 @@ static inline void q4_tp2_ar_and_hc(
             be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t), stream);
         { uint16_t *t = *h_cur; *h_cur = *h_alt; *h_alt = t; }
         if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
-        ep.mark(Q4_PH_HC, stream); return;
+        ep.mark(Q4_PH_HC, stream); return 0;
     }
     if (has_pending_ar && be->comm.enabled && w10_ok && M >= 2u && M <= 64u && be->comm.hc_x_q != nullptr) {
         uint16_t *inj_out = hc.has_inject ? *inj_alt : nullptr;
@@ -154,30 +154,30 @@ static inline void q4_tp2_ar_and_hc(
             be->comm.hc_x_q, be->comm.hc_x_sc, hc.hc_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed,
             be->w10.hc_work, be->cfg.rms_norm_eps, (uint16_t *)be->comm.peer_recv, (const uint16_t *)be->comm.local_recv,
             be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.dev_block_done,
-            be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t), M, rs_already_pushed, d_actual_M, stream);
+            be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t), M, rs_already_pushed, d_actual_M,
+            tap_rings, tap_pos, tap_slot, stream);
         if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
-        ep.mark(Q4_PH_HC, stream); return;
+        ep.mark(Q4_PH_HC, stream); return (tap_rings != nullptr) ? 1 : 0;
     }
     if (has_pending_ar && be->comm.enabled && w10_ok && M > 64u && ((size_t)M * D * sizeof(uint16_t)) <= be->comm.slot_bytes) {
         q4_tp2_ar_hc_norm_inject_bf16(&be->comm, be->d_branch_f32, *h_cur, *inj_cur, be->d_x_norm,
             hc.hc_norm, M, D, be->cfg.rms_norm_eps, stream);
         ep.mark(Q4_PH_TP2_AR, stream);
         q4_tp2_launch_hc_step_out(be, hc, nullptr, h_cur, h_alt, inj_cur, inj_alt, be->d_mixed, M, 1, stream);
-        ep.mark(Q4_PH_HC, stream); return;
+        ep.mark(Q4_PH_HC, stream); return 0;
     }
 #else
-    (void)rs_already_pushed; (void)sp_mixed_slot; (void)d_actual_M;
+    (void)rs_already_pushed; (void)sp_mixed_slot; (void)d_actual_M; (void)tap_rings; (void)tap_pos; (void)tap_slot;
     (void)sp_active; (void)sp_planar; (void)half_M; (void)r0_sp; (void)do_ag; (void)w10_ok;
 #endif
     int pending_b = has_pending_branch;
     if (has_pending_ar) {
         q4_tp2_allreduce_f32_to_bf16(&be->comm, be->d_branch_f32, be->d_branch_bf16, M, D, stream);
-        pending_b = 1;
-        ep.mark(Q4_PH_TP2_AR, stream);
+        pending_b = 1; ep.mark(Q4_PH_TP2_AR, stream);
     }
     q4_tp2_launch_hc_step_out(be, hc, pending_b ? be->d_branch_bf16 : nullptr,
         h_cur, h_alt, inj_cur, inj_alt, be->d_mixed, M, 0, stream);
-    ep.mark(Q4_PH_HC, stream);
+    ep.mark(Q4_PH_HC, stream); return 0;
 }
 
 static void q4_launch_forward_chunk(
@@ -191,7 +191,7 @@ static void q4_launch_forward_chunk(
     const uint32_t D = be->cfg.hidden_size;
     const int is_tp2 = (be->comm.enabled != 0u);
     const bool use_meta = (M <= 64u && num_slots <= 8u);
-    const bool collapse_ns = (use_meta && is_verify && num_slots >= 3u);
+    const bool collapse_ns = (use_meta && is_verify && num_slots >= 2u);
     const uint32_t meta_ns = collapse_ns ? ((M < 8u) ? M : 8u) : num_slots;
     const uint32_t half_M = (M + 1u) >> 1u;
     const bool sp_eligible = (is_tp2 && !use_meta && M >= 256u && (half_M * 2u) <= Q4_TP2_PREFILL_CHUNK
@@ -206,7 +206,7 @@ static void q4_launch_forward_chunk(
     uint16_t *const *d_rng_p = use_in64 ? p4->d_in64->rings : be->d_slot_rings;
     const Q4SlotExecMeta *d_meta_p = use_in64 ? &p4->d_in64->slot_meta : be->d_slot_meta;
     uint16_t *d_ple_p = use_in64 ? p4->d_in64->ple_emb : be->d_ple_emb;
-    const uint32_t *d_act_m = (use_in64 && is_verify && M > 16u) ? &p4->d_in64->actual_M : nullptr;
+    const uint32_t *d_act_m = (use_in64 && is_verify) ? &p4->d_in64->actual_M : nullptr;
 #else
     const uint32_t r0_sp = 0u; const bool use_in64 = false;
     const uint32_t *d_tok_p = be->d_token_ids, *d_pos_p = be->d_pos, *d_act_m = nullptr;
@@ -275,17 +275,17 @@ static void q4_launch_forward_chunk(
             ep.mark(Q4_PH_EMBED_PLE, stream);
         }
 
-        /* 2a. Attention Hyper-Connection */
-        q4_tp2_ar_and_hc(be, L.ahc, have_pending_tp2_ar, have_rs_pushed, have_pending_branch,
-            &h_cur, &h_alt, &inj_cur, &inj_alt, &mixed_cur, &sp_mixed_slot, M, sp_active, sp_planar, half_M, r0_sp, 1, ep, stream, d_act_m);
+        /* 2a. Attention Hyper-Connection (+ fused DFlash2 tap capture on M=2..64) */
+        const uint32_t tap_id = be->tap_layer_map[li];
+        const int tap_done = q4_tp2_ar_and_hc(be, L.ahc, have_pending_tp2_ar, have_rs_pushed, have_pending_branch,
+            &h_cur, &h_alt, &inj_cur, &inj_alt, &mixed_cur, &sp_mixed_slot, M, sp_active, sp_planar, half_M, r0_sp, 1, ep, stream,
+            d_act_m, (tap_id > 0u) ? d_rng_p : nullptr, d_pos_p, (tap_id > 0u) ? (tap_id - 1u) : 0u);
         have_pending_tp2_ar = 0; have_rs_pushed = 0; have_pending_branch = 1;
-
-        if (be->tap_layer_map[li] > 0u) {
+        if (tap_id > 0u && !tap_done) {
             const uint32_t tap_off = (num_slots == 1u && M > Q4_TAP_RING_ROWS) ? (M - Q4_TAP_RING_ROWS) : 0u;
-            const uint32_t tap_m = M - tap_off;
-            q4_capture_tap_kernel<<<tap_m, 256u, 0, stream>>>(
-                mixed_cur + (size_t)tap_off * D, d_rng_p + tap_off, d_pos_p + tap_off, tap_m, D,
-                be->tap_layer_map[li] - 1u, Q4_DFLASH_TAPS, Q4_TAP_RING_ROWS);
+            q4_capture_tap_kernel<<<M - tap_off, 256u, 0, stream>>>(
+                mixed_cur + (size_t)tap_off * D, d_rng_p + tap_off, d_pos_p + tap_off, M - tap_off, D,
+                tap_id - 1u, Q4_DFLASH_TAPS, Q4_TAP_RING_ROWS);
         }
 
         /* 2b. Attention (GDN or QSA) */

@@ -307,9 +307,10 @@ extern "C" SfStatus q4_backend_step(
         const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 8u
                                && (in->mode != SF_STEP_PREFILL || M == 1u)
                                && (!c_want_logits || M <= be->max_logit_rows));
-        const bool unify_m16 = (use_in64 && can_graph && is_verify && M > 16u && !c_all_logits
-                                && c_want_logits && c_topk <= 64u && p4->d_out64 != nullptr);
-        const uint32_t M_run = unify_m16 ? ((M + 7u) & ~7u) : M;
+        const bool pad_verify = (use_in64 && can_graph && is_verify && M >= 2u && !c_all_logits
+                                 && c_want_logits && c_topk <= 64u && p4->d_out64 != nullptr);
+        const uint32_t M_run = pad_verify ? ((M + 7u) & ~7u) : M;
+        const bool unify_m16 = (pad_verify && M_run > 16u);
         const int do_ple = (need_ple_io && !skip_r1_ple);
         const bool use_ple_map = (use_in64 && be->topo.tp_rank == 0u && p4->d_ple_mapped != nullptr);
         const bool defer_ple = (use_ple_map && do_ple && can_graph && p4->d_ple_ready != nullptr);
@@ -378,7 +379,7 @@ extern "C" SfStatus q4_backend_step(
         }
         Q4Tp2GraphCache *gc = can_graph ? q4_tp2_get_graph_cache(be) : nullptr;
         if (can_graph && gc != nullptr) {
-            const uint32_t key_ns = (is_verify && c_nslots >= 3u) ? 8u : c_nslots;
+            const uint32_t key_ns = (is_verify && c_nslots >= 2u) ? 8u : c_nslots;
             const uint32_t key_tk = (unify_m16 || (use_in64 && c_topk > 0u && c_topk <= 64u)) ? 1u : c_topk;
             Q4GraphKey key{};
             key.mode = (in->mode == SF_STEP_PREFILL) ? SF_STEP_DECODE : in->mode;

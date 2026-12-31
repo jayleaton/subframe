@@ -166,12 +166,14 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_gate_up_swiglu_m16_k(
 #endif
 }
 
-/* K-sliced AFFINE-4b-g32 GEMM (FP32 partial out, M = 1..16) for TP=2 c=1 DFlash2 down_proj. */
+/* K-sliced AFFINE-4b-g32 GEMM (M=1..16) with fused FP16 P2P push for TP=2 c=1 DFlash2 down_proj. */
 template <int NW_K, int M_CAP>
-__global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_down_kslice_f32_m16_k(
+__global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_down_kslice_f16_p2p_m16_k(
     const uint16_t *__restrict__ x_bf16,
     const uint32_t *__restrict__ w, const uint32_t *__restrict__ sc,
-    float *__restrict__ y_f32, uint32_t M, uint32_t ng_full, uint32_t kg_off, uint32_t ng_slice, uint32_t N
+    uint16_t *__restrict__ y_f16, uint16_t *__restrict__ peer_recv,
+    uint32_t *__restrict__ peer_flag, uint32_t *__restrict__ dev_epoch, uint32_t *__restrict__ dev_block_done,
+    size_t slot_u16, uint32_t M, uint32_t ng_full, uint32_t kg_off, uint32_t ng_slice, uint32_t N
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -208,6 +210,10 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_down_kslice_f32_m16_k(
     }
 
     __shared__ float s_red[NW_K][M_CAP][16];
+    __shared__ uint32_t s_ep;
+    if (threadIdx.x == 0) {
+        s_ep = __scoped_atomic_load_n(dev_epoch + 48u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
+    }
     const int r0 = khalf * 8;
     if (r0 < M_CAP) {
 #pragma unroll
@@ -216,6 +222,8 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_down_kslice_f32_m16_k(
         }
     }
     __syncthreads();
+    const uint32_t ep = s_ep;
+    const size_t p2p_off = (size_t)(ep & 1u) * slot_u16;
     if (wave == 0 && r0 < (int)M) {
         const uint32_t col = (nt << 4u) + (uint32_t)lane16;
 #pragma unroll
@@ -225,13 +233,139 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_down_kslice_f32_m16_k(
                 float tot = s_red[0][r][lane16];
 #pragma unroll
                 for (int w = 1; w < NW_K; ++w) tot += s_red[w][r][lane16];
-                y_f32[(size_t)r * N + col] = tot;
+                const uint32_t h_lo = (uint32_t)__builtin_bit_cast(uint16_t, __float2half_rn(tot));
+                const uint32_t h_hi = __shfl_xor(h_lo, 1, 32);
+                if ((lane16 & 1) == 0) {
+                    const uint32_t pk = h_lo | (h_hi << 16u);
+                    const size_t idx = (size_t)r * N + col;
+                    *reinterpret_cast<uint32_t *>(y_f16 + idx) = pk;
+                    *reinterpret_cast<uint32_t *>(peer_recv + p2p_off + idx) = pk;
+                }
             }
         }
     }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t prev = __scoped_atomic_fetch_add(dev_block_done + 7u, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        if (prev == gridDim.x - 1u) {
+            __scoped_atomic_store_n(dev_block_done + 7u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_store_n(dev_epoch + 48u, ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(peer_flag + 128u, ep, __ATOMIC_RELEASE);
+        }
+    }
 #else
-    (void)x_bf16; (void)w; (void)sc; (void)y_f32; (void)M; (void)ng_full; (void)kg_off; (void)ng_slice; (void)N;
+    (void)x_bf16; (void)w; (void)sc; (void)y_f16; (void)peer_recv; (void)peer_flag;
+    (void)dev_epoch; (void)dev_block_done; (void)slot_u16; (void)M; (void)ng_full; (void)kg_off; (void)ng_slice; (void)N;
 #endif
+}
+
+/* Fused DFlash2 BF16 embed + Layer-0 RMSNorm (D=2048; eliminates 1 launch + 1 HBM pass/step). */
+__global__ void __launch_bounds__(256) q4_tp2_df_embed_rms_k(
+    const uint16_t *__restrict__ table, const uint32_t *__restrict__ token_ids,
+    const float *__restrict__ norm_w, uint16_t *__restrict__ h_out, uint16_t *__restrict__ xn_out,
+    uint32_t rows, float eps
+) {
+    __shared__ float smem[8];
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const uint32_t tok = token_ids[r], d0 = threadIdx.x * 8u;
+    const uint4 rv = *reinterpret_cast<const uint4 *>(table + (size_t)tok * 2048u + d0);
+    *reinterpret_cast<uint4 *>(h_out + (size_t)r * 2048u + d0) = rv;
+    const uint16_t *xp = reinterpret_cast<const uint16_t *>(&rv);
+    float vf[8], ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { vf[j] = q4_bf16_to_f32(xp[j]); ss = fmaf(vf[j], vf[j], ss); }
+    const float inv = rsqrtf(q4_block_sum(ss, smem) * (1.0f / 2048.0f) + eps);
+    const float4 w0 = *reinterpret_cast<const float4 *>(norm_w + d0);
+    const float4 w1 = *reinterpret_cast<const float4 *>(norm_w + d0 + 4u);
+    uint16_t yo[8] = {
+        q4_f32_to_bf16((vf[0] * inv) * w0.x), q4_f32_to_bf16((vf[1] * inv) * w0.y),
+        q4_f32_to_bf16((vf[2] * inv) * w0.z), q4_f32_to_bf16((vf[3] * inv) * w0.w),
+        q4_f32_to_bf16((vf[4] * inv) * w1.x), q4_f32_to_bf16((vf[5] * inv) * w1.y),
+        q4_f32_to_bf16((vf[6] * inv) * w1.z), q4_f32_to_bf16((vf[7] * inv) * w1.w)
+    };
+    *reinterpret_cast<uint4 *>(xn_out + (size_t)r * 2048u + d0) = *reinterpret_cast<const uint4 *>(yo);
+}
+
+/* Fused P2P FP16 reduce + branch-1 dyn_conv + residual + next RMSNorm (kills 5 ar_f32_to_bf16/step at c=1!). */
+__global__ void __launch_bounds__(256) q4_tp2_df_dyn_conv_rms_ar_k(
+    const uint16_t *__restrict__ local_f16, const uint16_t *__restrict__ local_recv_base,
+    uint32_t *__restrict__ local_flag, uint32_t *__restrict__ dev_epoch,
+    uint32_t rank, size_t slot_u16,
+    const uint16_t *__restrict__ dyn, const uint16_t *__restrict__ base_k,
+    uint16_t *__restrict__ h_inout, const float *__restrict__ next_w, uint16_t *__restrict__ out_xn,
+    uint32_t D, uint32_t group_size, uint32_t block_rows, float eps, uint32_t drop_anchor
+) {
+    __shared__ float smem[8];
+    __shared__ uint32_t s_ep;
+    if (threadIdx.x == 0u) {
+        const uint32_t ep = __scoped_atomic_load_n(dev_epoch + 48u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+        s_ep = ep;
+        if (blockIdx.x == 0u) {
+            while (__atomic_load_n(local_flag + 128u, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            __scoped_atomic_store_n(dev_epoch + 49u, ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        } else {
+            while (__scoped_atomic_load_n(dev_epoch + 49u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < ep)
+                __builtin_amdgcn_s_sleep(1);
+            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+        }
+    }
+    __syncthreads();
+    const uint32_t t = blockIdx.x, c0 = threadIdx.x * 8u;
+    const size_t p2p_off = (size_t)(s_ep & 1u) * slot_u16;
+    const uint16_t *peer_f16 = local_recv_base + p2p_off;
+    const uint32_t groups = D / group_size, g = c0 / group_size;
+    const uint16_t *dr = dyn + (size_t)t * 4u * groups;
+    const float d0 = q4_bf16_to_f32(dr[(size_t)2u * groups + g]);
+    const uint4 rb0 = *reinterpret_cast<const uint4 *>(base_k + (size_t)2u * D + c0);
+    const uint4 rr  = *reinterpret_cast<const uint4 *>(h_inout + (size_t)t * D + c0);
+    const uint16_t *b0 = reinterpret_cast<const uint16_t *>(&rb0);
+    const uint16_t *rp = reinterpret_cast<const uint16_t *>(&rr);
+    float lv0[8], pv0[8], acc[8];
+    q4_unpack_f16_u4(*reinterpret_cast<const uint4 *>(local_f16 + (size_t)t * D + c0), lv0);
+    q4_unpack_f16_u4(*reinterpret_cast<const uint4 *>(peer_f16 + (size_t)t * D + c0), pv0);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float x0 = q4_round_bf16((rank == 0u) ? (lv0[j] + pv0[j]) : (pv0[j] + lv0[j]));
+        acc[j] = (q4_bf16_to_f32(b0[j]) + d0) * x0;
+    }
+    const uint32_t local_r = t % block_rows;
+    if (local_r >= 1u) {
+        const float d1 = q4_bf16_to_f32(dr[(size_t)3u * groups + g]);
+        const uint4 rb1 = *reinterpret_cast<const uint4 *>(base_k + (size_t)3u * D + c0);
+        const uint16_t *b1 = reinterpret_cast<const uint16_t *>(&rb1);
+        float lv1[8], pv1[8];
+        q4_unpack_f16_u4(*reinterpret_cast<const uint4 *>(local_f16 + (size_t)(t - 1u) * D + c0), lv1);
+        q4_unpack_f16_u4(*reinterpret_cast<const uint4 *>(peer_f16 + (size_t)(t - 1u) * D + c0), pv1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float x1 = q4_round_bf16((rank == 0u) ? (lv1[j] + pv1[j]) : (pv1[j] + lv1[j]));
+            acc[j] = fmaf(q4_bf16_to_f32(b1[j]) + d1, x1, acc[j]);
+        }
+    }
+    uint16_t yh[8];
+    float vf[8], ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint16_t b = q4_f32_to_bf16(acc[j] + q4_bf16_to_f32(rp[j]));
+        yh[j] = b; vf[j] = q4_bf16_to_f32(b); ss = fmaf(vf[j], vf[j], ss);
+    }
+    *reinterpret_cast<uint4 *>(h_inout + (size_t)t * D + c0) = *reinterpret_cast<const uint4 *>(yh);
+    if (drop_anchor && local_r == 0u) return;
+    const float inv = rsqrtf(q4_block_sum(ss, smem) / (float)D + eps);
+    const float4 w0 = *reinterpret_cast<const float4 *>(next_w + c0);
+    const float4 w1 = *reinterpret_cast<const float4 *>(next_w + c0 + 4u);
+    uint16_t yo[8] = {
+        q4_f32_to_bf16((vf[0] * inv) * w0.x), q4_f32_to_bf16((vf[1] * inv) * w0.y),
+        q4_f32_to_bf16((vf[2] * inv) * w0.z), q4_f32_to_bf16((vf[3] * inv) * w0.w),
+        q4_f32_to_bf16((vf[4] * inv) * w1.x), q4_f32_to_bf16((vf[5] * inv) * w1.y),
+        q4_f32_to_bf16((vf[6] * inv) * w1.z), q4_f32_to_bf16((vf[7] * inv) * w1.w)
+    };
+    const uint32_t out_r = drop_anchor ? ((t / block_rows) * (block_rows - 1u) + (local_r - 1u)) : t;
+    *reinterpret_cast<uint4 *>(out_xn + (size_t)out_r * D + c0) = *reinterpret_cast<const uint4 *>(yo);
 }
 
 /* Fused gate_proj + up_proj -> SwiGLU (BF16 out, M = 17..32, 2 M-waves x NW_K K-waves: 2x occupancy, 1-barrier epilogue). */
@@ -415,10 +549,10 @@ static inline bool q4_tp2_df_can_tp2_s1(
         && dr->layers[0].down_proj.kind == Q4_TP2_PROJ_AFFINE4;
 }
 
-/* TP=2 split DFlash2 MLP for c=1 (halves 106.2 MiB MLP weights across both GPUs via 1 P2P AllReduce/layer). */
+/* TP=2 split DFlash2 MLP for c=1 (fused FP16 P2P push -> consumed directly by q4_tp2_df_dyn_conv_rms_ar_k). */
 static inline void q4_tp2_df_mlp_tp2(
     const uint16_t *x_bf16, const Q4DevProj &gp, const Q4DevProj &up, const Q4DevProj &dp,
-    uint16_t *d_g, float *d_part_f32, uint16_t *d_out_bf16,
+    uint16_t *d_g, uint16_t *d_part_f16,
     uint32_t M, const Q4Tp2Comm *comm, hipStream_t stream
 ) {
     const uint32_t half_I = gp.N >> 1u;
@@ -428,22 +562,24 @@ static inline void q4_tp2_df_mlp_tp2(
     const uint32_t ng_half = ng_full >> 1u;
     const uint32_t kg_off = comm->rank * ng_half;
     const uint32_t dn_nt = dp.N >> 4u;
+    const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
     if (M <= 8u) {
         q4_tp2_a4_gate_up_swiglu_m16_k<8, 8><<<nt_half, 256, 0, stream>>>(
             x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
             (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, half_I, nt_off);
-        q4_tp2_a4_down_kslice_f32_m16_k<8, 8><<<dn_nt, 256, 0, stream>>>(
+        q4_tp2_a4_down_kslice_f16_p2p_m16_k<8, 8><<<dn_nt, 256, 0, stream>>>(
             d_g, (const uint32_t *)dp.w, (const uint32_t *)dp.suh,
-            d_part_f32, M, ng_full, kg_off, ng_half, dp.N);
+            d_part_f16, (uint16_t *)comm->peer_recv, comm->peer_flag, comm->dev_epoch, comm->dev_block_done,
+            slot_u16, M, ng_full, kg_off, ng_half, dp.N);
     } else {
         q4_tp2_a4_gate_up_swiglu_m16_k<4, 16><<<nt_half, 128, 0, stream>>>(
             x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
             (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, half_I, nt_off);
-        q4_tp2_a4_down_kslice_f32_m16_k<8, 16><<<dn_nt, 256, 0, stream>>>(
+        q4_tp2_a4_down_kslice_f16_p2p_m16_k<8, 16><<<dn_nt, 256, 0, stream>>>(
             d_g, (const uint32_t *)dp.w, (const uint32_t *)dp.suh,
-            d_part_f32, M, ng_full, kg_off, ng_half, dp.N);
+            d_part_f16, (uint16_t *)comm->peer_recv, comm->peer_flag, comm->dev_epoch, comm->dev_block_done,
+            slot_u16, M, ng_full, kg_off, ng_half, dp.N);
     }
-    q4_tp2_allreduce_f32_to_bf16(comm, d_part_f32, d_out_bf16, M, dp.N, stream);
 }
 
 #endif /* Q4_TP2_AFFINE4_FUSED_HPP */

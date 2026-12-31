@@ -249,7 +249,7 @@ __device__ __forceinline__ void router_select_group_compact(
         }
     }
     if (tid == 0 && include_shared && M > 0) {
-        int ch = (M > 32) ? 8 : ((M >= 5) ? 4 : M);
+        int ch = (M > 16) ? 16 : M;
         if (M > ch * 8) ch = (M + 7) / 8;
         const int nch = (M + ch - 1) / ch;
         const int per = (M + nch - 1) / nch;

@@ -485,7 +485,7 @@ extern "C" SfStatus q4_backend_draft_absorb(
             ds->kv_len = ts->seq_len; ro += w; ++bi;
         }
         Q4_HIP_CK(hipMemcpyAsync(dr->d_abs_args, aa, sizeof(Q4DfAbsorbArgs), hipMemcpyHostToDevice, be->stream), err, err_cap);
-        const uint32_t tw_cap = (total_want <= 8u) ? total_want
+        const uint32_t tw_cap = (total_want <= 8u) ? 8u
             : ((total_want <= 16u) ? 16u : ((total_want <= 24u) ? 24u
             : ((total_want <= 32u) ? 32u : ((total_want <= 48u) ? 48u : 64u))));
         Q4DfAbsorbGraphKey key{}; key.total_want = tw_cap; key.valid = 1u;

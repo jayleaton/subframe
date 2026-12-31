@@ -122,7 +122,8 @@ q4_tp2_router257_select_k(
     constexpr int NW = THREADS / 32;
     constexpr int K_STEP = 2048 / NW;
     constexpr int N_IT = K_STEP / 16;
-    const uint32_t M_act = (d_actual_M != nullptr) ? *d_actual_M : M;
+    uint32_t M_act = M;
+    if (d_actual_M != nullptr) { const uint32_t am = *d_actual_M; if (am > 0u && am < M_act) M_act = am; }
     const uint32_t N = E + 1u;
     const uint32_t nt = blockIdx.x;
     const uint32_t row_base = blockIdx.y * (uint32_t)(MT * 16);

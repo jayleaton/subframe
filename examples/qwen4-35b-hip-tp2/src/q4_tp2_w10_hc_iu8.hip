@@ -18,6 +18,7 @@ struct Tp2HcWaitIu8Args {
     uint16_t *act; uint16_t *inj_out; uint16_t *mixed; void *work;
     const uint16_t *local_recv_base; uint32_t *local_flag; uint32_t *dev_epoch;
     const uint32_t *d_actual_M;
+    uint16_t *const *tap_rings; const uint32_t *tap_pos; uint32_t tap_slot;
     uint32_t rank; size_t slot_u16; float eps; int rows; int n_down;
 };
 
@@ -149,7 +150,7 @@ __device__ __forceinline__ void hc_inject_stream(
 }
 
 /* Launch 2: 64-WG x 512T overlapped dn_q prefetch + wait + fused norm/quant + iu8 WMMA W_down & W_up. */
-template <int M_CAP>
+template <int M_CAP, bool DO_TAP>
 __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) {
     using namespace tf_exl3;
     using namespace q4_tp2_hc;
@@ -496,8 +497,16 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
                     const float g1 = (sm.g[1][0][wave][d] + sm.g[1][1][wave][d]) + (sm.g[1][2][wave][d] + sm.g[1][3][wave][d]);
                     const float g2 = (sm.g[2][0][wave][d] + sm.g[2][1][wave][d]) + (sm.g[2][2][wave][d] + sm.g[2][3][wave][d]);
                     const float g3 = (sm.g[3][0][wave][d] + sm.g[3][1][wave][d]) + (sm.g[3][2][wave][d] + sm.g[3][3][wave][d]);
-                    a.mixed[(long long)r * DIMS + d0 + d] =
+                    const uint16_t mv =
                         hc_fuse_mix_one<2>(g0, g1, g2, g3, xr[0 * DIMS], xr[1 * DIMS], xr[2 * DIMS], xr[3 * DIMS]);
+                    a.mixed[(long long)r * DIMS + d0 + d] = mv;
+                    if constexpr (DO_TAP) {
+                        uint16_t *ring = a.tap_rings[r];
+                        if (ring != nullptr) {
+                            const size_t sr = (size_t)(__builtin_amdgcn_readfirstlane(a.tap_pos[r]) & 2047u);
+                            ring[(sr * 5u + a.tap_slot) * (size_t)DIMS + (size_t)(d0 + d)] = mv;
+                        }
+                    }
                 }
             }
             if (mh + 1 < N_MH && (mh + 1) * 16 < R) __syncthreads();
@@ -510,16 +519,16 @@ __device__ __forceinline__ void tp2_hc_wait_iu8_body(const Tp2HcWaitIu8Args &a) 
 } /* anonymous namespace */
 
 #if TF_DEVICE_WMMA_GFX12
-extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m8_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<8>(a); }
-extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m16_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<16>(a); }
-extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m32_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<32>(a); }
-extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m64_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<64>(a); }
+#define Q4_DEF_HC_WAIT_IU8(M_) \
+    extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m##M_##_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<M_, false>(a); } \
+    extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m##M_##_tap_k(const Tp2HcWaitIu8Args a) { tp2_hc_wait_iu8_body<M_, true>(a); }
 #else
-extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m8_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); }
-extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m16_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); }
-extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m32_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); }
-extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m64_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); }
+#define Q4_DEF_HC_WAIT_IU8(M_) \
+    extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m##M_##_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); } \
+    extern "C" __global__ void __launch_bounds__(512) q4_tp2_hc_wait_iu8_m##M_##_tap_k(const Tp2HcWaitIu8Args a) { (void)a; __builtin_trap(); }
 #endif
+Q4_DEF_HC_WAIT_IU8(8) Q4_DEF_HC_WAIT_IU8(16) Q4_DEF_HC_WAIT_IU8(32) Q4_DEF_HC_WAIT_IU8(64)
+#undef Q4_DEF_HC_WAIT_IU8
 
 static void q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
     void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out,
@@ -527,7 +536,8 @@ static void q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
     void *act, void *inj_out, void *mixed, void *hc_work, float eps,
     uint16_t *peer_recv_base, const uint16_t *local_recv_base,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M, hipStream_t stream
+    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M,
+    uint16_t *const *tap_rings, const uint32_t *tap_pos, uint32_t tap_slot, hipStream_t stream
 ) {
     if (!already_pushed) {
         q4_tp2_hc_push_f16_k<<<rows, 256u, 0, stream>>>(
@@ -541,12 +551,17 @@ static void q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
     a.act = static_cast<uint16_t *>(act); a.inj_out = static_cast<uint16_t *>(inj_out);
     a.mixed = static_cast<uint16_t *>(mixed); a.work = hc_work;
     a.local_recv_base = local_recv_base; a.local_flag = local_flag; a.dev_epoch = dev_epoch;
-    a.d_actual_M = d_actual_M;
+    a.d_actual_M = d_actual_M; a.tap_rings = tap_rings; a.tap_pos = tap_pos; a.tap_slot = tap_slot;
     a.rank = rank; a.slot_u16 = slot_u16; a.eps = eps; a.rows = (int)rows; a.n_down = (int)w->n_down;
-    if (rows <= 8u)       q4_tp2_hc_wait_iu8_m8_k<<<64u, 512u, 0, stream>>>(a);
-    else if (rows <= 16u) q4_tp2_hc_wait_iu8_m16_k<<<64u, 512u, 0, stream>>>(a);
-    else if (rows <= 32u) q4_tp2_hc_wait_iu8_m32_k<<<64u, 512u, 0, stream>>>(a);
-    else                  q4_tp2_hc_wait_iu8_m64_k<<<64u, 512u, 0, stream>>>(a);
+    if (tap_rings != nullptr) {
+        if (rows <= 8u)       q4_tp2_hc_wait_iu8_m8_tap_k<<<64u, 512u, 0, stream>>>(a);
+        else if (rows <= 16u) q4_tp2_hc_wait_iu8_m16_tap_k<<<64u, 512u, 0, stream>>>(a);
+        else if (rows <= 32u) q4_tp2_hc_wait_iu8_m32_tap_k<<<64u, 512u, 0, stream>>>(a);
+        else                  q4_tp2_hc_wait_iu8_m64_tap_k<<<64u, 512u, 0, stream>>>(a);
+    } else if (rows <= 8u) q4_tp2_hc_wait_iu8_m8_k<<<64u, 512u, 0, stream>>>(a);
+    else if (rows <= 16u)  q4_tp2_hc_wait_iu8_m16_k<<<64u, 512u, 0, stream>>>(a);
+    else if (rows <= 32u)  q4_tp2_hc_wait_iu8_m32_k<<<64u, 512u, 0, stream>>>(a);
+    else                   q4_tp2_hc_wait_iu8_m64_k<<<64u, 512u, 0, stream>>>(a);
 }
 
 void q4_tp2_hc_ar_norm_gates_mix_iu8(
@@ -560,7 +575,7 @@ void q4_tp2_hc_ar_norm_gates_mix_iu8(
     q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
         h_inout, local_branch_f32, inj_in, x_out, x_q, x_sc, scale, w, act, inj_out, mixed, hc_work,
         eps, peer_recv_base, local_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
-        rank, slot_u16, rows, 0, nullptr, stream);
+        rank, slot_u16, rows, 0, nullptr, nullptr, nullptr, 0u, stream);
 }
 
 void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(
@@ -569,10 +584,11 @@ void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(
     void *act, void *inj_out, void *mixed, void *hc_work, float eps,
     uint16_t *peer_recv_base, const uint16_t *local_recv_base,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M, hipStream_t stream
+    uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M,
+    uint16_t *const *tap_rings, const uint32_t *tap_pos, uint32_t tap_slot, hipStream_t stream
 ) {
     q4_tp2_hc_ar_norm_gates_mix_iu8_impl(
         h_inout, local_branch_f32, inj_in, x_out, x_q, x_sc, scale, w, act, inj_out, mixed, hc_work,
         eps, peer_recv_base, local_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
-        rank, slot_u16, rows, already_pushed, d_actual_M, stream);
+        rank, slot_u16, rows, already_pushed, d_actual_M, tap_rings, tap_pos, tap_slot, stream);
 }

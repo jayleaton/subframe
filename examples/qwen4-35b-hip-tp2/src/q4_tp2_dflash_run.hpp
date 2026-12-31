@@ -9,6 +9,7 @@
 
 #include "q4_tp2_p4_state.hpp"
 #include "q4_tp2_affine4.hpp"
+#include "q4_tp2_df_fused.hpp"
 #include "q4_tp2_sp.hpp"
 
 static constexpr uint32_t Q4_TP2_GRAPH_CACHE_CAP = 256u;
@@ -251,8 +252,7 @@ static void q4_df_launch_propose_body(
 ) {
     const uint32_t block_rows = batch_w + 1u;
     const uint32_t draft_rows = num_slots * batch_w;
-    const uint32_t D = dr->cfg.hidden_size, win = dr->cfg.sliding_window;
-    const size_t layer_kv_elems = (size_t)2u * win * 128u;
+    const uint32_t D = dr->cfg.hidden_size;
     const uint32_t tk = dr->cfg.selector_top_k;
     const bool is_tp2 = (be->comm.enabled != 0u);
     const bool is_r0 = (!is_tp2 || be->comm.rank == 0u);
@@ -264,51 +264,7 @@ static void q4_df_launch_propose_body(
     const uint32_t my_total_rows = my_slots * block_rows;
 
     if (dr->active && my_slots > 0u) {
-        if (be->embed_kind == Q4_PROJ_INT8_W32)
-            q4_embed_int8_w32_kernel<<<my_total_rows, 256, 0, stream>>>(
-                (const int8_t *)be->embed_w, (const uint16_t *)be->embed_scales, dr->d_prop_args->tokens, dr->d_h, my_total_rows, 1u, D);
-        else
-            q4_embed_bf16_kernel<<<my_total_rows, 256, 0, stream>>>(
-                (const uint16_t *)be->embed_w, dr->d_prop_args->tokens, dr->d_h, my_total_rows, 1u, D);
-
-        const float neg_log2_theta = -log2f(dr->cfg.rope_theta);
-        q4_df_rmsnorm_kernel<<<my_total_rows, 256, 0, stream>>>(
-            dr->d_h, dr->layers[0].in_norm, dr->d_xn, my_total_rows, D, dr->cfg.rms_norm_eps);
-        for (uint32_t l = 0u; l < dr->cfg.num_layers; ++l) {
-            const Q4DfDevLayer &L = dr->layers[l];
-            q4_tp2_df_kp_dyn_conv(dr->d_xn, L.attn_kp, L.attn_base_k, dr->d_dyn, dr->d_conv_out,
-                my_total_rows, D, dr->cfg.conv_group_size, block_rows, stream);
-            const Q4DevProj *qkvp[3] = { &L.q_proj, &L.k_proj, &L.v_proj };
-            void *qkvo[3] = { dr->d_q, dr->d_k, dr->d_v };
-            q4_tp2_df_project_multi<0>(dr->d_conv_out, qkvp, qkvo, 3u, my_total_rows, stream);
-
-            q4_tp2_df_qk_rope_joint_k<<<(my_total_rows * 18u + 7u) / 8u, 256, 0, stream>>>(
-                dr->d_q, dr->d_k, L.q_norm, L.k_norm, dr->d_prop_args->pos,
-                dr->d_qf, dr->d_kf, my_total_rows, neg_log2_theta, dr->cfg.rms_norm_eps);
-            q4_df_attn_kernel<<<dim3(16u, block_rows, my_slots), 256, 0, stream>>>(
-                dr->d_qf, dr->d_kf, dr->d_v, dr->d_prop_args, (size_t)l * layer_kv_elems, dr->d_attn, block_rows, win, dr->cfg.is_causal);
-            const Q4DevProj *op = &L.o_proj; void *oo = dr->d_conv_out;
-            q4_tp2_df_project_multi<0>(dr->d_attn, &op, &oo, 1u, my_total_rows, stream);
-            q4_tp2_df_dyn_conv_rms_k<<<my_total_rows, 256, 0, stream>>>(
-                dr->d_conv_out, dr->d_dyn, L.attn_base_k, dr->d_h, L.post_norm, dr->d_xn,
-                D, dr->cfg.conv_group_size, block_rows, dr->cfg.rms_norm_eps, 0u);
-
-            q4_tp2_df_kp_dyn_conv(dr->d_xn, L.mlp_kp, L.mlp_base_k, dr->d_dyn, dr->d_conv_out,
-                my_total_rows, D, dr->cfg.conv_group_size, block_rows, stream);
-            if (tp2_s1) {
-                q4_tp2_df_mlp_tp2(dr->d_conv_out, L.gate_proj, L.up_proj, L.down_proj,
-                    dr->d_g, reinterpret_cast<float *>(dr->d_u), dr->d_conv_out, my_total_rows, &be->comm, stream);
-            } else {
-                q4_tp2_df_gate_up_swiglu(dr->d_conv_out, L.gate_proj, L.up_proj, dr->d_g, dr->d_u, my_total_rows, stream);
-                const Q4DevProj *dp = &L.down_proj; void *do_ = dr->d_conv_out;
-                q4_tp2_df_project_multi<0>(dr->d_g, &dp, &do_, 1u, my_total_rows, stream);
-            }
-            const uint32_t is_last_l = (l + 1u == dr->cfg.num_layers) ? 1u : 0u;
-            q4_tp2_df_dyn_conv_rms_k<<<my_total_rows, 256, 0, stream>>>(
-                dr->d_conv_out, dr->d_dyn, L.mlp_base_k, dr->d_h,
-                is_last_l ? dr->final_norm : dr->layers[l + 1u].in_norm, dr->d_xn,
-                D, dr->cfg.conv_group_size, block_rows, dr->cfg.rms_norm_eps, is_last_l);
-        }
+        q4_tp2_df_run_propose_layers(be, dr, my_slots, block_rows, my_total_rows, tp2_s1, stream);
     }
 
     const uint16_t *df_out = (is_r0 || tp2_s1) ? dr->d_xn : be->d_logit_in;
@@ -375,24 +331,22 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_s
     };
     const uint32_t fl_s = SF_STEP_FLAG_RETURN_TOPK, fl_g = 0u;
     cap_target(SF_STEP_DECODE, 1u, 1u, fl_s, 1u, 0u, true);
-    cap_target(SF_STEP_DECODE, 1u, 1u, fl_g, 0u, 0u, true);
-    for (uint32_t m = 2u; m <= lim_dw + 1u; ++m)
-        cap_target(SF_STEP_VERIFY_REPLAY, 1u, m, fl_s, 1u, 0u, true);
-    cap_target(SF_STEP_VERIFY_REPLAY, 1u, lim_dw + 1u, fl_g, 0u, 0u, true);
-    for (uint32_t ns = 2u; ns <= lim_s; ++ns) cap_target(SF_STEP_DECODE, ns, ns, fl_s, 1u, 0u, false);
+    cap_target(SF_STEP_DECODE, 1u, 1u, fl_g, 0u, 0u, false);
+    cap_target(SF_STEP_VERIFY_REPLAY, 1u, 8u, fl_s, 1u, 0u, true);
+    cap_target(SF_STEP_VERIFY_REPLAY, 1u, 8u, fl_g, 0u, 0u, false);
     if (lim_s >= 2u) {
-        const uint32_t m2_max = (2u * (lim_dw + 1u) < 16u) ? (2u * (lim_dw + 1u)) : 16u;
-        for (uint32_t m = 2u; m <= m2_max; ++m) cap_target(SF_STEP_VERIFY_REPLAY, 2u, m, fl_s, 1u, 0u, (m == 8u || m == 16u));
-    }
-    if (lim_s >= 3u) {
         const uint32_t m8_max = (lim_s * (lim_dw + 1u) < 64u) ? (lim_s * (lim_dw + 1u)) : 64u;
-        for (uint32_t m = 8u; m <= 16u && m <= m8_max; ++m) cap_target(SF_STEP_VERIFY_REPLAY, 8u, m, fl_s, 1u, 0u, (m == 16u));
-        for (uint32_t bm : { 24u, 32u, 40u, 48u, 56u, 64u }) if (bm <= m8_max) cap_target(SF_STEP_VERIFY_REPLAY, 8u, bm, fl_s, 1u, 0u, true);
+        for (uint32_t bm : { 8u, 16u }) if (bm <= m8_max) {
+            cap_target(SF_STEP_VERIFY_REPLAY, 8u, bm, fl_s, 1u, 0u, false);
+            cap_target(SF_STEP_VERIFY_REPLAY, 8u, bm, fl_g, 0u, 0u, false);
+        }
+        for (uint32_t bm : { 32u, 64u })
+            if (bm <= m8_max) cap_target(SF_STEP_VERIFY_REPLAY, 8u, bm, fl_s, 1u, 0u, (bm == 64u));
     }
     if (dr == nullptr || !dr->active) return;
     if (be->comm.df_abs_graphs_64 == nullptr) be->comm.df_abs_graphs_64 = calloc(64u, sizeof(Q4DfAbsorbGraphEntry));
     auto *atbl = static_cast<Q4DfAbsorbGraphEntry *>(be->comm.df_abs_graphs_64);
-    const uint32_t hot_tw[] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u, 24u, 32u, 40u, 48u, 56u, 64u };
+    const uint32_t hot_tw[] = { 8u, 16u, 32u, 64u };
     for (uint32_t tw : hot_tw) {
         if (atbl == nullptr || tw > lim_s * (lim_dw + 1u)) continue;
         Q4DfAbsorbGraphEntry &e = atbl[tw - 1u];
@@ -403,7 +357,7 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_s
             (void)hipGraphDestroy(e.graph); e.graph = nullptr; e.exec = nullptr; continue;
         }
         e.key.total_want = tw; e.key.valid = 1u;
-        if (tw >= 8u) (void)hipGraphUpload(e.exec, be->stream);
+        if (tw == 8u || tw == 64u) (void)hipGraphUpload(e.exec, be->stream);
     }
     auto cap_df = [&](uint32_t ns, uint32_t bw, uint8_t narrow, bool up) {
         if (ns > lim_s || ns * (bw + 1u) > 128u || ns * bw > be->max_logit_rows) return;
@@ -426,7 +380,7 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_s
     };
     cap_df(1u, 1u, 1u, false);
     cap_df(1u, lim_dw, 1u, true);
-    for (uint32_t ns = 2u; ns <= lim_s; ++ns) cap_df(ns, lim_dw, 1u, (ns == 2u || ns == 4u || ns == 8u));
+    for (uint32_t ns : { 2u, 4u, 8u }) if (ns <= lim_s) cap_df(ns, lim_dw, 1u, true);
 }
 
 static SfStatus q4_df_run_graphed(

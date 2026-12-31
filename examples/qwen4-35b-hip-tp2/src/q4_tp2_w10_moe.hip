@@ -173,7 +173,8 @@ static void q4_tp2_moe_decode_verify_impl(
     const uint32_t chunk = (rows > 16u) ? 16u : 0u;
     const uint32_t xcap = (chunk != 0u) ? (pairs / chunk + 8u) : 8u;
     const uint32_t grid_y = max_u + xcap;
-    uint32_t sk_gu = (rows <= 16u) ? 4u : 2u;
+    const bool use_gu_f1 = false;
+    uint32_t sk_gu = 4u;
     while (sk_gu > 1u && (d % (sk_gu * 128u)) != 0u) sk_gu >>= 1u;
 
     size_t off = 0u;
@@ -289,11 +290,14 @@ static void q4_tp2_moe_decode_verify_impl(
     }
     const uint32_t kr_gu = tbl->gu_halves, ks_gu = tbl->sh_gu_halves;
     const uint32_t kr_dn = tbl->dn_halves, ks_dn = tbl->sh_dn_halves;
-    const dim3 gu_grid(inter / 128u, grid_y, sk_gu * 2u);
+    const dim3 gu_grid = use_gu_f1 ? dim3(1u, grid_y, 1u) : dim3(inter / 128u, grid_y, sk_gu * 2u);
     const dim3 dn_grid(d / 256u, grid_y, 1u);
 
 #define Q4_LAUNCH_GU(KR_, KS_) \
-    q4_tp2_moe_gu_sk_k##KR_##_##KS_<<<gu_grid, 256u, 0, stream>>>(ga)
+    do { \
+        if (use_gu_f1) q4_tp2_moe_gu_f1_k##KR_##_##KS_<<<gu_grid, 512u, 0, stream>>>(ga); \
+        else q4_tp2_moe_gu_sk_k##KR_##_##KS_<<<gu_grid, 256u, 0, stream>>>(ga); \
+    } while (0)
 #define Q4_LAUNCH_DN(KR_, KS_) \
     q4_tp2_moe_dn_v2_k##KR_##_##KS_<<<dn_grid, 512u, 0, stream>>>(da)
 

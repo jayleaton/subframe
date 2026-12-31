@@ -175,8 +175,8 @@ __global__ void __launch_bounds__(128) q4_tp2_df_bf16_to_tiled_i8_k(
 
 /* Double-buffered pinned staging + parallel strided pread prefetcher for fast cold DFlash2 boot. */
 struct Q4Tp2DfStage {
-    static constexpr size_t kSlabCap = 64u * 1024u * 1024u;
-    static constexpr size_t kPfChunk = 4u * 1024u * 1024u;
+    static constexpr size_t kSlabCap = 16u * 1024u * 1024u;
+    static constexpr size_t kPfChunk = 1u * 1024u * 1024u;
     uint8_t   *buf[2];
     hipEvent_t ev[2];
     uint8_t    armed[2];
@@ -184,7 +184,7 @@ struct Q4Tp2DfStage {
     size_t     used;
     uint16_t  *d_tmp;
     size_t     d_tmp_cap;
-    pthread_t  pf_thr[4];
+    pthread_t  pf_thr[8];
     uint32_t   pf_started;
     int        pf_fd;
     size_t     pf_size;
@@ -219,10 +219,6 @@ struct Q4Tp2DfStage {
         cur = 0u; used = 0u; d_tmp = nullptr; d_tmp_cap = 0u; pf_started = 0u;
         pf_fd = -1; pf_size = 0u; pf_chunks = 0u; pf_stride = 1u;
         pf_next.store(0u, std::memory_order_relaxed); pf_stop.store(0, std::memory_order_relaxed);
-        for (int b = 0; b < 2; ++b) {
-            Q4_HIP_CK(hipHostMalloc((void **)&buf[b], kSlabCap, 0), err, err_cap);
-            Q4_HIP_CK(hipEventCreateWithFlags(&ev[b], hipEventDisableTiming), err, err_cap);
-        }
         if (st != nullptr && st->num_shards > 0u && st->shards[0].filename != nullptr && dir != nullptr) {
             char spath[1024];
             int n = snprintf(spath, sizeof(spath), "%s/%s", dir, st->shards[0].filename);
@@ -236,12 +232,16 @@ struct Q4Tp2DfStage {
                     pf_chunks = (pf_size + kPfChunk - 1u) / kPfChunk;
                     pf_stride = (tp_size > 1u) ? tp_size : 1u;
                     pf_next.store((uint64_t)(tp_rank % pf_stride), std::memory_order_relaxed);
-                    for (uint32_t i = 0u; i < 4u; ++i) {
+                    for (uint32_t i = 0u; i < 8u; ++i) {
                         if (pthread_create(&pf_thr[i], nullptr, pf_worker, this) != 0) break;
                         ++pf_started;
                     }
                 }
             }
+        }
+        for (int b = 0; b < 2; ++b) {
+            Q4_HIP_CK(hipHostMalloc((void **)&buf[b], kSlabCap, 0), err, err_cap);
+            Q4_HIP_CK(hipEventCreateWithFlags(&ev[b], hipEventDisableTiming), err, err_cap);
         }
         return SF_OK;
     }

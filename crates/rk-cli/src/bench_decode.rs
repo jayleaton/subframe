@@ -4,9 +4,10 @@ use crate::bench::{
     BenchArgs, BenchCtx, accumulate_phases, exec_slot_alloc, exec_slot_free, exec_step,
     percentile_sorted, topology_json,
 };
+use crate::bench_modes::prefill_slots_once;
 use rk_abi::{
-    SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_PREFILL, SfPhaseSample, StepInputView,
-    StepOutputView, StepTelemetryView,
+    SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE, SfPhaseSample, StepInputView, StepOutputView,
+    StepTelemetryView,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -21,39 +22,20 @@ pub(crate) fn run_decode_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result
     let prompt: Vec<u32> = (0..cfg.prompt_tokens)
         .map(|i| ((i * 31 + 7) % (ctx.meta.model.vocab_size as usize).max(1)) as u32)
         .collect();
-    let mut next_tokens = vec![0u32; cfg.batch_size];
-
-    for (idx, &slot_id) in slots.iter().enumerate() {
-        let mut out = [0u32; 1];
-        let step_in = StepInputView {
-            mode: SF_STEP_PREFILL,
-            flags: ctx.det_flag,
-            top_k: 0,
-            slot_ids: &[slot_id],
-            pos_offsets: &[0u32],
-            row_counts: &[prompt.len() as u32],
-            token_ids: &prompt,
-            vision_span_counts: None,
-            vision_spans: None,
-        };
-        let mut step_out = StepOutputView {
-            out_tokens: Some(&mut out),
-            out_accepted_counts: None,
-            out_top_ids: None,
-            out_top_logits: None,
-            out_row_lse: None,
-            out_topk_rows_cap: 0,
-        };
-        exec_step(
-            ctx.core,
-            ctx.coord.as_deref_mut(),
-            &step_in,
-            &mut step_out,
-            None,
-        )
-        .map_err(|e| format!("prefill failed: {e}"))?;
-        next_tokens[idx] = out[0];
-    }
+    let mut phase_buf = [SfPhaseSample::default(); 64];
+    let mut next_tokens = prefill_slots_once(
+        ctx,
+        &slots,
+        &prompt,
+        cfg.prefill_chunk,
+        ctx.det_flag,
+        false,
+        &mut phase_buf,
+        None,
+        None,
+        None,
+        None,
+    )?;
 
     let mut pos_offsets = vec![prompt.len() as u32; cfg.batch_size];
     let row_counts = vec![1u32; cfg.batch_size];
@@ -103,7 +85,6 @@ pub(crate) fn run_decode_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result
     let mut gpu_ns_sum = 0u64;
     let mut graphs_replayed_total = 0u64;
     let mut total_launches_sum = 0u64;
-    let mut phase_buf = [SfPhaseSample::default(); 64];
     let mut phase_totals_ns: BTreeMap<String, u64> = BTreeMap::new();
 
     let t0 = Instant::now();
@@ -233,8 +214,82 @@ pub(crate) fn run_decode_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result
 
 #[cfg(test)]
 mod tests {
-    use crate::bench::cmd_bench_decode;
+    use crate::bench::{BenchMode, cmd_bench_decode, resolve_bench_drafter_and_aux};
+    use crate::manifest::Manifest;
     use serde_json::Value;
+
+    #[test]
+    fn resolve_bench_drafter_only_enables_drafter_in_verify_and_forwards_mtp_aux() {
+        assert_eq!(
+            resolve_bench_drafter_and_aux(BenchMode::Verify, Some("mock"), None, None),
+            (Some("mock/drafter".to_string()), None)
+        );
+        assert_eq!(
+            resolve_bench_drafter_and_aux(BenchMode::Decode, Some("mock"), None, None),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_bench_drafter_and_aux(BenchMode::Prefill, Some("/tmp/draft"), None, None),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_bench_drafter_and_aux(BenchMode::Mtp, Some("/tmp/mtp-aux"), None, None),
+            (None, Some("/tmp/mtp-aux".to_string()))
+        );
+        assert_eq!(
+            resolve_bench_drafter_and_aux(BenchMode::Mtp, Some("mock"), None, None),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_bench_drafter_and_aux(
+                BenchMode::Mtp,
+                Some("/tmp/mtp-aux"),
+                Some("/tmp/explicit-aux"),
+                None
+            ),
+            (None, Some("/tmp/explicit-aux".to_string()))
+        );
+        let manifest = Manifest {
+            drafter: Some("/manifest/drafter".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_bench_drafter_and_aux(BenchMode::Decode, None, None, Some(&manifest)),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_bench_drafter_and_aux(BenchMode::Mtp, None, None, Some(&manifest)),
+            (None, Some("/manifest/drafter".to_string()))
+        );
+    }
+
+    #[test]
+    fn bench_decode_honors_prefill_chunk_and_ignores_drafter_in_decode_mode() {
+        let decode_out = cmd_bench_decode(
+            &[
+                "--core",
+                "mock",
+                "--mode",
+                "decode",
+                "--drafter",
+                "mock",
+                "--prompt-tokens",
+                "48",
+                "--prefill-chunk",
+                "16",
+                "--steps",
+                "4",
+                "--warmup",
+                "1",
+                "--json",
+            ]
+            .map(str::to_string),
+        )
+        .expect("decode bench with chunked prefill");
+        let dec: Value = serde_json::from_str(&decode_out).unwrap();
+        assert_eq!(dec["mode"], "plain_decode");
+        assert!(dec["tokens_per_sec"].as_f64().unwrap() > 0.0);
+    }
 
     #[test]
     fn bench_decode_prefill_verify_and_mtp_modes_work_on_mock() {

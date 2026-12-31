@@ -754,6 +754,7 @@ dependencies = [
 name = "rk-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rk-abi",
  "rk-kv",
  "rk-mock-core",

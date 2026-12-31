@@ -7,7 +7,8 @@ use crate::bench::{
 use crate::bench_modes::prefill_slots_once;
 use rk_abi::{
     DrafterHandle, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SF_STEP_FLAG_CAPTURE_PHASE,
-    SF_STEP_VERIFY_REPLAY, SfPhaseSample, StepInputView, StepOutputView, StepTelemetryView,
+    SF_STEP_FLAG_PREFILL_NO_LOGITS, SF_STEP_PREFILL, SF_STEP_VERIFY_REPLAY, SfPhaseSample,
+    StepInputView, StepOutputView, StepTelemetryView,
 };
 use rk_scheduler::CoordinatorCluster;
 use serde_json::json;
@@ -90,6 +91,65 @@ fn exec_draft_absorb(
     }
 }
 
+fn prefill_slots_with_per_chunk_absorb(
+    ctx: &mut BenchCtx<'_>,
+    slots: &[u32],
+    prompt: &[u32],
+    chunk_size: usize,
+) -> Result<Vec<u32>, String> {
+    let mut first_tokens = vec![0u32; slots.len()];
+    let chunk = chunk_size.max(1);
+    for (idx, &slot_id) in slots.iter().enumerate() {
+        let mut pos = 0usize;
+        while pos < prompt.len() {
+            let take = (prompt.len() - pos).min(chunk);
+            let is_final = pos + take == prompt.len();
+            let flags = ctx.det_flag
+                | if is_final {
+                    0
+                } else {
+                    SF_STEP_FLAG_PREFILL_NO_LOGITS
+                };
+            let mut out = [0u32; 1];
+            let step_in = StepInputView {
+                mode: SF_STEP_PREFILL,
+                flags,
+                top_k: 0,
+                slot_ids: &[slot_id],
+                pos_offsets: &[pos as u32],
+                row_counts: &[take as u32],
+                token_ids: &prompt[pos..pos + take],
+                vision_span_counts: None,
+                vision_spans: None,
+            };
+            let mut step_out = StepOutputView {
+                out_tokens: is_final.then_some(&mut out[..]),
+                out_accepted_counts: None,
+                out_top_ids: None,
+                out_top_logits: None,
+                out_row_lse: None,
+                out_topk_rows_cap: 0,
+            };
+            exec_step(
+                ctx.core,
+                ctx.coord.as_deref_mut(),
+                &step_in,
+                &mut step_out,
+                None,
+            )
+            .map_err(|e| format!("verify prefill failed at pos {pos}: {e}"))?;
+            if let Some(d) = ctx.drafter.as_deref_mut() {
+                exec_draft_absorb(d, ctx.coord.as_deref_mut(), &[slot_id], &[take as u32])?;
+            }
+            if is_final {
+                first_tokens[idx] = out[0];
+            }
+            pos += take;
+        }
+    }
+    Ok(first_tokens)
+}
+
 pub(crate) fn run_verify_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result<String, String> {
     if !ctx.meta.features.recurrent_replay || ctx.meta.model.max_draft_width == 0 {
         return Err(
@@ -113,26 +173,27 @@ pub(crate) fn run_verify_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result
         .map(|i| ((i * 31 + 7) % vocab) as u32)
         .collect();
     let mut phase_buf = [SfPhaseSample::default(); 64];
-    let mut anchors = prefill_slots_once(
-        ctx,
-        &slots,
-        &prompt,
-        cfg.prefill_chunk,
-        ctx.det_flag,
-        false,
-        &mut phase_buf,
-        None,
-        None,
-        None,
-        None,
-    )?;
-
-    if let Some(d) = ctx.drafter.as_deref_mut()
-        && (d.desc().drafter_flags & SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0
-    {
-        let counts = vec![prompt.len() as u32; slots.len()];
-        exec_draft_absorb(d, ctx.coord.as_deref_mut(), &slots, &counts)?;
-    }
+    let requires_prefill_absorb = ctx
+        .drafter
+        .as_deref()
+        .is_some_and(|d| (d.desc().drafter_flags & SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0);
+    let mut anchors = if requires_prefill_absorb {
+        prefill_slots_with_per_chunk_absorb(ctx, &slots, &prompt, cfg.prefill_chunk)?
+    } else {
+        prefill_slots_once(
+            ctx,
+            &slots,
+            &prompt,
+            cfg.prefill_chunk,
+            ctx.det_flag,
+            false,
+            &mut phase_buf,
+            None,
+            None,
+            None,
+            None,
+        )?
+    };
 
     let mut pos_offsets = vec![prompt.len() as u32; cfg.batch_size];
     let target_widths = vec![width as u32; cfg.batch_size];
@@ -348,4 +409,136 @@ pub(crate) fn run_verify_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result
         out.push_str(&format!("\nphase_mean_us: {}", parts.join(" ")));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_abi::{
+        CoreCreateConfig, CoreHandle, CoreLibrary, SfCore, SfCoreVtableV1, SfDrafter, SfStatus,
+        SfStepInput, SfStepOutput, SfStepTelemetry, TopologyConfig, WeightLoadConfig,
+    };
+    use std::sync::Mutex;
+
+    static TRACE_EVENTS: Mutex<Vec<(&'static str, u32, u32, u32)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn traced_step(
+        core: *mut SfCore,
+        input: *const SfStepInput,
+        output: *mut SfStepOutput,
+        telemetry: *mut SfStepTelemetry,
+    ) -> SfStatus {
+        if !input.is_null() {
+            // SAFETY: Test harness passes valid `SfStepInput`.
+            let inp = unsafe { &*input };
+            if inp.mode == SF_STEP_PREFILL && inp.num_slots > 0 {
+                let slots =
+                    unsafe { std::slice::from_raw_parts(inp.slot_ids, inp.num_slots as usize) };
+                let offsets =
+                    unsafe { std::slice::from_raw_parts(inp.pos_offsets, inp.num_slots as usize) };
+                let counts =
+                    unsafe { std::slice::from_raw_parts(inp.row_counts, inp.num_slots as usize) };
+                TRACE_EVENTS
+                    .lock()
+                    .unwrap()
+                    .push(("prefill", slots[0], offsets[0], counts[0]));
+            }
+        }
+        let f = rk_mock_core::vtable().step.unwrap();
+        unsafe { f(core, input, output, telemetry) }
+    }
+
+    unsafe extern "C" fn traced_draft_absorb(
+        core: *mut SfCore,
+        drafter: *mut SfDrafter,
+        slot_ids: *const u32,
+        accepted_counts: *const u32,
+        num_slots: u32,
+    ) -> SfStatus {
+        if num_slots > 0 && !slot_ids.is_null() && !accepted_counts.is_null() {
+            let slots = unsafe { std::slice::from_raw_parts(slot_ids, num_slots as usize) };
+            let counts = unsafe { std::slice::from_raw_parts(accepted_counts, num_slots as usize) };
+            for i in 0..num_slots as usize {
+                TRACE_EVENTS
+                    .lock()
+                    .unwrap()
+                    .push(("absorb", slots[i], 0, counts[i]));
+            }
+        }
+        let f = rk_mock_core::vtable().draft_absorb.unwrap();
+        unsafe { f(core, drafter, slot_ids, accepted_counts, num_slots) }
+    }
+
+    static TRACED_VTABLE: SfCoreVtableV1 = SfCoreVtableV1 {
+        step: Some(traced_step),
+        draft_absorb: Some(traced_draft_absorb),
+        ..*rk_mock_core::vtable()
+    };
+
+    #[test]
+    fn verify_mode_absorbs_drafter_immediately_after_every_prefill_chunk() {
+        TRACE_EVENTS.lock().unwrap().clear();
+        // SAFETY: `TRACED_VTABLE` delegates to the static mock core vtable.
+        let lib = unsafe { CoreLibrary::from_static(&TRACED_VTABLE) }.unwrap();
+        let mut core = CoreHandle::create(
+            lib,
+            &CoreCreateConfig {
+                max_batch_slots: 4,
+                max_seq_len: 256,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.load_weights(&WeightLoadConfig {
+            model_dir: "mock/weights".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut drafter = core.load_drafter("mock/drafter", 4, 0).unwrap();
+        let meta = core.snapshot_metadata().unwrap();
+        let topo = TopologyConfig::default();
+
+        let cfg = BenchArgs {
+            mode: crate::bench::BenchMode::Verify,
+            batch_size: 2,
+            prompt_tokens: 25,
+            prefill_chunk: 10,
+            verify_width: Some(4),
+            steps: 2,
+            warmup: 0,
+            json_out: true,
+            ..Default::default()
+        };
+        let mut ctx = BenchCtx {
+            core: &mut core,
+            drafter: Some(&mut drafter),
+            coord: None,
+            meta: &meta,
+            active_topo: &topo,
+            det_flag: 0,
+        };
+        let out = run_verify_mode(&mut ctx, &cfg).expect("verify mode succeeds");
+        assert!(out.contains("\"verify_replay\""), "{out}");
+
+        let events = TRACE_EVENTS.lock().unwrap().clone();
+        assert!(
+            events.len() >= 12,
+            "expected 6 prefill + 6 absorb events, got {events:?}"
+        );
+        let expected_prefix = vec![
+            ("prefill", 0, 0, 10),
+            ("absorb", 0, 0, 10),
+            ("prefill", 0, 10, 10),
+            ("absorb", 0, 0, 10),
+            ("prefill", 0, 20, 5),
+            ("absorb", 0, 0, 5),
+            ("prefill", 1, 0, 10),
+            ("absorb", 1, 0, 10),
+            ("prefill", 1, 10, 10),
+            ("absorb", 1, 0, 10),
+            ("prefill", 1, 20, 5),
+            ("absorb", 1, 0, 5),
+        ];
+        assert_eq!(&events[..12], expected_prefix.as_slice());
+    }
 }

@@ -272,6 +272,56 @@ pub(crate) fn exec_step(
     }
 }
 
+fn normalize_drafter_spec(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+pub(crate) fn resolve_bench_drafter_and_aux(
+    mode: BenchMode,
+    cli_drafter: Option<&str>,
+    cli_aux_dir: Option<&str>,
+    manifest: Option<&Manifest>,
+) -> (Option<String>, Option<String>) {
+    let manifest_drafter = manifest.and_then(|m| m.drafter.as_deref());
+    let manifest_aux = manifest.and_then(|m| m.aux_dir.as_deref());
+    let effective_drafter = match cli_drafter {
+        Some(raw) => normalize_drafter_spec(Some(raw)),
+        None => normalize_drafter_spec(manifest_drafter),
+    };
+    let mut aux_dir = cli_aux_dir
+        .map(str::to_string)
+        .or_else(|| manifest_aux.map(str::to_string));
+
+    match mode {
+        BenchMode::Verify => {
+            let drafter_dir = effective_drafter.map(|s| {
+                if s.eq_ignore_ascii_case("mock") {
+                    "mock/drafter".to_string()
+                } else {
+                    s.to_string()
+                }
+            });
+            (drafter_dir, aux_dir)
+        }
+        BenchMode::Mtp => {
+            if aux_dir.is_none()
+                && let Some(spec) = effective_drafter.filter(|s| !s.eq_ignore_ascii_case("mock"))
+            {
+                aux_dir = Some(spec.to_string());
+            }
+            (None, aux_dir)
+        }
+        BenchMode::Decode | BenchMode::Prefill => (None, aux_dir),
+    }
+}
+
 pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     let Some(cfg) = parse_args(args)? else {
         return Ok(help::bench_decode_help());
@@ -293,25 +343,12 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         .or_else(|| manifest.and_then(|m| m.device))
         .unwrap_or(0);
 
-    let drafter_dir: Option<String> = match cfg.drafter.as_deref() {
-        Some("none" | "off" | "") => None,
-        Some("mock") => Some("mock/drafter".to_string()),
-        Some(d) => Some(d.to_string()),
-        None if cfg.mode == BenchMode::Verify => manifest
-            .and_then(|m| m.drafter.as_deref())
-            .filter(|s| {
-                let t = s.trim();
-                !t.is_empty() && !t.eq_ignore_ascii_case("none")
-            })
-            .map(|s| {
-                if s.eq_ignore_ascii_case("mock") {
-                    "mock/drafter".to_string()
-                } else {
-                    s.to_string()
-                }
-            }),
-        None => None,
-    };
+    let (drafter_dir, resolved_aux_dir) = resolve_bench_drafter_and_aux(
+        cfg.mode,
+        cfg.drafter.as_deref(),
+        cfg.aux_dir.as_deref(),
+        manifest,
+    );
     let has_drafter = drafter_dir.is_some();
 
     let probe_lib = load_core_library(&core_spec)?;
@@ -358,9 +395,7 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
         max_slots,
         min_seq,
     )?;
-    if let Some(aux) = cfg.aux_dir.as_deref() {
-        launch.weights.aux_dir = Some(aux.to_string());
-    }
+    launch.weights.aux_dir = resolved_aux_dir;
     if cfg.deterministic == Some(true) {
         launch.create.flags |= SF_CORE_CREATE_FLAG_DETERMINISTIC;
     }

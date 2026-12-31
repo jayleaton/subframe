@@ -19,6 +19,34 @@ struct ReplicaProcessGroup {
 
 impl ReplicaProcessGroup {
     fn kill_all(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            for (_, c) in &self.children {
+                let pid = c.id();
+                if pid > 0 && pid <= libc::pid_t::MAX as u32 {
+                    // SAFETY: `pid` belongs to a live child process spawned by this group.
+                    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !self.children.is_empty() && Instant::now() < deadline {
+                let mut idx = 0;
+                while idx < self.children.len() {
+                    match self.children[idx].1.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            self.children.remove(idx);
+                        }
+                        Ok(None) => idx += 1,
+                    }
+                }
+                if !self.children.is_empty() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
         for (_, mut c) in self.children.drain(..) {
             let _ = c.kill();
             let _ = c.wait();
@@ -116,6 +144,10 @@ fn build_replica_args(
         "--ep".to_string(),
         ep.to_string(),
     ];
+    if tp.saturating_mul(pp).saturating_mul(ep) > 1 {
+        out.push("--rendezvous".to_string());
+        out.push("127.0.0.1:0".to_string());
+    }
     let dev_csv = devices
         .iter()
         .map(u32::to_string)
@@ -305,6 +337,9 @@ pub(crate) fn cmd_serve_dp(
     }
 
     let bind_addr = format!("{}:{}", resolved.host, resolved.port);
+    let teacher_force_allowed = resolved
+        .allow_teacher_force
+        .unwrap_or_else(|| rk_server::is_loopback_bind(&bind_addr));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -321,7 +356,7 @@ pub(crate) fn cmd_serve_dp(
         eprintln!(
             "subframe serve --dp {dp_count} listening on http://{local_addr} (replicas={replica_addrs:?})"
         );
-        serve_dp_router(listener, replica_addrs, shutdown)
+        serve_dp_router(listener, replica_addrs, teacher_force_allowed, shutdown)
             .await
             .map_err(|e| e.to_string())
     });
@@ -347,5 +382,21 @@ mod tests {
 
         let err = partition_dp_devices(2, 2, Some(&[0, 1]), false).unwrap_err();
         assert!(err.contains("expected 4"), "{err}");
+    }
+
+    #[test]
+    fn build_replica_args_passes_ephemeral_rendezvous_for_multi_rank_replicas() {
+        let args = ServeArgs::default();
+        let resolved = crate::serve::config::resolve_serve_config(&args, None, None).unwrap();
+
+        let single = build_replica_args(&args, &resolved, None, None, 18080, &[0], (1, 1, 1));
+        assert!(!single.iter().any(|a| a == "--rendezvous"), "{single:?}");
+
+        let multi = build_replica_args(&args, &resolved, None, None, 18081, &[0, 1], (2, 1, 1));
+        let pos = multi
+            .iter()
+            .position(|a| a == "--rendezvous")
+            .expect("multi-rank DP replica must pass --rendezvous");
+        assert_eq!(multi[pos + 1], "127.0.0.1:0");
     }
 }

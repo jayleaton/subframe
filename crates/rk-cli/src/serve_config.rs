@@ -180,7 +180,7 @@ fn opt_str(cli: &Option<String>, from_manifest: Option<&String>) -> Option<Strin
     cli.clone().or_else(|| from_manifest.cloned())
 }
 
-pub(super) fn resolve_serve_config(
+pub(crate) fn resolve_serve_config(
     args: &ServeArgs,
     manifest: Option<&Manifest>,
     profile: Option<&HardwareProfile>,

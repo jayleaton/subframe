@@ -1,26 +1,24 @@
 //! Lightweight least-inflight HTTP/SSE data-parallel (`--dp N`) replica router.
 
+#[path = "dp_proxy_io.rs"]
+mod io;
+
+use self::io::{fetch_buffered, forward_http_streaming};
 use crate::types::{ApiError, HttpActiveLoad, LoadResponse};
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_core::Stream;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::net::TcpListener;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct DpReplica {
     addr: SocketAddr,
@@ -31,9 +29,10 @@ struct DpReplica {
 pub struct DpProxyState {
     replicas: Arc<Vec<DpReplica>>,
     rr: Arc<AtomicUsize>,
+    teacher_force_allowed: bool,
 }
 
-struct InflightGuard {
+pub(super) struct InflightGuard {
     replicas: Arc<Vec<DpReplica>>,
     idx: usize,
 }
@@ -48,7 +47,7 @@ impl Drop for InflightGuard {
 
 impl DpProxyState {
     #[must_use]
-    pub fn new(addrs: Vec<SocketAddr>) -> Self {
+    pub fn new(addrs: Vec<SocketAddr>, teacher_force_allowed: bool) -> Self {
         let replicas = addrs
             .into_iter()
             .map(|addr| DpReplica {
@@ -59,6 +58,7 @@ impl DpProxyState {
         Self {
             replicas: Arc::new(replicas),
             rr: Arc::new(AtomicUsize::new(0)),
+            teacher_force_allowed,
         }
     }
 
@@ -95,9 +95,9 @@ impl DpProxyState {
 }
 
 /// Build an Axum HTTP/SSE reverse-proxy router spanning `replicas`.
-pub fn build_dp_router(replicas: Vec<SocketAddr>) -> Router {
+pub fn build_dp_router(replicas: Vec<SocketAddr>, teacher_force_allowed: bool) -> Router {
     assert!(!replicas.is_empty(), "dp router requires >= 1 replica");
-    let state = DpProxyState::new(replicas);
+    let state = DpProxyState::new(replicas, teacher_force_allowed);
     Router::new()
         .route("/health", get(dp_health_handler))
         .route("/v1/load", get(dp_load_handler))
@@ -107,7 +107,7 @@ pub fn build_dp_router(replicas: Vec<SocketAddr>) -> Router {
         .route("/tokenize", post(dp_forward_post))
         .route("/v1/completions", post(dp_forward_post))
         .route("/v1/chat/completions", post(dp_forward_post))
-        .route("/v1/internal/teacher_force", post(dp_forward_post))
+        .route("/v1/internal/teacher_force", post(dp_teacher_force_handler))
         .route("/v1/internal/reload", post(dp_reload_unsupported))
         .with_state(state)
 }
@@ -116,9 +116,10 @@ pub fn build_dp_router(replicas: Vec<SocketAddr>) -> Router {
 pub async fn serve_dp_router(
     listener: TcpListener,
     replicas: Vec<SocketAddr>,
+    teacher_force_allowed: bool,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(listener, build_dp_router(replicas))
+    axum::serve(listener, build_dp_router(replicas, teacher_force_allowed))
         .with_graceful_shutdown(shutdown)
         .await
 }
@@ -159,69 +160,6 @@ fn extract_prefix_hash(body: &[u8]) -> Option<u64> {
         }
     }
     None
-}
-
-async fn fetch_buffered(
-    addr: SocketAddr,
-    path: &str,
-    timeout: Duration,
-) -> Result<(u16, Vec<u8>), String> {
-    let fut = async {
-        let mut stream = TcpStream::connect(addr)
-            .await
-            .map_err(|e| format!("connect {addr}: {e}"))?;
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|e| e.to_string())?;
-        let sep = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "malformed HTTP response".to_string())?;
-        let head = String::from_utf8_lossy(&raw[..sep]);
-        let status = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(502);
-        let chunked = head
-            .to_ascii_lowercase()
-            .contains("transfer-encoding: chunked");
-        let body = if chunked {
-            decode_chunked_full(&raw[sep + 4..])?
-        } else {
-            raw[sep + 4..].to_vec()
-        };
-        Ok((status, body))
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| format!("timeout querying {addr}{path}"))?
-}
-
-fn decode_chunked_full(mut src: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    while let Some(end) = src.windows(2).position(|w| w == b"\r\n") {
-        let line = std::str::from_utf8(&src[..end]).map_err(|_| "bad chunk utf8")?;
-        let len_s = line.split(';').next().unwrap_or("").trim();
-        let len = usize::from_str_radix(len_s, 16).map_err(|_| "bad chunk length")?;
-        let rest = &src[end + 2..];
-        if len == 0 {
-            return Ok(out);
-        }
-        if rest.len() < len + 2 {
-            return Err("truncated chunked body".into());
-        }
-        out.extend_from_slice(&rest[..len]);
-        src = &rest[len + 2..];
-    }
-    Err("missing terminal chunk".into())
 }
 
 async fn dp_health_handler(State(state): State<DpProxyState>) -> impl IntoResponse {
@@ -337,6 +275,21 @@ async fn dp_reload_unsupported() -> ApiError {
     )
 }
 
+async fn dp_teacher_force_handler(
+    State(state): State<DpProxyState>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    if !state.teacher_force_allowed {
+        return Err(ApiError::forbidden(
+            "teacher_force endpoint is restricted to loopback binds; start server with --allow-teacher-force to enable on non-loopback addresses",
+            "teacher_force_disabled",
+        ));
+    }
+    dp_forward_post(State(state), uri, headers, body).await
+}
+
 async fn dp_forward_get(
     State(state): State<DpProxyState>,
     uri: Uri,
@@ -357,198 +310,6 @@ async fn dp_forward_post(
     forward_http_streaming(addr, guard, Method::POST, &uri, &headers, body).await
 }
 
-struct GuardedReceiverStream {
-    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
-    _guard: InflightGuard,
-}
-
-impl Stream for GuardedReceiverStream {
-    type Item = Result<Bytes, std::io::Error>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
-}
-
-async fn forward_http_streaming(
-    addr: SocketAddr,
-    guard: InflightGuard,
-    method: Method,
-    uri: &Uri,
-    req_headers: &HeaderMap,
-    body: Bytes,
-) -> Result<Response, ApiError> {
-    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| ApiError::internal(format!("timeout connecting to dp replica {addr}")))?
-        .map_err(|e| ApiError::internal(format!("connect dp replica {addr} failed: {e}")))?;
-    let _ = stream.set_nodelay(true);
-
-    let path_and_query = uri.path_and_query().map_or("/", |pq| pq.as_str());
-    let mut wire = format!("{method} {path_and_query} HTTP/1.1\r\nHost: {addr}\r\n");
-    for name in [header::CONTENT_TYPE, header::ACCEPT, header::AUTHORIZATION] {
-        if let Some(val) = req_headers.get(&name).and_then(|v| v.to_str().ok()) {
-            wire.push_str(&format!("{name}: {val}\r\n"));
-        }
-    }
-    if !body.is_empty() || method == Method::POST {
-        wire.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    wire.push_str("Connection: close\r\n\r\n");
-    stream
-        .write_all(wire.as_bytes())
-        .await
-        .map_err(|e| ApiError::internal(format!("write request head to {addr}: {e}")))?;
-    if !body.is_empty() {
-        stream
-            .write_all(&body)
-            .await
-            .map_err(|e| ApiError::internal(format!("write request body to {addr}: {e}")))?;
-    }
-
-    let mut head_buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let sep = loop {
-        let n = stream
-            .read(&mut tmp)
-            .await
-            .map_err(|e| ApiError::internal(format!("read response head from {addr}: {e}")))?;
-        if n == 0 {
-            return Err(ApiError::internal(format!(
-                "dp replica {addr} closed connection before HTTP headers"
-            )));
-        }
-        head_buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if head_buf.len() > 64 * 1024 {
-            return Err(ApiError::internal(
-                "upstream response headers exceeded 64 KiB",
-            ));
-        }
-    };
-
-    let head_str = String::from_utf8_lossy(&head_buf[..sep]);
-    let mut lines = head_str.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .and_then(|c| StatusCode::from_u16(c).ok())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
-
-    let mut resp_builder = Response::builder().status(status_code);
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key_lc = k.trim().to_ascii_lowercase();
-            let val_s = v.trim();
-            if key_lc == "transfer-encoding" && val_s.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-                continue;
-            }
-            if matches!(
-                key_lc.as_str(),
-                "connection" | "keep-alive" | "content-length" | "transfer-encoding"
-            ) {
-                continue;
-            }
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(key_lc.as_bytes()),
-                HeaderValue::from_str(val_s),
-            ) {
-                resp_builder = resp_builder.header(hn, hv);
-            }
-        }
-    }
-
-    let initial_body = head_buf[sep + 4..].to_vec();
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
-    tokio::spawn(async move {
-        if is_chunked {
-            pump_chunked(stream, initial_body, tx).await;
-        } else {
-            pump_raw(stream, initial_body, tx).await;
-        }
-    });
-
-    let body_stream = GuardedReceiverStream { rx, _guard: guard };
-    resp_builder
-        .body(Body::from_stream(body_stream))
-        .map_err(|e| ApiError::internal(format!("build proxy response: {e}")))
-}
-
-async fn pump_raw(
-    mut stream: TcpStream,
-    initial: Vec<u8>,
-    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
-) {
-    if !initial.is_empty() && tx.send(Ok(Bytes::from(initial))).await.is_err() {
-        return;
-    }
-    let mut buf = [0u8; 8192];
-    loop {
-        match stream.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if tx
-                    .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(Err(e)).await;
-                break;
-            }
-        }
-    }
-}
-
-async fn pump_chunked(
-    mut stream: TcpStream,
-    mut buf: Vec<u8>,
-    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
-) {
-    let mut tmp = [0u8; 8192];
-    loop {
-        while let Some(line_end) = buf.windows(2).position(|w| w == b"\r\n") {
-            let line = match std::str::from_utf8(&buf[..line_end]) {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-            let len_hex = line.split(';').next().unwrap_or("").trim();
-            let Ok(chunk_len) = usize::from_str_radix(len_hex, 16) else {
-                return;
-            };
-            if chunk_len == 0 {
-                return;
-            }
-            let total_needed = line_end + 2 + chunk_len + 2;
-            if buf.len() < total_needed {
-                break;
-            }
-            let payload = Bytes::copy_from_slice(&buf[line_end + 2..line_end + 2 + chunk_len]);
-            buf.drain(..total_needed);
-            if tx.send(Ok(payload)).await.is_err() {
-                return;
-            }
-        }
-        match stream.read(&mut tmp).await {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(e) => {
-                let _ = tx.send(Err(e)).await;
-                break;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod unit_tests {
     use super::*;
@@ -557,7 +318,7 @@ mod unit_tests {
     fn dp_proxy_select_replica_balances_inflight_and_uses_prefix_locality() {
         let a0: SocketAddr = "127.0.0.1:9001".parse().unwrap();
         let a1: SocketAddr = "127.0.0.1:9002".parse().unwrap();
-        let st = DpProxyState::new(vec![a0, a1]);
+        let st = DpProxyState::new(vec![a0, a1], true);
 
         let (first, g0) = st.select_replica(Some(42));
         let (second, g1) = st.select_replica(Some(42));

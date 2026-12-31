@@ -29,7 +29,7 @@ __device__ __forceinline__ uint16_t q4_dfh_f32_to_f16_ftz(float f) {
 __global__ void __launch_bounds__(32)
 q4_tp2_df_rot_in_f16_k(
     const void *__restrict__ x_bf16, const __half *__restrict__ suh,
-    __half *__restrict__ xh, uint32_t K, uint32_t rows
+    __half *__restrict__ xh, float *__restrict__ gsum_out, uint32_t K, uint32_t rows
 ) {
     const uint32_t g = blockIdx.x, r = blockIdx.y;
     const int lane = (int)(threadIdx.x & 31u);
@@ -41,20 +41,19 @@ q4_tp2_df_rot_in_f16_k(
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] *= s[j];
     tf_exl3::fwht128(v, lane);
-    const uint32_t lo = (uint32_t)q4_dfh_f32_to_f16_ftz(v[0] * tf_exl3::kHadScale)
-                      | ((uint32_t)q4_dfh_f32_to_f16_ftz(v[1] * tf_exl3::kHadScale) << 16u);
-    const uint32_t hi = (uint32_t)q4_dfh_f32_to_f16_ftz(v[2] * tf_exl3::kHadScale)
-                      | ((uint32_t)q4_dfh_f32_to_f16_ftz(v[3] * tf_exl3::kHadScale) << 16u);
-    *reinterpret_cast<tf_exl3::u32x2 *>(xh + (long long)r * K + col) = tf_exl3::u32x2{lo, hi};
+    const uint16_t h0 = q4_dfh_f32_to_f16_ftz(v[0] * tf_exl3::kHadScale), h1 = q4_dfh_f32_to_f16_ftz(v[1] * tf_exl3::kHadScale);
+    const uint16_t h2 = q4_dfh_f32_to_f16_ftz(v[2] * tf_exl3::kHadScale), h3 = q4_dfh_f32_to_f16_ftz(v[3] * tf_exl3::kHadScale);
+    *reinterpret_cast<tf_exl3::u32x2 *>(xh + (long long)r * K + col) = tf_exl3::u32x2{(uint32_t)h0 | ((uint32_t)h1 << 16u), (uint32_t)h2 | ((uint32_t)h3 << 16u)};
+    if (gsum_out != nullptr) {
+        float gs = (float)__builtin_bit_cast(_Float16, h0) + (float)__builtin_bit_cast(_Float16, h1)
+                 + (float)__builtin_bit_cast(_Float16, h2) + (float)__builtin_bit_cast(_Float16, h3);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) gs += __shfl_xor(gs, o, 32);
+        if (lane == 0) gsum_out[(long long)r * (K >> 7u) + g] = gs;
+    }
 }
 
-struct Q4Tp2Df2bArgs {
-    const __half *xh;
-    const tf_exl3::u32x4 *codes;
-    const __half *scales;
-    float *bmax;
-    int M, K, N, nb_out;
-};
+struct Q4Tp2Df2bArgs { const __half *xh; const float *gsum; const tf_exl3::u32x4 *codes; const __half *scales; float *bmax; int M, K, N, nb_out; };
 
 template <int MR, int PF>
 __device__ __forceinline__ void q4_tp2_df_2b_scalar_body(const Q4Tp2Df2bArgs &a) {
@@ -67,10 +66,7 @@ __device__ __forceinline__ void q4_tp2_df_2b_scalar_body(const Q4Tp2Df2bArgs &a)
     const int j = (int)blockIdx.x * 128 + tid;
     for (int i = tid; i < M * G; i += 128) {
         const int r = i / G, g = i % G;
-        const _Float16 *xr = reinterpret_cast<const _Float16 *>(a.xh) + (long long)r * K + g * 128;
-        float s = 0.f;
-        for (int k = 0; k < 128; ++k) s += static_cast<float>(xr[k]);
-        gsum[r][g] = s;
+        gsum[r][g] = a.gsum[(long long)r * G + g];
     }
     lds_barrier();
 
@@ -157,10 +153,7 @@ __device__ __forceinline__ void q4_tp2_df_2b_w12_body(const Q4Tp2Df2bArgs &a) {
     const int j0 = (int)blockIdx.x * 128 + wave * (NT * 16) + cl;
     for (int i = tid; i < M * G; i += NW * 32) {
         const int r = i / G, g = i % G;
-        const _Float16 *xr = reinterpret_cast<const _Float16 *>(a.xh) + (long long)r * K + g * 128;
-        float s = 0.f;
-        for (int k = 0; k < 128; ++k) s += static_cast<float>(xr[k]);
-        gsum[r][g] = s;
+        gsum[r][g] = a.gsum[(long long)r * G + g];
     }
     lds_barrier();
 
@@ -378,28 +371,19 @@ q4_tp2_df_list_topk_k(
     }
     tf_exl3::lds_barrier();
 
-    float tv[16]; int ti[16];
-#pragma unroll
-    for (int k = 0; k < 16; ++k) { tv[k] = -INFINITY; ti[k] = -1; }
+    float vals[12]; int ids[12];
+    float bv = -INFINITY; int bi = -1; int cnt = 0;
     const long long rbase = (long long)row * vocab;
     const int n_cols = hot * 128;
-    for (int idx = tid; idx < n_cols; idx += 256) {
+    for (int idx = tid; idx < n_cols && cnt < 12; idx += 256) {
         const int h = idx >> 7;
         if (dup[h]) continue;
         const int col = rlist[h] * 128 + (idx & 127);
         const float v = y[rbase + col];
-        if (v > tv[K - 1] || (v == tv[K - 1] && (ti[K - 1] < 0 || col < ti[K - 1]))) {
-            int pos = K - 1;
-            while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && col < ti[pos - 1]))) {
-                tv[pos] = tv[pos - 1]; ti[pos] = ti[pos - 1]; --pos;
-            }
-            tv[pos] = v; ti[pos] = col;
-        }
+        vals[cnt] = v; ids[cnt] = col; ++cnt;
+        if (bi < 0 || v > bv || (v == bv && col < bi)) { bv = v; bi = col; }
     }
-    int used = 0;
     for (int k = 0; k < K; ++k) {
-        float bv = (used < K) ? tv[used] : -INFINITY;
-        int   bi = (used < K) ? ti[used] : -1;
         float wv = bv; int wi = bi;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
@@ -407,29 +391,47 @@ q4_tp2_df_list_topk_k(
             if (oi >= 0 && (wi < 0 || ov > wv || (ov == wv && oi < wi))) { wv = ov; wi = oi; }
         }
         if (lane == 0) { s_wv[wave][k] = wv; s_wi[wave][k] = wi; }
-        if (bi == wi && wi >= 0) ++used;
+        if (bi == wi && wi >= 0) {
+            bv = -INFINITY; bi = -1;
+            for (int c = 0; c < cnt; ++c) {
+                if (ids[c] == wi) { vals[c] = -INFINITY; ids[c] = -1; }
+                else if (ids[c] >= 0 && (bi < 0 || vals[c] > bv || (vals[c] == bv && ids[c] < bi))) { bv = vals[c]; bi = ids[c]; }
+            }
+        }
     }
     tf_exl3::lds_barrier();
-    if (tid == 0) {
-        int ptr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (wave == 0) {
+        const int n_cand = 8 * K;
+        float lv[4]; int li[4]; float mbv = -INFINITY; int mbi = -1, mcnt = 0;
+        for (int i = lane; i < n_cand && mcnt < 4; i += 32) {
+            const int w = i / K, p = i - w * K, idx = s_wi[w][p];
+            const float v = s_wv[w][p];
+            lv[mcnt] = v; li[mcnt] = idx; ++mcnt;
+            if (idx >= 0 && (mbi < 0 || v > mbv || (v == mbv && idx < mbi))) { mbv = v; mbi = idx; }
+        }
         for (int k = 0; k < K; ++k) {
-            float bv = -INFINITY; int bi = -1, bw = -1;
-            for (int w = 0; w < 8; ++w) {
-                const int p = ptr[w];
-                if (p < K) {
-                    const float cv = s_wv[w][p]; const int ci = s_wi[w][p];
-                    if (ci >= 0 && (bi < 0 || cv > bv || (cv == bv && ci < bi))) { bv = cv; bi = ci; bw = w; }
+            float wv = mbv; int wi = mbi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor(wv, o, 32); const int oi = __shfl_xor(wi, o, 32);
+                if (oi >= 0 && (wi < 0 || ov > wv || (ov == wv && oi < wi))) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) {
+                if (k == 0 && out_max != nullptr) out_max[row] = wv;
+                uint32_t gid = vocab_start;
+                if (wi >= 0) {
+                    const uint32_t ub = (uint32_t)wi;
+                    gid = (split_col > 0u && ub >= split_col) ? (tail_vocab_start + (ub - split_col)) : (ub + vocab_start);
+                }
+                out_top_ids[(size_t)row * top_k + k] = gid; out_top_vals[(size_t)row * top_k + k] = wv;
+            }
+            if (mbi == wi && wi >= 0) {
+                mbv = -INFINITY; mbi = -1;
+                for (int c = 0; c < mcnt; ++c) {
+                    if (li[c] == wi) { lv[c] = -INFINITY; li[c] = -1; }
+                    else if (li[c] >= 0 && (mbi < 0 || lv[c] > mbv || (lv[c] == mbv && li[c] < mbi))) { mbv = lv[c]; mbi = li[c]; }
                 }
             }
-            if (bw >= 0) ptr[bw]++;
-            if (k == 0 && out_max != nullptr) out_max[row] = bv;
-            uint32_t gid = vocab_start;
-            if (bi >= 0) {
-                const uint32_t ub = (uint32_t)bi;
-                gid = (split_col > 0u && ub >= split_col) ? (tail_vocab_start + (ub - split_col)) : (ub + vocab_start);
-            }
-            out_top_ids[(size_t)row * top_k + k] = gid;
-            out_top_vals[(size_t)row * top_k + k] = bv;
         }
     }
 }
@@ -514,8 +516,9 @@ int q4_tp2_head_screen_draft_topk(
             rows, top_k, vocab_start, narrow, stream);
     }
     const uint32_t K = h->K, N = h->N, nb = N >> 7u;
+    float *gsum_all = y_scratch + (size_t)rows * 1024u;
     q4_tp2_df_rot_in_f16_k<<<dim3(K >> 7u, rows, 1u), 32u, 0, stream>>>(
-        x_bf16, (const __half *)h->suh, (__half *)h->xh, K, rows);
+        x_bf16, (const __half *)h->suh, (__half *)h->xh, gsum_all, K, rows);
 
     const bool is_rank1 = (vocab_start == 124160u);
 #ifdef Q4_ENABLE_TP2
@@ -551,7 +554,7 @@ int q4_tp2_head_screen_draft_topk(
             const uint32_t eff_nb = use_r1 ? 387u : nb;
             float *bmax_buf = (cnt > 32u) ? y_scratch : h->bmax;
             Q4Tp2Df2bArgs sa{};
-            sa.xh = xh_c; sa.bmax = bmax_buf; sa.M = (int)cnt; sa.K = (int)K; sa.nb_out = (int)nb_grid;
+            sa.xh = xh_c; sa.gsum = gsum_all + (size_t)r0 * (K >> 7u); sa.bmax = bmax_buf; sa.M = (int)cnt; sa.K = (int)K; sa.nb_out = (int)nb_grid;
 #ifdef Q4_ENABLE_TP2
             sa.codes = (const tf_exl3::u32x4 *)(use_r1 ? r1h->codes2b : h->codes2b);
             sa.scales = (const __half *)(use_r1 ? r1h->scales2b : h->scales2b);

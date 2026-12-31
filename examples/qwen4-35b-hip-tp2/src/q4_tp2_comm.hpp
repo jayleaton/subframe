@@ -531,8 +531,9 @@ __global__ void __launch_bounds__(256) q4_tp2_bcast_bf16_kernel(
     const size_t off = (size_t)(ep & 1u) * slot_u16, n8 = n_u16 >> 3u;
     if (rank == src_rank) {
         uint4 *__restrict__ p_dst = reinterpret_cast<uint4 *>(peer_recv_base + off);
+        uint4 *__restrict__ l_dst = (dst_bf16 != nullptr && dst_bf16 != src_bf16) ? reinterpret_cast<uint4 *>(dst_bf16) : nullptr;
         const uint4 *__restrict__ l_src = reinterpret_cast<const uint4 *>(src_bf16);
-        for (size_t i = threadIdx.x; i < n8; i += blockDim.x) p_dst[i] = l_src[i];
+        for (size_t i = threadIdx.x; i < n8; i += blockDim.x) { const uint4 v = l_src[i]; p_dst[i] = v; if (l_dst) l_dst[i] = v; }
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
         if (threadIdx.x == 0) { __atomic_thread_fence(__ATOMIC_RELEASE); __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE); }
@@ -555,21 +556,14 @@ static inline void q4_tp2_merge_logits(
 ) {
     if (comm == nullptr || !comm->enabled) return;
     q4_tp2_merge_logits_kernel<<<1, 256, 0, stream>>>(
-        out_tok, local_max, out_lse, out_ids, out_vals,
-        (uint32_t *)comm->peer_recv, (const uint32_t *)comm->local_recv,
-        comm->peer_flag, comm->local_flag, comm->dev_epoch,
-        comm->slot_bytes / sizeof(uint32_t), rows, top_k, d_top_k, in_stride);
+        out_tok, local_max, out_lse, out_ids, out_vals, (uint32_t *)comm->peer_recv, (const uint32_t *)comm->local_recv,
+        comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->slot_bytes / sizeof(uint32_t), rows, top_k, d_top_k, in_stride);
 }
 
-static inline void q4_tp2_bcast_bf16(
-    const Q4Tp2Comm *comm, const uint16_t *src_bf16, uint16_t *dst_bf16,
-    size_t n_u16, hipStream_t stream, uint32_t src_rank = 0u
-) {
+static inline void q4_tp2_bcast_bf16(const Q4Tp2Comm *comm, const uint16_t *src_bf16, uint16_t *dst_bf16, size_t n_u16, hipStream_t stream, uint32_t src_rank = 0u) {
     if (comm == nullptr || !comm->enabled) return;
-    q4_tp2_bcast_bf16_kernel<<<1, 256, 0, stream>>>(
-        src_bf16, dst_bf16, (uint16_t *)comm->peer_recv, (const uint16_t *)comm->local_recv,
-        comm->peer_flag, comm->local_flag, comm->dev_epoch,
-        comm->rank, src_rank, comm->slot_bytes / sizeof(uint16_t), n_u16);
+    q4_tp2_bcast_bf16_kernel<<<1, 256, 0, stream>>>(src_bf16, dst_bf16, (uint16_t *)comm->peer_recv, (const uint16_t *)comm->local_recv,
+        comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->rank, src_rank, comm->slot_bytes / sizeof(uint16_t), n_u16);
 }
 
 #else

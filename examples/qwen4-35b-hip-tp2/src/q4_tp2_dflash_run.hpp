@@ -7,9 +7,9 @@
 #define Q4_HIP_DFLASH_RUN_HPP
 #define Q4_HIP_DFLASH_ABSORB_HPP
 
+#include "q4_tp2_p4_state.hpp"
 #include "q4_tp2_affine4.hpp"
 #include "q4_tp2_sp.hpp"
-#include "q4_tp2_p4_state.hpp"
 
 static constexpr uint32_t Q4_TP2_GRAPH_CACHE_CAP = 256u;
 static constexpr uint32_t Q4_TP2_DF_GRAPH_CAP = 128u;
@@ -59,7 +59,7 @@ extern void q4_tp2_allgather_split_bf16(
 static void q4_launch_forward_chunk(
     Q4Backend *, const uint32_t *, const uint32_t *, const uint32_t *, uint32_t, uint32_t,
     int, int, int, int, uint32_t, uint64_t *, hipStream_t);
-static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr);
+static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_slots, uint32_t max_dw);
 
 extern "C" SfStatus q4_backend_draft_load(
     Q4Backend *be, const SfDraftLoadParams *params,
@@ -100,23 +100,15 @@ extern "C" SfStatus q4_backend_draft_load(
     out_desc->step1_width = max_w;
     out_desc->est_draft_us = 700u;
     out_desc->drafter_flags = SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
-                            | SF_DRAFTER_FLAG_EMITS_CONFIDENCES;
+                            | SF_DRAFTER_FLAG_EMITS_CONFIDENCES
+                            | SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB;
 
-    /* Reuse be->head_screen 2-bit tables on EXL3; build INT4 clone only for INT8 lm_head. */
     if (be->has_real_weights && be->has_lm_head && be->lm_head.kind == Q4_PROJ_INT8_W32_TILED) {
-        if ((s = hip_ck(hipSetDevice((int)be->device_index))) != SF_OK) goto fail;
-        s = q4_clone_tiled_i8_to_i4(&be->lm_head, &dr->lm_head_i4, &dr->vram_bytes, be->stream, err, err_cap);
-        if (s != SF_OK) goto fail;
+        if ((s = hip_ck(hipSetDevice((int)be->device_index))) != SF_OK
+            || (s = q4_clone_tiled_i8_to_i4(&be->lm_head, &dr->lm_head_i4, &dr->vram_bytes, be->stream, err, err_cap)) != SF_OK) goto fail;
         be->lm_head_i4_ref = &dr->lm_head_i4;
     }
-
-    if (!be->has_real_weights || !found) {
-        dr->active = 0u;
-        q4_tp2_prewarm_graphs(be, dr);
-        *out_dr = dr;
-        return SF_OK;
-    }
-
+    if (!be->has_real_weights || !found) { dr->active = 0u; *out_dr = dr; return SF_OK; }
     if ((s = hip_ck(hipSetDevice((int)be->device_index))) != SF_OK) goto fail;
     s = q4_st_open(params->drafter_dir, &st, err, err_cap);
     if (s != SF_OK || st == nullptr || st->num_shards == 0u) {
@@ -125,21 +117,20 @@ extern "C" SfStatus q4_backend_draft_load(
     }
     for (uint32_t i = 0u; i < st->num_shards; ++i)
         if (st->shards[i].mmap.data != nullptr && st->shards[i].mmap.size > 0u)
-            (void)madvise((void *)st->shards[i].mmap.data, st->shards[i].mmap.size, MADV_SEQUENTIAL);
+            (void)madvise((void *)st->shards[i].mmap.data, st->shards[i].mmap.size, MADV_WILLNEED);
 
-    if ((s = q4_tp2_df_upload_affine4(st, "fc.weight", &dr->fc, &d_a4tmp, &d_a4tmp_cap, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
-    if ((s = q4_df_upload_norm(st, "hidden_norm.weight", dr->cfg.hidden_size, &dr->hidden_norm, vb, err, err_cap)) != SF_OK) goto fail;
-    if ((s = q4_df_upload_norm(st, "norm.weight", dr->cfg.hidden_size, &dr->final_norm, vb, err, err_cap)) != SF_OK) goto fail;
+    if ((s = q4_tp2_df_upload_affine4(st, "fc.weight", &dr->fc, &d_a4tmp, &d_a4tmp_cap, be->stream, vb, err, err_cap)) != SF_OK
+        || (s = q4_df_upload_norm(st, "hidden_norm.weight", dr->cfg.hidden_size, &dr->hidden_norm, vb, err, err_cap)) != SF_OK
+        || (s = q4_df_upload_norm(st, "norm.weight", dr->cfg.hidden_size, &dr->final_norm, vb, err, err_cap)) != SF_OK) goto fail;
     if (be->topo.tp_rank == 0u) {
-        if ((s = q4_df_upload_int8(st, "candidate_selector.hidden_projection.weight", &dr->sel_proj, vb, err, err_cap)) != SF_OK) goto fail;
+        if ((s = q4_tp2_df_upload_i8_gpu(st, "candidate_selector.hidden_projection.weight", &dr->sel_proj, &d_a4tmp, &d_a4tmp_cap, be->stream, vb, err, err_cap)) != SF_OK) goto fail;
         Q4TensorView tv_p{}, tv_s{};
         if (q4_st_find(st, "candidate_selector.predecessor_codebook", &tv_p)
             && q4_st_find(st, "candidate_selector.successor_codebook", &tv_s)) {
             void *dp = nullptr, *ds = nullptr;
-            if ((s = q4_upload_raw(tv_p.data, tv_p.nbytes, &dp, vb, err, err_cap)) != SF_OK) goto fail;
-            if ((s = q4_upload_raw(tv_s.data, tv_s.nbytes, &ds, vb, err, err_cap)) != SF_OK) goto fail;
-            dr->d_pred_cb = (uint16_t *)dp;
-            dr->d_succ_cb = (uint16_t *)ds;
+            if ((s = q4_upload_raw(tv_p.data, tv_p.nbytes, &dp, vb, err, err_cap)) != SF_OK
+                || (s = q4_upload_raw(tv_s.data, tv_s.nbytes, &ds, vb, err, err_cap)) != SF_OK) goto fail;
+            dr->d_pred_cb = (uint16_t *)dp; dr->d_succ_cb = (uint16_t *)ds;
         }
     }
 
@@ -148,7 +139,7 @@ extern "C" SfStatus q4_backend_draft_load(
         char key[256];
         auto up_i8 = [&](const char *suf, Q4DevProj *p) -> SfStatus {
             snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
-            return q4_df_upload_int8(st, key, p, vb, err, err_cap);
+            return q4_tp2_df_upload_i8_gpu(st, key, p, &d_a4tmp, &d_a4tmp_cap, be->stream, vb, err, err_cap);
         };
         auto up_a4 = [&](const char *suf, Q4DevProj *p) -> SfStatus {
             snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
@@ -158,26 +149,20 @@ extern "C" SfStatus q4_backend_draft_load(
             snprintf(key, sizeof(key), "layers.%u.%s", i, suf);
             return q4_df_upload_norm(st, key, n, p, vb, err, err_cap);
         };
-        if ((s = up_n("input_layernorm.weight", dr->cfg.hidden_size, &L->in_norm)) != SF_OK) goto fail;
-        if ((s = up_n("post_attention_layernorm.weight", dr->cfg.hidden_size, &L->post_norm)) != SF_OK) goto fail;
-        if ((s = up_n("self_attn.q_norm.weight", dr->cfg.head_dim, &L->q_norm)) != SF_OK) goto fail;
-        if ((s = up_n("self_attn.k_norm.weight", dr->cfg.head_dim, &L->k_norm)) != SF_OK) goto fail;
-
-        Q4TensorView tv_b{};
+        if ((s = up_n("input_layernorm.weight", dr->cfg.hidden_size, &L->in_norm)) != SF_OK
+            || (s = up_n("post_attention_layernorm.weight", dr->cfg.hidden_size, &L->post_norm)) != SF_OK
+            || (s = up_n("self_attn.q_norm.weight", dr->cfg.head_dim, &L->q_norm)) != SF_OK
+            || (s = up_n("self_attn.k_norm.weight", dr->cfg.head_dim, &L->k_norm)) != SF_OK) goto fail;
+        Q4TensorView tv_b{}; void *db = nullptr;
         snprintf(key, sizeof(key), "layers.%u.attention_conv.base_kernel", i);
-        if (!q4_st_find(st, key, &tv_b)) { s = SF_ERR_WEIGHTS; goto fail; }
-        void *db = nullptr;
-        if ((s = q4_upload_raw(tv_b.data, tv_b.nbytes, &db, vb, err, err_cap)) != SF_OK) goto fail;
+        if (!q4_st_find(st, key, &tv_b) || (s = q4_upload_raw(tv_b.data, tv_b.nbytes, &db, vb, err, err_cap)) != SF_OK) { if (s == SF_OK) s = SF_ERR_WEIGHTS; goto fail; }
         L->attn_base_k = (uint16_t *)db;
-
         snprintf(key, sizeof(key), "layers.%u.mlp_conv.base_kernel", i);
-        if (!q4_st_find(st, key, &tv_b)) { s = SF_ERR_WEIGHTS; goto fail; }
-        if ((s = q4_upload_raw(tv_b.data, tv_b.nbytes, &db, vb, err, err_cap)) != SF_OK) goto fail;
+        if (!q4_st_find(st, key, &tv_b) || (s = q4_upload_raw(tv_b.data, tv_b.nbytes, &db, vb, err, err_cap)) != SF_OK) { if (s == SF_OK) s = SF_ERR_WEIGHTS; goto fail; }
         L->mlp_base_k = (uint16_t *)db;
-
-        if ((s = up_i8("attention_conv.kernel_projection.weight", &L->attn_kp)) != SF_OK) goto fail;
-        if ((s = up_i8("mlp_conv.kernel_projection.weight", &L->mlp_kp)) != SF_OK) goto fail;
-        if ((s = up_a4("self_attn.q_proj.weight", &L->q_proj)) != SF_OK || (s = up_a4("self_attn.k_proj.weight", &L->k_proj)) != SF_OK
+        if ((s = up_i8("attention_conv.kernel_projection.weight", &L->attn_kp)) != SF_OK
+            || (s = up_i8("mlp_conv.kernel_projection.weight", &L->mlp_kp)) != SF_OK
+            || (s = up_a4("self_attn.q_proj.weight", &L->q_proj)) != SF_OK || (s = up_a4("self_attn.k_proj.weight", &L->k_proj)) != SF_OK
             || (s = up_a4("self_attn.v_proj.weight", &L->v_proj)) != SF_OK || (s = up_a4("self_attn.o_proj.weight", &L->o_proj)) != SF_OK
             || (s = up_a4("mlp.gate_proj.weight", &L->gate_proj)) != SF_OK || (s = up_a4("mlp.up_proj.weight", &L->up_proj)) != SF_OK
             || (s = up_a4("mlp.down_proj.weight", &L->down_proj)) != SF_OK) goto fail;
@@ -210,34 +195,27 @@ extern "C" SfStatus q4_backend_draft_load(
         const uint32_t D = dr->cfg.hidden_size;
         const uint32_t I = dr->cfg.intermediate_size;
         const uint32_t C = Q4_TAP_RING_ROWS;
-        auto am = [&](auto **p, size_t n) -> SfStatus {
-            return hip_ck(hipMalloc((void **)p, n * sizeof(**p)));
-        };
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_prop_args, sizeof(Q4DfProposeArgs), 0))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipMalloc((void **)&dr->d_prop_args, sizeof(Q4DfProposeArgs)))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_abs_args, sizeof(Q4DfAbsorbArgs), 0))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipMalloc((void **)&dr->d_abs_args, sizeof(Q4DfAbsorbArgs)))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_absorb_start, 4u, 0))) != SF_OK) goto fail;
-        if ((s = am(&dr->d_absorb_start, 1u)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_pos, C)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_ctx_in, (size_t)C * Q4_DFLASH_TAPS * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_ctx_h, (size_t)C * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_h, (size_t)R * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_xn, (size_t)R * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_conv_out, (size_t)R * D)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_dyn, (size_t)R * 512u)) != SF_OK) goto fail;
-        if ((s = am(&dr->d_q, (size_t)R * D)) != SF_OK || (s = am(&dr->d_k, (size_t)C * 256u)) != SF_OK
-            || (s = am(&dr->d_v, (size_t)C * 256u)) != SF_OK || (s = am(&dr->d_qf, (size_t)R * 16u * 128u)) != SF_OK
-            || (s = am(&dr->d_kf, (size_t)R * 2u * 128u)) != SF_OK || (s = am(&dr->d_attn, (size_t)R * D)) != SF_OK
-            || (s = am(&dr->d_g, (size_t)R * I)) != SF_OK || (s = am(&dr->d_u, (size_t)R * I)) != SF_OK
-            || (s = am(&dr->d_sel, (size_t)R * Q4_DFLASH_SEL_RANK)) != SF_OK
-            || (s = am(&dr->d_draft_out, be->max_logit_rows)) != SF_OK || (s = am(&dr->d_conf_out, be->max_logit_rows)) != SF_OK) goto fail;
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_draft_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK) goto fail;
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_conf_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK) goto fail;
+    auto am = [&](auto **p, size_t n) -> SfStatus { return hip_ck(hipMalloc((void **)p, n * sizeof(**p))); };
+        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_prop_args, sizeof(Q4DfProposeArgs), 0))) != SF_OK
+            || (s = hip_ck(hipMalloc((void **)&dr->d_prop_args, sizeof(Q4DfProposeArgs)))) != SF_OK
+            || (s = hip_ck(hipHostMalloc((void **)&dr->h_abs_args, sizeof(Q4DfAbsorbArgs), 0))) != SF_OK
+            || (s = hip_ck(hipMalloc((void **)&dr->d_abs_args, sizeof(Q4DfAbsorbArgs)))) != SF_OK
+            || (s = hip_ck(hipHostMalloc((void **)&dr->h_absorb_start, 4u, 0))) != SF_OK
+            || (s = am(&dr->d_absorb_start, 1u)) != SF_OK || (s = am(&dr->d_pos, C)) != SF_OK
+            || (s = am(&dr->d_ctx_in, (size_t)C * Q4_DFLASH_TAPS * D)) != SF_OK
+            || (s = am(&dr->d_ctx_h, (size_t)C * D)) != SF_OK || (s = am(&dr->d_h, (size_t)R * D)) != SF_OK
+            || (s = am(&dr->d_xn, (size_t)R * D)) != SF_OK || (s = am(&dr->d_conv_out, (size_t)R * D)) != SF_OK
+            || (s = am(&dr->d_dyn, (size_t)R * 512u)) != SF_OK || (s = am(&dr->d_q, (size_t)R * D)) != SF_OK
+            || (s = am(&dr->d_k, (size_t)C * 256u)) != SF_OK || (s = am(&dr->d_v, (size_t)C * 256u)) != SF_OK
+            || (s = am(&dr->d_qf, (size_t)R * 16u * 128u)) != SF_OK || (s = am(&dr->d_kf, (size_t)R * 2u * 128u)) != SF_OK
+            || (s = am(&dr->d_attn, (size_t)R * D)) != SF_OK || (s = am(&dr->d_g, (size_t)R * I)) != SF_OK
+            || (s = am(&dr->d_u, (size_t)R * I)) != SF_OK || (s = am(&dr->d_sel, (size_t)R * Q4_DFLASH_SEL_RANK)) != SF_OK
+            || (s = am(&dr->d_draft_out, be->max_logit_rows)) != SF_OK || (s = am(&dr->d_conf_out, be->max_logit_rows)) != SF_OK
+            || (s = hip_ck(hipHostMalloc((void **)&dr->h_draft_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK
+            || (s = hip_ck(hipHostMalloc((void **)&dr->h_conf_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK) goto fail;
     }
 
     dr->active = 1u;
-    q4_tp2_prewarm_graphs(be, dr);
     *out_dr = dr;
     return SF_OK;
 
@@ -299,15 +277,13 @@ static void q4_df_launch_propose_body(
             q4_embed_bf16_kernel<<<my_total_rows, 256, 0, stream>>>(
                 (const uint16_t *)be->embed_w, dr->d_prop_args->tokens, dr->d_h, my_total_rows, 1u, D);
 
-        const uint32_t elem_blks = (my_total_rows * (D >> 3u) + 255u) / 256u;
         const float neg_log2_theta = -log2f(dr->cfg.rope_theta);
         q4_df_rmsnorm_kernel<<<my_total_rows, 256, 0, stream>>>(
             dr->d_h, dr->layers[0].in_norm, dr->d_xn, my_total_rows, D, dr->cfg.rms_norm_eps);
         for (uint32_t l = 0u; l < dr->cfg.num_layers; ++l) {
             const Q4DfDevLayer &L = dr->layers[l];
-            q4_project<0>(dr->d_xn, L.attn_kp, dr->d_dyn, nullptr, my_total_rows, stream);
-            q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
-                dr->d_xn, dr->d_dyn, L.attn_base_k, nullptr, dr->d_conv_out, my_total_rows, D, dr->cfg.conv_group_size, block_rows, 0u);
+            q4_tp2_df_kp_dyn_conv(dr->d_xn, L.attn_kp, L.attn_base_k, dr->d_dyn, dr->d_conv_out,
+                my_total_rows, D, dr->cfg.conv_group_size, block_rows, stream);
             const Q4DevProj *qkvp[3] = { &L.q_proj, &L.k_proj, &L.v_proj };
             void *qkvo[3] = { dr->d_q, dr->d_k, dr->d_v };
             q4_tp2_df_project_multi<0>(dr->d_conv_out, qkvp, qkvo, 3u, my_total_rows, stream);
@@ -323,9 +299,8 @@ static void q4_df_launch_propose_body(
                 dr->d_conv_out, dr->d_dyn, L.attn_base_k, dr->d_h, L.post_norm, dr->d_xn,
                 D, dr->cfg.conv_group_size, block_rows, dr->cfg.rms_norm_eps, 0u);
 
-            q4_project<0>(dr->d_xn, L.mlp_kp, dr->d_dyn, nullptr, my_total_rows, stream);
-            q4_df_dyn_conv_kernel<<<elem_blks, 256, 0, stream>>>(
-                dr->d_xn, dr->d_dyn, L.mlp_base_k, nullptr, dr->d_conv_out, my_total_rows, D, dr->cfg.conv_group_size, block_rows, 0u);
+            q4_tp2_df_kp_dyn_conv(dr->d_xn, L.mlp_kp, L.mlp_base_k, dr->d_dyn, dr->d_conv_out,
+                my_total_rows, D, dr->cfg.conv_group_size, block_rows, stream);
             const Q4DevProj *gup[2] = { &L.gate_proj, &L.up_proj };
             void *guo[2] = { dr->d_g, dr->d_u };
             q4_tp2_df_project_multi<0>(dr->d_conv_out, gup, guo, 2u, my_total_rows, stream);
@@ -378,12 +353,14 @@ static void q4_df_launch_propose_body(
     }
 }
 
-static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr) {
-    if (be == nullptr || dr == nullptr || !be->has_real_weights || !be->has_lm_head
+static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_slots, uint32_t max_dw) {
+    if (be == nullptr || !be->has_real_weights || !be->has_lm_head
         || !be->comm.enabled || be->max_logit_rows < 64u) return;
     if (hipSetDevice((int)be->device_index) != hipSuccess) return;
     Q4Tp2GraphCache *gc = q4_tp2_get_graph_cache(be);
     if (gc == nullptr) return;
+    const uint32_t lim_s = (max_slots > 0u && max_slots < be->max_slots) ? max_slots : be->max_slots;
+    const uint32_t lim_dw = (max_dw > 0u && max_dw <= 7u) ? max_dw : 7u;
 
     auto cap_target = [&](uint32_t mode, uint32_t ns, uint32_t M, uint32_t flags, uint32_t top_k, uint8_t is_sp) {
         Q4GraphKey key{};
@@ -406,31 +383,38 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr) {
         ent->key = key;
     };
     const uint32_t fl_s = SF_STEP_FLAG_RETURN_TOPK, fl_g = 0u;
-    for (uint32_t m = 2u; m <= 8u; ++m) {
-        cap_target(SF_STEP_VERIFY_REPLAY, 1u, m, fl_s, 1u, 0u); cap_target(SF_STEP_VERIFY_REPLAY, 1u, m, fl_g, 0u, 0u);
-        cap_target(SF_STEP_VERIFY_REPLAY, 1u, m, fl_s, 1u, 1u); cap_target(SF_STEP_VERIFY_REPLAY, 1u, m, fl_g, 0u, 1u);
+    cap_target(SF_STEP_DECODE, 1u, 1u, fl_s, 1u, 0u); cap_target(SF_STEP_DECODE, 1u, 1u, fl_s, 1u, 1u);
+    cap_target(SF_STEP_DECODE, 1u, 1u, fl_g, 0u, 0u); cap_target(SF_STEP_DECODE, 1u, 1u, fl_g, 0u, 1u);
+    for (uint32_t m = 2u; m <= lim_dw + 1u; ++m) {
+        cap_target(SF_STEP_VERIFY_REPLAY, 1u, m, fl_s, 1u, 0u); cap_target(SF_STEP_VERIFY_REPLAY, 1u, m, fl_s, 1u, 1u);
+        cap_target(SF_STEP_VERIFY_REPLAY, 1u, m, fl_g, 0u, 0u); cap_target(SF_STEP_VERIFY_REPLAY, 1u, m, fl_g, 0u, 1u);
     }
-    cap_target(SF_STEP_DECODE, 1u, 1u, fl_s, 1u, 0u); cap_target(SF_STEP_DECODE, 1u, 1u, fl_g, 0u, 0u);
-    cap_target(SF_STEP_DECODE, 1u, 1u, fl_s, 1u, 1u); cap_target(SF_STEP_DECODE, 1u, 1u, fl_g, 0u, 1u);
-    for (uint32_t ns = 2u; ns <= 8u; ++ns) cap_target(SF_STEP_DECODE, ns, ns, fl_s, 1u, 0u);
-    for (uint32_t m = 2u; m <= 16u; ++m) cap_target(SF_STEP_VERIFY_REPLAY, 2u, m, fl_s, 1u, 0u);
-    for (uint32_t m = 8u; m <= 64u; ++m) cap_target(SF_STEP_VERIFY_REPLAY, 8u, m, fl_s, 1u, 0u);
-    if (dr->active) {
-        if (be->comm.df_abs_graphs_64 == nullptr) be->comm.df_abs_graphs_64 = calloc(64u, sizeof(Q4DfAbsorbGraphEntry));
-        auto *atbl = static_cast<Q4DfAbsorbGraphEntry *>(be->comm.df_abs_graphs_64);
-        for (uint32_t tw = 1u; atbl != nullptr && tw <= 32u; ++tw) {
-            Q4DfAbsorbGraphEntry &e = atbl[tw - 1u];
-            if (e.key.valid || hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal) != hipSuccess) continue;
-            q4_tp2_df_launch_absorb_batch(dr, tw, be->stream);
-            if (hipStreamEndCapture(be->stream, &e.graph) != hipSuccess) { e.graph = nullptr; continue; }
-            if (hipGraphInstantiate(&e.exec, e.graph, nullptr, nullptr, 0) != hipSuccess) {
-                (void)hipGraphDestroy(e.graph); e.graph = nullptr; e.exec = nullptr; continue;
-            }
-            e.key.total_want = tw; e.key.valid = 1u;
+    for (uint32_t ns = 2u; ns <= lim_s; ++ns) cap_target(SF_STEP_DECODE, ns, ns, fl_s, 1u, 0u);
+    if (lim_s >= 2u) {
+        const uint32_t m2_max = (2u * (lim_dw + 1u) < 16u) ? (2u * (lim_dw + 1u)) : 16u;
+        for (uint32_t m = 2u; m <= m2_max; ++m) cap_target(SF_STEP_VERIFY_REPLAY, 2u, m, fl_s, 1u, 0u);
+    }
+    if (lim_s >= 3u) {
+        const uint32_t m8_max = (lim_s * (lim_dw + 1u) < 64u) ? (lim_s * (lim_dw + 1u)) : 64u;
+        for (uint32_t m = 4u; m <= m8_max; ++m) cap_target(SF_STEP_VERIFY_REPLAY, 8u, m, fl_s, 1u, 0u);
+    }
+    if (dr == nullptr || !dr->active) return;
+    if (be->comm.df_abs_graphs_64 == nullptr) be->comm.df_abs_graphs_64 = calloc(64u, sizeof(Q4DfAbsorbGraphEntry));
+    auto *atbl = static_cast<Q4DfAbsorbGraphEntry *>(be->comm.df_abs_graphs_64);
+    const uint32_t hot_tw[] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u, 24u, 32u, 48u, 64u };
+    for (uint32_t tw : hot_tw) {
+        if (atbl == nullptr || tw > lim_s * (lim_dw + 1u)) continue;
+        Q4DfAbsorbGraphEntry &e = atbl[tw - 1u];
+        if (e.key.valid || hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal) != hipSuccess) continue;
+        q4_tp2_df_launch_absorb_batch(dr, tw, be->stream);
+        if (hipStreamEndCapture(be->stream, &e.graph) != hipSuccess) { e.graph = nullptr; continue; }
+        if (hipGraphInstantiate(&e.exec, e.graph, nullptr, nullptr, 0) != hipSuccess) {
+            (void)hipGraphDestroy(e.graph); e.graph = nullptr; e.exec = nullptr; continue;
         }
+        e.key.total_want = tw; e.key.valid = 1u;
     }
     auto cap_df = [&](uint32_t ns, uint32_t bw, uint8_t narrow) {
-        if (ns * (bw + 1u) > 128u || ns * bw > be->max_logit_rows) return;
+        if (ns > lim_s || ns * (bw + 1u) > 128u || ns * bw > be->max_logit_rows) return;
         Q4DfGraphKey key{}; key.num_slots = ns; key.batch_w = bw; key.narrow = narrow; key.valid = 1u;
         int free_idx = -1;
         for (uint32_t g = 0u; g < Q4_TP2_DF_GRAPH_CAP; ++g) {
@@ -447,8 +431,8 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr) {
         }
         ent->key = key;
     };
-    for (uint32_t bw = 1u; bw <= 6u; ++bw) cap_df(1u, bw, 1u);
-    for (uint32_t ns = 1u; ns <= 8u; ++ns) cap_df(ns, 7u, 1u);
+    for (uint32_t bw = 1u; bw <= lim_dw; ++bw) cap_df(1u, bw, 1u);
+    for (uint32_t ns = 2u; ns <= lim_s; ++ns) cap_df(ns, lim_dw, 1u);
 }
 
 static SfStatus q4_df_run_graphed(
@@ -529,6 +513,17 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
 
     int narrow = (be->head_screen.ready && be->head_screen.N == 124160u) ? 1 : 0;
     Q4DfProposeArgs *pa = dr->h_prop_args;
+    bool r1_async_df = false;
+#ifdef Q4_ENABLE_TP2
+    Q4Tp2P4State *p4d = static_cast<Q4Tp2P4State *>(be->comm.p4_state);
+    if (!is_r0 && p4d != nullptr) {
+        if (p4d->h_prop_r1_ring == nullptr) (void)hipHostMalloc(&p4d->h_prop_r1_ring, 4u * sizeof(Q4DfProposeArgs), 0);
+        if (p4d->h_prop_r1_ring != nullptr) {
+            pa = static_cast<Q4DfProposeArgs *>(p4d->h_prop_r1_ring) + (p4d->r1_df_idx++ & 3u);
+            r1_async_df = true;
+        }
+    }
+#endif
     for (uint32_t b = 0u; b < in->num_slots; ++b) {
         uint32_t sid = in->slot_ids[b];
         if (sid >= be->max_slots || !be->slots[sid].in_use) return SF_ERR_INVALID_SLOT;
@@ -558,7 +553,10 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
     if (gs != SF_OK) return gs;
 
     if (!is_r0) {
-        Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
+        if (!r1_async_df) Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
+#ifdef Q4_ENABLE_TP2
+        else if (p4d != nullptr) p4d->r1_async_pending = 1u;
+#endif
         q4_df_fill_fallback_out(in, max_w, out);
         return SF_OK;
     }

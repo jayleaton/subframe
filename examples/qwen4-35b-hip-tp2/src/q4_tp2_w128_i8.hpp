@@ -469,40 +469,17 @@ static inline int q4_tp2_w128_dispatch(
         else if (use_8w)       q4_tp2_w128_fp16_k<OUT_F32, 8, 1, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
         else                   q4_tp2_w128_fp16_k<OUT_F32, 4, 1, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     } else if (M <= 32u) {
-        const size_t xq_b = ((size_t)M * K + 255u) & ~size_t(255u);
-        if (!OUT_F32 && all_n32 && !use_8w && sc->arena_bytes >= xq_b + 512u) {
-            int8_t *x_q = reinterpret_cast<int8_t *>(sc->arena);
-            float  *x_sc = reinterpret_cast<float *>(sc->arena + xq_b);
-            q4_tp2_quant_x_w128_perrow_k<<<M, 256, 0, stream>>>(x_bf16, x_q, x_sc, K);
-            q4_tp2_w128_m64_nt2_iu8_k<OUT_F32, 4, 2><<<tot_nt >> 1u, 256, 0, stream>>>(x_q, x_sc, args, M, K, p2p);
-        } else {
-            if (use_8w) q4_tp2_w128_fp16_k<OUT_F32, 8, 2, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
-            else        q4_tp2_w128_fp16_k<OUT_F32, 4, 2, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
-        }
+        if (all_n32 && !use_8w) q4_tp2_w128_m64_nt2_bf16_k<OUT_F32, 4, 2><<<tot_nt >> 1u, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        else if (use_8w)        q4_tp2_w128_fp16_k<OUT_F32, 8, 2, 0><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        else                    q4_tp2_w128_fp16_k<OUT_F32, 4, 2, 0><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     } else if (M <= 48u) {
-        const size_t xq_b = ((size_t)M * K + 255u) & ~size_t(255u);
-        if (!OUT_F32 && all_n32 && !use_8w && sc->arena_bytes >= xq_b + 512u) {
-            int8_t *x_q = reinterpret_cast<int8_t *>(sc->arena);
-            float  *x_sc = reinterpret_cast<float *>(sc->arena + xq_b);
-            q4_tp2_quant_x_w128_perrow_k<<<M, 256, 0, stream>>>(x_bf16, x_q, x_sc, K);
-            q4_tp2_w128_m64_nt2_iu8_k<OUT_F32, 4, 3><<<tot_nt >> 1u, 256, 0, stream>>>(x_q, x_sc, args, M, K, p2p);
-        } else if (use_8w) {
-            q4_tp2_w128_m64_bf16_k<OUT_F32, 4><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
-        } else {
-            q4_tp2_w128_m64_bf16_k<OUT_F32, 2><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
-        }
+        if (all_n32 && !use_8w) q4_tp2_w128_m64_nt2_bf16_k<OUT_F32, 4, 3><<<tot_nt >> 1u, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        else if (use_8w)        q4_tp2_w128_m64_bf16_k<OUT_F32, 4><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        else                    q4_tp2_w128_m64_bf16_k<OUT_F32, 2><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     } else {
-        const size_t xq_b = ((size_t)M * K + 255u) & ~size_t(255u);
-        if (!OUT_F32 && all_n32 && !use_8w && sc->arena_bytes >= xq_b + 512u) {
-            int8_t *x_q = reinterpret_cast<int8_t *>(sc->arena);
-            float  *x_sc = reinterpret_cast<float *>(sc->arena + xq_b);
-            q4_tp2_quant_x_w128_perrow_k<<<M, 256, 0, stream>>>(x_bf16, x_q, x_sc, K);
-            q4_tp2_w128_m64_nt2_iu8_k<OUT_F32, 4, 4><<<tot_nt >> 1u, 256, 0, stream>>>(x_q, x_sc, args, M, K, p2p);
-        } else if (use_8w) {
-            q4_tp2_w128_m64_bf16_k<OUT_F32, 4><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
-        } else {
-            q4_tp2_w128_m64_bf16_k<OUT_F32, 2><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
-        }
+        if (all_n32 && !use_8w) q4_tp2_w128_m64_nt2_bf16_k<OUT_F32, 4, 4><<<tot_nt >> 1u, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        else if (use_8w)        q4_tp2_w128_m64_bf16_k<OUT_F32, 4><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, K, p2p);
+        else                    q4_tp2_w128_m64_bf16_k<OUT_F32, 2><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, K, p2p);
     }
     return 1;
 }

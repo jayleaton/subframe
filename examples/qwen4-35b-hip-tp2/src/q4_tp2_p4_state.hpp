@@ -17,7 +17,10 @@ struct Q4Tp2StepIn64 {
     uint16_t      *rings[64];
     Q4SlotExecMeta slot_meta;
     uint32_t       req_top_k;
-    uint32_t       _pad_tk;
+    uint32_t       snap_mask;
+    uint16_t      *gdn_conv_snap[8];
+    uint16_t      *ple_tail_snap[8];
+    uint32_t       ple_epoch;
     uint16_t       ple_emb[64u * 2048u];
 };
 
@@ -43,6 +46,7 @@ struct Q4Tp2DfR1Hi {
 
 struct Q4Tp2P4State {
     uint32_t        num_layers;
+    uint32_t        pending_snap_mask;
     const void     *sh_w128[64][6]; /* [layer][g_w, g_sc, u_w, u_sc, d_w, d_sc] */
     Q4Tp2StepIn64  *d_in64;
     Q4Tp2StepIn64  *h_in64;
@@ -50,6 +54,20 @@ struct Q4Tp2P4State {
     Q4Tp2StepOut64 *h_out64;
     Q4Tp2DfOut64   *d_df_out;
     Q4Tp2DfOut64   *h_df_out;
+    uint32_t       *h_ple_ready;
+    uint32_t       *d_ple_ready;
+    uint16_t       *h_ple_mapped;
+    uint16_t       *d_ple_mapped;
+    uint32_t        ple_ep_host;
+    void           *h_in64_r1_ring;
+    void           *h_cm_r1_ring;
+    void           *h_prop_r1_ring;
+    void           *h_abs_r1_ring;
+    uint32_t        r1_in_idx;
+    uint32_t        r1_cm_idx;
+    uint32_t        r1_df_idx;
+    uint32_t        r1_abs_idx;
+    uint32_t        r1_async_pending;
     Q4Tp2DfR1Hi     df_r1_hi;
 };
 
@@ -67,6 +85,12 @@ static inline void q4_tp2_p4_state_destroy(void *ptr) {
     if (st->h_out64 != nullptr) (void)hipHostFree(st->h_out64);
     if (st->d_df_out != nullptr) (void)hipFree(st->d_df_out);
     if (st->h_df_out != nullptr) (void)hipHostFree(st->h_df_out);
+    if (st->h_ple_ready != nullptr) (void)hipHostFree(st->h_ple_ready);
+    if (st->h_ple_mapped != nullptr) (void)hipHostFree(st->h_ple_mapped);
+    if (st->h_in64_r1_ring != nullptr) (void)hipHostFree(st->h_in64_r1_ring);
+    if (st->h_cm_r1_ring != nullptr) (void)hipHostFree(st->h_cm_r1_ring);
+    if (st->h_prop_r1_ring != nullptr) (void)hipHostFree(st->h_prop_r1_ring);
+    if (st->h_abs_r1_ring != nullptr) (void)hipHostFree(st->h_abs_r1_ring);
     if (st->df_r1_hi.codes2b != nullptr) (void)hipFree(st->df_r1_hi.codes2b);
     if (st->df_r1_hi.scales2b != nullptr) (void)hipFree(st->df_r1_hi.scales2b);
     if (st->df_r1_hi.trellis != nullptr) (void)hipFree(st->df_r1_hi.trellis);

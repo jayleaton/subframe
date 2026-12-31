@@ -64,17 +64,43 @@ static __device__ __forceinline__ void q4_tp2_w128_rs_emit_row(
     }
 }
 
+static __device__ __forceinline__ uint32_t q4_tp2_w128_rs_peer_y_cnt(
+    uint32_t rank, uint32_t half_M, uint32_t gy
+) {
+    return (rank == 0u) ? (gy - (half_M >> 8u)) : ((half_M + 255u) >> 8u);
+}
+
+static __device__ __forceinline__ uint32_t q4_tp2_w128_rs_map_by(
+    uint32_t by_raw, uint32_t rank, uint32_t half_M, uint32_t gy
+) {
+    const uint32_t p_y0 = (rank == 0u) ? (half_M >> 8u) : 0u;
+    const uint32_t peer_y = q4_tp2_w128_rs_peer_y_cnt(rank, half_M, gy);
+    const uint32_t local_y = gy - peer_y;
+    const uint32_t l_y0 = (rank == 0u) ? 0u : peer_y;
+    if (local_y == 0u) return by_raw;
+    const uint32_t n_tri = ((peer_y >> 1u) < local_y) ? (peer_y >> 1u) : local_y;
+    const uint32_t tri_end = 3u * n_tri;
+    if (by_raw < tri_end) {
+        const uint32_t g = by_raw / 3u, r = by_raw - 3u * g;
+        return (r < 2u) ? (p_y0 + 2u * g + r) : (l_y0 + g);
+    }
+    const uint32_t rem_p = peer_y - 2u * n_tri;
+    if (by_raw < tri_end + rem_p) return p_y0 + 2u * n_tri + (by_raw - tri_end);
+    return l_y0 + n_tri + (by_raw - tri_end - rem_p);
+}
+
 static __device__ __forceinline__ void q4_tp2_w128_rs_sync(
     const Q4Tp2W128PrefillRs &rs, uint32_t ep, uint32_t row0, uint32_t cnt,
     uint32_t peer_r0, uint32_t half_M, uint32_t total_wgs
 ) {
     const bool tile_has_peer = (row0 + cnt > peer_r0) && (row0 < peer_r0 + half_M);
-    const bool early_sig = ((half_M & 255u) == 0u);
+    const uint32_t peer_y = q4_tp2_w128_rs_peer_y_cnt(rs.rank, half_M, gridDim.y);
+    const bool early_sig = (peer_y < gridDim.y);
     if (tile_has_peer) __threadfence_system();
     if (early_sig && tile_has_peer) {
         __syncthreads();
         if (threadIdx.x == 0u) {
-            const uint32_t peer_wgs = gridDim.x * (gridDim.y >> 1u);
+            const uint32_t peer_wgs = gridDim.x * peer_y;
             if (__scoped_atomic_fetch_add(rs.dev_block_done + 5u, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE)
                 == peer_wgs - 1u) {
                 __scoped_atomic_store_n(rs.dev_block_done + 5u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -116,24 +142,7 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_k(
     q4_band_tile(bx, by_raw);
     const uint32_t half_M = M >> 1u;
     const uint32_t peer_r0 = (1u - rs.rank) * half_M;
-    uint32_t by = by_raw;
-    if ((half_M & 255u) == 0u) {
-        const uint32_t half_y = gridDim.y >> 1u;
-        const uint32_t p_base = peer_r0 >> 8u;
-        const uint32_t l_base = half_y - p_base;
-        if (half_y >= 2u && (half_y & 1u) == 0u) {
-            /* Interleave 2 peer : 1 local tiles across early waves, finishing with pure local tail for early_sig hide. */
-            const uint32_t mix_end = half_y + (half_y >> 1u);
-            if (by_raw < mix_end) {
-                const uint32_t q3 = by_raw / 3u;
-                by = (by_raw - q3 * 3u == 2u) ? (l_base + q3) : (p_base + (by_raw - q3));
-            } else {
-                by = l_base + (half_y >> 1u) + (by_raw - mix_end);
-            }
-        } else {
-            by = (by_raw + p_base) % gridDim.y;
-        }
-    }
+    const uint32_t by = q4_tp2_w128_rs_map_by(by_raw, rs.rank, half_M, gridDim.y);
     const uint32_t nb_m = N >> 7u, nb0 = bx * 2u;
     const bool has_nb1 = (nb0 + 1u < nb_m);
     const uint32_t nb1 = has_nb1 ? (nb0 + 1u) : nb0;
@@ -193,7 +202,7 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_k(
     }
     q4_lds_barrier();
 
-    if (tid < 256) sm.e.xsc[tid] = (tid < (int)cnt) ? x_sc[row0 + (uint32_t)tid] : 0.f;
+    if (tid < 256) sm.e.xsc[tid] = ((uint32_t)tid < cnt) ? x_sc[row0 + (uint32_t)tid] : 0.f;
     float wsc[4];
     const uint32_t wsc_base = ((b_nb_w ? nb1 : nb0) * 128u) + (uint32_t)((wn & 1) * 64 + l15);
 #pragma unroll
@@ -271,7 +280,7 @@ __global__ void Q4_TP2_W128_LB256 q4_tp2_w128_rs_256x128_k(
     q4_band_tile(nb, by_raw);
     const uint32_t half_M = M >> 1u;
     const uint32_t peer_r0 = (1u - rs.rank) * half_M;
-    const uint32_t by = ((half_M & 255u) == 0u) ? ((by_raw + (peer_r0 >> 8u)) % gridDim.y) : by_raw;
+    const uint32_t by = q4_tp2_w128_rs_map_by(by_raw, rs.rank, half_M, gridDim.y);
     const uint32_t row0 = by * 256u;
     const uint32_t cnt = (M - row0 < 256u) ? (M - row0) : 256u;
 
@@ -372,6 +381,8 @@ __global__ void Q4_TP2_W128_LB256 q4_tp2_w128_rs_256x128_k(
 #endif
 }
 
+#include "q4_tp2_p6_pf_w128_rs.hpp"
+
 static inline int q4_tp2_w128_prefill_rs_dispatch(
     const uint16_t *x_bf16, const int8_t *pre_xq, const float *pre_xsc,
     const Q4DevProj *p, float *local_out_f32, const Q4Tp2W128PrefillRs &rs,
@@ -388,11 +399,15 @@ static inline int q4_tp2_w128_prefill_rs_dispatch(
         if (q_bytes + sc_bytes > sc->arena_bytes) return 0;
         int8_t *aq = reinterpret_cast<int8_t *>(sc->arena);
         float *asc = reinterpret_cast<float *>(sc->arena + q_bytes);
-        q4_tp2_quant_x_w128_perrow_k<<<M, 256, 0, stream>>>(x_bf16, aq, asc, K);
+        q4_tp2_launch_quant_x_w128(x_bf16, aq, asc, M, K, stream);
         x_q = aq; x_sc = asc;
     }
     const uint32_t nb_m = N >> 7u, pairs = (nb_m + 1u) >> 1u, my = (M + 255u) >> 8u;
-    if (M >= 512u && pairs * my >= 64u)
+    const uint32_t half_M = M >> 1u, half_y = half_M >> 8u;
+    if ((half_M & 255u) == 0u && pairs * half_y >= 64u && (half_y & 7u) == 0u)
+        q4_tp2_w128_rs_256x256_persist_k<<<dim3(pairs, 8u), 512, 0, stream>>>(
+            x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
+    else if (M >= 512u && pairs * my >= 64u)
         q4_tp2_w128_rs_256x256_k<<<dim3(pairs, my), 512, 0, stream>>>(
             x_q, x_sc, (const uint4 *)p->w, (const uint16_t *)p->suh, local_out_f32, rs, M, K, N);
     else
@@ -522,8 +537,8 @@ void q4_tp2_w128_shared_expert_prefill(
     float    *xd_sc = reinterpret_cast<float *>(scratch + off);    off += al256((size_t)M * sizeof(float));
     if (off > scratch_bytes) return;
 
-    q4_tp2_quant_x_w128_perrow_k<<<M, 256u, 0, stream>>>(
-        static_cast<const uint16_t *>(x_bf16), x_q, x_sc, D);
+    q4_tp2_launch_quant_x_w128(
+        static_cast<const uint16_t *>(x_bf16), x_q, x_sc, M, D, stream);
 
     const uint32_t my = (M + 255u) >> 8u;
     const uint32_t nb_i = inter_local >> 7u;

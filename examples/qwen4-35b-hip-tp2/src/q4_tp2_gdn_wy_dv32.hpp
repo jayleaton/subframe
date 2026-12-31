@@ -23,7 +23,8 @@ struct Q4Tp2WyRecDv32Args {
 
 /*
  * Stage 2 (DV=32 split): Grid = dim3(value_heads=16, 4) = 64 WGs (100% CU fill!),
- * Block = 256T (8 waves), 40 KiB LDS, bit-exact FP32 H[32, 128] in registers (H[2]).
+ * Block = 256T (8 waves), 32 KiB LDS (co-schedules 1:1 with 32 KiB tf_gdn_wy_prep on every CU!),
+ * bit-exact FP32 H[32, 128] in registers (H[2]).
  */
 __global__ void __launch_bounds__(256)
 q4_tp2_gdn_wy_rec_dv32_k(Q4Tp2WyRecDv32Args a) {
@@ -41,9 +42,9 @@ q4_tp2_gdn_wy_rec_dv32_k(Q4Tp2WyRecDv32Args a) {
     const int h_wv = wave >> 2, h_wk = wave & 3;
     if (a.sub_len <= 0) return;
 
-    __shared__ __attribute__((aligned(16))) uint16_t bufW[BT * DK];
-    __shared__ __attribute__((aligned(16))) uint16_t bufQ[BT * DK];
-    __shared__ __attribute__((aligned(16))) uint16_t s_h[DV_S * DK]; /* 8 KiB; reused as dt_s + dtt_s */
+    __shared__ __attribute__((aligned(16))) uint16_t bufW[BT * DK];   /* 16 KiB: W[64,128] then K^T[128,64] */
+    __shared__ __attribute__((aligned(16))) uint16_t bufQ[BT * BT];   /*  8 KiB: Q_half[64,64] then P[64,64] */
+    __shared__ __attribute__((aligned(16))) uint16_t s_h[DV_S * DK];  /*  8 KiB: H[32,128] then dt_s+dtt_s */
 
     uint16_t *dt_s = s_h;
     uint16_t *dtt_s = s_h + DV_S * BT;
@@ -86,11 +87,48 @@ q4_tp2_gdn_wy_rec_dv32_k(Q4Tp2WyRecDv32Args a) {
         for (int q_i = 0; q_i < 4; ++q_i) {
             const int idx = tid + q_i * 256;
             wy_lds_st8<DK>(bufW, idx >> 4, idx & 15, *reinterpret_cast<const u32x4 *>(lw + idx * 8));
-            wy_lds_st8<DK>(bufQ, idx >> 4, idx & 15, *reinterpret_cast<const u32x4 *>(qp + idx * 8));
+        }
+#pragma unroll
+        for (int q_i = 0; q_i < 2; ++q_i) {
+            const int h_idx = tid + q_i * 256;
+            const int r = h_idx >> 3, c8 = h_idx & 7;
+            wy_lds_st8<BT>(bufQ, r, c8, *reinterpret_cast<const u32x4 *>(qp + r * DK + c8 * 8));
         }
         wy_lds_barrier();
 
+        u32x4 pf_q1[2];
+#pragma unroll
+        for (int q_i = 0; q_i < 2; ++q_i) {
+            const int h_idx = tid + q_i * 256;
+            const int r = h_idx >> 3, c8 = h_idx & 7;
+            pf_q1[q_i] = *reinterpret_cast<const u32x4 *>(qp + r * DK + 64 + c8 * 8);
+        }
         const u32x4 ur = *reinterpret_cast<const u32x4 *>(lw + BT * DK + row * DV + vn_glob + half * 8);
+
+        f32x8 delta = f32x8{}, oo = f32x8{};
+#pragma nounroll
+        for (int c8 = 0; c8 < 8; c8 += 2) {
+            const u32x4 ah = wy_lds_ld8<DK>(s_h, vn_loc + l16, c8 + half);
+            const u32x4 bw = wy_lds_ld8<DK>(bufW, row, c8 + half);
+            const u32x4 bq = wy_lds_ld8<BT>(bufQ, row, c8 + half);
+            delta = wy_wmma_h(ah, bw, delta);
+            oo = wy_wmma_h(ah, bq, oo);
+        }
+#pragma nounroll
+        for (int c8 = 8; c8 < DK / 8; c8 += 2) {
+            const u32x4 ah = wy_lds_ld8<DK>(s_h, vn_loc + l16, c8 + half);
+            const u32x4 bw = wy_lds_ld8<DK>(bufW, row, c8 + half);
+            delta = wy_wmma_h(ah, bw, delta);
+        }
+        wy_lds_barrier();
+
+#pragma unroll
+        for (int q_i = 0; q_i < 2; ++q_i) {
+            const int h_idx = tid + q_i * 256;
+            wy_lds_st8<BT>(bufQ, h_idx >> 3, h_idx & 7, pf_q1[q_i]);
+        }
+        wy_lds_barrier();
+
         const u32x4 pf_p0 = *reinterpret_cast<const u32x4 *>(lw + 2 * BT * DK + tid * 8);
         const u32x4 pf_p1 = *reinterpret_cast<const u32x4 *>(lw + 2 * BT * DK + (tid + 256) * 8);
         u32x4 pf_kt[4];
@@ -98,13 +136,10 @@ q4_tp2_gdn_wy_rec_dv32_k(Q4Tp2WyRecDv32Args a) {
         for (int q_i = 0; q_i < 4; ++q_i)
             pf_kt[q_i] = *reinterpret_cast<const u32x4 *>(ktp + (tid + q_i * 256) * 8);
 
-        f32x8 delta = f32x8{}, oo = f32x8{};
 #pragma nounroll
-        for (int c8 = 0; c8 < DK / 8; c8 += 2) {
-            const u32x4 ah = wy_lds_ld8<DK>(s_h, vn_loc + l16, c8 + half);
-            const u32x4 bw = wy_lds_ld8<DK>(bufW, row, c8 + half);
-            const u32x4 bq = wy_lds_ld8<DK>(bufQ, row, c8 + half);
-            delta = wy_wmma_h(ah, bw, delta);
+        for (int c8 = 0; c8 < 8; c8 += 2) {
+            const u32x4 ah = wy_lds_ld8<DK>(s_h, vn_loc + l16, 8 + c8 + half);
+            const u32x4 bq = wy_lds_ld8<BT>(bufQ, row, c8 + half);
             oo = wy_wmma_h(ah, bq, oo);
         }
         const float eg = (row < n) ? exp2f(g_row) : 0.f;

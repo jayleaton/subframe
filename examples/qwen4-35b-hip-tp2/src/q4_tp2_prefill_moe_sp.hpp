@@ -9,6 +9,7 @@
 
 #include "exl3/exl3_w4a8_moe_acc.hpp"
 #include "q4_tp2_p5_pf_moe.hpp"
+#include "q4_tp2_p6_pf_moe_route.hpp"
 
 extern void q4_tp2_w128_shared_expert_prefill(
     const void *x_bf16, const void *const sh_w128[6],
@@ -284,8 +285,10 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
             M, inter_local, prepack_tail, prepack_rem, sh_s);
     };
 
-    /* 1. Launch Shared Expert early on Q2 concurrently with router16 + route + rot_in! */
-    if (sh_early) {
+    /* 1. For M>2048 run router16 solo (avoids Q2 quant_x HBM/CU thrashing), then launch Shared Expert on Q2;
+     *    for M<=2048 launch Shared Expert early so sh_down finishes before gu_split. */
+    const int sh_after_router = (M > 2048u) ? 1 : 0;
+    if (sh_early && !sh_after_router) {
         (void)hipEventRecord(ev_ready[0], stream);
         (void)hipStreamWaitEvent(aux_stream, ev_ready[0], 0);
         launch_shared(sh_base, aux_stream);
@@ -293,15 +296,34 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     if (router257_f16 != nullptr) {
         q4_tp2_moe_router_f16_wmma(x_bf16, router257_f16, top_ids, top_w, sh_gate, M, D, experts, 8u, 8u, stream);
     }
+    if (sh_early && sh_after_router) {
+        (void)hipEventRecord(ev_ready[0], stream);
+        (void)hipStreamWaitEvent(aux_stream, ev_ready[0], 0);
+        launch_shared(sh_base, aux_stream);
+    }
 
-    /* 2. Parallel deterministic 3-pass route. */
+    /* 2. Parallel 3-pass route (fast 32-seg parallel-atomic route for M>=1024 & experts<=256). */
     const int *pick = reinterpret_cast<const int *>(top_ids);
-    q4_tp2_sp_route_hist_k<<<tf::exl3::kW8RouteSegs, 256u, (size_t)experts * sizeof(int), stream>>>(
-        pick, (int)pairs, (int)experts, seg_cnt);
-    q4_tp2_sp_route_scan_k<<<1u, 256u, (size_t)3u * experts * sizeof(int), stream>>>(
-        seg_cnt, (int)experts, tf::exl3::kW8MoeBM, items, item_count, (int)max_items);
-    q4_tp2_sp_route_scatter_k<<<tf::exl3::kW8RouteSegs, 256u, (size_t)(experts + 512u) * sizeof(int), stream>>>(
-        pick, (int)pairs, (int)experts, seg_cnt, members, inv_pos);
+    if (M >= 1024u && experts <= 256u) {
+        q4_tp2_p6_route_hist_k<<<kP6RouteSegs, 256u, (size_t)experts * sizeof(int), stream>>>(
+            pick, (int)pairs, (int)experts, seg_cnt);
+        q4_tp2_p6_route_scan_k<<<1u, 256u, 0u, stream>>>(
+            seg_cnt, (int)experts, tf::exl3::kW8MoeBM, items, item_count, (int)max_items);
+        if (M <= 2048u) {
+            q4_tp2_p6_route_scatter_k<true><<<kP6RouteSegs, 256u, (size_t)experts * sizeof(int), stream>>>(
+                pick, (int)pairs, (int)experts, seg_cnt, members, inv_pos);
+        } else {
+            q4_tp2_p6_route_scatter_k<false><<<kP6RouteSegs, 256u, (size_t)experts * sizeof(int), stream>>>(
+                pick, (int)pairs, (int)experts, seg_cnt, members, nullptr);
+        }
+    } else {
+        q4_tp2_sp_route_hist_k<<<tf::exl3::kW8RouteSegs, 256u, (size_t)experts * sizeof(int), stream>>>(
+            pick, (int)pairs, (int)experts, seg_cnt);
+        q4_tp2_sp_route_scan_k<<<1u, 256u, (size_t)3u * experts * sizeof(int), stream>>>(
+            seg_cnt, (int)experts, tf::exl3::kW8MoeBM, items, item_count, (int)max_items);
+        q4_tp2_sp_route_scatter_k<<<tf::exl3::kW8RouteSegs, 256u, (size_t)(experts + 512u) * sizeof(int), stream>>>(
+            pick, (int)pairs, (int)experts, seg_cnt, members, inv_pos);
+    }
 
     /* 3. Adaptive rot_in: token-ordered for M<=2048 (small cnt/expert), 1w expert-outer for M>2048. */
     if (M <= 2048u) {
@@ -323,24 +345,7 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
         q4_tp2_p5_moe_rot_in_1w_k<<<dim3(2u, max_items, 1u), 256u, 0, stream>>>(ria);
     }
 
-    /* 4. Routed W4A8 Gate+Up (256T 2-WG/CU) + SwiGLU silu_rot_in. */
-    tf::exl3::Exl3W4A8MoeGateUpSplitArgs gua{};
-    gua.xg_q = xg_q; gua.xg_scale = xg_sc; gua.xg_sum = xg_sm;
-    gua.xu_q = xu_q; gua.xu_scale = xu_sc; gua.xu_sum = xu_sm;
-    gua.tg_base = (const uint32_t *)exp_g_tr; gua.tu_base = (const uint32_t *)exp_u_tr;
-    gua.stride_e = (long long)(gu_stride_bytes / 4u);
-    gua.stride_k = (long long)((inter_local / 4u) * gu_halves);
-    gua.stride_nb = (long long)(32u * gu_halves);
-    gua.items = items; gua.item_count = item_count;
-    gua.svh_g = (const __half *)exp_g_svh; gua.svh_u = (const __half *)exp_u_svh;
-    gua.g_out = g_out; gua.u_out = u_out;
-    gua.K = (int)D; gua.N = (int)inter_local; gua.item_start = 0;
-    const dim3 gu_grid(2u * (inter_local / 128u), max_items, 1u);
-    if (gu_halves == 8u) q4_tp2_sp_moe_gu_split_k8<<<gu_grid, 256u, 0, stream>>>(gua);
-    else                 q4_tp2_sp_moe_gu_split_k10<<<gu_grid, 256u, 0, stream>>>(gua);
-
-    /* 5. Rewind after xd_q: zero MALL-hot int32 acc slabs on Q2 concurrently with silu_rot_in!
-     * Safe because acc_p[0..n_slabs-1] + ovf_row + ovf_cnt lies strictly inside dead xg_q+xu_q. */
+    /* 4. Routed W4A8 Gate+Up + SwiGLU silu_rot_in, overlapping acc-slab zero with silu_rot_in on Q2! */
     const int use_pipe = (has_aux && n_slabs >= 2u && num_slices >= 2u) ? 1 : 0;
     const uint32_t active_slabs = use_pipe ? n_slabs : 1u;
     int *acc_p[2];
@@ -355,6 +360,23 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
         ovf_log_p[b] = (tf::exl3::W8OvfEntry *)(sc->arena + after_xd + (size_t)active_slabs * zero_b + (size_t)b * ovf_b);
     }
     const int overlap_zero = (sh_early && has_aux && (after_xd + (size_t)active_slabs * zero_b <= (size_t)((uint8_t *)g_out - sc->arena))) ? 1 : 0;
+
+    tf::exl3::Exl3W4A8MoeGateUpSplitArgs gua{};
+    gua.xg_q = xg_q; gua.xg_scale = xg_sc; gua.xg_sum = xg_sm;
+    gua.xu_q = xu_q; gua.xu_scale = xu_sc; gua.xu_sum = xu_sm;
+    gua.tg_base = (const uint32_t *)exp_g_tr; gua.tu_base = (const uint32_t *)exp_u_tr;
+    gua.stride_e = (long long)(gu_stride_bytes / 4u);
+    gua.stride_k = (long long)((inter_local / 4u) * gu_halves);
+    gua.stride_nb = (long long)(32u * gu_halves);
+    gua.items = items; gua.item_count = item_count;
+    gua.svh_g = (const __half *)exp_g_svh; gua.svh_u = (const __half *)exp_u_svh;
+    gua.g_out = g_out; gua.u_out = u_out;
+    gua.K = (int)D; gua.N = (int)inter_local; gua.item_start = 0;
+
+    const dim3 gu_grid(2u * (inter_local / 128u), max_items, 1u);
+    if (gu_halves == 8u) q4_tp2_sp_moe_gu_split_k8<<<gu_grid, 256u, 0, stream>>>(gua);
+    else                 q4_tp2_sp_moe_gu_split_k10<<<gu_grid, 256u, 0, stream>>>(gua);
+
     if (overlap_zero) {
         (void)hipEventRecord(ev_ready[1], stream);
         (void)hipStreamWaitEvent(aux_stream, ev_ready[1], 0);
@@ -373,6 +395,10 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
         (void)hipStreamWaitEvent(stream, ev_free[1], 0);
     } else {
         (void)hipMemsetAsync(sc->arena + after_xd, 0, (size_t)active_slabs * zero_b, stream);
+        if (sh_early && has_aux) {
+            (void)hipEventRecord(ev_free[1], aux_stream);
+            (void)hipStreamWaitEvent(stream, ev_free[1], 0);
+        }
     }
     if (!sh_early) {
         if (has_aux) {
@@ -407,7 +433,10 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
     da.K = (int)inter_local; da.D = (int)D; da.M = (int)M; da.item_start = 0;
 
     const uint32_t half_M = (M + 1u) >> 1u;
-    const uint32_t rs_wgs = (half_M < 32u) ? half_M : 32u;
+    const uint32_t pipe_cap = (M <= 2048u) ? 32u : 20u;
+    const uint32_t rs_wgs_pipe = (half_M < pipe_cap) ? half_M : pipe_cap;
+    const uint32_t rs_wgs_last = (half_M < 64u) ? half_M : 64u;
+    const uint32_t rs_wgs_seq  = (half_M < 32u) ? half_M : 32u;
 
     for (uint32_t sidx = 0u, nb0 = 0u; sidx < num_slices; ++sidx, nb0 += nb_slice) {
         const uint32_t cur_nb = (nb_d - nb0 < nb_slice) ? (nb_d - nb0) : nb_slice;
@@ -435,30 +464,34 @@ int q4_tp2_moe_prefill_sp_rs_i8g16(
         }
 
         if (use_pipe) {
-            (void)hipEventRecord(ev_ready[b], stream);
-            (void)hipStreamWaitEvent(aux_stream, ev_ready[b], 0);
-            q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs, 256u, 0, aux_stream>>>(
-                acc_p[b], ovf_log_p[b], ovf_row_p[b], ovf_cnt_p[b], y_shared, sh_gate,
-                local_out_f32, peer_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
-                rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_reuse, is_last
-            );
-            if (is_last || sidx + n_slabs < num_slices) {
+            if (!is_last) {
+                (void)hipEventRecord(ev_ready[b], stream);
+                (void)hipStreamWaitEvent(aux_stream, ev_ready[b], 0);
+                q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs_pipe, 256u, 0, aux_stream>>>(
+                    acc_p[b], ovf_log_p[b], ovf_row_p[b], ovf_cnt_p[b], y_shared, sh_gate,
+                    local_out_f32, peer_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
+                    rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_reuse, 0
+                );
                 (void)hipEventRecord(ev_free[b], aux_stream);
+            } else {
+                (void)hipStreamWaitEvent(stream, ev_free[(sidx - 1u) & 1u], 0);
+                q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs_last, 256u, 0, stream>>>(
+                    acc_p[b], ovf_log_p[b], ovf_row_p[b], ovf_cnt_p[b], y_shared, sh_gate,
+                    local_out_f32, peer_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
+                    rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_reuse, 1
+                );
             }
         } else {
             if (has_aux && sidx == 0u) {
                 (void)hipEventRecord(ev_free[0], aux_stream);
                 (void)hipStreamWaitEvent(stream, ev_free[0], 0);
             }
-            q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs, 256u, 0, stream>>>(
+            q4_tp2_p5_moe_combine_rs_i8g16_k<<<rs_wgs_seq, 256u, 0, stream>>>(
                 acc_p[0], ovf_log_p[0], ovf_row_p[0], ovf_cnt_p[0], y_shared, sh_gate,
                 local_out_f32, peer_recv_base, peer_flag, local_flag, dev_epoch, dev_block_done,
                 rank, slot_u16, M, D, nb0, cur_nb, sidx, zero_reuse, is_last
             );
         }
-    }
-    if (use_pipe) {
-        (void)hipStreamWaitEvent(stream, ev_free[(num_slices - 1u) & 1u], 0);
     }
     return 1;
 }

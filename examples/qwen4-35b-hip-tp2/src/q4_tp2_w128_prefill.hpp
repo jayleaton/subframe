@@ -88,6 +88,8 @@ __global__ void __launch_bounds__(256) q4_tp2_quant_x_w128_perrow_k(
     }
 }
 
+#include "q4_tp2_p6_pf_w128.hpp"
+
 static __device__ __forceinline__ int q4_tp2_w128_a_off(int r, int h) {
     return r * 32 + 16 * (h ^ ((r >> 2) & 1));
 }
@@ -207,7 +209,7 @@ static __device__ __forceinline__ void q4_tp2_w128_tile_256x256_bk64(
     }
     q4_lds_barrier();
 
-    if (tid < 256) sm.e.xsc[tid] = (tid < (int)cnt) ? x_sc[row0 + (uint32_t)tid] : 0.f;
+    if (tid < 256) sm.e.xsc[tid] = ((uint32_t)tid < cnt) ? x_sc[row0 + (uint32_t)tid] : 0.f;
     float wsc[4];
     const uint32_t wsc_base = ((b_nb_w ? nb1 : nb0) * 128u) + (uint32_t)((wn & 1) * 64 + l15);
 #pragma unroll
@@ -243,7 +245,8 @@ static __device__ __forceinline__ void q4_tp2_w128_tile_256x256_bk64(
                     const int rloc = e_w8 + 8 * p;
                     const uint32_t row = (uint32_t)((half_wm * 2 + (rloc >> 4)) * 64 + 16 * ti + (rloc & 15));
                     if (row < cnt) {
-                        const q4_tp2_p128_f32x4 u4 = *reinterpret_cast<const q4_tp2_p128_f32x4 *>(&sm.e.epi[e_nb_sel][rloc][4 * lane]);
+                        const q4_tp2_p128_f32x4 u4 =
+                            *reinterpret_cast<const q4_tp2_p128_f32x4 *>(&sm.e.epi[e_nb_sel][rloc][4 * lane]);
                         q4_tp2_w128_store4_nt<OUT_F32>(y_out, ((size_t)row0 + row) * N + col_base, u4);
                     }
                 }
@@ -435,7 +438,7 @@ static inline int q4_tp2_w128_prefill_group(
 
     int8_t *x_q = reinterpret_cast<int8_t *>(sc->arena);
     float *x_sc = reinterpret_cast<float *>(sc->arena + q_bytes);
-    q4_tp2_quant_x_w128_perrow_k<<<M, 256, 0, stream>>>(x_bf16, x_q, x_sc, K);
+    q4_tp2_launch_quant_x_w128(x_bf16, x_q, x_sc, M, K, stream);
     const uint32_t my = (M + 255u) >> 8u;
     if (M >= 512u && tot_pairs * my >= 64u)
         q4_tp2_w128_group_256x256_k<OUT_F32><<<dim3(tot_pairs, my), 512, 0, stream>>>(x_q, x_sc, args, M, K);
@@ -503,6 +506,12 @@ static inline void q4_tp2_dense_f16_pair_wmma(
     uint16_t *ya_bf16, uint16_t *yb_bf16, uint32_t M, uint32_t K, uint32_t N, hipStream_t stream
 ) {
     if (M == 0u || N == 0u || N > 32u) return;
+    if (N == 16u) {
+        q4_tp2_p6_dense_f16_pair16_wmma_k<<<dim3(1u, (M + 63u) >> 6u), 128u, 0, stream>>>(
+            x_bf16, wa, wb, ya_bf16, yb_bf16, M, K
+        );
+        return;
+    }
     q4_tp2_dense_f16_pair_wmma_k<<<dim3(1u, (M + 63u) >> 6u), 128u, 0, stream>>>(
         x_bf16, wa, wb, ya_bf16, yb_bf16, M, K, N
     );

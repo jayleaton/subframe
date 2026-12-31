@@ -91,11 +91,7 @@ __global__ void __launch_bounds__(256) q4_tp2_interleaved_to_planar_rinv_k(
     sum = q4_hcp_wave_sum(sum);
     if ((tid & 31u) == 0u) s_smem[tid >> 5u] = sum;
     __syncthreads();
-    if (tid == 0u) {
-        const float tot = (s_smem[0] + s_smem[1] + s_smem[2] + s_smem[3])
-                        + (s_smem[4] + s_smem[5] + s_smem[6] + s_smem[7]);
-        rinv[(size_t)r * 4u + s] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
-    }
+    if (tid == 0u) rinv[(size_t)r * 4u + s] = rsqrtf(((s_smem[0] + s_smem[1] + s_smem[2] + s_smem[3]) + (s_smem[4] + s_smem[5] + s_smem[6] + s_smem[7])) * (1.0f / 2048.0f) + eps);
 }
 
 /* Fused per-stripe INT8-g16 RS-reduce + in-place planar H inject + rinv[half_M, 4]. */
@@ -139,11 +135,7 @@ __global__ void __launch_bounds__(256) q4_tp2_rs_inject_planar_rinv_k(
         if ((tid & 31u) == 0u) s_smem[s][tid >> 5u] = sum;
     }
     __syncthreads();
-    if (tid < 4u) {
-        const float tot = (s_smem[tid][0] + s_smem[tid][1] + s_smem[tid][2] + s_smem[tid][3])
-                        + (s_smem[tid][4] + s_smem[tid][5] + s_smem[tid][6] + s_smem[tid][7]);
-        rinv[(size_t)r * 4u + tid] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
-    }
+    if (tid < 4u) rinv[(size_t)r * 4u + tid] = rsqrtf(((s_smem[tid][0] + s_smem[tid][1] + s_smem[tid][2] + s_smem[tid][3]) + (s_smem[tid][4] + s_smem[tid][5] + s_smem[tid][6] + s_smem[tid][7])) * (1.0f / 2048.0f) + eps);
 #else
     (void)local_my_half; (void)local_recv_base; (void)dev_epoch; (void)slot_u16; (void)h_planar; (void)inj_sp; (void)rinv; (void)rank; (void)m0; (void)m_count; (void)h_ss; (void)eps; __builtin_trap();
 #endif
@@ -272,6 +264,7 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_gates_i8_planar_k(
     hc_f32x8 acc0[BM_TILES], acc1[BM_TILES], inj_acc = hc_f32x8{};
 #pragma unroll
     for (int mt = 0; mt < BM_TILES; ++mt) { acc0[mt] = hc_f32x8{}; acc1[mt] = hc_f32x8{}; }
+    u32x4 w0_cur = *gl(dn_p0 + lane), w1_cur = *gl(dn_p1 + lane);
 
     auto compute128 = [&](int buf, int kb) {
         const int k32_base = kb * 4;
@@ -280,8 +273,12 @@ __global__ void Q4_HCP_LB256_8 q4_tp2_hc_gates_i8_planar_k(
         for (int mt = 0; mt < BM_TILES; ++mt) { d0[mt] = hc_i32x8{}; d1[mt] = hc_i32x8{}; }
 #pragma unroll
         for (int c32 = 0; c32 < 4; ++c32) {
-            const u32x4 w0 = *gl(dn_p0 + (k32_base + c32) * 32 + lane);
-            const u32x4 w1 = *gl(dn_p1 + (k32_base + c32) * 32 + lane);
+            const u32x4 w0 = w0_cur, w1 = w1_cur;
+            const int nxt_k32 = k32_base + c32 + 1;
+            if (nxt_k32 < N_KB * 4) {
+                w0_cur = *gl(dn_p0 + nxt_k32 * 32 + lane);
+                w1_cur = *gl(dn_p1 + nxt_k32 * 32 + lane);
+            }
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 const int u = c32 * 4 + kk * 2 + wm_h;
@@ -573,16 +570,9 @@ __global__ void __launch_bounds__(256) q4_tp2_ag_unpack_hi_save_lo_k(
     if (r >= half_M) return;
     uint8_t *__restrict__ p_u8 = reinterpret_cast<uint8_t *>(peer_buf);
     const uint16_t *__restrict__ p_sc = reinterpret_cast<const uint16_t *>(p_u8 + (size_t)half_M * 2048u);
-    if (r >= r_split) {
-        const float sc = bf16_to_float(p_sc[(size_t)(tid >> 4u) * (size_t)half_M * 8u + (size_t)r * 8u + ((tid & 15u) >> 1u)]);
-        q4_hcp_deq8_to_bf16(peer_buf + (size_t)r * 2048u + tid * 8u, p_u8 + (size_t)r * 2048u + tid * 8u, sc);
-    } else if (tid < 128u) {
-        *reinterpret_cast<uint4 *>(ag_tmp + (size_t)r * 2048u + tid * 16u) = *reinterpret_cast<const uint4 *>(p_u8 + (size_t)r * 2048u + tid * 16u);
-    } else if (tid < 144u) {
-        const uint32_t u = tid - 128u;
-        uint16_t *__restrict__ tmp_sc = reinterpret_cast<uint16_t *>(ag_tmp + (size_t)r_split * 2048u);
-        *reinterpret_cast<uint4 *>(tmp_sc + (size_t)r * 128u + u * 8u) = *reinterpret_cast<const uint4 *>(p_sc + (size_t)u * (size_t)half_M * 8u + (size_t)r * 8u);
-    }
+    if (r >= r_split) q4_hcp_deq8_to_bf16(peer_buf + (size_t)r * 2048u + tid * 8u, p_u8 + (size_t)r * 2048u + tid * 8u, bf16_to_float(p_sc[(size_t)(tid >> 4u) * (size_t)half_M * 8u + (size_t)r * 8u + ((tid & 15u) >> 1u)]));
+    else if (tid < 128u) *reinterpret_cast<uint4 *>(ag_tmp + (size_t)r * 2048u + tid * 16u) = *reinterpret_cast<const uint4 *>(p_u8 + (size_t)r * 2048u + tid * 16u);
+    else if (tid < 144u) *reinterpret_cast<uint4 *>(reinterpret_cast<uint16_t *>(ag_tmp + (size_t)r_split * 2048u) + (size_t)r * 128u + (tid - 128u) * 8u) = *reinterpret_cast<const uint4 *>(p_sc + (size_t)(tid - 128u) * (size_t)half_M * 8u + (size_t)r * 8u);
 }
 
 __global__ void __launch_bounds__(256) q4_tp2_ag_unpack_lo_k(

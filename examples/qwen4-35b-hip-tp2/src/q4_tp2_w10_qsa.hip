@@ -14,6 +14,7 @@
 #include "flashnext/idx_select_wmma12.hpp"
 #include "flashnext/sparse_wmma12.hpp"
 #include "flashnext/sparse_pair_wmma12.hpp"
+#include "q4_tp2_p6_pf_qsa_aux.hpp"
 
 static inline size_t q4_qsa_align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
@@ -430,11 +431,11 @@ void q4_tp2_w10_qsa_prefill_v2(
     const uint32_t gqa = heads / kv_heads, gz = (gqa + 7u) / 8u;
     const uint32_t end_blk = (pos_start + rows) >> 2u;
     const uint32_t max_stride = (end_blk < 64u) ? 64u : ((end_blk + 63u) & ~63u);
-    const size_t fixed_per_row = (size_t)heads * 256u * 2u + (size_t)idx_heads * 128u * 2u
+    const size_t fixed_per_row = (size_t)idx_heads * 128u * 2u
                                + 520u * 4u + (size_t)max_stride * 2u + 256u;
     const size_t avail = (sc->arena_bytes > 16u * 1024u * 1024u) ? (sc->arena_bytes - 16u * 1024u * 1024u) : sc->arena_bytes;
     uint32_t chunk_cap = (uint32_t)(avail / fixed_per_row);
-    if (chunk_cap > 4096u) chunk_cap = 4096u;
+    if (chunk_cap > 8192u) chunk_cap = 8192u;
     chunk_cap &= ~15u;
     if (chunk_cap < 16u) chunk_cap = 16u;
 
@@ -455,56 +456,83 @@ void q4_tp2_w10_qsa_prefill_v2(
         q4_w10_qsa_prep_pos_k<<<(rc + 255u) / 256u, 256u, 0, stream>>>(
             pos + r0, complete, ends, count, sparse, rc, (sp_n > 0u) ? 1 : 0);
 
-        if (dense_n > 0u) {
-            uint16_t *q16 = (uint16_t *)(sc->arena + off);
-            const uint32_t q_groups = (heads + 7u) / 8u;
-            tf_fn_qk_rope_q16_bf16<<<(dense_n * q_groups + 7u) / 8u, 256u, 0, stream>>>(
-                qg_c, (long long)(heads * 512u), 512, q_norm, eps,
-                (int)dense_n, (int)heads, 256, theta, reinterpret_cast<const int *>(pos + r0), q16, 0);
-            tf_fn_dense_attn_wmma12_bf16<<<dim3((dense_n + 15u) / 16u, kv_heads, gz), 256u, 0, stream>>>(
-                q16, k_cache_bf16, v_cache_bf16, count, nullptr, qg_c, nullptr, out_c,
-                (int)dense_n, (int)heads, (int)kv_heads, (long long)max_seq, scale);
-        }
+        const uint32_t sp_pos0 = chunk_pos0 + dense_n;
+        const uint32_t active_blk = (sp_n > 0u) ? ((sp_pos0 + sp_n) >> 2u) : 0u;
+        const uint32_t stride_u = (active_blk < 64u) ? 64u : ((active_blk + 63u) & ~63u);
+        const int compact = (active_blk <= 65535u) ? 2 : 1;
+        const long long id_stride = (compact == 2) ? (long long)((kTop + 1) / 2 + 4) : (long long)(kTop + 4);
+        const size_t q16_d_b = (dense_n > 0u) ? q4_qsa_align256((size_t)dense_n * heads * 256u * sizeof(uint16_t)) : 0u;
+        const size_t sp_iq_b = (sp_n > 0u) ? q4_qsa_align256((size_t)sp_n * idx_heads * 128u * sizeof(uint16_t)) : 0u;
+        const size_t sp_sc_b = (sp_n > 0u) ? q4_qsa_align256((size_t)sp_n * stride_u * sizeof(uint16_t)) : 0u;
+        const size_t sp_id_b = (sp_n > 0u) ? q4_qsa_align256((size_t)sp_n * (size_t)id_stride * sizeof(int)) : 0u;
+        const bool overlap_idx = (dense_n > 0u && sp_n > 0u && sc->aux_stream != nullptr
+                                  && sc->aux_stream != stream && sc->wy_ready[0] != nullptr
+                                  && sc->wy_free[0] != nullptr
+                                  && off + q16_d_b + sp_iq_b + sp_sc_b + sp_id_b <= sc->arena_bytes);
+        uint16_t *q16_d = (dense_n > 0u) ? (uint16_t *)(sc->arena + off) : nullptr;
+        const size_t sp_off0 = overlap_idx ? (off + q16_d_b) : off;
+        uint16_t *iq16 = nullptr, *scores_u16 = nullptr;
+        int *ids = nullptr;
         if (sp_n > 0u) {
-            const uint32_t sp_r0 = r0 + dense_n, sp_pos0 = chunk_pos0 + dense_n;
-            const uint32_t active_blk = (sp_pos0 + sp_n) >> 2u;
-            const uint32_t stride_u = (active_blk < 64u) ? 64u : ((active_blk + 63u) & ~63u);
-            const long long score_stride = (long long)stride_u;
-            const int compact = (active_blk <= 65535u) ? 2 : 1;
-            const long long id_stride = (compact == 2) ? (long long)((kTop + 1) / 2 + 4) : (long long)(kTop + 4);
-
-            uint16_t *iq16 = (uint16_t *)(sc->arena + off);
-            off += q4_qsa_align256((size_t)sp_n * idx_heads * 128u * sizeof(uint16_t));
-            uint16_t *scores_u16 = (uint16_t *)(sc->arena + off);
-            off += q4_qsa_align256((size_t)sp_n * stride_u * sizeof(uint16_t));
-            int *ids = (int *)(sc->arena + off);
-
-            const uint16_t *iq_raw = static_cast<const uint16_t *>(idx_qkv_bf16) + (size_t)sp_r0 * (idx_heads + 1u) * 128u;
+            size_t so = sp_off0;
+            iq16 = (uint16_t *)(sc->arena + so); so += sp_iq_b;
+            scores_u16 = (uint16_t *)(sc->arena + so); so += sp_sc_b;
+            ids = (int *)(sc->arena + so);
+        }
+        auto launch_idx_sub = [&](uint32_t sub_off, uint32_t sub_n, uint16_t *s_iq, uint16_t *s_sc, int *s_id, hipStream_t idx_s) {
+            const uint32_t g_r0 = r0 + sub_off;
+            const uint16_t *iq_raw = static_cast<const uint16_t *>(idx_qkv_bf16) + (size_t)g_r0 * (idx_heads + 1u) * 128u;
             const uint32_t iq_groups = (idx_heads + 3u) / 4u;
-            tf_fn_qk_rope_q16_bf16<<<(sp_n * iq_groups + 7u) / 8u, 256u, 0, stream>>>(
+            tf_fn_qk_rope_q16_bf16<<<(sub_n * iq_groups + 7u) / 8u, 256u, 0, idx_s>>>(
                 iq_raw, (long long)((idx_heads + 1u) * 128u), 128, iq_norm, eps,
-                (int)sp_n, (int)idx_heads, 128, theta, reinterpret_cast<const int *>(pos + sp_r0), iq16, 0);
-
-            const uint32_t tiles = (sp_n + 63u) / 64u;
+                (int)sub_n, (int)idx_heads, 128, theta, reinterpret_cast<const int *>(pos + g_r0), s_iq, 0);
+            const uint32_t tiles = (sub_n + 63u) / 64u;
             uint32_t segs = (256u + tiles - 1u) / tiles;
             const uint32_t min_segs = (stride_u + 32767u) / 32768u, max_segs = stride_u / 64u;
             if (segs < min_segs) segs = min_segs;
             if (segs > max_segs) segs = max_segs;
             if (segs == 0u) segs = 1u;
             const uint32_t seg_blocks = (((stride_u + segs - 1u) / segs) + 63u) & ~63u;
-            tf_fn_idx_keys_wmma12_bf16<<<dim3(tiles, segs, 1u), 256u, 0, stream>>>(
-                iq16, idx_pool_cache_bf16, complete + dense_n, scores_u16, score_stride, (int)sp_n, kTop, (int)seg_blocks, 1);
-            tf_fn_idx_keys_select_bf16<<<(sp_n + 3u) / 4u, 128u, 0, stream>>>(
-                scores_u16, iq16, idx_pool_cache_bf16, score_stride, complete + dense_n, ends + dense_n,
-                ids, id_stride, count + dense_n, sparse + dense_n, (int)sp_n, kTop, 4, 1, compact);
+            if (sp_sc_b <= 32u * 1024u * 1024u) {
+                q4_tp2_p6_idx_keys_wmma12_bf16_k<false><<<dim3(tiles, segs, 1u), 256u, 0, idx_s>>>(
+                    s_iq, idx_pool_cache_bf16, complete + sub_off, s_sc, (long long)stride_u, (int)sub_n, kTop, (int)seg_blocks);
+            } else {
+                q4_tp2_p6_idx_keys_wmma12_bf16_k<true><<<dim3(tiles, segs, 1u), 256u, 0, idx_s>>>(
+                    s_iq, idx_pool_cache_bf16, complete + sub_off, s_sc, (long long)stride_u, (int)sub_n, kTop, (int)seg_blocks);
+            }
+            tf_fn_idx_keys_select_bf16<<<(sub_n + 3u) / 4u, 128u, 0, idx_s>>>(
+                s_sc, s_iq, idx_pool_cache_bf16, (long long)stride_u, complete + sub_off, ends + sub_off,
+                s_id, id_stride, count + sub_off, sparse + sub_off, (int)sub_n, kTop, 4, 1, compact);
+        };
+        auto launch_sp_sub = [&](uint32_t sub_off, uint32_t sub_n, const int *s_id) {
+            const uint16_t *qg_sp = qg_c + (size_t)sub_off * heads * 512u;
+            uint16_t *out_sp = out_c + (size_t)sub_off * heads * 256u;
+            const uint32_t rp = (chunk_pos0 + sub_off) & 1u;
+            tf_fn_sparse_pair_wmma12_bf16<<<dim3((sub_n + rp + 7u) / 8u, kv_heads, gz), 128u, 0, stream>>>(
+                qg_sp, k_cache_bf16, v_cache_bf16, s_id, id_stride, count + sub_off, sparse + sub_off,
+                qg_sp, nullptr, out_sp, (int)sub_n, (int)heads, (int)kv_heads, (long long)max_seq, scale,
+                kTop, (int)rp, compact, q_norm, eps, theta, reinterpret_cast<const int *>(pos + r0 + sub_off));
+        };
 
-            const uint16_t *qg_sp = qg_c + (size_t)dense_n * heads * 512u;
-            uint16_t *out_sp = out_c + (size_t)dense_n * heads * 256u;
-            const uint32_t row_phase = sp_pos0 & 1u;
-            tf_fn_sparse_pair_wmma12_bf16<<<dim3((sp_n + row_phase + 7u) / 8u, kv_heads, gz), 128u, 0, stream>>>(
-                qg_sp, k_cache_bf16, v_cache_bf16, ids, id_stride, count + dense_n, sparse + dense_n,
-                qg_sp, nullptr, out_sp, (int)sp_n, (int)heads, (int)kv_heads, (long long)max_seq, scale,
-                kTop, (int)row_phase, compact, q_norm, eps, theta, reinterpret_cast<const int *>(pos + sp_r0));
+        if (overlap_idx) {
+            (void)hipEventRecord(sc->wy_ready[0], stream);
+            (void)hipStreamWaitEvent(sc->aux_stream, sc->wy_ready[0], 0);
+            launch_idx_sub(dense_n, sp_n, iq16, scores_u16, ids, sc->aux_stream);
+            (void)hipEventRecord(sc->wy_free[0], sc->aux_stream);
+        }
+        if (dense_n > 0u) {
+            const uint32_t q_groups = (heads + 7u) / 8u;
+            tf_fn_qk_rope_q16_bf16<<<(dense_n * q_groups + 7u) / 8u, 256u, 0, stream>>>(
+                qg_c, (long long)(heads * 512u), 512, q_norm, eps,
+                (int)dense_n, (int)heads, 256, theta, reinterpret_cast<const int *>(pos + r0), q16_d, 0);
+            tf_fn_dense_attn_wmma12_bf16<<<dim3((dense_n + 15u) / 16u, kv_heads, gz), 256u, 0, stream>>>(
+                q16_d, k_cache_bf16, v_cache_bf16, count, sparse, qg_c, nullptr, out_c,
+                (int)dense_n, (int)heads, (int)kv_heads, (long long)max_seq, scale);
+        }
+        if (sp_n > 0u) {
+            if (overlap_idx) (void)hipStreamWaitEvent(stream, sc->wy_free[0], 0);
+            else             launch_idx_sub(dense_n, sp_n, iq16, scores_u16, ids, stream);
+            launch_sp_sub(dense_n, sp_n, ids);
         }
     }
 }

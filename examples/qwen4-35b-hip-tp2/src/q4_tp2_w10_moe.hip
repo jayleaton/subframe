@@ -71,7 +71,7 @@ q4_w10_moe_down_sk2_combine_m1_k(tf_exl3::Exl3DownSk2CombineM1Args a) {
     q4_tp2_moe_gu_f1_k##KR_##_##KS_(q4_tp2_moe::GateUpVerifyArgs a) { \
         Q4_MOE_GFX12_OR_TRAP((q4_tp2_moe::gateup_fused_sk1_body<KR_, KS_>(a))); \
     } \
-    extern "C" __global__ void __launch_bounds__(256) \
+    extern "C" __global__ void __launch_bounds__(512) \
     q4_tp2_moe_dn_v2_k##KR_##_##KS_(q4_tp2_moe::DownVerifyArgs a) { \
         Q4_MOE_GFX12_OR_TRAP((q4_tp2_moe::down_verify_body_v2<KR_, KS_>(a))); \
     }
@@ -282,16 +282,19 @@ static void q4_tp2_moe_decode_verify_impl(
     da.p2p_slot_u16 = p2p_slot_u16;
     da.p2p_rows = (int)rows;
 
-    if (inter != 256u) { std::fprintf(stderr, "q4_tp2_moe_verify: unsupported inter=%u (expected 256)\n", inter); std::abort(); }
+    if (inter != 256u || (d & 255u) != 0u) {
+        std::fprintf(stderr, "q4_tp2_moe_verify: unsupported inter=%u d=%u\n", inter, d);
+        std::abort();
+    }
     const uint32_t kr_gu = tbl->gu_halves, ks_gu = tbl->sh_gu_halves;
     const uint32_t kr_dn = tbl->dn_halves, ks_dn = tbl->sh_dn_halves;
     const dim3 gu_grid(inter / 128u, grid_y, sk_gu * 2u);
-    const dim3 dn_grid(d / 128u, grid_y, 1u);
+    const dim3 dn_grid(d / 256u, grid_y, 1u);
 
 #define Q4_LAUNCH_GU(KR_, KS_) \
     q4_tp2_moe_gu_sk_k##KR_##_##KS_<<<gu_grid, 256u, 0, stream>>>(ga)
 #define Q4_LAUNCH_DN(KR_, KS_) \
-    q4_tp2_moe_dn_v2_k##KR_##_##KS_<<<dn_grid, 256u, 0, stream>>>(da)
+    q4_tp2_moe_dn_v2_k##KR_##_##KS_<<<dn_grid, 512u, 0, stream>>>(da)
 
     if (kr_gu == 8u && ks_gu == 16u)       Q4_LAUNCH_GU(8, 16);
     else if (kr_gu == 10u && ks_gu == 16u) Q4_LAUNCH_GU(10, 16);

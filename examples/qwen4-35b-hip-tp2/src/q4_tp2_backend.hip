@@ -359,8 +359,10 @@ extern "C" SfStatus q4_backend_step(
         const int do_ple = (need_ple_io && !skip_r1_ple);
         const bool use_ple_map = (use_in64 && be->topo.tp_rank == 0u && p4->d_ple_mapped != nullptr);
         const bool defer_ple = (use_ple_map && do_ple && can_graph && p4->d_ple_ready != nullptr);
-        const uint32_t ple_rows = sp_early_ple ? (M >> 1u) : M;
-        const uint32_t ple_r0 = sp_early_ple ? (be->comm.rank * ple_rows) : 0u;
+        const uint32_t ple_half = (M + 1u) >> 1u;
+        const uint32_t ple_rows = sp_early_ple ? ple_half : M;
+        const uint32_t ple_r0 = sp_early_ple ? (be->comm.rank * ple_half) : 0u;
+        const uint32_t ple_valid = (sp_early_ple && be->comm.rank == 1u && (M & 1u) != 0u) ? (ple_half - 1u) : ple_rows;
         if (use_in64) {
             if (!is_verify) q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
             q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, is_verify ? 1 : 0, &h_in->slot_meta);
@@ -391,9 +393,13 @@ extern "C" SfStatus q4_backend_step(
         } else {
             if (p4 != nullptr && p4->r1_async_pending) { (void)hipStreamSynchronize(be->stream); p4->r1_async_pending = 0u; }
             if (p4 != nullptr && p4->pending_snap_mask != 0u) q4_tp2_flush_pending_snaps(be, p4->pending_snap_mask);
-            if (do_ple)
+            if (do_ple) {
                 q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids + (size_t)ple_r0 * Q4_NGRAM_HEADS,
-                                      ple_rows * Q4_NGRAM_HEADS, be->h_ple_pinned);
+                                      ple_valid * Q4_NGRAM_HEADS, be->h_ple_pinned);
+                if (ple_valid < ple_rows)
+                    memset(be->h_ple_pinned + (size_t)ple_valid * be->cfg.hidden_size, 0,
+                           (size_t)(ple_rows - ple_valid) * be->cfg.hidden_size * 2u);
+            }
             Q4_HIP_CK(hipMemcpyAsync(be->d_token_ids, hb->tokens, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
             Q4_HIP_CK(hipMemcpyAsync(be->d_pos, hb->pos, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
             Q4_HIP_CK(hipMemcpyAsync(be->d_slot_rings, hb->rings, (size_t)M * sizeof(uint16_t *), hipMemcpyHostToDevice, be->stream), err, err_cap);

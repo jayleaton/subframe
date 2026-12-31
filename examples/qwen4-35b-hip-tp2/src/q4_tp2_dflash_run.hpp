@@ -264,9 +264,10 @@ static void q4_df_launch_propose_body(
     const bool is_tp2 = (be->comm.enabled != 0u);
     const bool is_r0 = (!is_tp2 || be->comm.rank == 0u);
     const bool split = (is_tp2 && dr->active && num_slots >= 2u);
+    const bool tp2_s1 = q4_tp2_df_can_tp2_s1(is_tp2, dr, num_slots, block_rows);
     const uint32_t s0 = split ? ((num_slots + 1u) >> 1u) : num_slots;
     const uint32_t s1 = num_slots - s0;
-    const uint32_t my_slots = split ? (is_r0 ? s0 : s1) : (is_r0 ? num_slots : 0u);
+    const uint32_t my_slots = split ? (is_r0 ? s0 : s1) : ((is_r0 || tp2_s1) ? num_slots : 0u);
     const uint32_t my_total_rows = my_slots * block_rows;
 
     if (dr->active && my_slots > 0u) {
@@ -301,9 +302,14 @@ static void q4_df_launch_propose_body(
 
             q4_tp2_df_kp_dyn_conv(dr->d_xn, L.mlp_kp, L.mlp_base_k, dr->d_dyn, dr->d_conv_out,
                 my_total_rows, D, dr->cfg.conv_group_size, block_rows, stream);
-            q4_tp2_df_gate_up_swiglu(dr->d_conv_out, L.gate_proj, L.up_proj, dr->d_g, dr->d_u, my_total_rows, stream);
-            const Q4DevProj *dp = &L.down_proj; void *do_ = dr->d_conv_out;
-            q4_tp2_df_project_multi<0>(dr->d_g, &dp, &do_, 1u, my_total_rows, stream);
+            if (tp2_s1) {
+                q4_tp2_df_mlp_tp2(dr->d_conv_out, L.gate_proj, L.up_proj, L.down_proj,
+                    dr->d_g, reinterpret_cast<float *>(dr->d_u), dr->d_conv_out, my_total_rows, &be->comm, stream);
+            } else {
+                q4_tp2_df_gate_up_swiglu(dr->d_conv_out, L.gate_proj, L.up_proj, dr->d_g, dr->d_u, my_total_rows, stream);
+                const Q4DevProj *dp = &L.down_proj; void *do_ = dr->d_conv_out;
+                q4_tp2_df_project_multi<0>(dr->d_g, &dp, &do_, 1u, my_total_rows, stream);
+            }
             const uint32_t is_last_l = (l + 1u == dr->cfg.num_layers) ? 1u : 0u;
             q4_tp2_df_dyn_conv_rms_k<<<my_total_rows, 256, 0, stream>>>(
                 dr->d_conv_out, dr->d_dyn, L.mlp_base_k, dr->d_h,
@@ -312,7 +318,7 @@ static void q4_df_launch_propose_body(
         }
     }
 
-    const uint16_t *df_out = is_r0 ? dr->d_xn : be->d_logit_in;
+    const uint16_t *df_out = (is_r0 || tp2_s1) ? dr->d_xn : be->d_logit_in;
     if (split) {
         q4_tp2_allgather_split_bf16(
             dr->d_xn, is_r0 ? dr->d_xn : be->d_logit_in,
@@ -320,7 +326,7 @@ static void q4_df_launch_propose_body(
             be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch,
             be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t),
             (size_t)s0 * batch_w * D, (size_t)s1 * batch_w * D, stream);
-    } else if (is_tp2) {
+    } else if (is_tp2 && !tp2_s1) {
         q4_tp2_bcast_bf16(&be->comm, is_r0 ? dr->d_xn : nullptr, is_r0 ? nullptr : be->d_logit_in, (size_t)draft_rows * D, stream);
     }
     q4_tp2_df_lm_head_topk(be, dr, df_out, draft_rows, tk, narrow, stream);
@@ -498,9 +504,10 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
     const bool is_tp2 = (be->comm.enabled != 0u);
     const bool is_r0 = (!is_tp2 || be->comm.rank == 0u);
     const bool split = (is_tp2 && in->num_slots >= 2u);
+    const bool tp2_s1 = q4_tp2_df_can_tp2_s1(is_tp2, dr, in->num_slots, block_rows);
     const uint32_t s0 = split ? ((in->num_slots + 1u) >> 1u) : in->num_slots;
     const uint32_t my_start = (split && !is_r0) ? s0 : 0u;
-    const uint32_t my_slots = split ? (is_r0 ? s0 : (in->num_slots - s0)) : (is_r0 ? in->num_slots : 0u);
+    const uint32_t my_slots = split ? (is_r0 ? s0 : (in->num_slots - s0)) : ((is_r0 || tp2_s1) ? in->num_slots : 0u);
 
     int narrow = (be->head_screen.ready && be->head_screen.N == 124160u) ? 1 : 0;
     Q4DfProposeArgs *pa = dr->h_prop_args;

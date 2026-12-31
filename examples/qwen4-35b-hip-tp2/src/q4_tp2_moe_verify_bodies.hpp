@@ -110,7 +110,7 @@ __device__ __forceinline__ void gu_exec_mat_w16(
     }
 }
 
-/* Split-K / split-mat gate/up (256T, WN=8, 8.25 KiB LDS -> 4 WGs/CU, fine-grained C1/C2 tail). */
+/* Split-K / split-mat gate/up (256T, WN=8, N=128/WG: 8.25 KiB LDS -> 4 WGs/CU = 32 waves/CU, best CU balance). */
 template <int K2_R, int K2_S>
 __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) {
     const int y = static_cast<int>(blockIdx.y);
@@ -148,8 +148,8 @@ __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) 
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     lds_barrier();
     __shared__ int is_last;
-    const int fidx = y * (a.N >> 7) + nb;
     if (threadIdx.x == 0) {
+        const int fidx = y * (a.N >> 7) + nb;
         const unsigned int prev =
             __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
         is_last = (static_cast<int>(prev) == 2 * a.SK - 1) ? 1 : 0;
@@ -283,14 +283,17 @@ __device__ __forceinline__ void gateup_fused_sk1_body(const GateUpVerifyArgs &a)
         });
 }
 
-/* WN=8, WK=1, NT=1 down verify (256T, 4 WGs/CU, 12.25 KiB LDS, zero tail loads, system-scope P2P release fence). */
+/* WN=16, WK=1, NT=1 down verify (512T, 256 cols/WG, 2 WGs/CU = 32 waves/CU, 16.25 KiB LDS, 2x less xd + atomics, system-scope P2P release fence). */
 template <int K2_R, int K2_S>
 __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     const int y = static_cast<int>(blockIdx.y);
     if (y >= a.work_meta[0]) return;
     const WorkItem it = unpack_work_item(a.work_items[y]);
-    const int nb = static_cast<int>(blockIdx.x);
+    const int nb_pair = static_cast<int>(blockIdx.x);
     const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x >> 5));
+    const int nb_half = wave >> 3;
+    const int wave_l = wave & 7;
+    const int nb = nb_pair * 2 + nb_half;
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int col = nb * 128 + 4 * lane;
     const int my_p = item_load_p(it, a.members, a.slots, a.top_k, lane);
@@ -300,16 +303,16 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     constexpr int kLdx = 264;
     __shared__ union {
         __attribute__((aligned(16))) _Float16 xs[16 * kLdx];
-        __attribute__((aligned(16))) float red[8][128];
+        __attribute__((aligned(16))) float red[2][8][128];
         int done_rows[32];
     } sm;
-    __shared__ __attribute__((aligned(16))) uint32_t ws[2][8][64];
+    __shared__ __attribute__((aligned(16))) uint32_t ws[2][16][64];
 
     const int n_kt = a.I >> 4;
     const int n_blks = a.I >> 7;
 
     auto stage = [&](int /*c0*/) {
-        for (int idx = wave; idx < it.sub * n_blks; idx += 8) {
+        for (int idx = wave; idx < it.sub * n_blks; idx += 16) {
             const int m = idx / n_blks;
             const int off = (idx % n_blks) * 128 + 4 * lane;
             const int pm = __shfl(my_p, m, 32);
@@ -319,9 +322,9 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     };
     tf::exl3::f32x8 acc;
     if (it.is_shared) {
-        acc = run_wmma_chunked_pp<K2_S>(T, a.D, nb, wave, lane, 0, n_kt, n_kt, sm.xs, kLdx, ws[0][wave], ws[1][wave], it.sub, stage);
+        acc = run_wmma_chunked_pp<K2_S>(T, a.D, nb, wave_l, lane, 0, n_kt, n_kt, sm.xs, kLdx, ws[0][wave], ws[1][wave], it.sub, stage);
     } else {
-        acc = run_wmma_chunked_pp<K2_R>(T, a.D, nb, wave, lane, 0, n_kt, n_kt, sm.xs, kLdx, ws[0][wave], ws[1][wave], it.sub, stage);
+        acc = run_wmma_chunked_pp<K2_R>(T, a.D, nb, wave_l, lane, 0, n_kt, n_kt, sm.xs, kLdx, ws[0][wave], ws[1][wave], it.sub, stage);
     }
     float sv[4];
     load4_h(svh, 0, sv);
@@ -332,14 +335,14 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
         if (hp < n_hp) {
             lds_barrier();
             if (h == hp) {
-                const int c = wave * 16 + m;
+                const int c = wave_l * 16 + m;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) sm.red[i][c] = acc[i];
+                for (int i = 0; i < 8; ++i) sm.red[nb_half][i][c] = acc[i];
             }
             lds_barrier();
-            const int r = hp * 8 + wave;
+            const int r = hp * 8 + wave_l;
             if (r < it.sub) {
-                const float4 u0 = *reinterpret_cast<const float4 *>(&sm.red[wave][4 * lane]);
+                const float4 u0 = *reinterpret_cast<const float4 *>(&sm.red[nb_half][wave_l][4 * lane]);
                 float v[4] = { u0.x, u0.y, u0.z, u0.w };
                 fwht128(v, lane);
                 const int pm = __shfl(my_p, r, 32);
@@ -359,7 +362,7 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
             int done_row = -1;
             if (lane < it.sub) {
                 const int row = my_p / a.slots;
-                const int fidx = row * (a.D >> 7) + nb;
+                const int fidx = row * (a.D >> 8) + nb_pair;
                 const unsigned int prev =
                     __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                 if (static_cast<int>(prev) == a.slots - 1) {
@@ -384,7 +387,7 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
                 p2p_ep = __scoped_atomic_load_n(a.p2p_dev_epoch + 40u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
                 p2p_off = (size_t)(p2p_ep & 1u) * a.p2p_slot_u16 + (a.p2p_slot_u16 - 262144u);
             }
-            for (int di = wave; di < n_done; di += 8) {
+            for (int di = wave_l; di < n_done; di += 8) {
                 const int row = sm.done_rows[di];
                 float acc_y[4] = { 0.f, 0.f, 0.f, 0.f };
                 for (int sl = 0; sl < a.slots; ++sl) {
@@ -405,7 +408,7 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
                 __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                 lds_barrier();
                 if (threadIdx.x == 0) {
-                    const uint32_t target = (uint32_t)(a.p2p_rows * (a.D >> 7));
+                    const uint32_t target = (uint32_t)(a.p2p_rows * (a.D >> 8));
                     const uint32_t prev = __scoped_atomic_fetch_add(
                         a.p2p_block_done + 4u, (uint32_t)n_done, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                     if (prev + (uint32_t)n_done == target) {

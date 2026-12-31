@@ -264,7 +264,7 @@ static void q4_launch_forward_chunk(
         if (be->ple.enabled && li == be->ple.layer_id) {
 #ifdef Q4_ENABLE_TP2
             if (sp_active && sp_planar && sp_early_ple) {
-                q4_tp2_run_sp_ple_layer(be, slot_ids[0], half_M, r0_sp, have_pending_tp2_ar, have_rs_pushed, inj_cur, stream);
+                q4_tp2_run_sp_ple_layer(be, slot_ids[0], half_M, r0_sp, (int)(M & 1u), have_pending_tp2_ar, have_rs_pushed, inj_cur, stream);
                 have_pending_tp2_ar = 0; have_rs_pushed = 0; have_pending_branch = 0;
             } else
 #endif

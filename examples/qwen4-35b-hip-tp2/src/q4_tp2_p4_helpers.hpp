@@ -74,7 +74,7 @@ extern void q4_tp2_w10_gdn_wy_prefill_q(
 extern void q4_tp2_sp_ple_inject_gate_conv(
     const float *local_my_half, const uint16_t *local_recv_base, uint16_t *peer_recv_base,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch,
-    uint32_t rank, size_t slot_u16, uint32_t half_M, int do_inject,
+    uint32_t rank, size_t slot_u16, uint32_t half_M, int is_odd, int do_inject,
     const uint16_t *inj_in, const uint16_t *ple_kv,
     const float *key_norm, const float *query_norm, const float *conv_norm, const float *conv_w,
     uint16_t *ple_gated, uint16_t *ple_normed, uint16_t *ple_tail,
@@ -83,19 +83,20 @@ extern void q4_tp2_sp_ple_inject_gate_conv(
 
 static inline bool q4_tp2_can_sp_early_ple(const Q4Backend *be, uint32_t num_slots, uint32_t M) {
     if (!be->comm.enabled || !be->ple.enabled || num_slots != 1u) return false;
-    if (M < 256u || (M & 1u) != 0u || M > 8192u) return false;
+    const uint32_t m_ev = (M + 1u) & ~1u;
+    if (M < 256u || m_ev > 8192u) return false;
     if (be->cfg.hidden_size != 2048u || be->cfg.hc_count != 4u) return false;
-    const uint32_t half_M = M >> 1u;
+    const uint32_t half_M = m_ev >> 1u;
     if (half_M < 128u || half_M > 4096u) return false;
     if (((size_t)half_M * 2048u * sizeof(uint16_t)) > (be->comm.slot_bytes - (1024u * 1024u))) return false;
     if (be->comm.local_mixed == nullptr || be->comm.peer_mixed == nullptr || be->comm.ag_tmp == nullptr) return false;
-    if (((size_t)M * 2048u) > be->comm.mixed_slot_u16) return false;
+    if (((size_t)m_ev * 2048u) > be->comm.mixed_slot_u16) return false;
     if (be->layers[0].ahc.w10.dn_q == nullptr || be->final_hc.w10.dn_q == nullptr) return false;
     return true;
 }
 
 static inline void q4_tp2_run_sp_ple_layer(
-    Q4Backend *be, uint32_t slot_id, uint32_t half_M, uint32_t r0_sp,
+    Q4Backend *be, uint32_t slot_id, uint32_t half_M, uint32_t r0_sp, int is_odd,
     int has_pending_ar, int rs_already_pushed, const uint16_t *inj_cur, hipStream_t stream
 ) {
     const uint32_t D = be->cfg.hidden_size;
@@ -117,7 +118,7 @@ static inline void q4_tp2_run_sp_ple_layer(
     q4_tp2_sp_ple_inject_gate_conv(
         be->d_branch_f32 + (size_t)r0_sp * D, (const uint16_t *)be->comm.local_recv,
         (uint16_t *)be->comm.peer_recv, be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch,
-        be->comm.rank, slot_u16, half_M, has_pending_ar, inj_cur, be->d_ple_kv,
+        be->comm.rank, slot_u16, half_M, is_odd, has_pending_ar, inj_cur, be->d_ple_kv,
         be->ple.key_norm, be->ple.query_norm, be->ple.conv_norm, be->ple.conv_w,
         be->d_ple_gated, be->d_ple_normed, be->slots[slot_id].ple_tail,
         be->d_x_norm, be->d_hc_down, be->cfg.rms_norm_eps, stream

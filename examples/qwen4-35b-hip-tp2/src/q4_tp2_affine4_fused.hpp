@@ -87,19 +87,19 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_multi_m16_nt2_k(
 #endif
 }
 
-/* Fused gate_proj + up_proj -> SwiGLU (BF16 out, M = 1..16, shares x_bf16 loads 2x). */
+/* Fused gate_proj + up_proj -> SwiGLU (BF16 out, M = 1..16, 1 barrier via s_red[NW_K][2], optional nt_off for TP=2 split). */
 template <int NW_K, int M_CAP>
 __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_gate_up_swiglu_m16_k(
     const uint16_t *__restrict__ x_bf16,
     const uint32_t *__restrict__ wg, const uint32_t *__restrict__ scg,
     const uint32_t *__restrict__ wu, const uint32_t *__restrict__ scu,
-    uint16_t *__restrict__ y_bf16, uint32_t M, uint32_t K, uint32_t N
+    uint16_t *__restrict__ y_bf16, uint32_t M, uint32_t K, uint32_t N_out, uint32_t nt_off
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int lane16 = lane & 15, khalf = lane >> 4;
     const bool m_valid = ((uint32_t)lane16 < M) && (lane16 < M_CAP);
-    const uint32_t nt = blockIdx.x, ng = K >> 5u;
+    const uint32_t nt = nt_off + blockIdx.x, ng = K >> 5u;
     const uint32_t *scg_b = scg + ((size_t)nt * ng) * 16u;
     const uint32_t *scu_b = scu + ((size_t)nt * ng) * 16u;
     const uint32_t *wg_b = wg + ((size_t)nt * ng) * 64u;
@@ -133,34 +133,86 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_gate_up_swiglu_m16_k(
         }
     }
 
+    __shared__ float s_red[NW_K][2][M_CAP][16];
+    const int r0 = khalf * 8;
+    if (r0 < M_CAP) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if (r0 + e < M_CAP) {
+                s_red[wave][0][r0 + e][lane16] = acc_g[e];
+                s_red[wave][1][r0 + e][lane16] = acc_u[e];
+            }
+        }
+    }
+    __syncthreads();
+    if (wave == 0 && r0 < (int)M) {
+        const uint32_t col = (blockIdx.x << 4u) + (uint32_t)lane16;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const uint32_t r = (uint32_t)(r0 + e);
+            if (r < M) {
+                float tg = s_red[0][0][r][lane16], tu = s_red[0][1][r][lane16];
+#pragma unroll
+                for (int w = 1; w < NW_K; ++w) {
+                    tg += s_red[w][0][r][lane16];
+                    tu += s_red[w][1][r][lane16];
+                }
+                y_bf16[(size_t)r * N_out + col] = q4_f32_to_bf16(q4_silu(tg) * tu);
+            }
+        }
+    }
+#else
+    (void)x_bf16; (void)wg; (void)scg; (void)wu; (void)scu; (void)y_bf16; (void)M; (void)K; (void)N_out; (void)nt_off;
+#endif
+}
+
+/* K-sliced AFFINE-4b-g32 GEMM (FP32 partial out, M = 1..16) for TP=2 c=1 DFlash2 down_proj. */
+template <int NW_K, int M_CAP>
+__global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_down_kslice_f32_m16_k(
+    const uint16_t *__restrict__ x_bf16,
+    const uint32_t *__restrict__ w, const uint32_t *__restrict__ sc,
+    float *__restrict__ y_f32, uint32_t M, uint32_t ng_full, uint32_t kg_off, uint32_t ng_slice, uint32_t N
+) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int lane16 = lane & 15, khalf = lane >> 4;
+    const bool m_valid = ((uint32_t)lane16 < M) && (lane16 < M_CAP);
+    const uint32_t nt = blockIdx.x, K_slice = ng_slice << 5u;
+    const uint32_t *sc_b = sc + ((size_t)nt * ng_full + kg_off) * 16u;
+    const uint32_t *w_b = w + ((size_t)nt * ng_full + kg_off) * 64u;
+    q4_f32x8 acc = {};
+
+    if ((uint32_t)wave < ng_slice) {
+        uint32_t sc_c = __builtin_nontemporal_load(sc_b + (size_t)wave * 16u + (uint32_t)lane16);
+        uint32_t r0_c = __builtin_nontemporal_load(w_b + (size_t)wave * 64u + lane);
+        uint32_t r1_c = __builtin_nontemporal_load(w_b + (size_t)wave * 64u + 32u + lane);
+        for (uint32_t kg = (uint32_t)wave; kg < ng_slice; kg += (uint32_t)NW_K) {
+            const uint32_t kgn = kg + (uint32_t)NW_K;
+            uint32_t sc_n = sc_c, r0_n = r0_c, r1_n = r1_c;
+            if (kgn < ng_slice) {
+                sc_n = __builtin_nontemporal_load(sc_b + (size_t)kgn * 16u + (uint32_t)lane16);
+                const uint32_t *wtn = w_b + (size_t)kgn * 64u;
+                r0_n = __builtin_nontemporal_load(wtn + lane);
+                r1_n = __builtin_nontemporal_load(wtn + 32u + lane);
+            }
+            q4_dense_f16x8 av0 = {}, av1 = {};
+            if (m_valid) {
+                const uint16_t *xp = x_bf16 + (size_t)lane16 * K_slice + (kg << 5u) + (uint32_t)(khalf * 8);
+                av0 = q4_load_bf16x8_as_f16x8(xp);
+                av1 = q4_load_bf16x8_as_f16x8(xp + 16u);
+            }
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_tp2_dequant_a4x8(r0_c, sc_c), acc);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_tp2_dequant_a4x8(r1_c, sc_c), acc);
+            sc_c = sc_n; r0_c = r0_n; r1_c = r1_n;
+        }
+    }
+
     __shared__ float s_red[NW_K][M_CAP][16];
     const int r0 = khalf * 8;
     if (r0 < M_CAP) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            if (r0 + e < M_CAP) s_red[wave][r0 + e][lane16] = acc_g[e];
-        }
-    }
-    __syncthreads();
-    float tg_reg[8];
-    if (wave == 0 && r0 < (int)M) {
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const uint32_t r = (uint32_t)(r0 + e);
-            float tg = 0.0f;
-            if (r < M) {
-                tg = s_red[0][r][lane16];
-#pragma unroll
-                for (int w = 1; w < NW_K; ++w) tg += s_red[w][r][lane16];
-            }
-            tg_reg[e] = tg;
-        }
-    }
-    __syncthreads();
-    if (r0 < M_CAP) {
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            if (r0 + e < M_CAP) s_red[wave][r0 + e][lane16] = acc_u[e];
+            if (r0 + e < M_CAP) s_red[wave][r0 + e][lane16] = acc[e];
         }
     }
     __syncthreads();
@@ -170,15 +222,15 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_gate_up_swiglu_m16_k(
         for (int e = 0; e < 8; ++e) {
             const uint32_t r = (uint32_t)(r0 + e);
             if (r < M) {
-                float tu = s_red[0][r][lane16];
+                float tot = s_red[0][r][lane16];
 #pragma unroll
-                for (int w = 1; w < NW_K; ++w) tu += s_red[w][r][lane16];
-                y_bf16[(size_t)r * N + col] = q4_f32_to_bf16(q4_silu(tg_reg[e]) * tu);
+                for (int w = 1; w < NW_K; ++w) tot += s_red[w][r][lane16];
+                y_f32[(size_t)r * N + col] = tot;
             }
         }
     }
 #else
-    (void)x_bf16; (void)wg; (void)scg; (void)wu; (void)scu; (void)y_bf16; (void)M; (void)K; (void)N;
+    (void)x_bf16; (void)w; (void)sc; (void)y_f32; (void)M; (void)ng_full; (void)kg_off; (void)ng_slice; (void)N;
 #endif
 }
 
@@ -360,11 +412,11 @@ static inline void q4_tp2_df_gate_up_swiglu(
         if (M <= 8u) {
             q4_tp2_a4_gate_up_swiglu_m16_k<4, 8><<<nt, 128, 0, stream>>>(
                 x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
-                (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N);
+                (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N, 0u);
         } else if (M <= 16u) {
             q4_tp2_a4_gate_up_swiglu_m16_k<4, 16><<<nt, 128, 0, stream>>>(
                 x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
-                (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N);
+                (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N, 0u);
         } else {
             q4_tp2_a4_gate_up_swiglu_m32_k<4><<<dim3(nt, (M + 31u) >> 5u), 128, 0, stream>>>(
                 x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
@@ -383,6 +435,48 @@ static inline void q4_tp2_df_gate_up_swiglu(
         const size_t sn = (size_t)M * I;
         q4_swiglu_bf16_kernel<<<(uint32_t)((sn + 255u) / 256u), 256, 0, stream>>>(d_g, d_u, d_g, sn);
     }
+}
+
+/* Check whether c=1 DFlash2 can split MLP across both TP=2 ranks. */
+static inline bool q4_tp2_df_can_tp2_s1(
+    bool is_tp2, const Q4DrafterBe *dr, uint32_t num_slots, uint32_t block_rows
+) {
+    return is_tp2 && dr->active && num_slots == 1u && block_rows <= 16u
+        && dr->cfg.hidden_size == 2048u && (dr->cfg.intermediate_size & 63u) == 0u
+        && dr->layers[0].gate_proj.kind == Q4_TP2_PROJ_AFFINE4
+        && dr->layers[0].up_proj.kind == Q4_TP2_PROJ_AFFINE4
+        && dr->layers[0].down_proj.kind == Q4_TP2_PROJ_AFFINE4;
+}
+
+/* TP=2 split DFlash2 MLP for c=1 (halves 106.2 MiB MLP weights across both GPUs via 1 P2P AllReduce/layer). */
+static inline void q4_tp2_df_mlp_tp2(
+    const uint16_t *x_bf16, const Q4DevProj &gp, const Q4DevProj &up, const Q4DevProj &dp,
+    uint16_t *d_g, float *d_part_f32, uint16_t *d_out_bf16,
+    uint32_t M, const Q4Tp2Comm *comm, hipStream_t stream
+) {
+    const uint32_t half_I = gp.N >> 1u;
+    const uint32_t nt_half = half_I >> 4u;
+    const uint32_t nt_off = comm->rank * nt_half;
+    const uint32_t ng_full = dp.K >> 5u;
+    const uint32_t ng_half = ng_full >> 1u;
+    const uint32_t kg_off = comm->rank * ng_half;
+    const uint32_t dn_nt = dp.N >> 4u;
+    if (M <= 8u) {
+        q4_tp2_a4_gate_up_swiglu_m16_k<8, 8><<<nt_half, 256, 0, stream>>>(
+            x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
+            (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, half_I, nt_off);
+        q4_tp2_a4_down_kslice_f32_m16_k<8, 8><<<dn_nt, 256, 0, stream>>>(
+            d_g, (const uint32_t *)dp.w, (const uint32_t *)dp.suh,
+            d_part_f32, M, ng_full, kg_off, ng_half, dp.N);
+    } else {
+        q4_tp2_a4_gate_up_swiglu_m16_k<4, 16><<<nt_half, 128, 0, stream>>>(
+            x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
+            (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, half_I, nt_off);
+        q4_tp2_a4_down_kslice_f32_m16_k<8, 16><<<dn_nt, 256, 0, stream>>>(
+            d_g, (const uint32_t *)dp.w, (const uint32_t *)dp.suh,
+            d_part_f32, M, ng_full, kg_off, ng_half, dp.N);
+    }
+    q4_tp2_allreduce_f32_to_bf16(comm, d_part_f32, d_out_bf16, M, dp.N, stream);
 }
 
 #endif /* Q4_TP2_AFFINE4_FUSED_HPP */

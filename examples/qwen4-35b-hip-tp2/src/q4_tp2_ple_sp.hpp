@@ -224,13 +224,14 @@ __global__ void __launch_bounds__(256) q4_tp2_ple_copy_tail_from_recv_k(
 void q4_tp2_sp_ple_inject_gate_conv(
     const float *local_my_half, const uint16_t *local_recv_base, uint16_t *peer_recv_base,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch,
-    uint32_t rank, size_t slot_u16, uint32_t half_M, int do_inject,
+    uint32_t rank, size_t slot_u16, uint32_t half_M, int is_odd, int do_inject,
     const uint16_t *inj_in, const uint16_t *ple_kv,
     const float *key_norm, const float *query_norm, const float *conv_norm, const float *conv_w,
     uint16_t *ple_gated, uint16_t *ple_normed, uint16_t *ple_tail,
     uint16_t *h_planar, float *rinv, float eps, hipStream_t stream
 ) {
     const long long h_ss = (long long)half_M * Q4_TP2_HCP_RS + 256;
+    const uint32_t tail_off = (rank == 1u && is_odd != 0) ? (half_M - 10u) : (half_M - 9u);
     if (do_inject) {
         q4_tp2_rs_inject_planar_rinv_k<<<dim3(1u, half_M, 1u), 256u, 0, stream>>>(
             local_my_half, local_recv_base, dev_epoch, slot_u16,
@@ -240,14 +241,14 @@ void q4_tp2_sp_ple_inject_gate_conv(
         ple_kv, h_planar, rinv, key_norm, query_norm, conv_norm,
         ple_gated, ple_normed, h_ss, eps);
     q4_tp2_ple_halo_swap_k<<<1u, 256u, 0, stream>>>(
-        ple_normed + (size_t)(half_M - 9u) * 8192u, peer_recv_base,
+        ple_normed + (size_t)tail_off * 8192u, peer_recv_base,
         peer_flag, local_flag, dev_epoch, slot_u16);
     q4_tp2_ple_conv_planar_rinv_k<<<dim3(4u, half_M, 1u), 256u, 0, stream>>>(
         ple_tail, local_recv_base, dev_epoch, slot_u16, rank,
         ple_normed, conv_w, ple_gated, h_planar, rinv, h_ss, eps);
     if (rank == 1u) {
         (void)hipMemcpyAsync(
-            ple_tail, ple_normed + (size_t)(half_M - 9u) * 8192u,
+            ple_tail, ple_normed + (size_t)tail_off * 8192u,
             (size_t)9u * 8192u * sizeof(uint16_t), hipMemcpyDeviceToDevice, stream);
     } else {
         q4_tp2_ple_copy_tail_from_recv_k<<<9u, 256u, 0, stream>>>(

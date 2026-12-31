@@ -109,11 +109,10 @@ static void *q4_tp2_ple_prefetch_main(void *arg) {
 #endif
     const uint64_t total_chunks = p->pf_total_chunks;
 
-    /* Pass 1: Zero-I/O mincore scan -> populate PTEs for all already-resident chunks in ~250ms. */
-    uint32_t p1_iter = 0u;
+    /* Pass 1: Zero-I/O mincore scan -> mark already-resident chunks ready in ~50ms (no MADV_POPULATE_READ burn). */
     for (;;) {
         if (atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) break;
-        if ((p1_iter++ & 63u) == 0u && atomic_load_explicit(&p->pf_busy, memory_order_relaxed)) {
+        if (atomic_load_explicit(&p->pf_busy, memory_order_relaxed)) {
             struct timespec ts = { 0, 500000L };
             nanosleep(&ts, NULL);
             continue;
@@ -131,7 +130,9 @@ static void *q4_tp2_ple_prefetch_main(void *arg) {
                 for (size_t k = 0u; k < npg; ++k) {
                     if ((mc_vec[k] & 1u) == 0u) { all_res = 0; break; }
                 }
-                if (all_res && q4_tp2_ple_populate_chunk(p, ci, pg)) {
+                if (all_res) {
+                    if (p->pf_pte_ready != NULL && ci < p->pf_num_chunks)
+                        atomic_store_explicit(&p->pf_pte_ready[ci], 1u, memory_order_release);
                     atomic_fetch_add_explicit(&p->pf_done_chunks, 1ull, memory_order_release);
                 }
             }
@@ -200,31 +201,6 @@ static inline uint64_t q4_ple_row_offset(const Q4StIndex *idx, uint64_t row, uin
     return 0ull;
 }
 
-static inline int q4_ple_batch_all_pte_ready(
-    const Q4StIndex *idx, const Q4PlePool *pool, const uint32_t *row_ids, uint32_t total_heads, uint32_t dim
-) {
-    if (pool == NULL || pool->ple_mmap == NULL || pool->pf_pte_ready == NULL) return 0;
-    if (pool->pf_total_chunks > 0ull
-        && atomic_load_explicit(&pool->pf_done_chunks, memory_order_acquire) >= pool->pf_total_chunks) {
-        return 1;
-    }
-    const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
-    for (uint32_t i = 0u; i < total_heads; ++i) {
-        int ok = 0;
-        uint64_t off = q4_ple_row_offset(idx, (uint64_t)row_ids[i], dim, &ok);
-        if (!ok) continue;
-        if (off + (uint64_t)row_bytes > pool->ple_file_size) return 0;
-        uint64_t c0 = off >> 20u;
-        uint64_t c1 = (off + (uint64_t)row_bytes - 1ull) >> 20u;
-        if (c1 >= pool->pf_num_chunks
-            || atomic_load_explicit(&pool->pf_pte_ready[c0], memory_order_acquire) == 0u
-            || (c1 != c0 && atomic_load_explicit(&pool->pf_pte_ready[c1], memory_order_acquire) == 0u)) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 static inline void q4_ple_read_one(
     const Q4StIndex *idx, const Q4PlePool *pool, uint64_t row, uint32_t dim, uint16_t *dst
 ) {
@@ -240,16 +216,9 @@ static inline void q4_ple_read_one(
     uint64_t local = row - idx->ple_shards[sid].row_start;
     if (local < idx->ple_shards[sid].num_rows) {
         uint64_t off = idx->ple_shards[sid].file_offset + local * (uint64_t)row_bytes;
-        if (pool != NULL && pool->ple_mmap != NULL && pool->pf_pte_ready != NULL
-            && off + (uint64_t)row_bytes <= pool->ple_file_size) {
-            uint64_t c0 = off >> 20u;
-            uint64_t c1 = (off + (uint64_t)row_bytes - 1ull) >> 20u;
-            if (c1 < pool->pf_num_chunks
-                && atomic_load_explicit(&pool->pf_pte_ready[c0], memory_order_acquire) != 0u
-                && (c1 == c0 || atomic_load_explicit(&pool->pf_pte_ready[c1], memory_order_acquire) != 0u)) {
-                memcpy(dst, pool->ple_mmap + off, row_bytes);
-                return;
-            }
+        if (pool != NULL && pool->ple_mmap != NULL && off + (uint64_t)row_bytes <= pool->ple_file_size) {
+            memcpy(dst, pool->ple_mmap + off, row_bytes);
+            return;
         }
         if (idx->ple_fd >= 0) {
             size_t done = 0u;
@@ -264,10 +233,6 @@ static inline void q4_ple_read_one(
             }
             return;
         }
-        if (pool != NULL && pool->ple_mmap != NULL && off + (uint64_t)row_bytes <= pool->ple_file_size) {
-            memcpy(dst, pool->ple_mmap + off, row_bytes);
-            return;
-        }
     }
     memset(dst, 0, row_bytes);
 }
@@ -278,12 +243,13 @@ static inline void q4_ple_read_hot_range(
 ) {
     const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
     const uint8_t *base = pool->ple_mmap;
+    const uint64_t fsize = pool->ple_file_size;
     const uint32_t pf_dist = 8u;
     const uint32_t pf_init = (start + pf_dist < end) ? (start + pf_dist) : end;
     for (uint32_t i = start; i < pf_init; ++i) {
         int ok = 0;
         uint64_t off = q4_ple_row_offset(idx, (uint64_t)row_ids[i], dim, &ok);
-        if (ok) {
+        if (ok && off + (uint64_t)row_bytes <= fsize) {
             __builtin_prefetch(base + off, 0, 0);
             if (row_bytes > 128u) __builtin_prefetch(base + off + 128u, 0, 0);
         }
@@ -292,14 +258,14 @@ static inline void q4_ple_read_hot_range(
         if (i + pf_dist < end) {
             int ok_p = 0;
             uint64_t off_p = q4_ple_row_offset(idx, (uint64_t)row_ids[i + pf_dist], dim, &ok_p);
-            if (ok_p) {
+            if (ok_p && off_p + (uint64_t)row_bytes <= fsize) {
                 __builtin_prefetch(base + off_p, 0, 0);
                 if (row_bytes > 128u) __builtin_prefetch(base + off_p + 128u, 0, 0);
             }
         }
         int ok = 0;
         uint64_t off = q4_ple_row_offset(idx, (uint64_t)row_ids[i], dim, &ok);
-        if (ok) memcpy(dst + (size_t)i * dim, base + off, row_bytes);
+        if (ok && off + (uint64_t)row_bytes <= fsize) memcpy(dst + (size_t)i * dim, base + off, row_bytes);
         else memset(dst + (size_t)i * dim, 0, row_bytes);
     }
 }
@@ -423,13 +389,15 @@ void q4_st_gather_ple_bf16(
         return;
     }
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
-    int all_hot = (p != NULL && total_heads <= 1024u
-        && q4_ple_batch_all_pte_ready(idx, p, row_ids, total_heads, dim));
-    if (all_hot && total_heads <= 256u) {
+    const int has_mmap = (p != NULL && p->ple_mmap != NULL);
+    const int pf_warming = (p != NULL && p->pf_started > 0u
+        && atomic_load_explicit(&p->pf_done_chunks, memory_order_relaxed) < p->pf_total_chunks);
+    if (has_mmap && total_heads <= 32u) {
+        if (pf_warming) atomic_store_explicit(&p->pf_busy, 1, memory_order_relaxed);
         q4_ple_read_hot_range(idx, p, row_ids, 0u, total_heads, dim, dst_bf16);
+        if (pf_warming) atomic_store_explicit(&p->pf_busy, 0, memory_order_relaxed);
         return;
     }
-    int pf_warming = (p != NULL && p->pf_started > 0u);
     if (p == NULL || total_heads < 32u) {
         if (pf_warming) atomic_store_explicit(&p->pf_busy, 1, memory_order_relaxed);
         for (uint32_t i = 0u; i < total_heads; ++i) {
@@ -444,8 +412,9 @@ void q4_st_gather_ple_bf16(
     p->row_ids = row_ids;
     p->dst_bf16 = dst_bf16;
     p->total_heads = total_heads;
-    p->hot_fast = all_hot ? 1u : 0u;
-    p->block_sz = all_hot ? 32u : ((total_heads <= 256u) ? 4u : Q4_TP2_PLE_BLOCK);
+    p->hot_fast = has_mmap ? 1u : 0u;
+    p->block_sz = has_mmap ? ((total_heads <= 128u) ? 8u : ((total_heads <= 512u) ? 32u : Q4_TP2_PLE_BLOCK))
+                           : ((total_heads <= 256u) ? 4u : Q4_TP2_PLE_BLOCK);
     atomic_store_explicit(&p->next_item, 0u, memory_order_relaxed);
     p->active_workers = Q4_TP2_PLE_WORKERS;
     p->gen += 1u;

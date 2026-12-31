@@ -85,16 +85,38 @@ extern "C" SfStatus q4_backend_draft_clone_slot(
     return SF_OK;
 }
 
+__global__ void __launch_bounds__(256) q4_df_gather_taps_val_kernel(
+    const uint16_t *__restrict__ tap_ring,
+    uint16_t       *__restrict__ ctx_out,
+    uint32_t       *__restrict__ pos_out,
+    uint32_t        kv_start,
+    uint32_t        want,
+    uint32_t        ring_rows,
+    uint32_t        row_u16
+) {
+    const uint32_t r = blockIdx.y;
+    if (r >= want) return;
+    const uint32_t gp = kv_start + r;
+    const uint32_t rp = gp % ring_rows;
+    if (blockIdx.x == 0u && threadIdx.x == 0u) pos_out[r] = gp;
+    const uint32_t row_u4 = row_u16 >> 3u;
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < row_u4) {
+        reinterpret_cast<uint4 *>(ctx_out + (size_t)r * row_u16)[idx] =
+            reinterpret_cast<const uint4 *>(tap_ring + (size_t)rp * row_u16)[idx];
+    }
+}
+
 static void q4_df_launch_absorb_body(
-    Q4DrafterBe *dr, Q4HipSlot *ts, Q4DfSlotState *ds, uint32_t want, hipStream_t stream
+    Q4DrafterBe *dr, Q4HipSlot *ts, Q4DfSlotState *ds, uint32_t kv_start, uint32_t want, hipStream_t stream
 ) {
     const uint32_t D = dr->cfg.hidden_size;
     const uint32_t win = dr->cfg.sliding_window;
     const uint32_t row_u16 = Q4_DFLASH_TAPS * D;
     const size_t layer_kv_elems = (size_t)2u * win * 128u;
     dim3 g_taps(((row_u16 >> 3u) + 255u) / 256u, want);
-    q4_df_gather_taps_kernel<<<g_taps, 256, 0, stream>>>(
-        ts->tap_ring, dr->d_ctx_in, dr->d_pos, dr->d_absorb_start, want, Q4_TAP_RING_ROWS, row_u16
+    q4_df_gather_taps_val_kernel<<<g_taps, 256, 0, stream>>>(
+        ts->tap_ring, dr->d_ctx_in, dr->d_pos, kv_start, want, Q4_TAP_RING_ROWS, row_u16
     );
     q4_project<0>(dr->d_ctx_in, dr->fc, dr->d_ctx_h, nullptr, want, stream);
     q4_df_rmsnorm_kernel<<<want, 256, 0, stream>>>(dr->d_ctx_h, dr->hidden_norm, dr->d_ctx_h, want, D, dr->cfg.rms_norm_eps);
@@ -231,9 +253,7 @@ extern "C" SfStatus q4_backend_draft_absorb(
         if (target_len <= ds->kv_len) continue;
         uint32_t want = target_len - ds->kv_len;
         if (want > Q4_TAP_RING_ROWS) { ds->kv_len = target_len - Q4_TAP_RING_ROWS; want = Q4_TAP_RING_ROWS; }
-        *dr->h_absorb_start = ds->kv_len;
-        Q4_HIP_CK(hipMemcpyAsync(dr->d_absorb_start, dr->h_absorb_start, 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
-        q4_df_launch_absorb_body(dr, ts, ds, want, be->stream);
+        q4_df_launch_absorb_body(dr, ts, ds, ds->kv_len, want, be->stream);
         ds->kv_len = target_len;
     }
     return SF_OK;

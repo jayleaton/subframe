@@ -144,9 +144,9 @@ __global__ void __launch_bounds__(256) q4_dense_bf16_lds_wmma_kernel(
 #endif
 }
 
-/* Fused paired BF16/F16 WMMA projection (N_a == N_b <= 32, e.g. GDN in_a + in_b): 100% wave util, 1x X read. */
+/* Fused paired BF16/F16 WMMA projection (N_a == N_b <= 32, e.g. GDN in_a + in_b): 8 waves (2M x 4K), 1x X read. */
 template <int IS_F16>
-__global__ void __launch_bounds__(128) q4_dense_wmma_pair_kernel(
+__global__ void __launch_bounds__(256) q4_dense_wmma_pair_kernel(
     const uint16_t *__restrict__ x_bf16,
     const uint16_t *__restrict__ wa,
     const uint16_t *__restrict__ wb,
@@ -156,72 +156,85 @@ __global__ void __launch_bounds__(128) q4_dense_wmma_pair_kernel(
 ) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    const int wm = wave >> 1, wn = wave & 1;
+    const int wm = wave & 1, kw = wave >> 1;
     const int lane16 = lane & 15, khalf = lane >> 4;
-    const uint32_t m0 = blockIdx.y * 64u + (uint32_t)(wm * 16);
-    const uint16_t *w_sel = wn ? wb : wa;
-    uint16_t *y_sel = wn ? yb_bf16 : ya_bf16;
-    q4_lds_f32x8 acc[2][2];
-#pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-        acc[mt][0] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        acc[mt][1] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    }
-    for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
-        const uint32_t koff = k0 + (uint32_t)(khalf * 8);
+    const uint32_t m0 = blockIdx.y * 32u + (uint32_t)(wm * 16);
+    const uint32_t mr = m0 + (uint32_t)lane16;
+    const bool mv = (mr < M);
+    const uint32_t col0 = (uint32_t)lane16, col1 = 16u + (uint32_t)lane16;
+    const bool cv0 = (col0 < N), cv1 = (col1 < N);
+    const uint16_t *xr = mv ? (x_bf16 + (size_t)mr * K + (uint32_t)(khalf * 8)) : nullptr;
+
+    q4_lds_f32x8 aa0 = {0,0,0,0,0,0,0,0}, aa1 = {0,0,0,0,0,0,0,0};
+    q4_lds_f32x8 ab0 = {0,0,0,0,0,0,0,0}, ab1 = {0,0,0,0,0,0,0,0};
+
+    const uint32_t k_start = (uint32_t)(kw * 16);
+    if (k_start < K) {
         if constexpr (IS_F16) {
-            q4_lds_f16x8 av[2];
-#pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                const uint32_t mr = m0 + (uint32_t)(mt * 32 + lane16);
-                av[mt] = (mr < M) ? q4_lds_load_bf16x8_as_f16x8(x_bf16 + (size_t)mr * K + koff)
-                                  : q4_lds_f16x8{0,0,0,0,0,0,0,0};
-            }
-#pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                const uint32_t col = (uint32_t)(t * 16 + lane16);
-                const q4_lds_f16x8 bv = (col < N)
-                    ? *reinterpret_cast<const q4_lds_f16x8 *>(w_sel + (size_t)col * K + koff)
-                    : q4_lds_f16x8{0,0,0,0,0,0,0,0};
-#pragma unroll
-                for (int mt = 0; mt < 2; ++mt)
-                    acc[mt][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av[mt], bv, acc[mt][t]);
+            q4_lds_f16x8 av = mv ? q4_lds_load_bf16x8_as_f16x8(xr + k_start) : q4_lds_f16x8{0,0,0,0,0,0,0,0};
+            for (uint32_t k0 = k_start; k0 < K; k0 += 64u) {
+                const uint32_t kn = k0 + 64u;
+                q4_lds_f16x8 av_n = av;
+                if (kn < K && mv) av_n = q4_lds_load_bf16x8_as_f16x8(xr + kn);
+                const uint32_t koff = k0 + (uint32_t)(khalf * 8);
+                const q4_lds_f16x8 wa0 = cv0 ? *reinterpret_cast<const q4_lds_f16x8 *>(wa + (size_t)col0 * K + koff) : q4_lds_f16x8{0,0,0,0,0,0,0,0};
+                const q4_lds_f16x8 wa1 = cv1 ? *reinterpret_cast<const q4_lds_f16x8 *>(wa + (size_t)col1 * K + koff) : q4_lds_f16x8{0,0,0,0,0,0,0,0};
+                const q4_lds_f16x8 wb0 = cv0 ? *reinterpret_cast<const q4_lds_f16x8 *>(wb + (size_t)col0 * K + koff) : q4_lds_f16x8{0,0,0,0,0,0,0,0};
+                const q4_lds_f16x8 wb1 = cv1 ? *reinterpret_cast<const q4_lds_f16x8 *>(wb + (size_t)col1 * K + koff) : q4_lds_f16x8{0,0,0,0,0,0,0,0};
+                aa0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, wa0, aa0);
+                aa1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, wa1, aa1);
+                ab0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, wb0, ab0);
+                ab1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, wb1, ab1);
+                av = av_n;
             }
         } else {
-            q4_lds_bf16x8 av[2];
-#pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                const uint32_t mr = m0 + (uint32_t)(mt * 32 + lane16);
-                av[mt] = (mr < M) ? *reinterpret_cast<const q4_lds_bf16x8 *>(x_bf16 + (size_t)mr * K + koff)
-                                  : q4_lds_bf16x8{0,0,0,0,0,0,0,0};
-            }
-#pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                const uint32_t col = (uint32_t)(t * 16 + lane16);
-                const q4_lds_bf16x8 bv = (col < N)
-                    ? *reinterpret_cast<const q4_lds_bf16x8 *>(w_sel + (size_t)col * K + koff)
-                    : q4_lds_bf16x8{0,0,0,0,0,0,0,0};
-#pragma unroll
-                for (int mt = 0; mt < 2; ++mt)
-                    acc[mt][t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av[mt], bv, acc[mt][t]);
+            q4_lds_bf16x8 av = mv ? *reinterpret_cast<const q4_lds_bf16x8 *>(xr + k_start) : q4_lds_bf16x8{0,0,0,0,0,0,0,0};
+            for (uint32_t k0 = k_start; k0 < K; k0 += 64u) {
+                const uint32_t kn = k0 + 64u;
+                q4_lds_bf16x8 av_n = av;
+                if (kn < K && mv) av_n = *reinterpret_cast<const q4_lds_bf16x8 *>(xr + kn);
+                const uint32_t koff = k0 + (uint32_t)(khalf * 8);
+                const q4_lds_bf16x8 wa0 = cv0 ? *reinterpret_cast<const q4_lds_bf16x8 *>(wa + (size_t)col0 * K + koff) : q4_lds_bf16x8{0,0,0,0,0,0,0,0};
+                const q4_lds_bf16x8 wa1 = cv1 ? *reinterpret_cast<const q4_lds_bf16x8 *>(wa + (size_t)col1 * K + koff) : q4_lds_bf16x8{0,0,0,0,0,0,0,0};
+                const q4_lds_bf16x8 wb0 = cv0 ? *reinterpret_cast<const q4_lds_bf16x8 *>(wb + (size_t)col0 * K + koff) : q4_lds_bf16x8{0,0,0,0,0,0,0,0};
+                const q4_lds_bf16x8 wb1 = cv1 ? *reinterpret_cast<const q4_lds_bf16x8 *>(wb + (size_t)col1 * K + koff) : q4_lds_bf16x8{0,0,0,0,0,0,0,0};
+                aa0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, wa0, aa0);
+                aa1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, wa1, aa1);
+                ab0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, wb0, ab0);
+                ab1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, wb1, ab1);
+                av = av_n;
             }
         }
     }
+
+    __shared__ float s_red[2][4][16][32]; /* 16 KB -> 4 WGs/CU */
+    const int r0 = khalf * 8;
+    auto emit_out = [&](const q4_lds_f32x8 &v0, const q4_lds_f32x8 &v1, uint16_t *y_dst) {
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-        const uint32_t out_r0 = m0 + (uint32_t)(mt * 32 + khalf * 8);
-#pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            const uint32_t col = (uint32_t)(t * 16 + lane16);
+        for (int e = 0; e < 8; ++e) {
+            s_red[wm][kw][r0 + e][col0] = v0[e];
+            s_red[wm][kw][r0 + e][col1] = v1[e];
+        }
+        __syncthreads();
+        if (kw < 2) {
+            const uint32_t col = (uint32_t)(kw * 16 + lane16);
             if (col < N) {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    const uint32_t r = out_r0 + (uint32_t)e;
-                    if (r < M) y_sel[(size_t)r * N + col] = q4_f32_to_bf16(acc[mt][t][e]);
+                    const uint32_t lr = (uint32_t)(r0 + e);
+                    const uint32_t r = m0 + lr;
+                    if (r < M) {
+                        const float tot = (s_red[wm][0][lr][col] + s_red[wm][1][lr][col])
+                                        + (s_red[wm][2][lr][col] + s_red[wm][3][lr][col]);
+                        y_dst[(size_t)r * N + col] = q4_f32_to_bf16(tot);
+                    }
                 }
             }
         }
-    }
+    };
+    emit_out(aa0, aa1, ya_bf16);
+    __syncthreads();
+    emit_out(ab0, ab1, yb_bf16);
 #else
     (void)x_bf16; (void)wa; (void)wb; (void)ya_bf16; (void)yb_bf16; (void)M; (void)K; (void)N;
 #endif

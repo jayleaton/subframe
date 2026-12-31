@@ -21,14 +21,15 @@ struct RouterCompactSm {
     uint32_t row_mask_hi[256];
     uint32_t row_exp_lo[64];
     uint32_t row_exp_hi[64];
-    uint32_t active_bits[8];
     uint32_t sh_items[8];
     uint32_t heavy_items[320];
     uint32_t single_items[256];
+    int w_sg[8];
+    int w_hv[8];
+    int w_mem[8];
     int n_sh;
     int n_heavy;
     int n_single;
-    int mem_tot;
 };
 
 __device__ __forceinline__ uint32_t pack_work_item(int e, int off_or_p, int sub, int is_shared) {
@@ -68,22 +69,31 @@ __device__ __forceinline__ void router_select_group_compact(
         sm.row_mask_lo[e] = 0u;
         sm.row_mask_hi[e] = 0u;
     }
-    if (tid < 8) sm.active_bits[tid] = 0u;
     if (tid == 0) {
         sm.n_sh = 0;
         sm.n_heavy = 0;
         sm.n_single = 0;
-        sm.mem_tot = 0;
     }
     __syncthreads();
 
     for (int row = wave; row < M; row += kWaves) {
         const float *row_l = logits + (long long)row * (E + 1);
         float lv[8];
+        int lidx[8];
+        if (E == 256) {
+            const float4 a4 = *reinterpret_cast<const float4 *>(row_l + lane * 4);
+            const float4 b4 = *reinterpret_cast<const float4 *>(row_l + 128 + lane * 4);
+            lv[0] = a4.x; lv[1] = a4.y; lv[2] = a4.z; lv[3] = a4.w;
+            lv[4] = b4.x; lv[5] = b4.y; lv[6] = b4.z; lv[7] = b4.w;
+            lidx[0] = lane * 4 + 0; lidx[1] = lane * 4 + 1; lidx[2] = lane * 4 + 2; lidx[3] = lane * 4 + 3;
+            lidx[4] = 128 + lane * 4 + 0; lidx[5] = 128 + lane * 4 + 1; lidx[6] = 128 + lane * 4 + 2; lidx[7] = 128 + lane * 4 + 3;
+        } else {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int id = lane + j * 32;
-            lv[j] = (id < E) ? row_l[id] : -INFINITY;
+            for (int j = 0; j < 8; ++j) {
+                const int id = lane + j * 32;
+                lv[j] = (id < E) ? row_l[id] : -INFINITY;
+                lidx[j] = id;
+            }
         }
         float my_top = 0.f;
         int my_idx = 0;
@@ -91,28 +101,28 @@ __device__ __forceinline__ void router_select_group_compact(
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 float best = lv[0];
-                int idx = lane;
+                int idx = lidx[0];
 #pragma unroll
                 for (int j = 1; j < 8; ++j) {
-                    if (lv[j] > best) { best = lv[j]; idx = lane + j * 32; }
+                    if (lv[j] > best) { best = lv[j]; idx = lidx[j]; }
                 }
                 rt_wave_argmax(best, idx);
                 if (lane == k) { my_top = best; my_idx = idx; }
 #pragma unroll
-                for (int j = 0; j < 8; ++j) { if (lane + j * 32 == idx) lv[j] = -INFINITY; }
+                for (int j = 0; j < 8; ++j) { if (lidx[j] == idx) lv[j] = -INFINITY; }
             }
         } else {
             for (int k = 0; k < top_k; ++k) {
                 float best = lv[0];
-                int idx = lane;
+                int idx = lidx[0];
 #pragma unroll
                 for (int j = 1; j < 8; ++j) {
-                    if (lv[j] > best) { best = lv[j]; idx = lane + j * 32; }
+                    if (lv[j] > best) { best = lv[j]; idx = lidx[j]; }
                 }
                 rt_wave_argmax(best, idx);
                 if (lane == k) { my_top = best; my_idx = idx; }
 #pragma unroll
-                for (int j = 0; j < 8; ++j) { if (lane + j * 32 == idx) lv[j] = -INFINITY; }
+                for (int j = 0; j < 8; ++j) { if (lidx[j] == idx) lv[j] = -INFINITY; }
             }
         }
         const float top0 = rt_readlane(my_top, 0);
@@ -139,7 +149,6 @@ __device__ __forceinline__ void router_select_group_compact(
             wts[q] = round_bf16(my_ev / total);
             if (row < 32) atomicOr(&sm.row_mask_lo[my_idx], 1u << row);
             else          atomicOr(&sm.row_mask_hi[my_idx], 1u << (row - 32));
-            atomicOr(&sm.active_bits[my_idx >> 5], 1u << (my_idx & 31));
         }
         if (lane == top_k && include_shared) {
             const float gate = round_bf16(row_l[E]);
@@ -149,60 +158,94 @@ __device__ __forceinline__ void router_select_group_compact(
     }
     __syncthreads();
 
-    if (tid < E) {
-        const int e = tid;
-        const uint32_t abw = sm.active_bits[e >> 5];
-        if (abw & (1u << (e & 31))) {
-            uint32_t m0 = sm.row_mask_lo[e];
-            uint32_t m1 = (M > 32) ? sm.row_mask_hi[e] : 0u;
-            const int cnt = __popc(m0) + __popc(m1);
-            const uint32_t pat = 0x01010101u * (uint32_t)e;
-            auto find_q = [&](int r) -> int {
-                const uint32_t x0 = sm.row_exp_lo[r] ^ pat;
-                const uint32_t z0 = (x0 - 0x01010101u) & ~x0 & 0x80808080u;
-                if (z0) return r * slots + ((__ffs(z0) - 1) >> 3);
-                const uint32_t x1 = sm.row_exp_hi[r] ^ pat;
-                const uint32_t z1 = (x1 - 0x01010101u) & ~x1 & 0x80808080u;
-                return r * slots + 4 + ((__ffs(z1) - 1) >> 3);
-            };
+    /* Zero-atomic Phase 2: wave-scan prefix sums across E <= 256 experts (8 waves). */
+    uint32_t m0 = 0u, m1 = 0u;
+    int cnt = 0, is_sg = 0, nch = 0, mcnt = 0;
+    int sg_inc = 0, hv_inc = 0, mem_inc = 0;
+    if (tid < 256) {
+        if (tid < E) {
+            m0 = sm.row_mask_lo[tid];
+            m1 = (M > 32) ? sm.row_mask_hi[tid] : 0u;
+            cnt = __popc(m0) + __popc(m1);
             if (cnt == 1) {
-                const int r = m0 ? (__ffs(m0) - 1) : (32 + __ffs(m1) - 1);
-                const int at = atomicAdd(&sm.n_single, 1);
-                sm.single_items[at] = pack_work_item(e, find_q(r), 1, 0);
+                is_sg = 1;
             } else if (cnt > 1) {
-                const int off = atomicAdd(&sm.mem_tot, cnt);
-                int j = 0;
-                while (m0) {
-                    const int r = __ffs(m0) - 1;
-                    members[off + j++] = find_q(r);
-                    m0 &= m0 - 1u;
-                }
-                while (m1) {
-                    const int r = 32 + (__ffs(m1) - 1);
-                    members[off + j++] = find_q(r);
-                    m1 &= m1 - 1u;
-                }
                 const int ch = (chunk > 0) ? chunk : cnt;
-                const int nch = (cnt + ch - 1) / ch;
-                const int per = (cnt + nch - 1) / nch;
-                const int at = atomicAdd(&sm.n_heavy, nch);
-                for (int c = 0; c < nch; ++c) {
-                    const int lo = c * per;
-                    const int sub = (cnt - lo < per) ? (cnt - lo) : per;
-                    sm.heavy_items[at + c] = pack_work_item(e, off + lo, sub, 0);
-                }
+                nch = (cnt + ch - 1) / ch;
+                mcnt = cnt;
             }
         }
-    } else if (tid == E && include_shared && M > 0) {
+        sg_inc = is_sg; hv_inc = nch; mem_inc = mcnt;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int ps = __shfl_up(sg_inc, o, 32);
+            const int ph = __shfl_up(hv_inc, o, 32);
+            const int pm = __shfl_up(mem_inc, o, 32);
+            if (lane >= o) { sg_inc += ps; hv_inc += ph; mem_inc += pm; }
+        }
+        if (lane == 31) {
+            sm.w_sg[wave] = sg_inc;
+            sm.w_hv[wave] = hv_inc;
+            sm.w_mem[wave] = mem_inc;
+        }
+    } else if (tid == 256 && include_shared && M > 0) {
         const int ch = (chunk > 0) ? chunk : M;
-        const int nch = (M + ch - 1) / ch;
-        const int per = (M + nch - 1) / nch;
-        sm.n_sh = nch;
-        for (int c = 0; c < nch; ++c) {
+        const int snch = (M + ch - 1) / ch;
+        const int per = (M + snch - 1) / snch;
+        sm.n_sh = snch;
+        for (int c = 0; c < snch; ++c) {
             const int lo = c * per;
             const int sub = (M - lo < per) ? (M - lo) : per;
             sm.sh_items[c] = pack_work_item(E, lo, sub, 1);
         }
+    }
+    __syncthreads();
+
+    if (tid < E && cnt > 0) {
+        int sg_off = sg_inc - is_sg, hv_off = hv_inc - nch, mem_off = mem_inc - mcnt;
+        for (int w = 0; w < wave; ++w) {
+            sg_off += sm.w_sg[w];
+            hv_off += sm.w_hv[w];
+            mem_off += sm.w_mem[w];
+        }
+        const uint32_t pat = 0x01010101u * (uint32_t)tid;
+        auto find_q = [&](int r) -> int {
+            const uint32_t x0 = sm.row_exp_lo[r] ^ pat;
+            const uint32_t z0 = (x0 - 0x01010101u) & ~x0 & 0x80808080u;
+            if (z0) return r * slots + ((__ffs(z0) - 1) >> 3);
+            const uint32_t x1 = sm.row_exp_hi[r] ^ pat;
+            const uint32_t z1 = (x1 - 0x01010101u) & ~x1 & 0x80808080u;
+            return r * slots + 4 + ((__ffs(z1) - 1) >> 3);
+        };
+        if (cnt == 1) {
+            const int r = m0 ? (__ffs(m0) - 1) : (32 + __ffs(m1) - 1);
+            sm.single_items[sg_off] = pack_work_item(tid, find_q(r), 1, 0);
+        } else {
+            int j = 0;
+            while (m0) {
+                const int r = __ffs(m0) - 1;
+                members[mem_off + j++] = find_q(r);
+                m0 &= m0 - 1u;
+            }
+            while (m1) {
+                const int r = 32 + (__ffs(m1) - 1);
+                members[mem_off + j++] = find_q(r);
+                m1 &= m1 - 1u;
+            }
+            const int per = (cnt + nch - 1) / nch;
+            for (int c = 0; c < nch; ++c) {
+                const int lo = c * per;
+                const int sub = (cnt - lo < per) ? (cnt - lo) : per;
+                sm.heavy_items[hv_off + c] = pack_work_item(tid, mem_off + lo, sub, 0);
+            }
+        }
+    }
+    if (tid == 0) {
+        int tot_sg = 0, tot_hv = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { tot_sg += sm.w_sg[w]; tot_hv += sm.w_hv[w]; }
+        sm.n_single = tot_sg;
+        sm.n_heavy = tot_hv;
     }
     __syncthreads();
 
@@ -266,9 +309,11 @@ __device__ __forceinline__ void stage_x_rot_f16(
     int my_p, int sub, int slots, int K, int k0, int kc, int ldx, int wave, int lane
 ) {
     const int blks = kc >> 7;
+    const int blks_sh = __ffs(blks) - 1;
+    const int blks_mask = blks - 1;
     for (int idx = wave; idx < sub * blks; idx += 8) {
-        const int m = idx / blks;
-        const int off = (idx % blks) * 128 + 4 * lane;
+        const int m = idx >> blks_sh;
+        const int off = (idx & blks_mask) * 128 + 4 * lane;
         const int row = __shfl(my_p, m, 32) / slots;
         float vx[4], vs[4], v[4], out[4];
         load4_x(x, x_kind, (long long)row * K + k0 + off, vx);
@@ -333,9 +378,39 @@ __device__ __forceinline__ tf::exl3::f32x8 run_wmma_chunked(
         const int cl = (jj < n_kt) ? jj : last;
         return Fetch::load(strip + (long long)cl * stride_k, lane);
     };
+    if constexpr (K2 == 8 || K2 == 10 || K2 == 16) {
+        if ((chunk_kt & 3) == 0 && (n_kt & 3) == 0) {
+            typename Fetch::RegT pf0 = pf_load(0);
+            typename Fetch::RegT pf1 = pf_load(1);
+            typename Fetch::RegT pf2 = pf_load(2);
+            typename Fetch::RegT pf3 = pf_load(3);
+            for (int c0 = 0; c0 < n_kt; c0 += chunk_kt) {
+                if (c0 > 0) lds_barrier();
+                stage_chunk(c0);
+                lds_barrier();
+                const int c_end = (c0 + chunk_kt < n_kt) ? (c0 + chunk_kt) : n_kt;
+                for (int j = c0; j < c_end; j += 4) {
+                    auto step = [&](int jj, typename Fetch::RegT &pf) {
+                        __builtin_amdgcn_wave_barrier();
+                        Fetch::store(ws_w, pf, lane);
+                        pf = pf_load(jj + 4);
+                        __builtin_amdgcn_wave_barrier();
+                        const int kx = ((jj - c0) << 4) + 8 * h;
+                        const tf::exl3::f16x8 xa = *reinterpret_cast<const tf::exl3::f16x8 *>(xs + mr * ldx + kx);
+                        const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws_w, win);
+                        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b, acc);
+                    };
+                    step(j + 0, pf0);
+                    step(j + 1, pf1);
+                    step(j + 2, pf2);
+                    step(j + 3, pf3);
+                }
+            }
+            return acc;
+        }
+    }
     typename Fetch::RegT pf0 = pf_load(0);
     typename Fetch::RegT pf1 = pf_load(1);
-
     for (int c0 = 0; c0 < n_kt; c0 += chunk_kt) {
         if (c0 > 0) lds_barrier();
         stage_chunk(c0);

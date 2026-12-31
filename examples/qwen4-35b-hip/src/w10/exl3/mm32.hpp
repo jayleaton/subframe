@@ -341,7 +341,16 @@ __device__ __forceinline__ void mm_pr_body(const Exl3MmArgs& a, int gnb) {
 #pragma unroll
                     for (int j = 0; j < 4; ++j) o[j] = v[j] * kHadScale * sv[j];
                     if constexpr (EMIT_BLK) {
-                        if (!a.skip_y_store) store4_y(a.y[mat], a.y_kind, (long long)r * N + col, o);
+                        if (!a.skip_y_store) {
+                            if (a.y_kind == 0) {
+                                typedef float mm32_f32x4 __attribute__((ext_vector_type(4)));
+                                const mm32_f32x4 ov = { o[0], o[1], o[2], o[3] };
+                                __builtin_nontemporal_store(
+                                    ov, reinterpret_cast<mm32_f32x4*>(static_cast<float*>(a.y[mat]) + (long long)r * N + col));
+                            } else {
+                                store4_y(a.y[mat], a.y_kind, (long long)r * N + col, o);
+                            }
+                        }
                         float bm = o[0];
                         uint32_t bi = (uint32_t)col;
 #pragma unroll

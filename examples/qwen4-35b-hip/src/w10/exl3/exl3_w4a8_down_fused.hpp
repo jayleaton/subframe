@@ -345,7 +345,7 @@ struct Exl3W4A8MoeRotInTokArgs {
     int m0;
 };
 
-// Token-outer 2-wave (64 thr) MoE rot_in: loads x[tok] once into registers across all top_k experts (K <= 2048, bf16).
+// Token-outer 2-wave (64 thr) MoE rot_in: NT x loads (L2-pins suh), deferred s_sum barrier fusion (17 vs 32 barriers).
 __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArgs& a) {
     __shared__ float s_max[2][2][2];
     __shared__ int s_sum[2][2][2];
@@ -361,8 +361,12 @@ __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArg
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
         const int kb = wave + 2 * p;
-        if (kb < n_kb) rx[p] = *gl(reinterpret_cast<const u32x2*>(xb + kb * 128 + 4 * lane));
+        if (kb < n_kb) rx[p] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x2*>(xb + kb * 128 + 4 * lane)));
     }
+
+    float* prev_xsm = nullptr;
+    int prev_dst = -1, prev_sb = 0, prev_mi = 0;
+    float prev_sc = 0.f;
 
     auto emit_one = [&](const __half* suh, long long e_off, int8_t* xq, float* xsc, float* xsm,
                         int dst_r, int sb, int m_idx) {
@@ -392,6 +396,9 @@ __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArg
         mg = wave_max_f32(mg);
         if (lane == 0) s_max[sb][m_idx][wave] = mg;
         lds_barrier();
+        if (prev_dst >= 0 && wave == 0 && lane == 0) {
+            prev_xsm[prev_dst] = prev_sc * static_cast<float>(s_sum[prev_sb][prev_mi][0] + s_sum[prev_sb][prev_mi][1]);
+        }
         const float am = fmaxf(s_max[sb][m_idx][0], s_max[sb][m_idx][1]);
         const float sc = am > 0.f ? (am * (1.f / 127.f)) : 0.f;
         const float inv = am > 0.f ? (127.f / am) : 0.f;
@@ -406,11 +413,8 @@ __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArg
         }
         qs = wave_sum_i32(qs);
         if (lane == 0) s_sum[sb][m_idx][wave] = qs;
-        lds_barrier();
-        if (wave == 0 && lane == 0) {
-            xsc[dst_r] = sc;
-            xsm[dst_r] = sc * static_cast<float>(s_sum[sb][m_idx][0] + s_sum[sb][m_idx][1]);
-        }
+        if (wave == 0 && lane == 0) xsc[dst_r] = sc;
+        prev_xsm = xsm; prev_dst = dst_r; prev_sb = sb; prev_mi = m_idx; prev_sc = sc;
     };
 
     int iter = 0;
@@ -424,6 +428,12 @@ __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArg
         const long long e_off = static_cast<long long>(e) * a.K;
         emit_one(a.suh_g, e_off, a.xg_q, a.xg_scale, a.xg_sum, dst_r, sb, 0);
         if (has_u) emit_one(a.suh_u, e_off, a.xu_q, a.xu_scale, a.xu_sum, dst_r, sb, 1);
+    }
+    if (prev_dst >= 0) {
+        lds_barrier();
+        if (wave == 0 && lane == 0) {
+            prev_xsm[prev_dst] = prev_sc * static_cast<float>(s_sum[prev_sb][prev_mi][0] + s_sum[prev_sb][prev_mi][1]);
+        }
     }
 }
 

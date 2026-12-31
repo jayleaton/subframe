@@ -10,9 +10,15 @@
 #include "q4_w10_api.hpp"
 
 typedef uint32_t q4_p128_u32x2 __attribute__((ext_vector_type(2)));
+typedef uint32_t q4_p128_u32x4 __attribute__((ext_vector_type(4)));
 typedef float    q4_p128_f32x4 __attribute__((ext_vector_type(4)));
 typedef int      q4_p128_i32x2 __attribute__((ext_vector_type(2)));
 typedef int      q4_p128_i32x8 __attribute__((ext_vector_type(8)));
+
+static __device__ __forceinline__ uint4 q4_p128_nt_load_u4(const void *p) {
+    const q4_p128_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const q4_p128_u32x4 *>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
 
 struct Q4W128PrefillGroupArgs {
     const uint4    *w[4];
@@ -58,10 +64,10 @@ __global__ void __launch_bounds__(256) q4_quant_x_i8_perrow_kernel(
     const bool cached = (n8 <= 512u);
     float amax = 0.0f;
     if (cached) {
-        if (tid < n8) { c0 = *reinterpret_cast<const uint4 *>(row + (size_t)tid * 8u); amax = q4_p128_u4_amax(c0, amax); }
-        if (tid + 256u < n8) { c1 = *reinterpret_cast<const uint4 *>(row + (size_t)(tid + 256u) * 8u); amax = q4_p128_u4_amax(c1, amax); }
+        if (tid < n8) { c0 = q4_p128_nt_load_u4(row + (size_t)tid * 8u); amax = q4_p128_u4_amax(c0, amax); }
+        if (tid + 256u < n8) { c1 = q4_p128_nt_load_u4(row + (size_t)(tid + 256u) * 8u); amax = q4_p128_u4_amax(c1, amax); }
     } else {
-        for (uint32_t i = tid; i < n8; i += 256u) amax = q4_p128_u4_amax(*reinterpret_cast<const uint4 *>(row + (size_t)i * 8u), amax);
+        for (uint32_t i = tid; i < n8; i += 256u) amax = q4_p128_u4_amax(q4_p128_nt_load_u4(row + (size_t)i * 8u), amax);
     }
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
     __shared__ float sm[8];
@@ -80,40 +86,43 @@ __global__ void __launch_bounds__(256) q4_quant_x_i8_perrow_kernel(
         if (tid + 256u < n8) *reinterpret_cast<uint2 *>(qrow + (size_t)(tid + 256u) * 8u) = q4_p128_pack8(c1, inv);
     } else {
         for (uint32_t i = tid; i < n8; i += 256u)
-            *reinterpret_cast<uint2 *>(qrow + (size_t)i * 8u) = q4_p128_pack8(*reinterpret_cast<const uint4 *>(row + (size_t)i * 8u), inv);
+            *reinterpret_cast<uint2 *>(qrow + (size_t)i * 8u) = q4_p128_pack8(q4_p128_nt_load_u4(row + (size_t)i * 8u), inv);
     }
 }
 
-/* Barrier-free wave-per-row BF16 -> INT8 quantizer for K = 256*ITERS (0 LDS, 0 barriers, 1-pass). */
-template <int ITERS>
-__global__ void __launch_bounds__(128) q4_quant_x_i8_perrow_w32_kernel(
+/* Low-VGPR 2-wave-per-row BF16 -> INT8 quantizer for K = 2048 (4 rows/WG, 4 uint4/lane, NT loads). */
+__global__ void __launch_bounds__(256) q4_quant_x_i8_perrow_w64_k2048_kernel(
     const uint16_t *__restrict__ x_bf16, int8_t *__restrict__ x_q, float *__restrict__ x_sc, uint32_t M
 ) {
-    const uint32_t wave = threadIdx.x >> 5u, lane = threadIdx.x & 31u, r = blockIdx.x * 4u + wave;
-    if (r >= M) return;
-    constexpr uint32_t K = (uint32_t)ITERS * 256u;
-    const uint16_t *row = x_bf16 + (size_t)r * K;
-    int8_t *qrow = x_q + (size_t)r * K;
-    uint4 c[ITERS];
+    const uint32_t wave = threadIdx.x >> 5u, lane = threadIdx.x & 31u, lrow = wave >> 1u, wsub = wave & 1u, r = blockIdx.x * 4u + lrow;
+    __shared__ float sm[4][2];
+    uint4 c[4];
     float amax = 0.0f;
+    if (r < M) {
+        const uint16_t *row = x_bf16 + (size_t)r * 2048u;
 #pragma unroll
-    for (int g = 0; g < ITERS; ++g) {
-        c[g] = *reinterpret_cast<const uint4 *>(row + (size_t)((uint32_t)g * 32u + lane) * 8u);
-        amax = q4_p128_u4_amax(c[g], amax);
+        for (int g = 0; g < 4; ++g) {
+            c[g] = q4_p128_nt_load_u4(row + (size_t)((wsub * 4u + (uint32_t)g) * 32u + lane) * 8u);
+            amax = q4_p128_u4_amax(c[g], amax);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        if (lane == 0u) sm[lrow][wsub] = amax;
     }
+    __syncthreads();
+    if (r >= M) return;
+    const float m = fmaxf(sm[lrow][0], sm[lrow][1]), inv = (m > 1e-12f) ? (127.0f / m) : 0.0f;
+    if (wsub == 0u && lane == 0u) x_sc[r] = m * (1.0f / 127.0f);
+    int8_t *qrow = x_q + (size_t)r * 2048u;
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
-    if (lane == 0u) x_sc[r] = amax * (1.0f / 127.0f);
-    const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
-#pragma unroll
-    for (int g = 0; g < ITERS; ++g)
-        *reinterpret_cast<uint2 *>(qrow + (size_t)((uint32_t)g * 32u + lane) * 8u) = q4_p128_pack8(c[g], inv);
+    for (int g = 0; g < 4; ++g)
+        *reinterpret_cast<uint2 *>(qrow + (size_t)((wsub * 4u + (uint32_t)g) * 32u + lane) * 8u) = q4_p128_pack8(c[g], inv);
 }
 
 static inline void q4_launch_quant_x_i8_perrow(
     const uint16_t *x_bf16, int8_t *x_q, float *x_sc, uint32_t M, uint32_t K, hipStream_t stream
 ) {
-    if (K == 2048u) q4_quant_x_i8_perrow_w32_kernel<8><<<(M + 3u) >> 2u, 128, 0, stream>>>(x_bf16, x_q, x_sc, M);
+    if (K == 2048u) q4_quant_x_i8_perrow_w64_k2048_kernel<<<(M + 3u) >> 2u, 256, 0, stream>>>(x_bf16, x_q, x_sc, M);
     else            q4_quant_x_i8_perrow_kernel<<<M, 256, 0, stream>>>(x_bf16, x_q, x_sc, K);
 }
 

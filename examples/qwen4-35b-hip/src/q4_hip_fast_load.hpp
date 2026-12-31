@@ -8,6 +8,7 @@
 #define Q4_HIP_FAST_LOAD_HPP
 
 #include "q4_hip_common.hpp"
+#include "q4_hip_load_pool.hpp"
 #include "q4_safetensors.h"
 #include "q4_w10_api.hpp"
 
@@ -19,21 +20,28 @@
 #endif
 
 struct Q4FastLoadCtx {
-    uint8_t *h_pin[2], *h_stage, *d_raw;
-    size_t pin_cap[2], stage_cap, stage_off, d_raw_cap;
-    hipEvent_t pin_ev[2];
-    uint8_t pin_armed[2];
-    uint32_t next_bi;
+    uint8_t *h_pin[2], *h_stage[2], *d_raw;
+    size_t pin_cap[2], stage_cap[2], stage_off, d_raw_cap;
+    hipEvent_t pin_ev[2], stage_ev[2];
+    uint8_t pin_armed[2], stage_armed[2];
+    uint32_t next_bi, stage_bi;
+    Q4LoadPool *pool;
 
     void init() { memset(this, 0, sizeof(*this)); }
+    Q4LoadPool *get_pool() {
+        if (!pool) { pool = new Q4LoadPool(); pool->init(16u); }
+        return pool;
+    }
     void destroy(hipStream_t stream) {
         if (stream != nullptr) (void)hipStreamSynchronize(stream);
         for (int i = 0; i < 2; ++i) {
             if (pin_ev[i]) (void)hipEventDestroy(pin_ev[i]);
             if (h_pin[i]) (void)hipHostFree(h_pin[i]);
+            if (stage_ev[i]) (void)hipEventDestroy(stage_ev[i]);
+            if (h_stage[i]) (void)hipHostFree(h_stage[i]);
         }
-        if (h_stage) (void)hipHostFree(h_stage);
         if (d_raw) (void)hipFree(d_raw);
+        delete pool;
         memset(this, 0, sizeof(*this));
     }
     SfStatus ensure_pin(uint32_t bi, size_t need, char *err, size_t err_cap) {
@@ -41,8 +49,9 @@ struct Q4FastLoadCtx {
         if (pin_armed[bi]) { Q4_HIP_CK(hipEventSynchronize(pin_ev[bi]), err, err_cap); pin_armed[bi] = 0u; }
         if (pin_cap[bi] < need) {
             if (h_pin[bi]) { (void)hipHostFree(h_pin[bi]); h_pin[bi] = nullptr; pin_cap[bi] = 0u; }
-            const size_t alloc_b = (need > 64u * 1024u * 1024u && need < 512u * 1024u * 1024u)
-                                   ? (512u * 1024u * 1024u) : need;
+            size_t alloc_b = need;
+            if (need < 64u * 1024u * 1024u) alloc_b = 64u * 1024u * 1024u;
+            else if (need > 256u * 1024u * 1024u && need < 512u * 1024u * 1024u) alloc_b = 512u * 1024u * 1024u;
             Q4_HIP_CK(hipHostMalloc((void **)&h_pin[bi], alloc_b, hipHostMallocNonCoherent), err, err_cap);
             pin_cap[bi] = alloc_b;
         }
@@ -58,14 +67,30 @@ struct Q4FastLoadCtx {
     }
     SfStatus stage_to_dev_async(const void *src, size_t nbytes, void *d_dst, hipStream_t stream, char *err, size_t err_cap) {
         const size_t al = (nbytes + 255u) & ~size_t(255u);
-        if (stage_cap < al) {
-            if (h_stage) { Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap); (void)hipHostFree(h_stage); h_stage = nullptr; stage_cap = stage_off = 0u; }
-            const size_t alloc_b = (al > 64u * 1024u * 1024u) ? al : (64u * 1024u * 1024u);
-            Q4_HIP_CK(hipHostMalloc((void **)&h_stage, alloc_b, hipHostMallocNonCoherent), err, err_cap);
-            stage_cap = alloc_b;
+        if (stage_cap[stage_bi] > 0u && stage_off + al > stage_cap[stage_bi]) {
+            if (!stage_ev[stage_bi]) Q4_HIP_CK(hipEventCreateWithFlags(&stage_ev[stage_bi], hipEventDisableTiming), err, err_cap);
+            Q4_HIP_CK(hipEventRecord(stage_ev[stage_bi], stream), err, err_cap);
+            stage_armed[stage_bi] = 1u;
+            stage_bi ^= 1u;
+            stage_off = 0u;
+            if (stage_armed[stage_bi]) {
+                Q4_HIP_CK(hipEventSynchronize(stage_ev[stage_bi]), err, err_cap);
+                stage_armed[stage_bi] = 0u;
+            }
         }
-        if (stage_off + al > stage_cap) { Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap); stage_off = 0u; }
-        uint8_t *dst_h = h_stage + stage_off;
+        if (stage_cap[stage_bi] < al) {
+            if (h_stage[stage_bi]) {
+                Q4_HIP_CK(hipStreamSynchronize(stream), err, err_cap);
+                (void)hipHostFree(h_stage[stage_bi]);
+                h_stage[stage_bi] = nullptr;
+                stage_cap[stage_bi] = 0u;
+            }
+            const size_t alloc_b = (al > 64u * 1024u * 1024u) ? al : (64u * 1024u * 1024u);
+            Q4_HIP_CK(hipHostMalloc((void **)&h_stage[stage_bi], alloc_b, hipHostMallocNonCoherent), err, err_cap);
+            stage_cap[stage_bi] = alloc_b;
+            stage_off = 0u;
+        }
+        uint8_t *dst_h = h_stage[stage_bi] + stage_off;
         stage_off += al;
         memcpy(dst_h, src, nbytes);
         Q4_HIP_CK(hipMemcpyAsync(d_dst, dst_h, nbytes, hipMemcpyHostToDevice, stream), err, err_cap);
@@ -87,14 +112,11 @@ struct Q4FastLoadCtx {
         if (s != SF_OK) return s;
         const uint8_t *sp = (const uint8_t *)src;
         uint8_t *dp = h_pin[bi];
-        unsigned hw = std::thread::hardware_concurrency();
-        uint32_t nt = (hw > 0u) ? ((hw < 16u) ? hw : 16u) : 8u;
-        std::vector<std::thread> ths; ths.reserve(nt);
-        for (uint32_t t = 0u; t < nt; ++t) {
+        Q4LoadPool *lp = get_pool();
+        lp->run(lp->n_threads, [=](uint32_t t, uint32_t nt) {
             const size_t b0 = (nbytes * t) / nt, b1 = (nbytes * (t + 1u)) / nt;
-            ths.emplace_back([=]() { memcpy(dp + b0, sp + b0, b1 - b0); });
-        }
-        for (auto &th : ths) th.join();
+            memcpy(dp + b0, sp + b0, b1 - b0);
+        });
         void *d = nullptr;
         Q4_HIP_CK(hipMalloc(&d, nbytes), err, err_cap);
         Q4_HIP_CK(hipMemcpyAsync(d, dp, nbytes, hipMemcpyHostToDevice, stream), err, err_cap);
@@ -353,14 +375,18 @@ static SfStatus q4_load_moe_experts_fast(
     uint8_t *ds = base + off_ds, *dv = base + off_dv;
 
     std::atomic<int> fail_flag{ 0 };
+    char epfx[128];
+    const int epfx_len = snprintf(epfx, sizeof(epfx), "%slayers.%u.mlp.experts.", st->lm_prefix, layer_id);
     auto worker = [&](uint32_t e0, uint32_t e1) {
         char lkey[256];
+        memcpy(lkey, epfx, (size_t)epfx_len);
         for (uint32_t e = e0; e < e1; ++e) {
             if (fail_flag.load(std::memory_order_relaxed)) return;
             Q4TensorView tv{};
+            const int mid = epfx_len + snprintf(lkey + epfx_len, sizeof(lkey) - (size_t)epfx_len, "%u.", e);
             auto cp_gu = [&](const char *proj, uint8_t *dst) -> bool {
-                snprintf(lkey, sizeof(lkey), "layers.%u.mlp.experts.%u.%s.trellis", layer_id, e, proj);
-                if (!q4_st_find_lm(st, lkey, &tv) || tv.nbytes != g0.nbytes) return false;
+                snprintf(lkey + mid, sizeof(lkey) - (size_t)mid, "%s.trellis", proj);
+                if (!q4_st_find(st, lkey, &tv) || tv.nbytes != g0.nbytes) return false;
                 if (tp_size == 1u) {
                     memcpy(dst, tv.data, gu_stride);
                 } else {
@@ -372,8 +398,8 @@ static SfStatus q4_load_moe_experts_fast(
                 return true;
             };
             auto cp_vec = [&](const char *proj, const char *part, size_t expect, size_t off, size_t len, uint8_t *dst) -> bool {
-                snprintf(lkey, sizeof(lkey), "layers.%u.mlp.experts.%u.%s.%s", layer_id, e, proj, part);
-                if (!q4_st_find_lm(st, lkey, &tv) || tv.nbytes != expect) return false;
+                snprintf(lkey + mid, sizeof(lkey) - (size_t)mid, "%s.%s", proj, part);
+                if (!q4_st_find(st, lkey, &tv) || tv.nbytes != expect) return false;
                 memcpy(dst, tv.data + off, len);
                 return true;
             };
@@ -391,20 +417,12 @@ static SfStatus q4_load_moe_experts_fast(
             }
         }
     };
-    unsigned hw = std::thread::hardware_concurrency();
-    uint32_t n_thr = (hw > 0u) ? ((hw < 16u) ? hw : 16u) : 8u;
-    if (n_thr > e_count) n_thr = e_count;
-    if (n_thr <= 1u) {
-        worker(0u, e_count);
-    } else {
-        std::vector<std::thread> threads;
-        threads.reserve(n_thr);
-        for (uint32_t t = 0u; t < n_thr; ++t) {
-            const uint32_t e0 = (e_count * t) / n_thr, e1 = (e_count * (t + 1u)) / n_thr;
-            threads.emplace_back(worker, e0, e1);
-        }
-        for (auto &th : threads) th.join();
-    }
+    Q4LoadPool *lp = ctx->get_pool();
+    uint32_t n_thr = (lp->n_threads < e_count) ? lp->n_threads : e_count;
+    lp->run(n_thr, [&](uint32_t t, uint32_t nt) {
+        const uint32_t e0 = (e_count * t) / nt, e1 = (e_count * (t + 1u)) / nt;
+        worker(e0, e1);
+    });
     if (fail_flag.load(std::memory_order_relaxed)) {
         snprintf(err, err_cap, "missing/size-mismatch MoE expert tensor in layer %u", layer_id);
         return SF_ERR_WEIGHTS;

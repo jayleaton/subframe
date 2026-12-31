@@ -591,3 +591,5 @@ extern "C" SfStatus q4_backend_step(
     }
     return SF_OK;
 }
+
+#include "q4_hip_warmup.hpp"

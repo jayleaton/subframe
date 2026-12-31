@@ -13,15 +13,15 @@
 #include "exl3/router_select.hpp"
 #include "exl3/moe_verify_bodies.hpp"
 
-template <int NWORDS>
-__global__ void __launch_bounds__(512)
+template <int THREADS, int NWORDS>
+__global__ void __launch_bounds__(THREADS)
 q4_w10_moe_select_compact_k(
     const float *__restrict__ logits, float *__restrict__ wts,
     int *__restrict__ members, uint32_t *__restrict__ work_items, int *__restrict__ work_meta,
     int M, int E, int top_k, int include_shared, int chunk
 ) {
     __shared__ tf_exl3::RouterCompactSm<NWORDS> sm;
-    tf_exl3::router_select_group_compact<512, NWORDS>(
+    tf_exl3::router_select_group_compact<THREADS, NWORDS>(
         sm, logits, wts, members, work_items, work_meta, M, E, top_k, include_shared, chunk);
 }
 
@@ -404,16 +404,16 @@ void q4_w10_moe_decode_verify(
         float *y_out = (float *)(sc->arena + off);
 
         if (pairs <= 64u) {
-            q4_w10_moe_select_compact_k<2><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+            q4_w10_moe_select_compact_k<512, 2><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
                 logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
         } else if (pairs <= 160u) {
-            q4_w10_moe_select_compact_k<5><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+            q4_w10_moe_select_compact_k<512, 5><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
                 logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
         } else if (pairs <= 320u) {
-            q4_w10_moe_select_compact_k<10><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+            q4_w10_moe_select_compact_k<1024, 10><<<dim3(1u, 1u, 1u), 1024u, 0, stream>>>(
                 logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
         } else {
-            q4_w10_moe_select_compact_k<18><<<dim3(1u, 1u, 1u), 512u, 0, stream>>>(
+            q4_w10_moe_select_compact_k<1024, 18><<<dim3(1u, 1u, 1u), 1024u, 0, stream>>>(
                 logits257, wts, members, work_items, work_meta, (int)rows, (int)experts, (int)top_k, 1, (int)chunk);
         }
 

@@ -286,7 +286,10 @@ void q4_w10_qsa_prefill(
 
         /* 3. Zero-LDS paired-row (BQ=2) WMMA12 sparse QSA prefill (inline SALU merge, no clustering) */
         const uint32_t row_phase = chunk_pos0 & 1u;
-        tf_fn_sparse_pair_wmma12_bf16<<<dim3((rc + row_phase + 7u) / 8u, kv_heads, gz), 128u, 0, stream>>>(
+        const dim3 sp_grid = (gz == 2u)
+            ? dim3((rc + row_phase + 3u) / 4u, kv_heads, 1u)
+            : dim3((rc + row_phase + 7u) / 8u, kv_heads, gz);
+        tf_fn_sparse_pair_wmma12_bf16<<<sp_grid, 128u, 0, stream>>>(
             q16, k_bf16, v_bf16, ids, id_stride, count, sparse, qg_c, nullptr, out_c,
             (int)rc, (int)heads, (int)kv_heads, (long long)max_seq, scale,
             kTop, (int)row_phase, compact, nullptr, 0.0f, 0.0f, nullptr);
@@ -397,12 +400,14 @@ void q4_w10_qsa_prefill_v2(
     const uint32_t end_blk = (pos_start + rows) >> 2u;
     const uint32_t max_stride = (end_blk < 64u) ? 64u : ((end_blk + 63u) & ~63u);
 
-    const size_t fixed_per_row = (size_t)heads * 256u * 2u + (size_t)idx_heads * 128u * 2u
-                               + 520u * 4u + (size_t)max_stride * 2u + 256u;
+    const size_t q16_per_row = (!is_sparse || pos_start < 2051u) ? ((size_t)heads * 256u * 2u) : 0u;
+    const size_t sp_per_row = is_sparse
+        ? ((size_t)idx_heads * 128u * 2u + 520u * 4u + (size_t)max_stride * 2u) : 0u;
+    const size_t fixed_per_row = ((q16_per_row > sp_per_row) ? q16_per_row : sp_per_row) + 256u;
     const size_t avail = (sc->arena_bytes > 16u * 1024u * 1024u)
         ? (sc->arena_bytes - 16u * 1024u * 1024u) : sc->arena_bytes;
     uint32_t chunk_cap = (uint32_t)(avail / fixed_per_row);
-    if (chunk_cap > 4096u) chunk_cap = 4096u;
+    if (chunk_cap > 8192u) chunk_cap = 8192u;
     chunk_cap &= ~15u;
     if (chunk_cap < 16u) chunk_cap = 16u;
 
@@ -479,7 +484,10 @@ void q4_w10_qsa_prefill_v2(
             const uint16_t *qg_sp = qg_c + (size_t)dense_n * heads * 512u;
             uint16_t *out_sp = out_c + (size_t)dense_n * heads * 256u;
             const uint32_t row_phase = sp_pos0 & 1u;
-            tf_fn_sparse_pair_wmma12_bf16<<<dim3((sp_n + row_phase + 7u) / 8u, kv_heads, gz), 128u, 0, stream>>>(
+            const dim3 sp_grid = (gz == 2u)
+                ? dim3((sp_n + row_phase + 3u) / 4u, kv_heads, 1u)
+                : dim3((sp_n + row_phase + 7u) / 8u, kv_heads, gz);
+            tf_fn_sparse_pair_wmma12_bf16<<<sp_grid, 128u, 0, stream>>>(
                 qg_sp, k_cache_bf16, v_cache_bf16, ids, id_stride, count + dense_n, sparse + dense_n,
                 qg_sp, nullptr, out_sp, (int)sp_n, (int)heads, (int)kv_heads, (long long)max_seq, scale,
                 kTop, (int)row_phase, compact, q_norm, eps, theta,

@@ -189,7 +189,8 @@ void q4_w10_w4a8_moe_prefill(
     void *hc_h, const void *hc_inj, float *hc_part_sq,
     uint32_t h_row_stride, uint32_t h_stream_stride,
     uint32_t M, uint32_t D, uint32_t inter_local, uint32_t experts,
-    Q4W10Scratch *sc, hipStream_t stream
+    Q4W10Scratch *sc, hipStream_t stream,
+    Q4W10ShW128Fn sh_w128_fn, const void *sh_w128_ctx
 ) {
     const uint32_t pairs = M * 8u;
     const uint32_t max_items = experts + (pairs + 255u) / 256u + 32u;
@@ -292,7 +293,7 @@ void q4_w10_w4a8_moe_prefill(
     off += q4_w4a8_align256((size_t)M * D * sizeof(uint16_t));
 
     const uint32_t nb_d = D >> 7u;
-    uint32_t nb_slice = (M <= 2048u) ? 16u : (M <= 4096u) ? 8u : (M <= 8192u) ? 4u : 2u;
+    uint32_t nb_slice = (M <= 2048u) ? 16u : (M <= 4096u) ? 8u : 4u;
     if (nb_slice > nb_d) nb_slice = nb_d;
     const uint32_t n_slices = (nb_d + nb_slice - 1u) / nb_slice;
     const int use_pp = (use_acc && sc->aux_stream != nullptr && n_slices >= 2u) ? 1 : 0;
@@ -337,6 +338,10 @@ void q4_w10_w4a8_moe_prefill(
         (void)hipStreamWaitEvent(sh_s, sc->wy_free[1], 0);
     }
 
+    if (sh_w128_fn != nullptr && sh_w128_ctx != nullptr && M >= 128u) {
+        sh_w128_fn(x_bf16, sh_w128_ctx, y_shared, sc->arena + off,
+                   (off < sc->arena_bytes) ? (sc->arena_bytes - off) : 0u, M, D, inter_local, sh_s);
+    } else {
     int8_t *sh_xg_q = (int8_t *)(sc->arena + off);
     off += q4_w4a8_align256((size_t)M * D);
     int8_t *sh_xu_q = (int8_t *)(sc->arena + off);
@@ -414,6 +419,7 @@ void q4_w10_w4a8_moe_prefill(
                     (const __half *)sh_d_svh, y_shared, 2, (int)D };
         sda.M = (int)M; sda.K = (int)inter_local; sda.m0 = 0; sda.m_count = (int)M; sda.nb0 = 0;
         q4_launch_w4a8_dense(sh_dn_halves, sda, dim3(D / 128u, my, 1u), sh_s);
+    }
     }
     if (sh_async && !use_pp) {
         (void)hipEventRecord(sc->wy_free[0], sh_s);

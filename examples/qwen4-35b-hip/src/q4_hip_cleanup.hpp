@@ -118,6 +118,9 @@ static inline void q4_hip_free_slots_and_weights(Q4Backend *be) {
         q4_free_proj(&L->moe.sh_gate_proj);
         q4_free_proj(&L->moe.sh_up_proj);
         q4_free_proj(&L->moe.sh_down_proj);
+        q4_free_proj(&L->moe.sh_gate_w128);
+        q4_free_proj(&L->moe.sh_up_w128);
+        q4_free_proj(&L->moe.sh_down_w128);
         q4_w10_free_moe_table(&L->moe.w10);
         if (L->moe.exp_slab != nullptr) {
             df(L->moe.exp_slab); L->moe.exp_slab = nullptr;

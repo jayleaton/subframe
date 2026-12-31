@@ -39,15 +39,14 @@ using rt16_f16x8 = _Float16 __attribute__((ext_vector_type(8)));
 using rt16_f32x8 = float __attribute__((ext_vector_type(8)));
 
 static __device__ __forceinline__ u32x4 rt16_bf16x8_to_f16x8(u32x4 b) {
-    _Float16 h[8];
+    u32x4 out;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float f0 = __uint_as_float((b[i] & 0xFFFFu) << 16u);
-        const float f1 = __uint_as_float(b[i] & 0xFFFF0000u);
-        h[2 * i]     = static_cast<_Float16>(__float2half_rn(fminf(fmaxf(f0, -65504.f), 65504.f)));
-        h[2 * i + 1] = static_cast<_Float16>(__float2half_rn(fminf(fmaxf(f1, -65504.f), 65504.f)));
+        const float f0 = fminf(fmaxf(__uint_as_float((b[i] & 0xFFFFu) << 16u), -65504.f), 65504.f);
+        const float f1 = fminf(fmaxf(__uint_as_float(b[i] & 0xFFFF0000u), -65504.f), 65504.f);
+        out[i] = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(f0, f1));
     }
-    return __builtin_bit_cast(u32x4, h);
+    return out;
 }
 
 static __device__ __forceinline__ void rt16_select_epilogue(
@@ -155,7 +154,7 @@ static __device__ __forceinline__ void router16_f16_wmma_body(const Exl3Router16
     rt16_f16x8 sh0{}, sh1{};
     auto fetch = [&](int step) {
         const int koff = step * 32 + c8 * 8;
-        rx = *gl(xsrc + step * 4);
+        rx = __builtin_nontemporal_load(gl(xsrc + step * 4));
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const uint16_t *p = a.rows16 + static_cast<long long>(min(r0 + 64 * q, a.experts - 1)) * a.K + koff;

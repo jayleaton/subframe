@@ -180,6 +180,9 @@ struct Q4DevMoe {
     Q4DevProj     sh_gate_proj; /* [sh_inter_local, 2048] */
     Q4DevProj     sh_up_proj;   /* [sh_inter_local, 2048] */
     Q4DevProj     sh_down_proj; /* [2048, sh_inter_local] */
+    Q4DevProj     sh_gate_w128; /* optional W128 copy for fast prefill */
+    Q4DevProj     sh_up_w128;   /* optional W128 copy for fast prefill */
+    Q4DevProj     sh_down_w128; /* optional W128 copy for fast prefill */
     Q4W10MoeTable w10;          /* Wave 10 257-expert pointer/scale table */
     uint32_t  expert_start; /* 0 on TP1/Rank0, 128 on Rank1 */
     uint32_t  expert_count; /* 256 on TP1, 128 on TP2 */

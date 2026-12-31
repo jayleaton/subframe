@@ -10,7 +10,7 @@
 namespace tf_exl3 {
 
 __device__ __forceinline__ int pick_gu_kchunk(int sub, int k_slice) {
-    int kc = (sub <= 2) ? 1024 : ((sub <= 4) ? 512 : ((sub <= 8) ? 256 : 128));
+    int kc = (sub <= 2) ? 2048 : ((sub <= 4) ? 1024 : ((sub <= 8) ? 512 : 256));
     if (kc > k_slice) kc = k_slice;
     return kc;
 }
@@ -77,7 +77,7 @@ __device__ __forceinline__ void gateup_sk_split_body(const GateUpVerifyArgs &a) 
     const int k_start = split * k_slice;
 
     __shared__ union {
-        __attribute__((aligned(16))) _Float16 xs[16 * 136];
+        __attribute__((aligned(16))) _Float16 xs[16 * 264];
         __attribute__((aligned(16))) float red[8][128];
     } sm;
     __shared__ __attribute__((aligned(16))) uint32_t ws[8][64];
@@ -165,26 +165,30 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     __shared__ __attribute__((aligned(16))) uint32_t ws[8][64];
 
     const int n_kt = a.I >> 4;
-    const int chunk_kt = (a.I >= 256) ? 16 : n_kt;
+    const bool fit_full = (it.sub <= 8 && a.I == 512);
+    const int ldx = fit_full ? 520 : kLdx;
+    const int chunk_kt = fit_full ? 32 : ((a.I >= 256) ? 16 : n_kt);
     const int chunk_blks = chunk_kt >> 3;
+    const int blks_sh = __ffs(chunk_blks) - 1;
+    const int blks_mask = chunk_blks - 1;
     float sv[4];
     load4_h(svh, 0, sv);
 
     auto stage = [&](int c0) {
         const int k0 = c0 << 4;
         for (int idx = wave; idx < it.sub * chunk_blks; idx += 8) {
-            const int m = idx / chunk_blks;
-            const int off = (idx % chunk_blks) * 128 + 4 * lane;
+            const int m = idx >> blks_sh;
+            const int off = (idx & blks_mask) * 128 + 4 * lane;
             const int pm = __shfl(my_p, m, 32);
-            *reinterpret_cast<uint2 *>(reinterpret_cast<__half *>(sm.xs) + (long long)m * kLdx + off) =
+            *reinterpret_cast<uint2 *>(reinterpret_cast<__half *>(sm.xs) + (long long)m * ldx + off) =
                 *gl(reinterpret_cast<const uint2 *>(a.xd + (long long)pm * a.I + k0 + off));
         }
     };
     tf::exl3::f32x8 acc;
     if (it.is_shared) {
-        acc = run_wmma_chunked<K2_S>(T, a.D, nb, wave, lane, 0, n_kt, chunk_kt, sm.xs, kLdx, ws[wave], it.sub, stage);
+        acc = run_wmma_chunked<K2_S>(T, a.D, nb, wave, lane, 0, n_kt, chunk_kt, sm.xs, ldx, ws[wave], it.sub, stage);
     } else {
-        acc = run_wmma_chunked<K2_R>(T, a.D, nb, wave, lane, 0, n_kt, chunk_kt, sm.xs, kLdx, ws[wave], it.sub, stage);
+        acc = run_wmma_chunked<K2_R>(T, a.D, nb, wave, lane, 0, n_kt, chunk_kt, sm.xs, ldx, ws[wave], it.sub, stage);
     }
 
     const int m = lane & 15, h = lane >> 4;

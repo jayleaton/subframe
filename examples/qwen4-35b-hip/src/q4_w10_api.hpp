@@ -240,6 +240,12 @@ void q4_w10_moe_decode_verify(
 );
 
 /* --- 3. EXL3 W4A8 INT8 WMMA Prefill (`q4_w10_w4a8.hip`) --- */
+typedef void (*Q4W10ShW128Fn)(
+    const void *x_bf16, const void *ctx, uint16_t *y_shared,
+    uint8_t *scratch, size_t scratch_bytes,
+    uint32_t M, uint32_t D, uint32_t inter_local, hipStream_t stream
+);
+
 void q4_w10_w4a8_moe_prefill(
     const void *x_bf16, const uint32_t *top_ids, const float *top_w, const float *sh_gate,
     uint32_t wts_stride,
@@ -256,7 +262,8 @@ void q4_w10_w4a8_moe_prefill(
     void *hc_h, const void *hc_inj, float *hc_part_sq,
     uint32_t h_row_stride, uint32_t h_stream_stride,
     uint32_t M, uint32_t D, uint32_t inter_local, uint32_t experts,
-    Q4W10Scratch *sc, hipStream_t stream
+    Q4W10Scratch *sc, hipStream_t stream,
+    Q4W10ShW128Fn sh_w128_fn = nullptr, const void *sh_w128_ctx = nullptr
 );
 
 int q4_w10_w4a8_dense_hc(

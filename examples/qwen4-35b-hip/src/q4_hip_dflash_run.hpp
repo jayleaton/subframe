@@ -15,6 +15,7 @@ extern "C" SfStatus q4_backend_draft_load(
     if (dr == nullptr) return SF_ERR_OUT_OF_MEMORY;
     Q4StIndex *st = nullptr;
     Q4FastLoadCtx fl{};
+    Q4ShardWarmer df_warmer{};
     float *d_wtmp = nullptr;
     size_t d_wtmp_cap = 0u;
     size_t *vb = &dr->vram_bytes;
@@ -48,7 +49,8 @@ extern "C" SfStatus q4_backend_draft_load(
     out_desc->est_draft_us = 850u;
     /* Per-slot tap_ring + batched draft_absorb: supports concurrent batched prefill! */
     out_desc->drafter_flags = SF_DRAFTER_FLAG_SUPPORTS_CLONE_SLOT
-                            | SF_DRAFTER_FLAG_EMITS_CONFIDENCES;
+                            | SF_DRAFTER_FLAG_EMITS_CONFIDENCES
+                            | SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB;
 
     /* Drafter-only fast lm_head plane for INT8 fallback (EXL3 uses unified be->head_screen!). */
     if (be->has_real_weights && be->has_lm_head && be->lm_head.kind == Q4_PROJ_INT8_W32_TILED) {
@@ -72,6 +74,7 @@ extern "C" SfStatus q4_backend_draft_load(
         goto fail;
     }
     q4_fast_load_madvise(st);
+    df_warmer.start(params->drafter_dir, st);
 
     {
         auto up_a4_gpu = [&](const char *tname, Q4DevProj *p) -> SfStatus {
@@ -144,6 +147,7 @@ extern "C" SfStatus q4_backend_draft_load(
             if ((s = up_a4("mlp.down_proj.weight", &L->down_proj)) != SF_OK) goto fail;
         }
     }
+    df_warmer.finish();
     fl.destroy(be->stream);
     q4_st_close(st);
     st = nullptr;
@@ -205,6 +209,7 @@ extern "C" SfStatus q4_backend_draft_load(
     return SF_OK;
 
 fail:
+    df_warmer.finish();
     fl.destroy(be->stream);
     if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     if (st != nullptr) q4_st_close(st);

@@ -190,6 +190,8 @@ SfStatus q4_backend_slot_stats(const Q4Backend *be, SfSlotStats *out_stats);
 
 SfStatus q4_backend_step(Q4Backend *be, const SfStepInput *in, SfStepOutput *out,
                          SfStepTelemetry *opt_tel, char *err, size_t err_cap);
+SfStatus q4_backend_warmup(Q4Backend *be, Q4DrafterBe *opt_dr, const SfWarmupParamsV1 *params,
+                           char *err, size_t err_cap);
 
 /* External DFlash2 drafter backend hooks */
 SfStatus q4_backend_draft_load(Q4Backend *be, const SfDraftLoadParams *params,

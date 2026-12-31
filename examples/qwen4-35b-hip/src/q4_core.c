@@ -501,12 +501,43 @@ static SfStatus core_draft_propose_sampled(
                                             core->last_error, sizeof(core->last_error));
 }
 
+static SfStatus core_warmup(SfCore *core, SfDrafter *opt_drafter, const SfWarmupParamsV1 *params) {
+    if (core == NULL || params == NULL) return fail_core(core, SF_ERR_INVALID_ARG, "core_warmup NULL arg");
+    if (params->struct_size < (uint32_t)sizeof(SfWarmupParamsV1))
+        return fail_core(core, SF_ERR_INVALID_ARG, "core_warmup struct_size too small");
+    if (params->abi_version != SF_ABI_VERSION)
+        return fail_core(core, SF_ERR_ABI_MISMATCH, "core_warmup abi_version mismatch");
+    if ((params->flags & ~SF_WARMUP_FLAG_DETERMINISTIC) != 0u)
+        return fail_core(core, SF_ERR_INVALID_ARG, "core_warmup unknown flags");
+    if (!core->weights_loaded) return fail_core(core, SF_ERR_WEIGHTS, "core_warmup before core_load_weights");
+    return q4_backend_warmup(core->be, (opt_drafter != NULL) ? opt_drafter->be : NULL, params,
+                             core->last_error, sizeof(core->last_error));
+}
+
+static SfStatus core_query_limits(const SfCore *core, SfCoreLimitsV1 *out_limits) {
+    if (core == NULL || out_limits == NULL) return SF_ERR_INVALID_ARG;
+    if (out_limits->struct_size < (uint32_t)sizeof(SfCoreLimitsV1)) return SF_ERR_INVALID_ARG;
+    if (out_limits->abi_version != SF_ABI_VERSION) return SF_ERR_ABI_MISMATCH;
+    out_limits->struct_size = (uint32_t)sizeof(SfCoreLimitsV1);
+    out_limits->abi_version = SF_ABI_VERSION;
+    out_limits->max_verify_tokens = 64u;
+    out_limits->max_logit_rows = 64u;
+    out_limits->max_prefill_tokens = 0u;
+    out_limits->flags = 0u;
+    return SF_OK;
+}
+
 static const SfDraftProposeSampledExtV1 g_sampled_draft_ext = {
-    .header = {
-        .struct_size = (uint32_t)sizeof(SfDraftProposeSampledExtV1),
-        .abi_version = SF_ABI_VERSION,
-    },
+    .header = { .struct_size = (uint32_t)sizeof(SfDraftProposeSampledExtV1), .abi_version = SF_ABI_VERSION },
     .draft_propose_sampled = core_draft_propose_sampled,
+};
+static const SfWarmupExtV1 g_warmup_ext = {
+    .header = { .struct_size = (uint32_t)sizeof(SfWarmupExtV1), .abi_version = SF_ABI_VERSION },
+    .core_warmup = core_warmup,
+};
+static const SfCoreLimitsExtV1 g_core_limits_ext = {
+    .header = { .struct_size = (uint32_t)sizeof(SfCoreLimitsExtV1), .abi_version = SF_ABI_VERSION },
+    .core_query_limits = core_query_limits,
 };
 
 static const SfCoreVtableV1 g_vtable = {
@@ -547,8 +578,9 @@ const SfCoreVtableV1 *sf_core_export_v1(void) {
 }
 
 const void *sf_core_query_extension_v1(const char *ext_id) {
-    if (ext_id != NULL && strcmp(ext_id, SF_EXT_SAMPLED_DRAFT_V1) == 0) {
-        return &g_sampled_draft_ext;
-    }
+    if (ext_id == NULL) return NULL;
+    if (strcmp(ext_id, SF_EXT_SAMPLED_DRAFT_V1) == 0) return &g_sampled_draft_ext;
+    if (strcmp(ext_id, SF_EXT_WARMUP_V1) == 0) return &g_warmup_ext;
+    if (strcmp(ext_id, SF_EXT_CORE_LIMITS_V1) == 0) return &g_core_limits_ext;
     return NULL;
 }

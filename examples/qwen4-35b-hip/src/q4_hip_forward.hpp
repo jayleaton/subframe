@@ -262,13 +262,13 @@ static void q4_launch_forward_chunk(
                 if (M >= 32u && (L.gdn.in_a.kind == Q4_PROJ_F16 || L.gdn.in_a.kind == Q4_PROJ_BF16)
                     && L.gdn.in_b.kind == L.gdn.in_a.kind && L.gdn.in_a.N == L.gdn.in_b.N
                     && L.gdn.in_a.N <= 32u && (D & 15u) == 0u) {
-                    dim3 gp(1u, (M + 63u) / 64u);
+                    dim3 gp(1u, (M + 31u) / 32u);
                     if (L.gdn.in_a.kind == Q4_PROJ_F16)
-                        q4_dense_wmma_pair_kernel<1><<<gp, 128u, 0, stream>>>(
+                        q4_dense_wmma_pair_kernel<1><<<gp, 256u, 0, stream>>>(
                             be->d_mixed, (const uint16_t *)L.gdn.in_a.w, (const uint16_t *)L.gdn.in_b.w,
                             be->d_a, be->d_b, M, D, L.gdn.in_a.N);
                     else
-                        q4_dense_wmma_pair_kernel<0><<<gp, 128u, 0, stream>>>(
+                        q4_dense_wmma_pair_kernel<0><<<gp, 256u, 0, stream>>>(
                             be->d_mixed, (const uint16_t *)L.gdn.in_a.w, (const uint16_t *)L.gdn.in_b.w,
                             be->d_a, be->d_b, M, D, L.gdn.in_a.N);
                 } else {
@@ -361,19 +361,21 @@ static void q4_launch_forward_chunk(
             q4_launch_attn_out(be, &L.gdn.out_proj, h_cur, inj_cur, M, use_planar, h_rs, h_ss, tp2_f32, stream, gdn_preq);
             ep.mark(Q4_PH_GDN_PROJ, stream);
         } else {
-            /* QSA Full / Indexed Sparse Attention */
+            /* QSA Full / Indexed Sparse Attention (keep V in upper d_z so multi-slot prefill attn_out never clobbers V!) */
+            const size_t qsa_k_elems = ((size_t)M * be->qsa_kv_heads * 256u + 127u) & ~size_t(127u);
+            uint16_t *const qsa_v_buf = be->d_z + qsa_k_elems;
             if (L.qsa.q_proj.kind == L.qsa.k_proj.kind && L.qsa.q_proj.kind == L.qsa.v_proj.kind
                 && L.qsa.q_proj.kind == L.qsa.idx_qkv.kind && L.qsa.q_proj.k_bits == L.qsa.k_proj.k_bits
                 && L.qsa.q_proj.k_bits == L.qsa.v_proj.k_bits && L.qsa.q_proj.k_bits == L.qsa.idx_qkv.k_bits) {
                 const Q4DevProj *qps[4] = { &L.qsa.q_proj, &L.qsa.k_proj, &L.qsa.v_proj, &L.qsa.idx_qkv };
-                void *qos[4] = { be->d_qkv, be->d_z, be->d_attn_out, be->d_idx_qkv };
+                void *qos[4] = { be->d_qkv, be->d_z, qsa_v_buf, be->d_idx_qkv };
                 if (!q4_w10_try_dense_exl3<0>(be->d_mixed, qps, qos, 4u, M, &be->w10, stream))
                     q4_project_exl3_multi<0>(be->d_mixed, qps, qos, 4u, be->d_xh, M, stream, nullptr, ahc_preq);
             } else {
                 const Q4DevProj *qp1[2] = { &L.qsa.q_proj, &L.qsa.idx_qkv };
                 void *qo1[2] = { be->d_qkv, be->d_idx_qkv };
                 const Q4DevProj *qp2[2] = { &L.qsa.k_proj, &L.qsa.v_proj };
-                void *qo2[2] = { be->d_z, be->d_attn_out };
+                void *qo2[2] = { be->d_z, qsa_v_buf };
                 if (!q4_w10_try_dense_exl3<0>(be->d_mixed, qp1, qo1, 2u, M, &be->w10, stream))
                     q4_project_exl3_multi<0>(be->d_mixed, qp1, qo1, 2u, be->d_xh, M, stream, nullptr, ahc_preq);
                 if (!q4_w10_try_dense_exl3<0>(be->d_mixed, qp2, qo2, 2u, M, &be->w10, stream))
@@ -389,13 +391,13 @@ static void q4_launch_forward_chunk(
                 dim3 pg(be->qsa_q_heads + 2u * be->qsa_kv_heads + 1u, M);
                 if (M == num_slots)
                     q4_qsa_prep_meta_kernel<1><<<pg, 256, 0, stream>>>(
-                        be->d_qkv, be->d_z, be->d_attn_out, be->d_idx_qkv,
+                        be->d_qkv, be->d_z, qsa_v_buf, be->d_idx_qkv,
                         L.qsa.q_norm, L.qsa.k_norm, L.qsa.ik_norm, be->d_pos, be->d_q_f32,
                         be->d_slot_meta, kv_l, idx_rl, idx_pl, be->qsa_q_heads, be->qsa_kv_heads,
                         be->cfg.indexer_n_heads, be->cfg.rotary_dim, be->max_seq_len, be->cfg.rope_theta, be->cfg.rms_norm_eps);
                 else {
                     q4_qsa_prep_meta_kernel<0><<<pg, 256, 0, stream>>>(
-                        be->d_qkv, be->d_z, be->d_attn_out, be->d_idx_qkv,
+                        be->d_qkv, be->d_z, qsa_v_buf, be->d_idx_qkv,
                         L.qsa.q_norm, L.qsa.k_norm, L.qsa.ik_norm, be->d_pos, be->d_q_f32,
                         be->d_slot_meta, kv_l, idx_rl, idx_pl, be->qsa_q_heads, be->qsa_kv_heads,
                         be->cfg.indexer_n_heads, be->cfg.rotary_dim, be->max_seq_len, be->cfg.rope_theta, be->cfg.rms_norm_eps);
@@ -414,7 +416,7 @@ static void q4_launch_forward_chunk(
                     M, be->qsa_q_heads, be->qsa_kv_heads, be->max_seq_len,
                     is_sparse, attn_scale, &be->w10, stream);
             } else {
-                q4_launch_qsa_prefill_slots(be, L, slot_ids, pos_offsets, row_counts, num_slots,
+                q4_launch_qsa_prefill_slots(be, L, qsa_v_buf, slot_ids, pos_offsets, row_counts, num_slots,
                                             kv_l, idx_rl, idx_pl, is_sparse, attn_scale, stream);
             }
             ep.mark(Q4_PH_QSA_ATTN, stream);
@@ -537,7 +539,7 @@ static void q4_launch_forward_chunk(
         }
     }
     if (!all_row_logits && be->head_screen.ready
-        && ((top_k == 0u && logit_rows <= 8u) || (top_k > 0u && top_k <= 32u && logit_rows == 1u))) {
+        && ((top_k == 0u && logit_rows <= 4u) || (top_k > 0u && top_k <= 32u && logit_rows == 1u))) {
         const Q4W10HeadTp2Peer *tp2_hp = nullptr;
 #ifdef Q4_ENABLE_TP2
         Q4W10HeadTp2Peer tp2_h{};

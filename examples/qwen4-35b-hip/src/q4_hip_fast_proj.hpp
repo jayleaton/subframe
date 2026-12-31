@@ -13,6 +13,69 @@
 #include <unistd.h>
 #endif
 
+/* Direct GPU BF16/F16 -> Q4_PROJ_INT8_W128_TILED (row-amax + 128-bit coalesced W128 pack). */
+__global__ void __launch_bounds__(256) q4_raw_row_amax_to_f16_kernel(
+    const uint8_t *__restrict__ src_raw,
+    uint32_t        dtype,
+    uint16_t       *__restrict__ dst_sc,
+    uint32_t        K
+) {
+    const uint32_t r = blockIdx.x;
+    const size_t base = (size_t)r * K;
+    float amax = 0.0f;
+    for (uint32_t k = threadIdx.x; k < K; k += 256u) {
+        amax = fmaxf(amax, fabsf(q4_raw_elem_to_f32(src_raw, dtype, base + k)));
+    }
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    __shared__ float sm[8];
+    if ((threadIdx.x & 31u) == 0u) sm[threadIdx.x >> 5u] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        float m = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
+        const _Float16 hs = (m > 0.0f) ? (_Float16)(m / 127.0f) : (_Float16)1.0f;
+        dst_sc[r] = __builtin_bit_cast(uint16_t, hs);
+    }
+}
+
+__global__ void __launch_bounds__(128) q4_pack_raw_to_tiled_i8_w128_kernel(
+    const uint8_t  *__restrict__ src_raw,
+    uint32_t        dtype,
+    uint4          *__restrict__ dst_w,
+    const uint16_t *__restrict__ dst_sc,
+    uint32_t        K
+) {
+    const uint32_t nt = blockIdx.x, kb = blockIdx.y, ng = K >> 5u;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const uint32_t lane16 = (uint32_t)(lane & 15), khalf = (uint32_t)(lane >> 4);
+    const uint32_t kg = kb * 4u + (uint32_t)wave;
+    const size_t base = (size_t)(nt * 16u + lane16) * K + (size_t)kg * 32u + (size_t)khalf * 8u;
+    const float sc_f = (float)__builtin_bit_cast(_Float16, dst_sc[nt * 16u + lane16]);
+    const float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+    float v0[8], v1[8];
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        v0[i] = q4_raw_elem_to_f32(src_raw, dtype, base + i);
+        v1[i] = q4_raw_elem_to_f32(src_raw, dtype, base + 16u + i);
+    }
+    auto pack4 = [&](float a, float b, float c, float d) -> uint32_t {
+        const uint32_t b0 = (uint32_t)(__float2int_rn(fminf(fmaxf(a * inv, -127.0f), 127.0f)) & 0xFF);
+        const uint32_t b1 = (uint32_t)(__float2int_rn(fminf(fmaxf(b * inv, -127.0f), 127.0f)) & 0xFF);
+        const uint32_t b2 = (uint32_t)(__float2int_rn(fminf(fmaxf(c * inv, -127.0f), 127.0f)) & 0xFF);
+        const uint32_t b3 = (uint32_t)(__float2int_rn(fminf(fmaxf(d * inv, -127.0f), 127.0f)) & 0xFF);
+        return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    };
+    dst_w[((size_t)nt * ng + kg) * 32u + (uint32_t)lane] = make_uint4(
+        pack4(v0[0], v0[1], v0[2], v0[3]), pack4(v0[4], v0[5], v0[6], v0[7]),
+        pack4(v1[0], v1[1], v1[2], v1[3]), pack4(v1[4], v1[5], v1[6], v1[7])
+    );
+}
+
 /* GPU BF16/F16 -> Q4_PROJ_INT8_W32_TILED (used by stacked PLE kv_proj: zero CPU quant!). */
 __global__ void __launch_bounds__(32) q4_quant_raw_i8_tiled_kernel(
     const uint8_t *__restrict__ src_raw,
@@ -169,7 +232,23 @@ static inline SfStatus q4_upload_stacked_f16_proj_fast(
     if ((s = fl->stage_to_dev_async(vb.data, vb.nbytes, fl->d_raw + va.nbytes, stream, err, err_cap)) != SF_OK) return s;
 
     const uint32_t nt = N >> 4u, ng = K >> 5u;
-    const size_t wb = (size_t)N * K, sb = (size_t)N * ng * 2u;
+    const size_t wb = (size_t)N * K;
+#ifndef Q4_ENABLE_TP2
+    if ((N & 127u) == 0u && (K & 127u) == 0u) {
+        const size_t sb = (size_t)N * 2u;
+        void *dw = nullptr, *ds = nullptr;
+        Q4_HIP_CK(hipMalloc(&dw, wb), err, err_cap);
+        Q4_HIP_CK(hipMalloc(&ds, sb), err, err_cap);
+        q4_raw_row_amax_to_f16_kernel<<<N, 256u, 0, stream>>>(fl->d_raw, va.dtype, (uint16_t *)ds, K);
+        q4_pack_raw_to_tiled_i8_w128_kernel<<<dim3(nt, K >> 7u), 128u, 0, stream>>>(
+            fl->d_raw, va.dtype, (uint4 *)dw, (const uint16_t *)ds, K);
+        out_p->kind = Q4_PROJ_INT8_W128_TILED;
+        out_p->K = K; out_p->N = N; out_p->w = dw; out_p->suh = ds;
+        if (total_bytes != nullptr) *total_bytes += wb + sb;
+        return SF_OK;
+    }
+#endif
+    const size_t sb = (size_t)N * ng * 2u;
     void *dw = nullptr, *ds = nullptr;
     Q4_HIP_CK(hipMalloc(&dw, wb), err, err_cap);
     Q4_HIP_CK(hipMalloc(&ds, sb), err, err_cap);
@@ -200,8 +279,11 @@ static inline SfStatus q4_df_upload_norm_fast(
     return SF_OK;
 }
 
+#include <algorithm>
+
 /* Parallel sequential pread shard warmer: saturates NVMe (~4.7 GB/s) into OS page cache
- * while loader streams warm pages to GPU via NonCoherent H2D DMA (~28.5 GB/s). */
+ * while loader streams warm pages to GPU via NonCoherent H2D DMA (~28.5 GB/s).
+ * Skips unused vision/mtp tensor tails so zero NVMe bandwidth is wasted. */
 struct Q4ShardWarmer {
 #ifdef __linux__
     struct Chunk { int fd; const uint8_t *mp; uint64_t off; size_t len; };
@@ -213,16 +295,38 @@ struct Q4ShardWarmer {
 
     void start(const char *model_dir, const Q4StIndex *st) {
         if (!model_dir || !st || st->num_shards == 0u) return;
-        constexpr size_t kChunk = 4u * 1024u * 1024u;
+        std::vector<uint64_t> max_end(st->num_shards, 0u);
+        if (st->num_entries > 0u) {
+            for (uint32_t e = 0u; e < st->num_entries; ++e) {
+                const Q4StEntry &ent = st->entries[e];
+                if (ent.shard_idx >= st->num_shards || ent.name == nullptr) continue;
+                if (strncmp(ent.name, "model.visual.", 13u) == 0
+                    || strncmp(ent.name, "mtp.", 4u) == 0
+                    || strstr(ent.name, ".visual.") != nullptr) continue;
+                const uint64_t end = ent.data_offset + ent.nbytes;
+                if (end > max_end[ent.shard_idx]) max_end[ent.shard_idx] = end;
+            }
+        } else {
+            for (uint32_t i = 0u; i < st->num_shards; ++i) max_end[i] = st->shards[i].mmap.size;
+        }
+        std::vector<uint32_t> order;
+        order.reserve(st->num_shards);
         for (uint32_t i = 0u; i < st->num_shards; ++i) {
-            if (!st->shards[i].filename || !st->shards[i].mmap.data || st->shards[i].mmap.size == 0u) continue;
+            if (max_end[i] > 0u && st->shards[i].filename && st->shards[i].mmap.data && st->shards[i].mmap.size > 0u)
+                order.push_back(i);
+        }
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            return strcmp(st->shards[a].filename, st->shards[b].filename) < 0;
+        });
+        constexpr size_t kChunk = 4u * 1024u * 1024u;
+        for (uint32_t si : order) {
             char p[1024];
-            snprintf(p, sizeof(p), "%s/%s", model_dir, st->shards[i].filename);
+            snprintf(p, sizeof(p), "%s/%s", model_dir, st->shards[si].filename);
             int fd = open(p, O_RDONLY);
             if (fd < 0) continue;
             fds.push_back(fd);
-            const uint64_t sz = st->shards[i].mmap.size;
-            const uint8_t *mp = st->shards[i].mmap.data;
+            const uint64_t sz = (max_end[si] < st->shards[si].mmap.size) ? max_end[si] : st->shards[si].mmap.size;
+            const uint8_t *mp = st->shards[si].mmap.data;
             for (uint64_t off = 0u; off < sz; off += kChunk) {
                 const size_t len = (sz - off < kChunk) ? (size_t)(sz - off) : kChunk;
                 chunks.push_back({ fd, mp, off, len });

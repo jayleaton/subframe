@@ -40,17 +40,20 @@ __device__ void qsa_sparse_pair_wmma12_d256(const uint16_t* __restrict__ q16, co
     const int tid = static_cast<int>(threadIdx.x);
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int lane = tid & 31, l_id = lane & 15, l_hi = lane >> 4;
-    const int tile = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.x) * 4 + wave);
+    const int gqa = heads / kv_heads;
+    const bool co_gqa = (static_cast<int>(gridDim.z) == 1 && gqa > 8);
+    const int tile = __builtin_amdgcn_readfirstlane(
+        co_gqa ? (static_cast<int>(blockIdx.x) * 2 + (wave >> 1))
+               : (static_cast<int>(blockIdx.x) * 4 + wave));
     const int kv_head = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.y));
-    const int hg0 = __builtin_amdgcn_readfirstlane(static_cast<int>(blockIdx.z) * 8);
+    const int hg0 = __builtin_amdgcn_readfirstlane(
+        co_gqa ? ((wave & 1) * 8) : (static_cast<int>(blockIdx.z) * 8));
     const int r0 = tile * 2 - (row_phase & 1);
     const int r1 = r0 + 1;
 
     const bool live0 = (r0 >= 0 && r0 < rows && (sparse == nullptr || __builtin_amdgcn_readfirstlane(sparse[r0]) != 0));
     const bool live1 = (r1 >= 0 && r1 < rows && (sparse == nullptr || __builtin_amdgcn_readfirstlane(sparse[r1]) != 0));
     if (!live0 && !live1) return;
-
-    const int gqa = heads / kv_heads;
     const int ri_in_tile = l_id >> 3;
     const int h_in_g = hg0 + (l_id & 7);
     const bool row_live = (ri_in_tile == 0) ? live0 : live1;

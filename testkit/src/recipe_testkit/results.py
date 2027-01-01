@@ -424,6 +424,8 @@ def _check_table(checks: list[tuple[str, dict]]) -> str:
             skipped_req = [g for g in skipped_rows if g in requested]
             ran = sum(not r.get("skipped") for r in rows)
             passed = sum(bool(r.get("passed")) and not r.get("skipped") for r in rows)
+            verdict = "PASS"
+            summary = f"{passed}/{ran} passed"
             if ran == 0:
                 verdict = "FAIL"
                 detail = f" ({len(skipped_rows)} skipped)" if skipped_rows else " (no gates executed)"
@@ -435,14 +437,15 @@ def _check_table(checks: list[tuple[str, dict]]) -> str:
                     notes.append(f"failed: {', '.join(failed)}")
                 if skipped_req:
                     notes.append(f"skipped required: {', '.join(skipped_req)}")
+                if doc.get("kl_verdict"):
+                    notes.append(f"kl={doc['kl_verdict']}")
                 suffix = f" ({'; '.join(notes)})" if notes else ""
                 summary = f"{passed}/{ran} passed{suffix}"
             elif skipped_rows:
                 verdict = "PASS (partial)"
                 summary = f"{passed}/{ran} passed ({len(skipped_rows)} skipped)"
-            else:
-                verdict = "PASS"
-                summary = f"{passed}/{ran} passed"
+            elif doc.get("kl_verdict"):
+                summary = f"{passed}/{ran} passed (kl={doc['kl_verdict']})"
         if doc.get("dev"):
             verdict += " (dev)"
         row = [

@@ -364,27 +364,9 @@ def handler(mock: Mock):
             if self.path == "/mock/memory":
                 return self.send(200, {"free_gib": 0.5 if mock.fault == "memory" else FREE_GIB})
             if self.path == "/mock/kl":
-                if mock.fault == "kl_eval":
-                    return self.send(
-                        200,
-                        {
-                            "mean_kl": 0.25,
-                            "peak_kl": 1.85,
-                            "tokens_compared": 512,
-                            "top1_match_rate": 0.62,
-                            "backend": "mock",
-                        },
-                    )
-                return self.send(
-                    200,
-                    {
-                        "mean_kl": 0.0012,
-                        "peak_kl": 0.014,
-                        "tokens_compared": 512,
-                        "top1_match_rate": 0.998,
-                        "backend": "mock",
-                    },
-                )
+                from ..gates import kl_eval
+
+                return self.send(200, kl_eval.mock_kl_payload(fault=(mock.fault == "kl_eval")))
             if self.path == "/v1/models":
                 caps = {"thinking_switch": True, "thinking_applicable": True, "vision": bool(mock.supports_vision)}
                 model = {"id": mock.name, "object": "model", "capabilities": caps}

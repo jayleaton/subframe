@@ -59,13 +59,9 @@ struct Q4Tp2Comm {
 
 static SfStatus q4_sock_write_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
-    size_t done = 0u;
-    while (done < n) {
+    for (size_t done = 0u; done < n; ) {
         ssize_t r = write(fd, p + done, n - done);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return SF_ERR_IO;
-        }
+        if (r < 0) { if (errno == EINTR) continue; return SF_ERR_IO; }
         if (r == 0) return SF_ERR_IO;
         done += (size_t)r;
     }
@@ -74,13 +70,9 @@ static SfStatus q4_sock_write_all(int fd, const void *buf, size_t n) {
 
 static SfStatus q4_sock_read_all(int fd, void *buf, size_t n) {
     uint8_t *p = (uint8_t *)buf;
-    size_t done = 0u;
-    while (done < n) {
+    for (size_t done = 0u; done < n; ) {
         ssize_t r = read(fd, p + done, n - done);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return SF_ERR_IO;
-        }
+        if (r < 0) { if (errno == EINTR) continue; return SF_ERR_IO; }
         if (r == 0) return SF_ERR_IO;
         done += (size_t)r;
     }
@@ -436,7 +428,9 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
     uint32_t *__restrict__ out_ids, float *__restrict__ out_vals,
     uint32_t *__restrict__ peer_recv_base, const uint32_t *__restrict__ local_recv_base,
     uint32_t *__restrict__ peer_flag, uint32_t *__restrict__ local_flag, uint32_t *__restrict__ dev_epoch,
-    size_t slot_u32, uint32_t rows, uint32_t top_k, const uint32_t *__restrict__ d_top_k, uint32_t in_stride
+    size_t slot_u32, uint32_t rows, uint32_t top_k, const uint32_t *__restrict__ d_top_k, uint32_t in_stride,
+    uint32_t *__restrict__ dst_tok = nullptr, float *__restrict__ dst_lse = nullptr,
+    uint32_t *__restrict__ dst_ids = nullptr, float *__restrict__ dst_vals = nullptr
 ) {
     __shared__ uint32_t s_ep;
     if (threadIdx.x == 0) { s_ep = (*dev_epoch) + 1u; *dev_epoch = s_ep; }
@@ -485,12 +479,13 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
                 const bool pn = !(p_max == p_max), ln = !(l_max == l_max);
                 const bool p_wins = (pn || ln) ? (pn && (!ln || p_tok < l_tok))
                                                : (p_max > l_max || (p_max == l_max && p_tok < l_tok));
-                if (p_wins) out_tok[r] = p_tok;
+                if (dst_tok != nullptr) dst_tok[r] = p_wins ? p_tok : l_tok;
+                else if (p_wins) out_tok[r] = p_tok;
             }
             if (out_lse != nullptr && (d_top_k == nullptr || eff_k > 0u)) {
                 const double a = (double)out_lse[r], b = (double)__uint_as_float(rcv[2]);
                 const double hi = (a >= b) ? a : b, lo = (a >= b) ? b : a;
-                out_lse[r] = (float)(hi + log1p(exp(lo - hi)));
+                ((dst_lse != nullptr) ? dst_lse : out_lse)[r] = (float)(hi + log1p(exp(lo - hi)));
             }
             if (K > 0u) {
                 uint32_t i = 0u, j = 0u;
@@ -507,13 +502,19 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
             __syncthreads();
             if (threadIdx.x < 64u && r < rows) {
                 const size_t wbase = (size_t)r * eff_k;
+                uint32_t *w_ids = (dst_ids != nullptr) ? dst_ids : out_ids;
+                float *w_vals = (dst_vals != nullptr) ? dst_vals : out_vals;
                 for (uint32_t o = 0u; o < K; ++o) {
-                    out_ids[wbase + o] = s_ids[threadIdx.x][o];
-                    out_vals[wbase + o] = s_vals[threadIdx.x][o];
+                    w_ids[wbase + o] = s_ids[threadIdx.x][o];
+                    w_vals[wbase + o] = s_vals[threadIdx.x][o];
                 }
             }
         }
         if (r0 + 64u < rows) __syncthreads();
+    }
+    if (dst_tok != nullptr || dst_lse != nullptr || dst_ids != nullptr || dst_vals != nullptr) {
+        __syncthreads();
+        if (threadIdx.x == 0) __atomic_thread_fence(__ATOMIC_RELEASE);
     }
 }
 
@@ -552,12 +553,14 @@ __global__ void __launch_bounds__(256) q4_tp2_bcast_bf16_kernel(
 static inline void q4_tp2_merge_logits(
     const Q4Tp2Comm *comm, uint32_t *out_tok, const float *local_max, float *out_lse,
     uint32_t *out_ids, float *out_vals, uint32_t rows, uint32_t top_k, hipStream_t stream,
-    const uint32_t *d_top_k = nullptr, uint32_t in_stride = 0u
+    const uint32_t *d_top_k = nullptr, uint32_t in_stride = 0u,
+    uint32_t *dst_tok = nullptr, float *dst_lse = nullptr, uint32_t *dst_ids = nullptr, float *dst_vals = nullptr
 ) {
     if (comm == nullptr || !comm->enabled) return;
     q4_tp2_merge_logits_kernel<<<1, 256, 0, stream>>>(
         out_tok, local_max, out_lse, out_ids, out_vals, (uint32_t *)comm->peer_recv, (const uint32_t *)comm->local_recv,
-        comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->slot_bytes / sizeof(uint32_t), rows, top_k, d_top_k, in_stride);
+        comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->slot_bytes / sizeof(uint32_t), rows, top_k, d_top_k, in_stride,
+        dst_tok, dst_lse, dst_ids, dst_vals);
 }
 
 static inline void q4_tp2_bcast_bf16(const Q4Tp2Comm *comm, const uint16_t *src_bf16, uint16_t *dst_bf16, size_t n_u16, hipStream_t stream, uint32_t src_rank = 0u) {
@@ -577,10 +580,10 @@ static inline void q4_tp2_allreduce_f32_to_bf16(
     const Q4Tp2Comm *c, const float *in, uint16_t *out, uint32_t r, uint32_t h, hipStream_t s
 ) { (void)c; (void)in; (void)out; (void)r; (void)h; (void)s; }
 static inline void q4_tp2_merge_logits(
-    const Q4Tp2Comm *c, uint32_t *t, const float *m, float *l,
-    uint32_t *i, float *v, uint32_t r, uint32_t k, hipStream_t s,
-    const uint32_t *dk = nullptr, uint32_t is = 0u
-) { (void)c; (void)t; (void)m; (void)l; (void)i; (void)v; (void)r; (void)k; (void)s; (void)dk; (void)is; }
+    const Q4Tp2Comm *c, uint32_t *t, const float *m, float *l, uint32_t *i, float *v, uint32_t r, uint32_t k,
+    hipStream_t s, const uint32_t *dk = nullptr, uint32_t is = 0u, uint32_t *dt = nullptr, float *dl = nullptr,
+    uint32_t *di = nullptr, float *dv = nullptr
+) { (void)c; (void)t; (void)m; (void)l; (void)i; (void)v; (void)r; (void)k; (void)s; (void)dk; (void)is; (void)dt; (void)dl; (void)di; (void)dv; }
 static inline void q4_tp2_bcast_bf16(
     const Q4Tp2Comm *c, const uint16_t *src, uint16_t *dst, size_t n, hipStream_t s, uint32_t sr = 0u
 ) { (void)c; (void)src; (void)dst; (void)n; (void)s; (void)sr; }

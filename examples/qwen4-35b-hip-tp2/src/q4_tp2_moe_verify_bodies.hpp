@@ -283,18 +283,19 @@ __device__ __forceinline__ void gateup_fused_sk1_body(const GateUpVerifyArgs &a)
         });
 }
 
-/* WN=16, WK=1, NT=1 down verify (512T, 256 cols/WG, 2 WGs/CU = 32 waves/CU, 16.25 KiB LDS, 2x less xd + atomics, system-scope P2P release fence). */
+/* WN=16 (2x128 cols/WG = 256 cols/WG), WK=1 down verify (512T, 3 WGs/CU = 48 waves/CU, 16.5 KiB LDS,
+ * 2x less xd staging, 2x fewer flag/P2P atomics, FP16 y_out halves L2 traffic & kernel-end writeback!). */
 template <int K2_R, int K2_S>
 __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
     const int y = static_cast<int>(blockIdx.y);
     if (y >= a.work_meta[0]) return;
     const WorkItem it = unpack_work_item(a.work_items[y]);
-    const int nb_pair = static_cast<int>(blockIdx.x);
+    const int bx = static_cast<int>(blockIdx.x);
     const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x >> 5));
-    const int nb_half = wave >> 3;
+    const int half_wg = wave >> 3;
     const int wave_l = wave & 7;
-    const int nb = nb_pair * 2 + nb_half;
     const int lane = static_cast<int>(threadIdx.x & 31);
+    const int nb = bx * 2 + half_wg;
     const int col = nb * 128 + 4 * lane;
     const int my_p = item_load_p(it, a.members, a.slots, a.top_k, lane);
     const uint32_t *T = reinterpret_cast<const uint32_t *>(a.tp_d[it.e]);
@@ -337,19 +338,21 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
             if (h == hp) {
                 const int c = wave_l * 16 + m;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) sm.red[nb_half][i][c] = acc[i];
+                for (int i = 0; i < 8; ++i) sm.red[half_wg][i][c] = acc[i];
             }
             lds_barrier();
             const int r = hp * 8 + wave_l;
             if (r < it.sub) {
-                const float4 u0 = *reinterpret_cast<const float4 *>(&sm.red[nb_half][wave_l][4 * lane]);
+                const float4 u0 = *reinterpret_cast<const float4 *>(&sm.red[half_wg][wave_l][4 * lane]);
                 float v[4] = { u0.x, u0.y, u0.z, u0.w };
                 fwht128(v, lane);
                 const int pm = __shfl(my_p, r, 32);
                 const long long out_off = (long long)pm * a.D + col;
-                *reinterpret_cast<float4 *>(a.y_out + out_off) = make_float4(
+                float oy[4] = {
                     v[0] * kHadScale * sv[0], v[1] * kHadScale * sv[1],
-                    v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]);
+                    v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]
+                };
+                store4_h(a.y_out, out_off, oy);
             }
         }
     }
@@ -362,7 +365,7 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
             int done_row = -1;
             if (lane < it.sub) {
                 const int row = my_p / a.slots;
-                const int fidx = row * (a.D >> 8) + nb_pair;
+                const int fidx = row * (a.D >> 8) + bx;
                 const unsigned int prev =
                     __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                 if (static_cast<int>(prev) == a.slots - 1) {
@@ -387,21 +390,65 @@ __device__ __forceinline__ void down_verify_body_v2(const DownVerifyArgs &a) {
                 p2p_ep = __scoped_atomic_load_n(a.p2p_dev_epoch + 40u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
                 p2p_off = (size_t)(p2p_ep & 1u) * a.p2p_slot_u16 + (a.p2p_slot_u16 - 262144u);
             }
-            for (int di = wave_l; di < n_done; di += 8) {
-                const int row = sm.done_rows[di];
-                float acc_y[4] = { 0.f, 0.f, 0.f, 0.f };
-                for (int sl = 0; sl < a.slots; ++sl) {
-                    const float w = a.comb_wts[(long long)row * a.slots + sl];
-                    const float4 q = *gl(reinterpret_cast<const float4 *>(
-                        a.y_out + ((long long)row * a.slots + sl) * a.D + col));
-                    acc_y[0] += q.x * w; acc_y[1] += q.y * w; acc_y[2] += q.z * w; acc_y[3] += q.w * w;
+            if (n_done == 1) {
+                const int row = sm.done_rows[0];
+                lds_barrier();
+                float4 p4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (wave_l < a.slots) {
+                    const float w = a.comb_wts[(long long)row * a.slots + wave_l];
+                    float q[4];
+                    load4_h(a.y_out, ((long long)row * a.slots + wave_l) * a.D + col, q);
+                    p4 = make_float4(__fmul_rn(q[0], w), __fmul_rn(q[1], w), __fmul_rn(q[2], w), __fmul_rn(q[3], w));
                 }
-                store4_y(a.out, a.out_kind, (long long)row * a.D + col, acc_y);
-                if (a.p2p_peer_recv != nullptr) {
-                    const __half2 h0 = __floats2half2_rn(acc_y[0], acc_y[1]);
-                    const __half2 h1 = __floats2half2_rn(acc_y[2], acc_y[3]);
-                    *reinterpret_cast<uint2 *>(a.p2p_peer_recv + p2p_off + (size_t)row * (size_t)a.D + (size_t)col) =
-                        make_uint2(*reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
+                *reinterpret_cast<float4 *>(&sm.red[half_wg][wave_l][4 * lane]) = p4;
+                lds_barrier();
+                if (wave_l == 0) {
+                    float acc_y[4] = { p4.x, p4.y, p4.z, p4.w };
+                    const int n_par = (a.slots < 8) ? a.slots : 8;
+                    for (int w = 1; w < n_par; ++w) {
+                        const float4 v = *reinterpret_cast<const float4 *>(&sm.red[half_wg][w][4 * lane]);
+                        acc_y[0] = __fadd_rn(acc_y[0], v.x);
+                        acc_y[1] = __fadd_rn(acc_y[1], v.y);
+                        acc_y[2] = __fadd_rn(acc_y[2], v.z);
+                        acc_y[3] = __fadd_rn(acc_y[3], v.w);
+                    }
+                    for (int sl = 8; sl < a.slots; ++sl) {
+                        const float w = a.comb_wts[(long long)row * a.slots + sl];
+                        float q[4];
+                        load4_h(a.y_out, ((long long)row * a.slots + sl) * a.D + col, q);
+                        acc_y[0] = __fadd_rn(acc_y[0], __fmul_rn(q[0], w));
+                        acc_y[1] = __fadd_rn(acc_y[1], __fmul_rn(q[1], w));
+                        acc_y[2] = __fadd_rn(acc_y[2], __fmul_rn(q[2], w));
+                        acc_y[3] = __fadd_rn(acc_y[3], __fmul_rn(q[3], w));
+                    }
+                    store4_y(a.out, a.out_kind, (long long)row * a.D + col, acc_y);
+                    if (a.p2p_peer_recv != nullptr) {
+                        const __half2 h0 = __floats2half2_rn(acc_y[0], acc_y[1]);
+                        const __half2 h1 = __floats2half2_rn(acc_y[2], acc_y[3]);
+                        *reinterpret_cast<uint2 *>(a.p2p_peer_recv + p2p_off + (size_t)row * (size_t)a.D + (size_t)col) =
+                            make_uint2(*reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
+                    }
+                }
+            } else {
+                for (int di = wave_l; di < n_done; di += 8) {
+                    const int row = sm.done_rows[di];
+                    float acc_y[4] = { 0.f, 0.f, 0.f, 0.f };
+                    for (int sl = 0; sl < a.slots; ++sl) {
+                        const float w = a.comb_wts[(long long)row * a.slots + sl];
+                        float q[4];
+                        load4_h(a.y_out, ((long long)row * a.slots + sl) * a.D + col, q);
+                        acc_y[0] = __fadd_rn(acc_y[0], __fmul_rn(q[0], w));
+                        acc_y[1] = __fadd_rn(acc_y[1], __fmul_rn(q[1], w));
+                        acc_y[2] = __fadd_rn(acc_y[2], __fmul_rn(q[2], w));
+                        acc_y[3] = __fadd_rn(acc_y[3], __fmul_rn(q[3], w));
+                    }
+                    store4_y(a.out, a.out_kind, (long long)row * a.D + col, acc_y);
+                    if (a.p2p_peer_recv != nullptr) {
+                        const __half2 h0 = __floats2half2_rn(acc_y[0], acc_y[1]);
+                        const __half2 h1 = __floats2half2_rn(acc_y[2], acc_y[3]);
+                        *reinterpret_cast<uint2 *>(a.p2p_peer_recv + p2p_off + (size_t)row * (size_t)a.D + (size_t)col) =
+                            make_uint2(*reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
+                    }
                 }
             }
             if (a.p2p_peer_recv != nullptr) {

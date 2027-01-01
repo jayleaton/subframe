@@ -6,6 +6,7 @@
 #define Q4_TP2_P4_HELPERS_HPP
 
 #include "q4_tp2_p4_state.hpp"
+#include "q4_tp2_gdn_hc_api.hpp"
 
 #ifdef Q4_ENABLE_TP2
 static inline Q4Tp2P4State *q4_tp2_get_p4(const Q4Tp2Comm *comm) {
@@ -44,18 +45,10 @@ static inline SfStatus q4_tp2_clone_exl3_to_w128(
     Q4_HIP_CK(hipMalloc(&ns, s_bytes), err, err_cap);
     for (uint32_t n_base = 0u; n_base < src->N; n_base += chunk_n) {
         const uint32_t cur_n = ((src->N - n_base) < chunk_n) ? (src->N - n_base) : chunk_n;
-        q4_exl3_k8_fwht_k_kernel<<<dim3(cur_n >> 4u, nkb), 128, 0, stream>>>(
-            (const uint32_t *)src->w, (const uint16_t *)src->suh, *d_wtmp_cache, n_base, src->N, src->K
-        );
-        q4_tp2_fwht_n_inplace_k<<<dim3(cur_n >> 7u, src->K >> 5u), 128, 0, stream>>>(
-            *d_wtmp_cache, (const uint16_t *)src->svh, n_base, src->K
-        );
-        q4_tp2_row_amax_f32_to_f16_k<<<cur_n, 256, 0, stream>>>(
-            *d_wtmp_cache, (uint16_t *)ns, n_base, src->K
-        );
-        q4_tp2_pack_f32_to_w128_k<<<dim3(cur_n >> 4u, nkb), 128, 0, stream>>>(
-            *d_wtmp_cache, (uint4 *)nw, (const uint16_t *)ns, n_base, src->K
-        );
+        q4_exl3_k8_fwht_k_kernel<<<dim3(cur_n >> 4u, nkb), 128, 0, stream>>>((const uint32_t *)src->w, (const uint16_t *)src->suh, *d_wtmp_cache, n_base, src->N, src->K);
+        q4_tp2_fwht_n_inplace_k<<<dim3(cur_n >> 7u, src->K >> 5u), 128, 0, stream>>>(*d_wtmp_cache, (const uint16_t *)src->svh, n_base, src->K);
+        q4_tp2_row_amax_f32_to_f16_k<<<cur_n, 256, 0, stream>>>(*d_wtmp_cache, (uint16_t *)ns, n_base, src->K);
+        q4_tp2_pack_f32_to_w128_k<<<dim3(cur_n >> 4u, nkb), 128, 0, stream>>>(*d_wtmp_cache, (uint4 *)nw, (const uint16_t *)ns, n_base, src->K);
     }
     if (total_bytes != nullptr) *total_bytes += w_bytes + s_bytes;
     *out_w = nw; *out_sc = ns;
@@ -83,16 +76,12 @@ extern void q4_tp2_sp_ple_inject_gate_conv(
 
 static inline bool q4_tp2_can_sp_early_ple(const Q4Backend *be, uint32_t num_slots, uint32_t M) {
     if (!be->comm.enabled || !be->ple.enabled || num_slots != 1u) return false;
-    const uint32_t m_ev = (M + 1u) & ~1u;
-    if (M < 256u || m_ev > 8192u) return false;
+    const uint32_t m_ev = (M + 1u) & ~1u, half_M = m_ev >> 1u;
+    if (M < 256u || m_ev > 8192u || half_M < 128u || half_M > 4096u) return false;
     if (be->cfg.hidden_size != 2048u || be->cfg.hc_count != 4u) return false;
-    const uint32_t half_M = m_ev >> 1u;
-    if (half_M < 128u || half_M > 4096u) return false;
     if (((size_t)half_M * 2048u * sizeof(uint16_t)) > (be->comm.slot_bytes - (1024u * 1024u))) return false;
-    if (be->comm.local_mixed == nullptr || be->comm.peer_mixed == nullptr || be->comm.ag_tmp == nullptr) return false;
-    if (((size_t)m_ev * 2048u) > be->comm.mixed_slot_u16) return false;
-    if (be->layers[0].ahc.w10.dn_q == nullptr || be->final_hc.w10.dn_q == nullptr) return false;
-    return true;
+    if (!be->comm.local_mixed || !be->comm.peer_mixed || !be->comm.ag_tmp || ((size_t)m_ev * 2048u) > be->comm.mixed_slot_u16) return false;
+    return be->layers[0].ahc.w10.dn_q != nullptr && be->final_hc.w10.dn_q != nullptr;
 }
 
 static inline void q4_tp2_run_sp_ple_layer(
@@ -103,29 +92,21 @@ static inline void q4_tp2_run_sp_ple_layer(
     const size_t slot_u16 = be->comm.slot_bytes / sizeof(uint16_t);
     if (has_pending_ar && !rs_already_pushed) {
         const size_t n = (size_t)half_M * D;
-        uint32_t blocks = (uint32_t)(((n >> 3u) + 255u) / 256u);
-        if (blocks > 32u) blocks = 32u;
-        q4_tp2_push_sync_f16_kernel<<<blocks, 256u, 0, stream>>>(
-            be->d_branch_f32 + (size_t)(1u - be->comm.rank) * n, (uint16_t *)be->comm.peer_recv,
-            be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.dev_block_done,
-            slot_u16, n
-        );
+        uint32_t blocks = (uint32_t)(((n >> 3u) + 255u) / 256u); if (blocks > 32u) blocks = 32u;
+        q4_tp2_push_sync_f16_kernel<<<blocks, 256u, 0, stream>>>(be->d_branch_f32 + (size_t)(1u - be->comm.rank) * n, (uint16_t *)be->comm.peer_recv, be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.dev_block_done, slot_u16, n);
     }
-    const Q4DevProj *kvp = &be->ple.kv_proj;
-    void *kvo = be->d_ple_kv;
+    const Q4DevProj *kvp = &be->ple.kv_proj; void *kvo = be->d_ple_kv;
     if (!q4_tp2_try_dense_exl3<0>(be->d_ple_emb, &kvp, &kvo, 1u, half_M, &be->w10, stream))
         q4_project<0>(be->d_ple_emb, be->ple.kv_proj, be->d_ple_kv, be->d_xh, half_M, stream);
-    q4_tp2_sp_ple_inject_gate_conv(
-        be->d_branch_f32 + (size_t)r0_sp * D, (const uint16_t *)be->comm.local_recv,
-        (uint16_t *)be->comm.peer_recv, be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch,
-        be->comm.rank, slot_u16, half_M, is_odd, has_pending_ar, inj_cur, be->d_ple_kv,
-        be->ple.key_norm, be->ple.query_norm, be->ple.conv_norm, be->ple.conv_w,
-        be->d_ple_gated, be->d_ple_normed, be->slots[slot_id].ple_tail,
-        be->d_x_norm, be->d_hc_down, be->cfg.rms_norm_eps, stream
-    );
+    q4_tp2_sp_ple_inject_gate_conv(be->d_branch_f32 + (size_t)r0_sp * D, (const uint16_t *)be->comm.local_recv, (uint16_t *)be->comm.peer_recv, be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.rank, slot_u16, half_M, is_odd, has_pending_ar, inj_cur, be->d_ple_kv, be->ple.key_norm, be->ple.query_norm, be->ple.conv_norm, be->ple.conv_w, be->d_ple_gated, be->d_ple_normed, be->slots[slot_id].ple_tail, be->d_x_norm, be->d_hc_down, be->cfg.rms_norm_eps, stream);
 }
 #else
 static inline const void *const *q4_tp2_get_sh_w128(const Q4Tp2Comm *, uint32_t) { return nullptr; }
+template <int OUT_F32>
+static inline int q4_tp2_w128_dispatch_pq(
+    const int8_t *, const float *, const Q4DevProj *const *, void *const *,
+    uint32_t, uint32_t, hipStream_t, const void * = nullptr, const uint32_t * = nullptr
+) { return 0; }
 #endif
 
 static inline int q4_tp2_launch_attn_out(
@@ -157,6 +138,8 @@ static inline int q4_tp2_launch_attn_out(
             && next_hc.w10.dn_q != nullptr && be->w10.hc_work != nullptr
             && be->cfg.hc_count == 4u && be->cfg.hidden_size == 2048u) {
             const Q4Tp2W128P2p p2p{ (uint16_t *)be->comm.peer_recv, be->comm.peer_flag, be->comm.dev_epoch, be->comm.dev_block_done, be->comm.slot_bytes / sizeof(uint16_t) };
+            if (M <= 16u && pre_xq != nullptr && pre_xsc != nullptr && op->K == 2048u
+                && q4_tp2_w128_dispatch_pq<1>(pre_xq, pre_xsc, &op, &oo, 1u, M, stream, &p2p, d_actual_M)) return 1;
             if (q4_tp2_w128_dispatch<1>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream, &p2p, d_actual_M)) return 1;
         }
 #else
@@ -205,11 +188,11 @@ __global__ void __launch_bounds__(256) q4_tp2_ple_bcast_k(
                 } else {
                     while (__scoped_atomic_load_n(dev_epoch + 45u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) < ep)
                         __builtin_amdgcn_s_sleep(1);
-                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 }
             }
             __syncthreads();
         }
+        if (mapped_src != nullptr) __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const uint16_t *src16 = (mapped_src != nullptr) ? mapped_src : hbm_src;
         const uint4 *__restrict__ l_src = reinterpret_cast<const uint4 *>(src16);
         uint4 *__restrict__ p_dst = reinterpret_cast<uint4 *>(peer_recv_base + off);
@@ -241,6 +224,7 @@ __global__ void __launch_bounds__(256) q4_tp2_ple_bcast_k(
             }
         }
         __syncthreads();
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
         const uint4 *__restrict__ l_rcv = reinterpret_cast<const uint4 *>(local_recv_base + off);
         uint4 *__restrict__ l_dst = reinterpret_cast<uint4 *>(dst_bf16);
         for (size_t i = tid; i < n8; i += stride) l_dst[i] = l_rcv[i];
@@ -255,11 +239,18 @@ __global__ void __launch_bounds__(256) q4_tp2_ple_bcast_k(
     }
 }
 
-/* In-graph batched snapshot of gdn_conv + ple_tail for all verify slots (1 launch vs 16 D2D copies). */
+/* In-graph batched snapshot of gdn_conv + ple_tail + optional Rank-0 mapped in64 header copy. */
 __global__ void __launch_bounds__(256) q4_tp2_slot_snapshot_in64_k(
-    const Q4Tp2StepIn64 *__restrict__ in64,
+    const Q4Tp2StepIn64 *__restrict__ in64_map, Q4Tp2StepIn64 *__restrict__ in64_dst,
     uint32_t local_gdn_layers, uint32_t conv_le_u4, uint32_t ple_tail_u4
 ) {
+    const Q4Tp2StepIn64 *in64 = (in64_map != nullptr) ? in64_map : in64_dst;
+    if (in64_map != nullptr && blockIdx.x == 0u && blockIdx.y == 0u) {
+        const uint32_t hdr_u32 = (uint32_t)(offsetof(Q4Tp2StepIn64, ple_emb) >> 2u);
+        const uint32_t *ms = reinterpret_cast<const uint32_t *>(in64_map);
+        uint32_t *md = reinterpret_cast<uint32_t *>(in64_dst);
+        for (uint32_t i = threadIdx.x; i < hdr_u32; i += 256u) md[i] = ms[i];
+    }
     const uint32_t b = blockIdx.y;
     if (b >= in64->slot_meta.num_slots || ((in64->snap_mask >> b) & 1u) == 0u) return;
     const uint32_t bx = blockIdx.x;
@@ -391,23 +382,35 @@ static SfStatus q4_tp2_init_w128_and_p4(Q4Backend *be, char *err, size_t err_cap
                     s = SF_ERR_BACKEND;
                 }
             };
+            const unsigned int map_fl = (be->comm.rank == 0u) ? (hipHostMallocMapped | hipHostMallocCoherent) : 0u;
+            p4->r0_abs_idle = 1u;
             p4_ck(hipMalloc((void **)&p4->d_in64, sizeof(Q4Tp2StepIn64)));
-            if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_in64, sizeof(Q4Tp2StepIn64), 0));
+            if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_in64, sizeof(Q4Tp2StepIn64), map_fl));
+            if (s == SF_OK) {
+                memset(p4->h_in64, 0, offsetof(Q4Tp2StepIn64, ple_emb));
+                if (be->comm.rank == 0u && hipHostGetDevicePointer((void **)&p4->d_in64_map, p4->h_in64, 0) != hipSuccess) p4->d_in64_map = nullptr;
+            }
             if (s == SF_OK) p4_ck(hipMalloc((void **)&p4->d_out64, sizeof(Q4Tp2StepOut64)));
-            if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_out64, sizeof(Q4Tp2StepOut64), 0));
+            if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_out64, sizeof(Q4Tp2StepOut64), map_fl));
+            if (s == SF_OK && be->comm.rank == 0u && hipHostGetDevicePointer((void **)&p4->d_out64_map, p4->h_out64, 0) != hipSuccess) p4->d_out64_map = nullptr;
             if (s == SF_OK) p4_ck(hipMalloc((void **)&p4->d_df_out, sizeof(Q4Tp2DfOut64)));
-            if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_df_out, sizeof(Q4Tp2DfOut64), 0));
+            if (s == SF_OK) p4_ck(hipHostMalloc((void **)&p4->h_df_out, sizeof(Q4Tp2DfOut64), map_fl));
+            if (s == SF_OK && be->comm.rank == 0u && hipHostGetDevicePointer((void **)&p4->d_df_out_map, p4->h_df_out, 0) != hipSuccess) p4->d_df_out_map = nullptr;
+            if (s == SF_OK) p4_ck(hipMalloc((void **)&p4->w128_xq, (size_t)16u * 2048u));
+            if (s == SF_OK) p4_ck(hipMalloc((void **)&p4->w128_xsc, (size_t)64u * 16u * sizeof(float)));
+            if (s == SF_OK) p4_ck(hipMalloc((void **)&p4->d_router_part, (size_t)64u * 16u * 260u * sizeof(float)));
+            if (s == SF_OK) p4_ck(hipMemsetAsync(p4->w128_xq, 0, (size_t)16u * 2048u, be->stream));
+            if (s == SF_OK) p4_ck(hipMemsetAsync(p4->w128_xsc, 0, (size_t)64u * 16u * sizeof(float), be->stream));
+            if (s == SF_OK) p4_ck(hipMemsetAsync(p4->d_router_part, 0, (size_t)64u * 16u * 260u * sizeof(float), be->stream));
             if (s == SF_OK) p4_ck(hipMemsetAsync(p4->d_in64, 0, sizeof(Q4Tp2StepIn64), be->stream));
             if (s == SF_OK && be->comm.rank == 0u) {
                 if (hipHostMalloc((void **)&p4->h_ple_ready, 64u, hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess) {
                     *p4->h_ple_ready = 0u;
-                    if (hipHostGetDevicePointer((void **)&p4->d_ple_ready, p4->h_ple_ready, 0) != hipSuccess)
-                        p4->d_ple_ready = nullptr;
+                    if (hipHostGetDevicePointer((void **)&p4->d_ple_ready, p4->h_ple_ready, 0) != hipSuccess) p4->d_ple_ready = nullptr;
                 }
                 if (hipHostMalloc((void **)&p4->h_ple_mapped, (size_t)64u * 2048u * 2u, hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess) {
                     memset(p4->h_ple_mapped, 0, (size_t)64u * 2048u * 2u);
-                    if (hipHostGetDevicePointer((void **)&p4->d_ple_mapped, p4->h_ple_mapped, 0) != hipSuccess)
-                        p4->d_ple_mapped = nullptr;
+                    if (hipHostGetDevicePointer((void **)&p4->d_ple_mapped, p4->h_ple_mapped, 0) != hipSuccess) p4->d_ple_mapped = nullptr;
                 }
             }
             if (s == SF_OK && be->comm.rank != 0u) {
@@ -415,26 +418,21 @@ static SfStatus q4_tp2_init_w128_and_p4(Q4Backend *be, char *err, size_t err_cap
                 (void)hipHostMalloc(&p4->h_cm_r1_ring, 4u * sizeof(Q4SlotCommitMeta), 0);
             }
             for (uint32_t i = 0u; i < be->cfg.num_layers && s == SF_OK; ++i) {
-                if (p4->sh_w128[i][0] != nullptr) continue;
                 const Q4DevMoe &m = be->layers[i].moe;
-                if (m.sh_gate_proj.kind == Q4_PROJ_EXL3 && m.sh_gate_proj.k_bits == 8u
-                    && m.sh_up_proj.kind == Q4_PROJ_EXL3 && m.sh_up_proj.k_bits == 8u
-                    && m.sh_down_proj.kind == Q4_PROJ_EXL3 && m.sh_down_proj.k_bits == 8u) {
-                    s = q4_tp2_clone_exl3_to_w128(&m.sh_gate_proj, &p4->sh_w128[i][0], &p4->sh_w128[i][1],
-                        &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
-                    if (s == SF_OK)
-                        s = q4_tp2_clone_exl3_to_w128(&m.sh_up_proj, &p4->sh_w128[i][2], &p4->sh_w128[i][3],
-                            &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
-                    if (s == SF_OK)
-                        s = q4_tp2_clone_exl3_to_w128(&m.sh_down_proj, &p4->sh_w128[i][4], &p4->sh_w128[i][5],
-                            &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+                if (p4->router_w_packed[i] == nullptr && m.router257.w != nullptr && m.router257.kind == Q4_PROJ_F16 && m.router257.N == 257u && m.router257.K == 2048u) {
+                    const size_t rb = (size_t)257u * 2048u * sizeof(uint16_t);
+                    p4_ck(hipMalloc((void **)&p4->router_w_packed[i], rb));
+                    if (s == SF_OK) { q4_tp2_pack_router_w_k<<<dim3(64u, 16u), 32u, 0, be->stream>>>((const uint16_t *)m.router257.w, p4->router_w_packed[i]); be->weight_vram_bytes += rb; }
+                }
+                if (p4->sh_w128[i][0] != nullptr) continue;
+                if (m.sh_gate_proj.kind == Q4_PROJ_EXL3 && m.sh_gate_proj.k_bits == 8u && m.sh_up_proj.kind == Q4_PROJ_EXL3 && m.sh_up_proj.k_bits == 8u && m.sh_down_proj.kind == Q4_PROJ_EXL3 && m.sh_down_proj.k_bits == 8u) {
+                    s = q4_tp2_clone_exl3_to_w128(&m.sh_gate_proj, &p4->sh_w128[i][0], &p4->sh_w128[i][1], &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+                    if (s == SF_OK) s = q4_tp2_clone_exl3_to_w128(&m.sh_up_proj, &p4->sh_w128[i][2], &p4->sh_w128[i][3], &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
+                    if (s == SF_OK) s = q4_tp2_clone_exl3_to_w128(&m.sh_down_proj, &p4->sh_w128[i][4], &p4->sh_w128[i][5], &d_wtmp, &d_wtmp_cap, &be->weight_vram_bytes, be->stream, err, err_cap);
                 }
             }
-            if (s == SF_OK && be->head_screen.ready && be->head_screen.N == 124160u && be->head_screen.K == 2048u && be->head_screen.halves == 16u) {
-                (void)q4_tp2_df_build_r1_hi(&be->head_screen, &p4->df_r1_hi,
-                    be->comm.peer_recv, be->comm.local_recv, be->comm.peer_flag, be->comm.local_flag,
-                    be->comm.slot_bytes, be->comm.rank, &be->weight_vram_bytes, be->stream);
-            }
+            if (s == SF_OK && be->head_screen.ready && be->head_screen.N == 124160u && be->head_screen.K == 2048u && be->head_screen.halves == 16u)
+                (void)q4_tp2_df_build_r1_hi(&be->head_screen, &p4->df_r1_hi, be->comm.peer_recv, be->comm.local_recv, be->comm.peer_flag, be->comm.local_flag, be->comm.slot_bytes, be->comm.rank, &be->weight_vram_bytes, be->stream);
         }
     }
     if (d_wtmp != nullptr) {
@@ -445,6 +443,86 @@ static SfStatus q4_tp2_init_w128_and_p4(Q4Backend *be, char *err, size_t err_cap
 }
 #endif
 
+extern void q4_tp2_hc_ar_w128_pushed(void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out, int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed, void *hc_work, float eps, uint16_t *peer_recv_base, const uint16_t *local_recv_base, uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done, uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, int no_ar, const uint32_t *d_actual_M, uint16_t *const *tap_rings, const uint32_t *tap_pos, uint32_t tap_slot, int8_t *mixed_q, float *mixed_sc, const void *const *pw, const uint16_t *const *psc, uint16_t *const *py, const uint32_t *pN, uint32_t pcount, uint32_t *ahc_done, hipStream_t stream);
+
+static inline bool q4_tp2_try_fused_ahc_w128(
+    Q4Backend *be, const Q4DevLayer &L, uint32_t M, int has_pending_ar, int rs_already_pushed, int have_pending_branch,
+    uint16_t *h_cur, uint16_t **inj_cur, uint16_t **inj_alt, uint16_t **mixed_out,
+    const uint32_t *d_act_m, uint16_t *const *tap_rings, const uint32_t *tap_pos, uint32_t tap_slot,
+    int8_t *pq_xq, float *pq_xsc, hipStream_t stream
+) {
+    const int no_ar = (!has_pending_ar && !have_pending_branch && tap_rings == nullptr) ? 1 : 0;
+    if ((!has_pending_ar && !no_ar) || !be->comm.enabled || M < 2u || M > 16u || pq_xq == nullptr || pq_xsc == nullptr
+        || L.ahc.w10.dn_q == nullptr || be->w10.hc_work == nullptr || be->w10.exl3_flags == nullptr
+        || be->comm.hc_x_q == nullptr || be->cfg.hc_count != 4u || be->cfg.hidden_size != 2048u) return false;
+    const Q4DevProj *ps[4]; uint16_t *ys[4]; uint32_t cnt = 0u;
+    if (!L.is_full_attn) { ps[0] = &L.gdn.in_qkv; ys[0] = be->d_qkv; ps[1] = &L.gdn.in_z; ys[1] = be->d_z; cnt = 2u; }
+    else { ps[0] = &L.qsa.q_proj; ys[0] = be->d_qkv; ps[1] = &L.qsa.k_proj; ys[1] = be->d_z; ps[2] = &L.qsa.v_proj; ys[2] = be->d_z + (size_t)M * be->qsa_kv_heads * 256u; ps[3] = &L.qsa.idx_qkv; ys[3] = be->d_idx_qkv; cnt = 4u; }
+    const void *pw[4]; const uint16_t *psc[4]; uint32_t pN[4];
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (ps[i]->kind != Q4_TP2_PROJ_INT8_W128 || ps[i]->K != 2048u || (ps[i]->N & 31u) != 0u) return false;
+        pw[i] = ps[i]->w; psc[i] = (const uint16_t *)ps[i]->suh; pN[i] = ps[i]->N;
+    }
+    q4_tp2_hc_ar_w128_pushed(h_cur, be->d_branch_f32, *inj_cur, be->d_x_norm, be->comm.hc_x_q, be->comm.hc_x_sc,
+        L.ahc.hc_norm, &L.ahc.w10, be->d_hc_act, L.ahc.has_inject ? *inj_alt : nullptr, be->d_mixed, be->w10.hc_work,
+        be->cfg.rms_norm_eps, (uint16_t *)be->comm.peer_recv, (const uint16_t *)be->comm.local_recv,
+        be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.dev_block_done,
+        be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t), M, rs_already_pushed, no_ar, d_act_m,
+        tap_rings, tap_pos, tap_slot, pq_xq, pq_xsc, pw, psc, ys, pN, cnt, &be->w10.exl3_flags[16348u], stream);
+    if (L.ahc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
+    *mixed_out = be->d_mixed;
+    return true;
+}
+
+extern void q4_tp2_hc_ar_norm_gates_mix_iu8_router(void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out, int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed, void *hc_work, float eps, uint16_t *peer_recv_base, const uint16_t *local_recv_base, uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done, uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M, const uint16_t *w_router_packed, float *router_part, float *router_y_out, Q4W10Scratch *sc, const int8_t *out_x_q, const float *out_x_sc, const void *out_w, const uint16_t *out_sc, hipStream_t stream);
+extern void q4_tp2_w10_moe_verify_routed(const void *x_bf16, const Q4W10MoeTable *tbl, void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k, Q4W10Scratch *sc, uint16_t *p2p_peer_recv, uint32_t *p2p_peer_flag, uint32_t *p2p_dev_epoch, uint32_t *p2p_block_done, size_t p2p_slot_u16, const uint32_t *d_actual_M, hipStream_t stream);
+
+static inline bool q4_tp2_can_fused_mhc_moe(const Q4Backend *be, const Q4DevLayer &L, uint32_t li, uint32_t M) {
+    const Q4Tp2P4State *p4 = q4_tp2_get_p4(&be->comm);
+    return (M >= 2u && M <= 16u && be->comm.enabled && L.moe.w10.ready && be->w10.arena != nullptr
+        && p4 != nullptr && p4->d_router_part != nullptr && p4->router_w_packed[li] != nullptr
+        && q4_tp2_moe_verify_ok(L.moe.w10, be->sh_inter_local) && be->cfg.num_experts == 256u
+        && L.mhc.w10.dn_q != nullptr && be->w10.hc_work != nullptr && be->w10.exl3_flags != nullptr
+        && be->comm.hc_x_q != nullptr && be->cfg.hc_count == 4u && be->cfg.hidden_size == 2048u);
+}
+
+static inline bool q4_tp2_try_fused_mhc_moe_verify(
+    Q4Backend *be, const Q4DevLayer &L, uint32_t li, uint32_t M, int want_logits, int have_attn_rs,
+    uint16_t *h_cur, uint16_t **inj_cur, uint16_t **inj_alt, uint16_t **mixed_out, int *have_rs_pushed,
+    const uint32_t *d_act_m, const int8_t *out_xq, const float *out_xsc, const Q4DevProj *out_op,
+    const Q4Tp2GdnPhaseArgs *gdn_phase, hipStream_t stream
+) {
+    if (!q4_tp2_can_fused_mhc_moe(be, L, li, M)) return false;
+    const Q4Tp2P4State *p4 = q4_tp2_get_p4(&be->comm);
+    const size_t su16 = be->comm.slot_bytes / sizeof(uint16_t);
+    if (gdn_phase != nullptr && M <= 8u && out_op != nullptr) {
+        q4_tp2_hc_gdn_out_router_m8(gdn_phase, h_cur, be->d_branch_f32, *inj_cur, be->d_x_norm,
+            be->comm.hc_x_q, be->comm.hc_x_sc, L.mhc.hc_norm, &L.mhc.w10, be->d_hc_act, L.mhc.has_inject ? *inj_alt : nullptr,
+            be->d_mixed, be->w10.hc_work, be->cfg.rms_norm_eps, (uint16_t *)be->comm.peer_recv, (const uint16_t *)be->comm.local_recv,
+            be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.dev_block_done, be->comm.rank, su16, M, d_act_m,
+            p4->router_w_packed[li], p4->d_router_part, be->d_router_logits, &be->w10, out_op->w, (const uint16_t *)out_op->suh, stream);
+    } else {
+        q4_tp2_hc_ar_norm_gates_mix_iu8_router(h_cur, be->d_branch_f32, *inj_cur, be->d_x_norm,
+            be->comm.hc_x_q, be->comm.hc_x_sc, L.mhc.hc_norm, &L.mhc.w10, be->d_hc_act, L.mhc.has_inject ? *inj_alt : nullptr,
+            be->d_mixed, be->w10.hc_work, be->cfg.rms_norm_eps, (uint16_t *)be->comm.peer_recv, (const uint16_t *)be->comm.local_recv,
+            be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.dev_block_done, be->comm.rank, su16, M, have_attn_rs, d_act_m,
+            p4->router_w_packed[li], p4->d_router_part, be->d_router_logits, &be->w10, out_xq, out_xsc, out_op ? out_op->w : nullptr, out_op ? (const uint16_t *)out_op->suh : nullptr, stream);
+    }
+    if (L.mhc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
+    *mixed_out = be->d_mixed;
+    const bool next_is_ple = (be->ple.enabled && (li + 1u) == be->ple.layer_id);
+    const bool next_hc_ok = (li + 1u < be->cfg.num_layers) ? (be->layers[li + 1u].ahc.w10.dn_q != nullptr)
+        : (want_logits && be->has_lm_head && be->final_hc.w10.dn_q != nullptr);
+    const bool fuse_p2p = (!next_is_ple && next_hc_ok);
+    q4_tp2_w10_moe_verify_routed(
+        be->d_mixed, &L.moe.w10, be->d_branch_f32, 1, M, be->cfg.hidden_size, be->cfg.num_experts, 8u, &be->w10,
+        fuse_p2p ? (uint16_t *)be->comm.peer_recv : nullptr, fuse_p2p ? be->comm.peer_flag : nullptr,
+        fuse_p2p ? be->comm.dev_epoch : nullptr, fuse_p2p ? be->comm.dev_block_done : nullptr,
+        fuse_p2p ? (be->comm.slot_bytes / sizeof(uint16_t)) : 0u, d_act_m, stream);
+    *have_rs_pushed = fuse_p2p ? 1 : 0;
+    return true;
+}
+
 static inline void q4_tp2_run_fallback_ple_layer(
     Q4Backend *be, const Q4DevHc &ahc, const uint32_t *slot_ids, const uint32_t *row_counts,
     uint32_t num_slots, uint32_t M, uint32_t meta_ns, int is_tp2, int use_meta, int is_verify,
@@ -454,24 +532,19 @@ static inline void q4_tp2_run_fallback_ple_layer(
     const uint32_t D = be->cfg.hidden_size;
     if (*have_pending_branch) {
         q4_hc_norm_inject_kernel<0><<<dim3(be->cfg.hc_count, M), 256u, 0, stream>>>(
-            h_cur, be->d_branch_bf16, inj_cur, be->d_x_norm,
-            ahc.hc_norm, be->cfg.hc_count, D, be->cfg.rms_norm_eps);
+            h_cur, be->d_branch_bf16, inj_cur, be->d_x_norm, ahc.hc_norm, be->cfg.hc_count, D, be->cfg.rms_norm_eps);
         *have_pending_branch = 0;
     }
 #ifdef Q4_ENABLE_TP2
     if (is_tp2) {
         if (M > 64u)
-            q4_tp2_bcast_bf16_large(ple_emb_ptr, ple_emb_ptr,
-                (uint16_t *)be->comm.peer_recv, (const uint16_t *)be->comm.local_recv,
+            q4_tp2_bcast_bf16_large(ple_emb_ptr, ple_emb_ptr, (uint16_t *)be->comm.peer_recv, (const uint16_t *)be->comm.local_recv,
                 be->comm.peer_flag, be->comm.local_flag, be->comm.dev_epoch, be->comm.dev_block_done,
                 be->comm.rank, be->comm.slot_bytes / sizeof(uint16_t), (size_t)M * D, stream);
         else {
             const Q4Tp2P4State *p4 = q4_tp2_get_p4(&be->comm);
-            const bool r0_map = (be->comm.rank == 0u && p4 != nullptr && p4->d_ple_ready != nullptr
-                                 && p4->d_in64 != nullptr && p4->d_ple_mapped != nullptr
-                                 && ple_emb_ptr == p4->d_in64->ple_emb);
-            const uint32_t bcast_wgs = (M <= 8u) ? 16u : 32u;
-            q4_tp2_ple_bcast_k<<<bcast_wgs, 256u, 0, stream>>>(
+            const bool r0_map = (be->comm.rank == 0u && p4 && p4->d_ple_ready && p4->d_in64 && p4->d_ple_mapped && ple_emb_ptr == p4->d_in64->ple_emb);
+            q4_tp2_ple_bcast_k<<<(M <= 8u) ? 16u : 32u, 256u, 0, stream>>>(
                 ple_emb_ptr, r0_map ? p4->d_ple_mapped : nullptr, ple_emb_ptr,
                 r0_map ? p4->d_ple_ready : nullptr, r0_map ? &p4->d_in64->ple_epoch : nullptr,
                 (uint16_t *)be->comm.peer_recv, (const uint16_t *)be->comm.local_recv,
@@ -494,17 +567,22 @@ static inline void q4_tp2_run_fallback_ple_layer(
         if (is_verify) q4_ple_conv_meta_kernel<1><<<pg, 256u, 0, stream>>>(be->d_ple_normed, be->ple.conv_w, be->d_ple_gated, h_cur, slot_meta_ptr, wide, Q4_MAX_VERIFY_ROWS);
         else q4_ple_conv_meta_kernel<0><<<pg, 256u, 0, stream>>>(be->d_ple_normed, be->ple.conv_w, be->d_ple_gated, h_cur, slot_meta_ptr, wide, Q4_MAX_VERIFY_ROWS);
     } else {
-        uint32_t ro = 0u;
-        for (uint32_t b = 0u; b < num_slots; ++b) {
+        for (uint32_t b = 0u, ro = 0u; b < num_slots; ro += row_counts[b++]) {
             Q4HipSlot *sl = &be->slots[slot_ids[b]]; uint32_t rc = row_counts[b];
             (void)hipMemcpyAsync(be->d_ple_conv_in, sl->ple_tail, (size_t)9u * wide * 2u, hipMemcpyDeviceToDevice, stream);
             (void)hipMemcpyAsync(be->d_ple_conv_in + (size_t)9u * wide, be->d_ple_normed + (size_t)ro * wide, (size_t)rc * wide * 2u, hipMemcpyDeviceToDevice, stream);
-            q4_ple_conv_kernel<<<(uint32_t)(((size_t)rc * wide + 255u) / 256u), 256u, 0, stream>>>(
-                be->d_ple_conv_in, be->ple.conv_w, be->d_ple_gated + (size_t)ro * wide, h_cur + (size_t)ro * wide, rc, wide, 4u, 3u);
+            q4_ple_conv_kernel<<<(uint32_t)(((size_t)rc * wide + 255u) / 256u), 256u, 0, stream>>>(be->d_ple_conv_in, be->ple.conv_w, be->d_ple_gated + (size_t)ro * wide, h_cur + (size_t)ro * wide, rc, wide, 4u, 3u);
             (void)hipMemcpyAsync(sl->ple_tail, be->d_ple_conv_in + (size_t)rc * wide, (size_t)9u * wide * 2u, hipMemcpyDeviceToDevice, stream);
-            ro += rc;
         }
     }
 }
+
+extern void q4_tp2_w10_qsa_prep_and_decode_meta(const void *q_in, const void *k_in, const void *v_in, const void *idx_qkv, const float *q_norm, const float *k_norm, const float *iq_norm, const float *ik_norm, const uint32_t *pos, float *q_f32, float *idx_q_f32, const void *slot_meta_ptr, size_t kv_l, size_t idx_rl, size_t idx_pl, void *out_bf16, uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t idx_heads, uint32_t rotary, uint32_t max_seq, int is_sparse, float scale, float theta, float eps, Q4W10Scratch *sc, int8_t *attn_xq, float *attn_xsc, hipStream_t stream);
+#ifdef Q4_ENABLE_TP2
+extern void q4_tp2_w10_moe_router_verify(const uint16_t *w_router_f16, float *router_out_f32, const void *x_bf16, const Q4W10MoeTable *tbl, void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k, Q4W10Scratch *sc, uint16_t *p2p_peer_recv, uint32_t *p2p_peer_flag, uint32_t *p2p_dev_epoch, uint32_t *p2p_block_done, size_t p2p_slot_u16, const uint32_t *d_actual_M, hipStream_t stream);
+extern void q4_tp2_hc_ar_norm_gates_mix_iu8_pushed(void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out, int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed, void *hc_work, float eps, uint16_t *peer_recv_base, const uint16_t *local_recv_base, uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done, uint32_t rank, size_t slot_u16, uint32_t rows, int already_pushed, const uint32_t *d_actual_M, uint16_t *const *tap_rings, const uint32_t *tap_pos, uint32_t tap_slot, int8_t *mixed_q, float *mixed_sc, hipStream_t stream);
+extern void q4_tp2_fast_logits_topk_devk(const float *logits, float *part_max, uint32_t *part_idx, double *part_sum, uint32_t *out_tok, float *out_max, float *out_lse, uint32_t *out_ids, float *out_vals, uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k, const uint32_t *d_top_k, Q4W10Scratch *sc, hipStream_t stream);
+extern int q4_tp2_head_screen_step_devk(const Q4W10HeadScreen *h, const void *x_bf16, float *y_scratch, uint32_t *out_tokens, float *out_max, float *out_lse, uint32_t *out_top_ids, float *out_top_vals, uint32_t rows, uint32_t top_k, const uint32_t *d_top_k, uint32_t vocab_start, const Q4W10HeadTp2Peer *tp2, hipStream_t stream);
+#endif
 
 #endif /* Q4_TP2_P4_HELPERS_HPP */

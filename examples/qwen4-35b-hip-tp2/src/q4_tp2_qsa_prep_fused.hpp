@@ -44,8 +44,8 @@ __global__ void __launch_bounds__(256) q4_tp2_qsa_prep_meta_fused_k(
         float y = s_v[d];
         if (d < rotary) {
             const uint32_t f = (d < half) ? d : (d - half);
-            const float ang = (float)p / powf(theta, (float)f / (float)half);
-            const float c = cosf(ang), s = sinf(ang);
+            const float ang = (float)p * exp2f(-log2f(theta) * ((float)f / (float)half));
+            float s, c; __sincosf(ang, &s, &c);
             y = (d < half) ? (s_v[f] * c - s_v[f + half] * s) : (s_v[f] * s + s_v[f + half] * c);
         }
         const uint16_t y16 = float_to_bf16(y);
@@ -95,8 +95,8 @@ __global__ void __launch_bounds__(256) q4_tp2_qsa_prep_meta_fused_k(
             float y = s_v[d];
             if (d < rotary) {
                 const uint32_t f = (d < half) ? d : (d - half);
-                const float ang = (float)(pb * 4u) / powf(theta, (float)f / (float)half);
-                const float c = cosf(ang), s = sinf(ang);
+                const float ang = (float)(pb * 4u) * exp2f(-log2f(theta) * ((float)f / (float)half));
+                float s, c; __sincosf(ang, &s, &c);
                 y = (d < half) ? (s_v[f] * c - s_v[f + half] * s) : (s_v[f] * s + s_v[f + half] * c);
             }
             (meta->qsa_idx_pool[b] + idx_pl)[(size_t)pb * 128u + d] = float_to_bf16(y);

@@ -50,7 +50,7 @@ extern int q4_tp2_head_screen_draft_topk(
     const Q4W10HeadScreen *h, const void *x_bf16, float *y_scratch,
     float *out_max, uint32_t *out_top_ids, float *out_top_vals,
     uint32_t rows, uint32_t top_k, uint32_t vocab_start, int narrow,
-    const void *opt_r1_hi, hipStream_t stream);
+    const void *opt_r1_hi, hipStream_t stream, uint32_t *sync_flag = nullptr, int xh_pre_rotated = 0);
 extern void q4_tp2_allgather_split_bf16(
     const uint16_t *my_src, uint16_t *dst_full,
     uint16_t *peer_recv_base, const uint16_t *local_recv_base,
@@ -189,9 +189,10 @@ extern "C" SfStatus q4_backend_draft_load(
         const uint32_t I = dr->cfg.intermediate_size;
         const uint32_t C = Q4_TAP_RING_ROWS;
     auto am = [&](auto **p, size_t n) -> SfStatus { return hip_ck(hipMalloc((void **)p, n * sizeof(**p))); };
-        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_prop_args, sizeof(Q4DfProposeArgs), 0))) != SF_OK
+        const unsigned int prop_fl = (be->topo.tp_rank == 0u) ? (hipHostMallocMapped | hipHostMallocCoherent) : 0u;
+        if ((s = hip_ck(hipHostMalloc((void **)&dr->h_prop_args, sizeof(Q4DfProposeArgs), prop_fl))) != SF_OK
             || (s = hip_ck(hipMalloc((void **)&dr->d_prop_args, sizeof(Q4DfProposeArgs)))) != SF_OK
-            || (s = hip_ck(hipHostMalloc((void **)&dr->h_abs_args, sizeof(Q4DfAbsorbArgs), 0))) != SF_OK
+            || (s = hip_ck(hipHostMalloc((void **)&dr->h_abs_args, sizeof(Q4DfAbsorbArgs), prop_fl))) != SF_OK
             || (s = hip_ck(hipMalloc((void **)&dr->d_abs_args, sizeof(Q4DfAbsorbArgs)))) != SF_OK
             || (s = hip_ck(hipHostMalloc((void **)&dr->h_absorb_start, 4u, 0))) != SF_OK
             || (s = am(&dr->d_absorb_start, 1u)) != SF_OK || (s = am(&dr->d_pos, C)) != SF_OK
@@ -206,6 +207,16 @@ extern "C" SfStatus q4_backend_draft_load(
             || (s = am(&dr->d_draft_out, be->max_logit_rows)) != SF_OK || (s = am(&dr->d_conf_out, be->max_logit_rows)) != SF_OK
             || (s = hip_ck(hipHostMalloc((void **)&dr->h_draft_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK
             || (s = hip_ck(hipHostMalloc((void **)&dr->h_conf_out, (size_t)be->max_logit_rows * 4u, 0))) != SF_OK) goto fail;
+        memset(dr->h_prop_args, 0, sizeof(Q4DfProposeArgs));
+        memset(dr->h_abs_args, 0, sizeof(Q4DfAbsorbArgs));
+#ifdef Q4_ENABLE_TP2
+        Q4Tp2P4State *p4_dl = static_cast<Q4Tp2P4State *>(be->comm.p4_state);
+        if (be->topo.tp_rank == 0u && p4_dl != nullptr) {
+            if (hipHostGetDevicePointer(&p4_dl->d_prop_map, dr->h_prop_args, 0) != hipSuccess) p4_dl->d_prop_map = nullptr;
+            if (hipHostGetDevicePointer(&p4_dl->d_abs_map, dr->h_abs_args, 0) != hipSuccess) p4_dl->d_abs_map = nullptr;
+            p4_dl->r0_abs_idle = 1u;
+        }
+#endif
     }
 
     dr->active = 1u;
@@ -222,15 +233,17 @@ fail:
 }
 
 static inline void q4_tp2_df_lm_head_topk(
-    Q4Backend *be, Q4DrafterBe *dr, const uint16_t *df_in, uint32_t draft_rows, uint32_t tk, int narrow, hipStream_t stream
+    Q4Backend *be, Q4DrafterBe *dr, const uint16_t *df_in, uint32_t draft_rows, uint32_t tk, int narrow, hipStream_t stream,
+    int xh_pre_rotated = 0
 ) {
 #ifdef Q4_ENABLE_TP2
     const Q4Tp2P4State *p4_h = static_cast<const Q4Tp2P4State *>(be->comm.p4_state);
     const void *r1h = (p4_h != nullptr && p4_h->df_r1_hi.ready) ? (const void *)&p4_h->df_r1_hi : nullptr;
+    uint32_t *df_pf = (be->w10.exl3_flags != nullptr) ? &be->w10.exl3_flags[16376u] : nullptr;
     if (q4_tp2_head_screen_draft_topk(&be->head_screen, df_in, be->d_logits, be->d_out_max,
-            be->d_out_top_ids, be->d_out_top_vals, draft_rows, tk, be->vocab_start, narrow, r1h, stream)) return;
+            be->d_out_top_ids, be->d_out_top_vals, draft_rows, tk, be->vocab_start, narrow, r1h, stream, df_pf, xh_pre_rotated)) return;
 #else
-    (void)narrow;
+    (void)narrow; (void)xh_pre_rotated;
 #endif
     const Q4DevProj *df_lmp = (dr->lm_head_i4.kind != Q4_PROJ_NONE) ? &dr->lm_head_i4 : &be->lm_head;
     void *lmo = be->d_logits;
@@ -263,8 +276,9 @@ static void q4_df_launch_propose_body(
     const uint32_t my_slots = split ? (is_r0 ? s0 : s1) : ((is_r0 || tp2_s1) ? num_slots : 0u);
     const uint32_t my_total_rows = my_slots * block_rows;
 
+    bool xh_pre_rotated = false;
     if (dr->active && my_slots > 0u) {
-        q4_tp2_df_run_propose_layers(be, dr, my_slots, block_rows, my_total_rows, tp2_s1, stream);
+        xh_pre_rotated = q4_tp2_df_run_propose_layers(be, dr, my_slots, block_rows, my_total_rows, tp2_s1, narrow, tk, stream);
     }
 
     const uint16_t *df_out = (is_r0 || tp2_s1) ? dr->d_xn : be->d_logit_in;
@@ -278,7 +292,7 @@ static void q4_df_launch_propose_body(
     } else if (is_tp2 && !tp2_s1) {
         q4_tp2_bcast_bf16(&be->comm, is_r0 ? dr->d_xn : nullptr, is_r0 ? nullptr : be->d_logit_in, (size_t)draft_rows * D, stream);
     }
-    q4_tp2_df_lm_head_topk(be, dr, df_out, draft_rows, tk, narrow, stream);
+    q4_tp2_df_lm_head_topk(be, dr, df_out, draft_rows, tk, narrow, stream, xh_pre_rotated ? 1 : 0);
     if (is_tp2)
         q4_tp2_merge_logits(&be->comm, nullptr, be->d_out_max, nullptr, be->d_out_top_ids, be->d_out_top_vals, draft_rows, tk, stream);
     if (is_r0 && dr->sel_proj.kind != Q4_PROJ_NONE)
@@ -288,14 +302,21 @@ static void q4_df_launch_propose_body(
         float *df_conf_dst = dr->d_conf_out;
 #ifdef Q4_ENABLE_TP2
         Q4Tp2P4State *p4 = static_cast<Q4Tp2P4State *>(be->comm.p4_state);
-        if (p4 != nullptr && p4->d_df_out != nullptr && draft_rows <= 64u) {
-            df_tok_dst = p4->d_df_out->tokens; df_conf_dst = p4->d_df_out->confs;
-        }
+        Q4Tp2DfOut64 *df_dst = (p4 != nullptr && draft_rows <= 64u)
+            ? ((p4->d_df_out_map != nullptr) ? p4->d_df_out_map : p4->d_df_out) : nullptr;
+        if (df_dst != nullptr) { df_tok_dst = df_dst->tokens; df_conf_dst = df_dst->confs; }
 #endif
-        q4_df_bigram_decode_kernel<<<num_slots, 256, 0, stream>>>(
-            dr->d_pred_cb, dr->d_succ_cb, dr->d_prop_args,
-            be->d_out_top_ids, be->d_out_top_vals, dr->d_sel,
-            df_tok_dst, df_conf_dst, batch_w, tk, dr->cfg.vocab_size);
+        if (tk <= 16u) {
+            q4_tp2_df_bigram_decode_k<<<num_slots, 512, 0, stream>>>(
+                dr->d_pred_cb, dr->d_succ_cb, dr->d_prop_args,
+                be->d_out_top_ids, be->d_out_top_vals, dr->d_sel,
+                df_tok_dst, df_conf_dst, batch_w, tk, dr->cfg.vocab_size);
+        } else {
+            q4_df_bigram_decode_kernel<<<num_slots, 256, 0, stream>>>(
+                dr->d_pred_cb, dr->d_succ_cb, dr->d_prop_args,
+                be->d_out_top_ids, be->d_out_top_vals, dr->d_sel,
+                df_tok_dst, df_conf_dst, batch_w, tk, dr->cfg.vocab_size);
+        }
     }
 }
 
@@ -351,7 +372,7 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_s
         if (atbl == nullptr || tw > lim_s * (lim_dw + 1u)) continue;
         Q4DfAbsorbGraphEntry &e = atbl[tw - 1u];
         if (e.key.valid || hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal) != hipSuccess) continue;
-        q4_tp2_df_launch_absorb_batch(dr, tw, be->stream);
+        q4_tp2_df_launch_absorb_batch(be, dr, tw, be->stream);
         if (hipStreamEndCapture(be->stream, &e.graph) != hipSuccess) { e.graph = nullptr; continue; }
         if (hipGraphInstantiate(&e.exec, e.graph, nullptr, nullptr, 0) != hipSuccess) {
             (void)hipGraphDestroy(e.graph); e.graph = nullptr; e.exec = nullptr; continue;
@@ -496,8 +517,19 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
             pa->pos[(size_t)lb * block_rows + d] = in->pos_offsets[b] + d;
         }
     }
-    if (is_r0 || my_slots > 0u)
+    bool in_graph_prop = false;
+#ifdef Q4_ENABLE_TP2
+    in_graph_prop = (is_r0 && p4d != nullptr && p4d->d_prop_map != nullptr && dr->active && my_slots > 0u
+        && be->embed_kind != Q4_PROJ_INT8_W32 && be->w10.exl3_flags != nullptr
+        && dr->layers[0].attn_kp.kind == Q4_PROJ_INT8_W32_TILED && dr->layers[0].attn_kp.N == 512u
+        && dr->layers[0].attn_kp.K == 2048u && dr->cfg.hidden_size == 2048u && dr->cfg.conv_group_size == 16u
+        && (my_slots * block_rows) <= 64u && (16u % block_rows) == 0u);
+#endif
+    if (in_graph_prop) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    } else if (is_r0 || my_slots > 0u) {
         Q4_HIP_CK(hipMemcpyAsync(dr->d_prop_args, pa, sizeof(Q4DfProposeArgs), hipMemcpyHostToDevice, be->stream), err, err_cap);
+    }
 
     SfStatus gs = q4_df_run_graphed(be, dr, in->num_slots, batch_w, narrow, err, err_cap);
     if (gs != SF_OK) return gs;
@@ -516,7 +548,8 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
 #ifdef Q4_ENABLE_TP2
     Q4Tp2P4State *p4 = static_cast<Q4Tp2P4State *>(be->comm.p4_state);
     if (p4 != nullptr && p4->d_df_out != nullptr && draft_rows <= 64u) {
-        Q4_HIP_CK(hipMemcpyAsync(p4->h_df_out, p4->d_df_out, offsetof(Q4Tp2DfOut64, confs) + (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+        if (p4->d_df_out_map == nullptr)
+            Q4_HIP_CK(hipMemcpyAsync(p4->h_df_out, p4->d_df_out, offsetof(Q4Tp2DfOut64, confs) + (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
         hd_tok = p4->h_df_out->tokens; hd_conf = p4->h_df_out->confs;
     } else
 #endif
@@ -524,7 +557,10 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
         Q4_HIP_CK(hipMemcpyAsync(dr->h_draft_out, dr->d_draft_out, (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
         Q4_HIP_CK(hipMemcpyAsync(dr->h_conf_out, dr->d_conf_out, (size_t)draft_rows * 4u, hipMemcpyDeviceToHost, be->stream), err, err_cap);
     }
-    Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
+    Q4_HIP_CK(q4_tp2_fast_stream_sync(be->stream), err, err_cap);
+#ifdef Q4_ENABLE_TP2
+    if (p4 != nullptr) p4->r0_abs_idle = 1u;
+#endif
     uint32_t out_off = 0u;
     for (uint32_t b = 0u; b < in->num_slots; ++b) {
         uint32_t w = (in->target_widths[b] > max_w) ? max_w : in->target_widths[b];

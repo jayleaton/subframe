@@ -10,6 +10,7 @@
 #include "q4_w10_api.hpp"
 #include "exl3/mm32.hpp"
 #include "q4_tp2_df_r1hi.hpp"
+#include "q4_tp2_df_head2b_topk.hpp"
 
 namespace {
 
@@ -18,7 +19,6 @@ typedef _Float16 q4_dfh_h2_t __attribute__((ext_vector_type(2)));
 typedef const __attribute__((address_space(4))) uint32_t *q4_dfh_cu32p;
 #endif
 
-static constexpr int kTp2DfMaxBlocks = 2048;
 static constexpr int kTp2DfMaxHot = 32;
 
 __device__ __forceinline__ uint16_t q4_dfh_f32_to_f16_ftz(float f) {
@@ -315,33 +315,6 @@ q4_tp2_df_pick_k(const float *__restrict__ bmax, int *__restrict__ list, int nb,
 }
 
 __global__ void __launch_bounds__(256)
-q4_tp2_df_dedup_k(const int *__restrict__ in_list, int *__restrict__ uniq_list, int total, int nb, int out_cap) {
-    __shared__ uint32_t seen[kTp2DfMaxBlocks];
-    __shared__ int s_cnt;
-    const int tid = (int)threadIdx.x;
-    for (int b = tid; b < nb; b += 256) seen[b] = 0u;
-    if (tid == 0) s_cnt = 0;
-    tf_exl3::lds_barrier();
-    for (int i = tid; i < total; i += 256) {
-        const int blk = in_list[i];
-        if (blk >= 0 && blk < nb && atomicExch(&seen[blk], 1u) == 0u) {
-            const int pos = atomicAdd(&s_cnt, 1);
-            if (pos < out_cap) uniq_list[pos] = blk;
-        }
-    }
-    tf_exl3::lds_barrier();
-    const int nu = s_cnt;
-    for (int i = nu + tid; i < out_cap; i += 256) uniq_list[i] = -1;
-}
-
-__global__ void __launch_bounds__(256)
-q4_tp2_df_fill_tail3_k(int *__restrict__ list, int *__restrict__ uniq_list, int rows, int tail_blk0) {
-    const int tid = (int)threadIdx.x;
-    if (tid < 3) uniq_list[tid] = tail_blk0 + tid;
-    if (tid < rows * 3) list[tid] = tail_blk0 + (tid % 3);
-}
-
-__global__ void __launch_bounds__(256)
 q4_tp2_df_list_topk_k(
     const float *__restrict__ y, const int *__restrict__ list0,
     int vocab, int nb, int hot, uint32_t top_k, uint32_t vocab_start,
@@ -464,8 +437,8 @@ q4_tp2_ag_split_bf16_k(
 ) {
     __shared__ uint32_t s_ep;
     if (threadIdx.x == 0u) {
-        s_ep = __scoped_atomic_load_n(dev_epoch + 44u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
-        __scoped_atomic_store_n(dev_epoch + 44u, s_ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        s_ep = __scoped_atomic_load_n(dev_epoch + 46u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
+        __scoped_atomic_store_n(dev_epoch + 46u, s_ep, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     }
     __syncthreads();
     const uint32_t ep = s_ep;
@@ -498,7 +471,7 @@ int q4_tp2_head_screen_draft_topk(
     const Q4W10HeadScreen *h, const void *x_bf16, float *y_scratch,
     float *out_max, uint32_t *out_top_ids, float *out_top_vals,
     uint32_t rows, uint32_t top_k, uint32_t vocab_start, int narrow,
-    const void *opt_r1_hi, hipStream_t stream
+    const void *opt_r1_hi, hipStream_t stream, uint32_t *sync_flag = nullptr, int xh_pre_rotated = 0
 ) {
     if (h == nullptr || !h->ready || y_scratch == nullptr) return 0;
     if (rows == 0u || rows > h->max_rows || top_k == 0u || top_k > 16u) return 0;
@@ -509,8 +482,10 @@ int q4_tp2_head_screen_draft_topk(
     }
     const uint32_t K = h->K, N = h->N, nb = N >> 7u;
     float *gsum_all = y_scratch + (size_t)rows * 1024u;
-    q4_tp2_df_rot_in_f16_k<<<dim3(K >> 7u, rows, 1u), 32u, 0, stream>>>(
-        x_bf16, (const __half *)h->suh, (__half *)h->xh, gsum_all, K, rows);
+    if (!xh_pre_rotated) {
+        q4_tp2_df_rot_in_f16_k<<<dim3(K >> 7u, rows, 1u), 32u, 0, stream>>>(
+            x_bf16, (const __half *)h->suh, (__half *)h->xh, gsum_all, K, rows);
+    }
 
     const bool is_rank1 = (vocab_start == 124160u);
 #ifdef Q4_ENABLE_TP2
@@ -533,7 +508,7 @@ int q4_tp2_head_screen_draft_topk(
             ma.N[0] = (int)N; ma.nb_prefix[0] = 0; ma.nb_prefix[1] = (int)nb;
             q4_tp2_df_fill_tail3_k<<<1u, 256u, 0, stream>>>(h->list, h->uniq_list, (int)cnt, (int)(nb - 3u));
             q4_tp2_df_launch_mm_list(h->halves, cnt, ma, h->uniq_list, 3u, stream);
-            q4_tp2_df_list_topk_k<<<cnt, 256u, 0, stream>>>(
+            q4_tp2_df_list_topk_fast_k<<<cnt, 512u, 0, stream>>>(
                 y_scratch, h->list, (int)N, (int)nb, 3, top_k, vocab_start, 0u, 0u,
                 (out_max != nullptr) ? (out_max + r0) : nullptr,
                 out_top_ids + (size_t)r0 * top_k, out_top_vals + (size_t)r0 * top_k);
@@ -567,14 +542,27 @@ int q4_tp2_head_screen_draft_topk(
 
             const uint32_t max_uniq = use_r1 ? 387u : nb_grid;
             const uint32_t mm_grid_n = (cnt * (uint32_t)kHotTot < max_uniq) ? (cnt * (uint32_t)kHotTot) : max_uniq;
-            q4_tp2_df_pick_k<<<cnt, 256u, 0, stream>>>(bmax_buf, h->list, (int)nb_grid, kPick, use_r1 ? 384 : -1);
-            q4_tp2_df_dedup_k<<<1u, 256u, 0, stream>>>(h->list, h->uniq_list, (int)(cnt * kHotTot), (int)max_uniq, (int)mm_grid_n);
+            if (sync_flag != nullptr && nb_grid <= 512u && max_uniq <= 512u) {
+                q4_tp2_df_pick_dedup_fast_k<<<cnt, 256u, 0, stream>>>(
+                    bmax_buf, h->list, h->uniq_list, sync_flag, (int)cnt, (int)nb_grid, kPick, use_r1 ? 384 : -1, (int)max_uniq, (int)mm_grid_n);
+            } else {
+                q4_tp2_df_pick_k<<<cnt, 256u, 0, stream>>>(bmax_buf, h->list, (int)nb_grid, kPick, use_r1 ? 384 : -1);
+                q4_tp2_df_dedup_k<<<1u, 256u, 0, stream>>>(h->list, h->uniq_list, (int)(cnt * kHotTot), (int)max_uniq, (int)mm_grid_n);
+            }
             q4_tp2_df_launch_mm_list(h->halves, cnt, ma, h->uniq_list, mm_grid_n, stream);
-            q4_tp2_df_list_topk_k<<<cnt, 256u, 0, stream>>>(
-                y_scratch, h->list, (int)eff_n, (int)eff_nb, kHotTot, top_k,
-                use_r1 ? 49152u : vocab_start, use_r1 ? 49152u : 0u, use_r1 ? 247936u : 0u,
-                (out_max != nullptr) ? (out_max + r0) : nullptr,
-                out_top_ids + (size_t)r0 * top_k, out_top_vals + (size_t)r0 * top_k);
+            if (kHotTot <= 16) {
+                q4_tp2_df_list_topk_fast_k<<<cnt, 512u, 0, stream>>>(
+                    y_scratch, h->list, (int)eff_n, (int)eff_nb, kHotTot, top_k,
+                    use_r1 ? 49152u : vocab_start, use_r1 ? 49152u : 0u, use_r1 ? 247936u : 0u,
+                    (out_max != nullptr) ? (out_max + r0) : nullptr,
+                    out_top_ids + (size_t)r0 * top_k, out_top_vals + (size_t)r0 * top_k);
+            } else {
+                q4_tp2_df_list_topk_k<<<cnt, 256u, 0, stream>>>(
+                    y_scratch, h->list, (int)eff_n, (int)eff_nb, kHotTot, top_k,
+                    use_r1 ? 49152u : vocab_start, use_r1 ? 49152u : 0u, use_r1 ? 247936u : 0u,
+                    (out_max != nullptr) ? (out_max + r0) : nullptr,
+                    out_top_ids + (size_t)r0 * top_k, out_top_vals + (size_t)r0 * top_k);
+            }
         }
     }
     return 1;

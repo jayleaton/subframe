@@ -166,7 +166,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_gate_up_swiglu_m16_k(
 #endif
 }
 
-/* K-sliced AFFINE-4b-g32 GEMM (M=1..16) with fused FP16 P2P push for TP=2 c=1 DFlash2 down_proj. */
+/* K-sliced 2-NT (32 cols/WG, 64 WGs, coalesced uint4 P2P push, 1 barrier) AFFINE-4b-g32 GEMM (M=1..16). */
 template <int NW_K, int M_CAP>
 __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_down_kslice_f16_p2p_m16_k(
     const uint16_t *__restrict__ x_bf16,
@@ -179,69 +179,71 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_a4_down_kslice_f16_p2p_m16_k
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int lane16 = lane & 15, khalf = lane >> 4;
     const bool m_valid = ((uint32_t)lane16 < M) && (lane16 < M_CAP);
-    const uint32_t nt = blockIdx.x, K_slice = ng_slice << 5u;
-    const uint32_t *sc_b = sc + ((size_t)nt * ng_full + kg_off) * 16u;
-    const uint32_t *w_b = w + ((size_t)nt * ng_full + kg_off) * 64u;
-    q4_f32x8 acc = {};
+    const uint32_t nt0 = blockIdx.x * 2u, K_slice = ng_slice << 5u;
+    const uint32_t *sc0_b = sc + ((size_t)nt0 * ng_full + kg_off) * 16u;
+    const uint32_t *sc1_b = sc0_b + (size_t)ng_full * 16u;
+    const uint32_t *w0_b = w + ((size_t)nt0 * ng_full + kg_off) * 64u;
+    const uint32_t *w1_b = w0_b + (size_t)ng_full * 64u;
+    q4_f32x8 acc0 = {}, acc1 = {};
 
     if ((uint32_t)wave < ng_slice) {
-        uint32_t sc_c = __builtin_nontemporal_load(sc_b + (size_t)wave * 16u + (uint32_t)lane16);
-        uint32_t r0_c = __builtin_nontemporal_load(w_b + (size_t)wave * 64u + lane);
-        uint32_t r1_c = __builtin_nontemporal_load(w_b + (size_t)wave * 64u + 32u + lane);
+        uint32_t sc0_c = __builtin_nontemporal_load(sc0_b + (size_t)wave * 16u + (uint32_t)lane16);
+        uint32_t r00_c = __builtin_nontemporal_load(w0_b + (size_t)wave * 64u + lane);
+        uint32_t r01_c = __builtin_nontemporal_load(w0_b + (size_t)wave * 64u + 32u + lane);
         for (uint32_t kg = (uint32_t)wave; kg < ng_slice; kg += (uint32_t)NW_K) {
             const uint32_t kgn = kg + (uint32_t)NW_K;
-            uint32_t sc_n = sc_c, r0_n = r0_c, r1_n = r1_c;
-            if (kgn < ng_slice) {
-                sc_n = __builtin_nontemporal_load(sc_b + (size_t)kgn * 16u + (uint32_t)lane16);
-                const uint32_t *wtn = w_b + (size_t)kgn * 64u;
-                r0_n = __builtin_nontemporal_load(wtn + lane);
-                r1_n = __builtin_nontemporal_load(wtn + 32u + lane);
-            }
+            const uint32_t sc1_c = __builtin_nontemporal_load(sc1_b + (size_t)kg * 16u + (uint32_t)lane16);
+            const uint32_t r10_c = __builtin_nontemporal_load(w1_b + (size_t)kg * 64u + lane);
+            const uint32_t r11_c = __builtin_nontemporal_load(w1_b + (size_t)kg * 64u + 32u + lane);
             q4_dense_f16x8 av0 = {}, av1 = {};
             if (m_valid) {
                 const uint16_t *xp = x_bf16 + (size_t)lane16 * K_slice + (kg << 5u) + (uint32_t)(khalf * 8);
                 av0 = q4_load_bf16x8_as_f16x8(xp);
                 av1 = q4_load_bf16x8_as_f16x8(xp + 16u);
             }
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_tp2_dequant_a4x8(r0_c, sc_c), acc);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_tp2_dequant_a4x8(r1_c, sc_c), acc);
-            sc_c = sc_n; r0_c = r0_n; r1_c = r1_n;
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_tp2_dequant_a4x8(r00_c, sc0_c), acc0);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_tp2_dequant_a4x8(r01_c, sc0_c), acc0);
+            if (kgn < ng_slice) {
+                sc0_c = __builtin_nontemporal_load(sc0_b + (size_t)kgn * 16u + (uint32_t)lane16);
+                r00_c = __builtin_nontemporal_load(w0_b + (size_t)kgn * 64u + lane);
+                r01_c = __builtin_nontemporal_load(w0_b + (size_t)kgn * 64u + 32u + lane);
+            }
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av0, q4_tp2_dequant_a4x8(r10_c, sc1_c), acc1);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av1, q4_tp2_dequant_a4x8(r11_c, sc1_c), acc1);
         }
     }
 
-    __shared__ float s_red[NW_K][M_CAP][16];
+    __shared__ float s_red[NW_K][M_CAP][32];
     __shared__ uint32_t s_ep;
-    if (threadIdx.x == 0) {
-        s_ep = __scoped_atomic_load_n(dev_epoch + 48u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
-    }
+    if (threadIdx.x == 0) s_ep = __scoped_atomic_load_n(dev_epoch + 48u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
     const int r0 = khalf * 8;
     if (r0 < M_CAP) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            if (r0 + e < M_CAP) s_red[wave][r0 + e][lane16] = acc[e];
+            if (r0 + e < M_CAP) {
+                s_red[wave][r0 + e][lane16] = acc0[e];
+                s_red[wave][r0 + e][16 + lane16] = acc1[e];
+            }
         }
     }
     __syncthreads();
     const uint32_t ep = s_ep;
     const size_t p2p_off = (size_t)(ep & 1u) * slot_u16;
-    if (wave == 0 && r0 < (int)M) {
-        const uint32_t col = (nt << 4u) + (uint32_t)lane16;
+    const uint32_t col = (nt0 << 4u) + (uint32_t)lane;
+    for (uint32_t r = (uint32_t)wave; r < M; r += (uint32_t)NW_K) {
+        float tot = s_red[0][r][lane];
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const uint32_t r = (uint32_t)(r0 + e);
-            if (r < M) {
-                float tot = s_red[0][r][lane16];
-#pragma unroll
-                for (int w = 1; w < NW_K; ++w) tot += s_red[w][r][lane16];
-                const uint32_t h_lo = (uint32_t)__builtin_bit_cast(uint16_t, __float2half_rn(tot));
-                const uint32_t h_hi = __shfl_xor(h_lo, 1, 32);
-                if ((lane16 & 1) == 0) {
-                    const uint32_t pk = h_lo | (h_hi << 16u);
-                    const size_t idx = (size_t)r * N + col;
-                    *reinterpret_cast<uint32_t *>(y_f16 + idx) = pk;
-                    *reinterpret_cast<uint32_t *>(peer_recv + p2p_off + idx) = pk;
-                }
-            }
+        for (int w = 1; w < NW_K; ++w) tot += s_red[w][r][lane];
+        const uint32_t h_lo = (uint32_t)__builtin_bit_cast(uint16_t, __float2half_rn(tot));
+        const uint32_t u0 = h_lo | (__shfl_xor(h_lo, 1, 32) << 16u);
+        const uint32_t u1 = __shfl_xor(u0, 2, 32);
+        const uint32_t u2 = __shfl_xor(u0, 4, 32);
+        const uint32_t u3 = __shfl_xor(u1, 4, 32);
+        if ((lane & 7) == 0) {
+            const uint4 pk = make_uint4(u0, u1, u2, u3);
+            const size_t idx = (size_t)r * N + col;
+            *reinterpret_cast<uint4 *>(y_f16 + idx) = pk;
+            *reinterpret_cast<uint4 *>(peer_recv + p2p_off + idx) = pk;
         }
     }
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
@@ -310,10 +312,10 @@ __global__ void __launch_bounds__(256) q4_tp2_df_dyn_conv_rms_ar_k(
         } else {
             while (__scoped_atomic_load_n(dev_epoch + 49u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < ep)
                 __builtin_amdgcn_s_sleep(1);
-            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
         }
     }
     __syncthreads();
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
     const uint32_t t = blockIdx.x, c0 = threadIdx.x * 8u;
     const size_t p2p_off = (size_t)(s_ep & 1u) * slot_u16;
     const uint16_t *peer_f16 = local_recv_base + p2p_off;
@@ -469,7 +471,7 @@ static inline void q4_tp2_df_project_multi(
     }
     args.nt_off[count] = tot_nt;
     const uint32_t K = ps[0]->K;
-    const bool use_8w = (tot_nt <= 128u && (K >> 5u) >= 32u);
+    const bool use_8w = (tot_nt <= 256u && (K >> 5u) >= 32u);
     if (M > 32u) {
         bool all_n64 = true;
         for (uint32_t i = 0u; i < count && all_n64; ++i) if ((args.N[i] & 63u) != 0u) all_n64 = false;
@@ -478,7 +480,7 @@ static inline void q4_tp2_df_project_multi(
             return;
         }
     }
-    if (M <= 16u && all_n32 && tot_nt >= 128u) {
+    if (M <= 16u && all_n32 && tot_nt >= 128u && K < 4096u) {
         const uint32_t g2 = tot_nt >> 1u;
         if (M <= 8u) {
             if (use_8w) q4_tp2_a4_multi_m16_nt2_k<OUT_F32, 8, 8><<<g2, 256, 0, stream>>>(x_bf16, args, M, K);
@@ -510,38 +512,19 @@ static inline void q4_tp2_df_gate_up_swiglu(
     if (gp.kind == Q4_TP2_PROJ_AFFINE4 && up.kind == Q4_TP2_PROJ_AFFINE4
         && gp.N == up.N && gp.K == up.K && (gp.N & 15u) == 0u && M <= 32u) {
         const uint32_t nt = gp.N >> 4u;
-        if (M <= 8u) {
-            q4_tp2_a4_gate_up_swiglu_m16_k<4, 8><<<nt, 128, 0, stream>>>(
-                x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
-                (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N, 0u);
-        } else if (M <= 16u) {
-            q4_tp2_a4_gate_up_swiglu_m16_k<4, 16><<<nt, 128, 0, stream>>>(
-                x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
-                (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N, 0u);
-        } else {
-            q4_tp2_a4_gate_up_swiglu_m32_2m_k<4><<<dim3(nt, (M + 31u) >> 5u), 256, 0, stream>>>(
-                x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
-                (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N);
-        }
+        if (M <= 8u) q4_tp2_a4_gate_up_swiglu_m16_k<4, 8><<<nt, 128, 0, stream>>>(x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh, (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N, 0u);
+        else if (M <= 16u) q4_tp2_a4_gate_up_swiglu_m16_k<4, 16><<<nt, 128, 0, stream>>>(x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh, (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N, 0u);
+        else q4_tp2_a4_gate_up_swiglu_m32_2m_k<4><<<dim3(nt, (M + 31u) >> 5u), 256, 0, stream>>>(x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh, (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, gp.N);
         return;
     }
-    const Q4DevProj *gup[2] = { &gp, &up };
-    void *guo[2] = { d_g, d_u };
+    const Q4DevProj *gup[2] = { &gp, &up }; void *guo[2] = { d_g, d_u };
     q4_tp2_df_project_multi<0>(x_bf16, gup, guo, 2u, M, stream);
     const uint32_t I = gp.N;
-    if ((I & 7u) == 0u) {
-        const size_t sn8 = ((size_t)M * I) >> 3u;
-        q4_tp2_swiglu_bf16_vec_k<<<(uint32_t)((sn8 + 255u) / 256u), 256, 0, stream>>>(d_g, d_u, d_g, sn8);
-    } else {
-        const size_t sn = (size_t)M * I;
-        q4_swiglu_bf16_kernel<<<(uint32_t)((sn + 255u) / 256u), 256, 0, stream>>>(d_g, d_u, d_g, sn);
-    }
+    if ((I & 7u) == 0u) { const size_t sn8 = ((size_t)M * I) >> 3u; q4_tp2_swiglu_bf16_vec_k<<<(uint32_t)((sn8 + 255u) / 256u), 256, 0, stream>>>(d_g, d_u, d_g, sn8); }
+    else { const size_t sn = (size_t)M * I; q4_swiglu_bf16_kernel<<<(uint32_t)((sn + 255u) / 256u), 256, 0, stream>>>(d_g, d_u, d_g, sn); }
 }
 
-/* Check whether c=1 DFlash2 can split MLP across both TP=2 ranks. */
-static inline bool q4_tp2_df_can_tp2_s1(
-    bool is_tp2, const Q4DrafterBe *dr, uint32_t num_slots, uint32_t block_rows
-) {
+static inline bool q4_tp2_df_can_tp2_s1(bool is_tp2, const Q4DrafterBe *dr, uint32_t num_slots, uint32_t block_rows) {
     return is_tp2 && dr->active && num_slots == 1u && block_rows <= 16u
         && dr->cfg.hidden_size == 2048u && (dr->cfg.intermediate_size & 63u) == 0u
         && dr->layers[0].gate_proj.kind == Q4_TP2_PROJ_AFFINE4
@@ -549,37 +532,41 @@ static inline bool q4_tp2_df_can_tp2_s1(
         && dr->layers[0].down_proj.kind == Q4_TP2_PROJ_AFFINE4;
 }
 
-/* TP=2 split DFlash2 MLP for c=1 (fused FP16 P2P push -> consumed directly by q4_tp2_df_dyn_conv_rms_ar_k). */
+static inline void q4_tp2_df_qkv_tp2(
+    const uint16_t *x_bf16, const Q4DevProj &qp, const Q4DevProj &kp, const Q4DevProj &vp,
+    void *dq, void *dk, void *dv, uint32_t M, uint32_t rank, hipStream_t stream
+) {
+    const uint32_t ng = qp.K >> 5u;
+    const Q4DevProj *src[3] = { &qp, &kp, &vp }; void *ys[3] = { dq, dk, dv };
+    Q4TiledI8MultiArgs args{}; args.count = 3u; uint32_t tot_nt = 0u;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const uint32_t hn = src[i]->N >> 1u, nt_off = rank * (hn >> 4u);
+        args.w[i] = static_cast<const uint32_t *>(src[i]->w) + (size_t)nt_off * ng * 64u;
+        args.sc[i] = reinterpret_cast<const uint16_t *>(static_cast<const uint32_t *>(src[i]->suh) + (size_t)nt_off * ng * 16u);
+        args.y[i] = ys[i]; args.N[i] = hn; args.nt_off[i] = tot_nt; tot_nt += (hn >> 4u);
+    }
+    args.nt_off[3] = tot_nt;
+    if (M <= 8u) q4_tp2_a4_multi_m16_k<0, 8, 8><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, qp.K);
+    else         q4_tp2_a4_multi_m16_k<0, 8, 16><<<tot_nt, 256, 0, stream>>>(x_bf16, args, M, qp.K);
+}
+
+static inline void q4_tp2_df_o_proj_tp2(
+    const uint16_t *x_bf16, const Q4DevProj &op, uint16_t *d_part_f16, uint32_t M, const Q4Tp2Comm *comm, hipStream_t stream
+) {
+    const uint32_t ng_full = op.K >> 5u, ng_half = ng_full >> 1u;
+    const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
+    if (M <= 8u) q4_tp2_a4_down_kslice_f16_p2p_m16_k<8, 8><<<op.N >> 5u, 256, 0, stream>>>(x_bf16, (const uint32_t *)op.w, (const uint32_t *)op.suh, d_part_f16, (uint16_t *)comm->peer_recv, comm->peer_flag, comm->dev_epoch, comm->dev_block_done, slot_u16, M, ng_full, comm->rank * ng_half, ng_half, op.N);
+    else         q4_tp2_a4_down_kslice_f16_p2p_m16_k<8, 16><<<op.N >> 5u, 256, 0, stream>>>(x_bf16, (const uint32_t *)op.w, (const uint32_t *)op.suh, d_part_f16, (uint16_t *)comm->peer_recv, comm->peer_flag, comm->dev_epoch, comm->dev_block_done, slot_u16, M, ng_full, comm->rank * ng_half, ng_half, op.N);
+}
+
 static inline void q4_tp2_df_mlp_tp2(
     const uint16_t *x_bf16, const Q4DevProj &gp, const Q4DevProj &up, const Q4DevProj &dp,
-    uint16_t *d_g, uint16_t *d_part_f16,
-    uint32_t M, const Q4Tp2Comm *comm, hipStream_t stream
+    uint16_t *d_g, uint16_t *d_part_f16, uint32_t M, const Q4Tp2Comm *comm, hipStream_t stream
 ) {
-    const uint32_t half_I = gp.N >> 1u;
-    const uint32_t nt_half = half_I >> 4u;
-    const uint32_t nt_off = comm->rank * nt_half;
-    const uint32_t ng_full = dp.K >> 5u;
-    const uint32_t ng_half = ng_full >> 1u;
-    const uint32_t kg_off = comm->rank * ng_half;
-    const uint32_t dn_nt = dp.N >> 4u;
-    const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
-    if (M <= 8u) {
-        q4_tp2_a4_gate_up_swiglu_m16_k<8, 8><<<nt_half, 256, 0, stream>>>(
-            x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
-            (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, half_I, nt_off);
-        q4_tp2_a4_down_kslice_f16_p2p_m16_k<8, 8><<<dn_nt, 256, 0, stream>>>(
-            d_g, (const uint32_t *)dp.w, (const uint32_t *)dp.suh,
-            d_part_f16, (uint16_t *)comm->peer_recv, comm->peer_flag, comm->dev_epoch, comm->dev_block_done,
-            slot_u16, M, ng_full, kg_off, ng_half, dp.N);
-    } else {
-        q4_tp2_a4_gate_up_swiglu_m16_k<4, 16><<<nt_half, 128, 0, stream>>>(
-            x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh,
-            (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, half_I, nt_off);
-        q4_tp2_a4_down_kslice_f16_p2p_m16_k<8, 16><<<dn_nt, 256, 0, stream>>>(
-            d_g, (const uint32_t *)dp.w, (const uint32_t *)dp.suh,
-            d_part_f16, (uint16_t *)comm->peer_recv, comm->peer_flag, comm->dev_epoch, comm->dev_block_done,
-            slot_u16, M, ng_full, kg_off, ng_half, dp.N);
-    }
+    const uint32_t half_I = gp.N >> 1u, nt_half = half_I >> 4u, nt_off = comm->rank * nt_half;
+    if (M <= 8u) q4_tp2_a4_gate_up_swiglu_m16_k<8, 8><<<nt_half, 256, 0, stream>>>(x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh, (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, half_I, nt_off);
+    else         q4_tp2_a4_gate_up_swiglu_m16_k<4, 16><<<nt_half, 128, 0, stream>>>(x_bf16, (const uint32_t *)gp.w, (const uint32_t *)gp.suh, (const uint32_t *)up.w, (const uint32_t *)up.suh, d_g, M, gp.K, half_I, nt_off);
+    q4_tp2_df_o_proj_tp2(d_g, dp, d_part_f16, M, comm, stream);
 }
 
 #endif /* Q4_TP2_AFFINE4_FUSED_HPP */

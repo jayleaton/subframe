@@ -6,6 +6,7 @@
 #define Q4_TP2_AFFINE4_HPP
 
 #include "q4_hip_loader.hpp"
+#include "q4_tp2_df_bigram.hpp"
 
 static constexpr uint32_t Q4_TP2_PROJ_AFFINE4 = 99u;
 
@@ -347,6 +348,12 @@ extern "C" void q4_backend_draft_destroy(Q4Backend *be, Q4DrafterBe *dr) {
     }
     for (uint32_t s = 0u; s < Q4_MAX_SLOTS; ++s) { df(dr->slots[s].k_cache); df(dr->slots[s].v_cache); }
     df(dr->hidden_norm); df(dr->final_norm); df(dr->d_pred_cb); df(dr->d_succ_cb);
+#ifdef Q4_ENABLE_TP2
+    if (be != nullptr && be->comm.p4_state != nullptr) {
+        Q4Tp2P4State *p4d = static_cast<Q4Tp2P4State *>(be->comm.p4_state);
+        p4d->d_prop_map = nullptr; p4d->d_abs_map = nullptr;
+    }
+#endif
     hf(dr->h_prop_args); df(dr->d_prop_args); hf(dr->h_abs_args); df(dr->d_abs_args);
     hf(dr->h_absorb_start); df(dr->d_absorb_start);
     df(dr->d_pos); df(dr->d_ctx_in); df(dr->d_ctx_h); df(dr->d_h); df(dr->d_xn);
@@ -406,12 +413,19 @@ static void q4_tp2_df_launch_absorb(
     }
 }
 
-static void q4_tp2_df_launch_absorb_batch(Q4DrafterBe *dr, uint32_t total_want, hipStream_t stream) {
+static void q4_tp2_df_launch_absorb_batch(Q4Backend *be, Q4DrafterBe *dr, uint32_t total_want, hipStream_t stream) {
     const uint32_t D = dr->cfg.hidden_size, win = dr->cfg.sliding_window;
     const uint32_t row_u16 = Q4_DFLASH_TAPS * D;
     const size_t layer_kv_elems = (size_t)2u * win * 128u;
-    q4_df_gather_taps_batch_kernel<<<dim3(((row_u16 >> 3u) + 255u) / 256u, total_want), 256, 0, stream>>>(
-        dr->d_abs_args, dr->d_ctx_in, dr->d_pos, Q4_TAP_RING_ROWS, row_u16);
+    const Q4DfAbsorbArgs *abs_map = nullptr;
+#ifdef Q4_ENABLE_TP2
+    if (be != nullptr && be->comm.enabled && be->topo.tp_rank == 0u && be->comm.p4_state != nullptr)
+        abs_map = static_cast<const Q4DfAbsorbArgs *>(static_cast<Q4Tp2P4State *>(be->comm.p4_state)->d_abs_map);
+#else
+    (void)be;
+#endif
+    q4_tp2_df_gather_taps_batch_k<<<dim3(((row_u16 >> 3u) + 255u) / 256u, total_want), 256, 0, stream>>>(
+        abs_map, dr->d_abs_args, dr->d_ctx_in, dr->d_pos, Q4_TAP_RING_ROWS, row_u16);
     const Q4DevProj *fcp = &dr->fc; void *fco = dr->d_ctx_h;
     q4_tp2_df_project_multi<0>(dr->d_ctx_in, &fcp, &fco, 1u, total_want, stream);
     q4_df_rmsnorm_kernel<<<total_want, 256, 0, stream>>>(dr->d_ctx_h, dr->hidden_norm, dr->d_ctx_h, total_want, D, dr->cfg.rms_norm_eps);
@@ -465,11 +479,17 @@ extern "C" SfStatus q4_backend_draft_absorb(
     if (total_want == 0u) return SF_OK;
     if (num_slots <= 8u && total_want <= 64u) {
         Q4DfAbsorbArgs *aa = dr->h_abs_args;
+        bool use_r0_map = false;
 #ifdef Q4_ENABLE_TP2
         Q4Tp2P4State *p4a = static_cast<Q4Tp2P4State *>(be->comm.p4_state);
         if (be->comm.enabled && p4a != nullptr) {
-            if (p4a->h_abs_r1_ring == nullptr) (void)hipHostMalloc(&p4a->h_abs_r1_ring, 4u * sizeof(Q4DfAbsorbArgs), 0);
-            if (p4a->h_abs_r1_ring != nullptr) aa = static_cast<Q4DfAbsorbArgs *>(p4a->h_abs_r1_ring) + (p4a->r1_abs_idx++ & 3u);
+            if (be->topo.tp_rank == 0u && p4a->d_abs_map != nullptr) {
+                if (!p4a->r0_abs_idle) Q4_HIP_CK(q4_tp2_fast_stream_sync(be->stream), err, err_cap);
+                use_r0_map = true;
+            } else {
+                if (p4a->h_abs_r1_ring == nullptr) (void)hipHostMalloc(&p4a->h_abs_r1_ring, 4u * sizeof(Q4DfAbsorbArgs), 0);
+                if (p4a->h_abs_r1_ring != nullptr) aa = static_cast<Q4DfAbsorbArgs *>(p4a->h_abs_r1_ring) + (p4a->r1_abs_idx++ & 3u);
+            }
         }
 #endif
         aa->num_slots = n_active; aa->total_want = total_want;
@@ -484,7 +504,14 @@ extern "C" SfStatus q4_backend_draft_absorb(
             for (uint32_t r = 0u; r < w; ++r) aa->slot_of_row[ro + r] = (uint8_t)bi;
             ds->kv_len = ts->seq_len; ro += w; ++bi;
         }
-        Q4_HIP_CK(hipMemcpyAsync(dr->d_abs_args, aa, sizeof(Q4DfAbsorbArgs), hipMemcpyHostToDevice, be->stream), err, err_cap);
+        if (use_r0_map) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+#ifdef Q4_ENABLE_TP2
+            if (p4a != nullptr) p4a->r0_abs_idle = 0u;
+#endif
+        } else {
+            Q4_HIP_CK(hipMemcpyAsync(dr->d_abs_args, aa, sizeof(Q4DfAbsorbArgs), hipMemcpyHostToDevice, be->stream), err, err_cap);
+        }
         const uint32_t tw_cap = (total_want <= 8u) ? 8u
             : ((total_want <= 16u) ? 16u : ((total_want <= 24u) ? 24u
             : ((total_want <= 32u) ? 32u : ((total_want <= 48u) ? 48u : 64u))));
@@ -498,7 +525,7 @@ extern "C" SfStatus q4_backend_draft_absorb(
             Q4_HIP_CK(hipGraphLaunch(ent->exec, be->stream), err, err_cap);
         } else {
             Q4_HIP_CK(hipStreamBeginCapture(be->stream, hipStreamCaptureModeThreadLocal), err, err_cap);
-            q4_tp2_df_launch_absorb_batch(dr, tw_cap, be->stream);
+            q4_tp2_df_launch_absorb_batch(be, dr, tw_cap, be->stream);
             Q4_HIP_CK(hipStreamEndCapture(be->stream, &ent->graph), err, err_cap);
             Q4_HIP_CK(hipGraphInstantiate(&ent->exec, ent->graph, nullptr, nullptr, 0), err, err_cap);
             ent->key = key;

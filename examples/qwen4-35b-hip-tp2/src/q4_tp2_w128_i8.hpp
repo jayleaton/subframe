@@ -459,6 +459,7 @@ __global__ void __launch_bounds__(NW_K * 32) q4_tp2_w128_fp16_nt2_k(
 }
 
 #include "q4_tp2_w128_m64_fp16.hpp"
+#include "q4_tp2_w128_iu8_pq.hpp"
 
 template <int OUT_F32>
 static inline int q4_tp2_w128_dispatch(

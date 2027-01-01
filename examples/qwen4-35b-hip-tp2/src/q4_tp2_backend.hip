@@ -138,20 +138,17 @@ extern "C" SfStatus q4_backend_slot_commit_batch(
     }
     q4_flush_pending_gdn_commits(be, slot_ids, num_slots);
     int any_conv_ple = 0;
-    Q4Tp2P4State *p4c = q4_tp2_get_p4(&be->comm);
-    Q4SlotCommitMeta *cm = (be->topo.tp_rank != 0u && p4c != nullptr && p4c->h_cm_r1_ring != nullptr)
-        ? (static_cast<Q4SlotCommitMeta *>(p4c->h_cm_r1_ring) + (p4c->r1_cm_idx++ & 3u))
-        : ((be->h_step_pinned != nullptr) ? &be->h_step_pinned->commit_meta : nullptr);
-    if (cm != nullptr) cm->num_slots = num_slots;
+    Q4SlotCommitMeta cm_val{};
+    cm_val.num_slots = num_slots;
     for (uint32_t i = 0u; i < num_slots; ++i) {
         Q4HipSlot *s = &be->slots[slot_ids[i]];
         uint32_t acc = accepted_tokens[i];
-        if (cm != nullptr && i < 8u) {
-            cm->acc[i] = acc; cm->replay_cnt[i] = s->replay_count; cm->has_snap[i] = s->has_snap;
-            cm->gdn_ssm[i] = s->gdn_ssm; cm->gdn_qkv_rep[i] = q4_slot_qkv_rep_ptr(s, s->gdn_rep_cur);
-            cm->gdn_conv[i] = s->gdn_conv; cm->gdn_conv_snap[i] = s->gdn_conv_snap;
-            cm->gdn_conv_rep[i] = s->gdn_conv_replay; cm->ple_tail[i] = s->ple_tail;
-            cm->ple_tail_snap[i] = s->ple_tail_snap; cm->ple_tail_rep[i] = s->ple_tail_replay;
+        if (i < 8u) {
+            cm_val.acc[i] = acc; cm_val.replay_cnt[i] = s->replay_count; cm_val.has_snap[i] = s->has_snap;
+            cm_val.gdn_ssm[i] = s->gdn_ssm; cm_val.gdn_qkv_rep[i] = q4_slot_qkv_rep_ptr(s, s->gdn_rep_cur);
+            cm_val.gdn_conv[i] = s->gdn_conv; cm_val.gdn_conv_snap[i] = s->gdn_conv_snap;
+            cm_val.gdn_conv_rep[i] = s->gdn_conv_replay; cm_val.ple_tail[i] = s->ple_tail;
+            cm_val.ple_tail_snap[i] = s->ple_tail_snap; cm_val.ple_tail_rep[i] = s->ple_tail_replay;
         }
         if (acc == 0u) {
             if (s->has_snap) {
@@ -172,14 +169,13 @@ extern "C" SfStatus q4_backend_slot_commit_batch(
         s->has_snap = 0u;
         s->replay_count = 0u;
     }
-    if (be->has_real_weights && num_slots > 0u && num_slots <= 8u && cm != nullptr && any_conv_ple) {
-        (void)hipMemcpyAsync(be->d_commit_meta, cm, sizeof(Q4SlotCommitMeta), hipMemcpyHostToDevice, be->stream);
+    if (be->has_real_weights && num_slots > 0u && num_slots <= 8u && any_conv_ple) {
         const uint32_t conv_le_u4 = (3u * be->gdn_conv_ch) >> 3u;
         const uint32_t ple_row_u4 = 8192u >> 3u;
         const uint32_t ple_tail_u4 = 9u * ple_row_u4;
         const uint32_t max_u4 = (conv_le_u4 > ple_tail_u4) ? conv_le_u4 : ple_tail_u4;
-        q4_gdn_conv_ple_commit_batch_kernel<<<dim3(31u, (max_u4 + 255u) / 256u, num_slots), 256, 0, be->stream>>>(
-            be->d_commit_meta, conv_le_u4, ple_tail_u4, ple_row_u4, Q4_MAX_VERIFY_ROWS);
+        q4_tp2_gdn_conv_ple_commit_val_k<<<dim3(be->local_gdn_layers + 1u, (max_u4 + 255u) / 256u, num_slots), 256, 0, be->stream>>>(
+            cm_val, conv_le_u4, ple_tail_u4, ple_row_u4, Q4_MAX_VERIFY_ROWS, be->local_gdn_layers);
     }
     return SF_OK;
 }
@@ -307,7 +303,7 @@ extern "C" SfStatus q4_backend_step(
         const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 8u
                                && (in->mode != SF_STEP_PREFILL || M == 1u)
                                && (!c_want_logits || M <= be->max_logit_rows));
-        const bool pad_verify = (use_in64 && can_graph && is_verify && M >= 2u && !c_all_logits
+        const bool pad_verify = (use_in64 && can_graph && is_verify && M >= 1u && !c_all_logits
                                  && c_want_logits && c_topk <= 64u && p4->d_out64 != nullptr);
         const uint32_t M_run = pad_verify ? ((M + 7u) & ~7u) : M;
         const bool unify_m16 = (pad_verify && M_run > 16u);
@@ -350,9 +346,15 @@ extern "C" SfStatus q4_backend_step(
                 if (M_run > M) memset(ple_dst + (size_t)M * be->cfg.hidden_size, 0, (size_t)(M_run - M) * be->cfg.hidden_size * 2u);
                 if (use_ple_map) __atomic_thread_fence(__ATOMIC_RELEASE);
             }
-            const size_t h2d_b = offsetof(Q4Tp2StepIn64, ple_emb)
-                               + ((do_ple && !defer_ple && !use_ple_map) ? (size_t)M_run * be->cfg.hidden_size * 2u : 0u);
-            Q4_HIP_CK(hipMemcpyAsync(p4->d_in64, h_in, h2d_b, hipMemcpyHostToDevice, be->stream), err, err_cap);
+            const bool skip_in64_h2d = (be->topo.tp_rank == 0u && p4->d_in64_map != nullptr
+                && is_verify && c_nslots > 0u && (!do_ple || defer_ple || use_ple_map));
+            if (skip_in64_h2d) {
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+            } else {
+                const size_t h2d_b = offsetof(Q4Tp2StepIn64, ple_emb)
+                                   + ((do_ple && !defer_ple && !use_ple_map) ? (size_t)M_run * be->cfg.hidden_size * 2u : 0u);
+                Q4_HIP_CK(hipMemcpyAsync(p4->d_in64, h_in, h2d_b, hipMemcpyHostToDevice, be->stream), err, err_cap);
+            }
         } else {
             if (p4 != nullptr && p4->r1_async_pending) { (void)hipStreamSynchronize(be->stream); p4->r1_async_pending = 0u; }
             if (p4 != nullptr && p4->pending_snap_mask != 0u) q4_tp2_flush_pending_snaps(be, p4->pending_snap_mask);
@@ -418,16 +420,23 @@ extern "C" SfStatus q4_backend_step(
                                     c_want_logits, c_all_logits, c_topk,
                                     capture_phase ? ph_ns : nullptr, be->stream);
         }
+        if (defer_ple) {
+            q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, M * Q4_NGRAM_HEADS, p4->h_ple_mapped);
+            if (M_run > M) memset(p4->h_ple_mapped + (size_t)M * be->cfg.hidden_size, 0, (size_t)(M_run - M) * be->cfg.hidden_size * 2u);
+            __atomic_store_n(p4->h_ple_ready, p4->ple_ep_host, __ATOMIC_RELEASE);
+        }
 
         uint32_t copy_out_n = 0u, copy_topk_lr = 0u;
         const uint32_t lr = (is_verify || c_all_logits) ? M : c_nslots;
         const bool use_out64 = (c_want_logits && be->topo.tp_rank == 0u && use_in64
                                 && p4->d_out64 != nullptr && lr <= 64u && c_topk <= 64u);
         if (use_out64) {
-            const size_t d2h_b = (c_topk > 0u)
-                ? (offsetof(Q4Tp2StepOut64, out_top_vals) + (size_t)lr * c_topk * 4u)
-                : ((size_t)lr * 4u);
-            Q4_HIP_CK(hipMemcpyAsync(p4->h_out64, p4->d_out64, d2h_b, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+            if (p4->d_out64_map == nullptr) {
+                const size_t d2h_b = (c_topk > 0u)
+                    ? (offsetof(Q4Tp2StepOut64, out_top_vals) + (size_t)lr * c_topk * 4u)
+                    : ((size_t)lr * 4u);
+                Q4_HIP_CK(hipMemcpyAsync(p4->h_out64, p4->d_out64, d2h_b, hipMemcpyDeviceToHost, be->stream), err, err_cap);
+            }
         } else if (c_want_logits && be->topo.tp_rank == 0u) {
             if (c_out_toks != nullptr) {
                 if (is_verify || !c_all_logits) {
@@ -456,17 +465,12 @@ extern "C" SfStatus q4_backend_step(
                 }
             }
         }
-        if (defer_ple) {
-            q4_st_gather_ple_bf16(be->st_ref, hb->ple_ids, M * Q4_NGRAM_HEADS, p4->h_ple_mapped);
-            if (M_run > M) memset(p4->h_ple_mapped + (size_t)M * be->cfg.hidden_size, 0, (size_t)(M_run - M) * be->cfg.hidden_size * 2u);
-            __atomic_store_n(p4->h_ple_ready, p4->ple_ep_host, __ATOMIC_RELEASE);
-        }
         if (r1_async) {
             p4->r1_async_pending = 1u;
             return SF_OK;
         }
-        Q4_HIP_CK(hipStreamSynchronize(be->stream), err, err_cap);
-        if (p4 != nullptr) p4->r1_async_pending = 0u;
+        Q4_HIP_CK((M <= 64u) ? q4_tp2_fast_stream_sync(be->stream) : hipStreamSynchronize(be->stream), err, err_cap);
+        if (p4 != nullptr) { p4->r1_async_pending = 0u; p4->r0_abs_idle = 1u; }
         if (use_out64) {
             if (c_out_toks != nullptr) {
                 if (is_verify || !c_all_logits) memcpy(c_out_toks, p4->h_out64->out_tokens, (size_t)lr * 4u);

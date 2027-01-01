@@ -129,6 +129,7 @@ q4_w10_sparse_vreg1_gate_meta_k(Q4W10VregMetaArgs ma) {
 }
 
 #include "q4_tp2_qsa_prep_fused.hpp"
+#include "q4_tp2_qsa_vreg1_fused.hpp"
 
 void q4_tp2_w10_qsa_prep_and_decode_meta(
     const void *q_in, const void *k_in, const void *v_in, const void *idx_qkv,
@@ -137,8 +138,36 @@ void q4_tp2_w10_qsa_prep_and_decode_meta(
     const void *slot_meta_ptr, size_t kv_l, size_t idx_rl, size_t idx_pl,
     void *out_bf16, uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t idx_heads,
     uint32_t rotary, uint32_t max_seq, int is_sparse, float scale, float theta, float eps,
-    Q4W10Scratch *sc, hipStream_t stream
+    Q4W10Scratch *sc, int8_t *attn_xq, float *attn_xsc, hipStream_t stream
 ) {
+    const Q4SlotExecMeta *meta = reinterpret_cast<const Q4SlotExecMeta *>(slot_meta_ptr);
+    const bool do_idx_q = (is_sparse != 0 && idx_q_f32 != nullptr && iq_norm != nullptr);
+    if (!do_idx_q && kv_heads == 1u && heads == 8u && rotary == 64u && M >= 1u && M <= 16u) {
+        /* 207 VGPRs @ 256T = 1 WG/CU = 64 resident WGs on gfx1201; keep M*kParts_f <= 64 for barrier co-residency. */
+        uint32_t kParts_f = 64u / M;
+        if (kParts_f > 32u) kParts_f = 32u;
+        if (kParts_f < 1u) kParts_f = 1u;
+        size_t off = 0u;
+        float *parts_o = (float *)(sc->arena + off);
+        off += q4_qsa_align256((size_t)M * heads * kParts_f * 256u * sizeof(float));
+        float *parts_ms = (float *)(sc->arena + off);
+        Q4Tp2QsaFusedArgs fa{};
+        fa.q_in = static_cast<const uint16_t *>(q_in);
+        fa.k_in = static_cast<const uint16_t *>(k_in);
+        fa.v_in = static_cast<const uint16_t *>(v_in);
+        fa.idx_qkv = static_cast<const uint16_t *>(idx_qkv);
+        fa.q_norm = q_norm; fa.k_norm = k_norm; fa.ik_norm = ik_norm; fa.pos = pos;
+        fa.parts_o = parts_o; fa.parts_ms = parts_ms; fa.out = out_bf16;
+        fa.attn_xq = attn_xq; fa.attn_xsc = attn_xsc; fa.flags = sc->exl3_flags;
+        fa.meta = meta; fa.kv_l = kv_l; fa.idx_rl = idx_rl; fa.idx_pl = idx_pl;
+        fa.M = (int)M; fa.heads = (int)heads; fa.kv_heads = (int)kv_heads; fa.idx_heads = (int)idx_heads;
+        fa.cap = (long long)max_seq; fa.scale = scale;
+        fa.neg_log2_theta_over_32 = -log2f(theta) * (1.0f / 32.0f);
+        fa.eps = eps; fa.parts = (int)kParts_f;
+        q4_tp2_qsa_prep_vreg1_fused_k<<<dim3(1u, M, kParts_f), 256u, 0, stream>>>(fa);
+        return;
+    }
+
     const uint32_t kParts = (kv_heads == 1u && M <= 4u) ? 32u : 16u;
     constexpr long long kIdStride = 2052;
     const uint32_t max_blk = (max_seq + 3u) >> 2u;
@@ -155,8 +184,6 @@ void q4_tp2_w10_qsa_prep_and_decode_meta(
     off += q4_qsa_align256((size_t)M * heads * kParts * 256u * sizeof(float));
     float *parts_ms = (float *)(sc->arena + off);
 
-    const Q4SlotExecMeta *meta = reinterpret_cast<const Q4SlotExecMeta *>(slot_meta_ptr);
-    const bool do_idx_q = (is_sparse != 0 && idx_q_f32 != nullptr && iq_norm != nullptr);
     const uint32_t grid_x = heads + 2u * kv_heads + 1u + (do_idx_q ? idx_heads : 0u);
     q4_tp2_qsa_prep_meta_fused_k<<<dim3(grid_x, M, 1u), 256u, 0, stream>>>(
         static_cast<const uint16_t *>(q_in), static_cast<const uint16_t *>(k_in),
@@ -178,6 +205,20 @@ void q4_tp2_w10_qsa_prep_and_decode_meta(
             tf_fn_idx_sel_k2_gather<<<dim3(nwg, M, 1u), 256u, 0, stream>>>(scores, score_stride, complete, sc->sel_work, 512);
             tf_fn_idx_sel_k3_finish<<<M, 512u, 0, stream>>>(scores, score_stride, complete, ends, sc->sel_work, ids, kIdStride, count, sparse, 512, 4);
         }
+    }
+
+    if (kv_heads == 1u && heads == 8u && M <= 16u) {
+        Q4Tp2QsaFusedArgs fa{};
+        fa.q_in = static_cast<const uint16_t *>(q_in); fa.q_f32 = q_f32;
+        fa.ids = is_sparse ? ids : nullptr; fa.id_stride = kIdStride;
+        fa.count = count; fa.sparse = is_sparse ? sparse : nullptr;
+        fa.parts_o = parts_o; fa.parts_ms = parts_ms; fa.out = out_bf16;
+        fa.attn_xq = attn_xq; fa.attn_xsc = attn_xsc; fa.flags = sc->exl3_flags;
+        fa.meta = meta; fa.kv_l = kv_l; fa.M = (int)M;
+        fa.heads = (int)heads; fa.kv_heads = (int)kv_heads;
+        fa.cap = (long long)max_seq; fa.scale = scale; fa.parts = (int)kParts;
+        q4_tp2_qsa_vreg1_gate_pq_k<<<dim3(kv_heads, M, kParts), 256u, 0, stream>>>(fa);
+        return;
     }
 
     Q4W10VregMetaArgs ma{};

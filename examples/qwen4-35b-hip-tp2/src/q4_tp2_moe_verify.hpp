@@ -299,7 +299,7 @@ struct DownVerifyArgs {
     const int *members;
     const uint32_t *work_items;
     const int *work_meta;
-    float *y_out;
+    __half *y_out;
     int I, D, P, slots, top_k;
     const __half *xd;
     void *out;

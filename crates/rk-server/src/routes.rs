@@ -393,6 +393,7 @@ async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
     let thinking_enabled = state
         .output_codec
         .supports_thinking(state.effective_think_tags().as_ref());
+    let vision_enabled = state.backend.metadata().features.vision_encode;
     Json(json!({
         "object": "list",
         "data": [{
@@ -404,7 +405,7 @@ async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
             "capabilities": {
                 "thinking_switch": thinking_enabled,
                 "thinking_applicable": thinking_enabled,
-                "vision": false
+                "vision": vision_enabled
             }
         }]
     }))
@@ -424,6 +425,7 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
     Json(json!({
         "abi_version": format!("{}.{}", meta.model.abi_version >> 16, meta.model.abi_version & 0xffff),
         "backend": meta.backend_name(),
+        "vision": meta.features.vision_encode,
         "model_id": meta.model_id(),
         "server_instance_id": state.server_instance_id,
         "endpoint_id": state.server_instance_id,

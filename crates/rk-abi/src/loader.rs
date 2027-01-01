@@ -45,6 +45,17 @@ impl core::fmt::Debug for CoreLibrary {
     }
 }
 
+impl Drop for CoreLibrary {
+    fn drop(&mut self) {
+        // macOS dlopen ignores RTLD_NODELETE on current SDKs; leak the handle so the image
+        // stays resident after CoreLibrary drop, matching the Unix retention contract.
+        #[cfg(target_os = "macos")]
+        if let Some(lib) = self._dynamic.take() {
+            std::mem::forget(lib);
+        }
+    }
+}
+
 impl CoreLibrary {
     /// Dynamically open a shared library and resolve `sf_core_export_v1`.
     ///

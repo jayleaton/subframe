@@ -10,6 +10,7 @@ use rk_scheduler::{
     CoordinatorRendezvous, DEFAULT_PREFILL_CHUNK_COLD, DrafterLoadConfig, EngineConfig,
     EngineError, EngineHandle, EngineHealth, EventNotifier, ReloadConfig, SamplingParams,
     SubmitRequest, TeacherForceMode, TeacherForceRequest as SchedTeacherForceRequest,
+    VisionPayload,
 };
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use serde::{Deserialize, Serialize};
@@ -114,6 +115,7 @@ fn map_engine_error(err: EngineError) -> BackendError {
 #[derive(Debug)]
 pub struct InferenceRequest {
     pub prompt_tokens: Vec<u32>,
+    pub vision_inputs: Vec<VisionPayload>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub top_p: f32,
@@ -312,6 +314,7 @@ fn build_submit_request(req: InferenceRequest) -> (SubmitRequest, Arc<Notify>) {
             ignore_eos: req.ignore_eos,
         },
     );
+    submit_req.vision_inputs = req.vision_inputs;
     submit_req.min_p = req.min_p;
     submit_req.top_k = req.top_k;
     submit_req.expected_generation = req.expected_generation;

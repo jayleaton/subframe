@@ -421,6 +421,7 @@ async fn t03_client_disconnect_mid_reload_still_publishes_tokenizer_and_generati
     // Stale expected_generation=0 must be rejected.
     let stale_err = backend.submit(InferenceRequest {
         prompt_tokens: vec![1, 2],
+        vision_inputs: Vec::new(),
         max_tokens: 4,
         temperature: 0.0,
         top_p: 1.0,

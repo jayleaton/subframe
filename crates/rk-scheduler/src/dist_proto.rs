@@ -450,16 +450,35 @@ mod tests {
         encode_status_frame(&mut tx, OP_ASYNC_ERROR, -5, 0, "boom");
         write_frame(&mut server, &tx).expect("write");
 
-        let hdr =
-            poll_unsolicited_frame(&mut client, &mut rx, Duration::from_secs(1)).expect("frame");
-        assert_eq!(hdr, Some((OP_ASYNC_ERROR, 0)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let hdr = loop {
+            match poll_unsolicited_frame(&mut client, &mut rx, Duration::from_secs(1))
+                .expect("frame")
+            {
+                Some(hdr) => break hdr,
+                None if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                None => panic!("frame did not arrive before deadline"),
+            }
+        };
+        assert_eq!(hdr, (OP_ASYNC_ERROR, 0));
         let (status, _, msg) = decode_status_payload(&rx).expect("decode");
         assert_eq!(status, -5);
         assert_eq!(msg, "boom");
 
         drop(server);
-        let err =
-            poll_unsolicited_frame(&mut client, &mut rx, Duration::from_secs(1)).expect_err("eof");
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let err = loop {
+            match poll_unsolicited_frame(&mut client, &mut rx, Duration::from_secs(1)) {
+                Ok(Some(_)) => panic!("unexpected frame before EOF"),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => panic!("EOF did not arrive before deadline"),
+                Err(err) => break err,
+            }
+        };
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
     }
 }

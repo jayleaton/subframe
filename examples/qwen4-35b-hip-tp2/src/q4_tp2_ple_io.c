@@ -4,6 +4,7 @@
  * background PLE page-cache prefetcher (rank 0) so ngram_embedding stays 100% RAM-resident.
  */
 #define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "q4_safetensors.h"

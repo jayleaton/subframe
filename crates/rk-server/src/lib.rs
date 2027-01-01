@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod channel_framing;
 pub mod codec;
+mod collect;
 pub mod dp_proxy;
 mod handlers;
 mod reload;
@@ -18,6 +19,8 @@ mod tools_stream;
 mod tools_xml;
 pub mod types;
 mod validate;
+mod vision;
+mod vision_image;
 
 pub use backend::{
     BackendError, BackendErrorKind, InferenceBackend, InferenceRequest, InferenceStream,

@@ -7,6 +7,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from .client import Client
 from .gates import hashes, kl_eval
 from .mock.server import Mock
 
@@ -86,12 +87,23 @@ def run_selftest(args, replies=None) -> int:
             problems.append(f"{result.gate} stayed green with its fault planted")
 
     rc_checks = kl_eval.selftest_release_controls()
-    # Also verify --release-candidate fails closed when kl_eval has neither --kl-cmd nor --kl-receipt.
-    rc_missing = kl_eval.rc_missing_gate_result()
+    # Exercise real gate dispatch in --release-candidate mode when neither --kl-cmd nor --kl-receipt is supplied.
+    rc_missing_inputs = cli.Inputs(
+        table=None,
+        profile=None,
+        mmlu=None,
+        mmlu_min=0.7,
+        chains=None,
+        repeats=1,
+        release_candidate=True,
+    )
+    rc_missing = cli._gate("kl_eval", rc_missing_inputs, Client("http://127.0.0.1:1"))
     rc_checks.append(("rc_missing_kl_input", False, kl_eval.VERDICT_LOSSY_FAIL, rc_missing))
     for label, expect_pass, expect_verdict, res in rc_checks:
         got_verdict = res.metrics.get("verdict")
         print(f"  {label}: {res}")
+        if res.skipped:
+            problems.append(f"{label} was skipped instead of failing closed")
         if res.passed != expect_pass:
             state = "passed" if res.passed else "failed"
             problems.append(f"{label} unexpectedly {state} (expected pass={expect_pass})")

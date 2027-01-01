@@ -231,3 +231,121 @@ def test_run_selftest_verifies_all_rc_kl_controls(capsys):
         "rc_missing_kl_input",
     ):
         assert expected in out, f"missing {expected} in selftest output:\n{out}"
+
+
+def test_precision_rank_underscore_formats_and_unknown_fail_closed():
+    from recipe_testkit.gates import kl_release
+
+    assert kl_release.precision_rank("BF16") == 16
+    assert kl_release.precision_rank("FP8_E4M3") == 8
+    assert kl_release.precision_rank("MXFP8_E4M3") == 8
+    assert kl_release.precision_rank("Q8_0") == 8
+    assert kl_release.precision_rank("NVFP4_W4A16") == 6
+    assert kl_release.precision_rank("NVFP4_W4A4") == 4
+    assert kl_release.precision_rank("FP4_E2M1") == 4
+    assert kl_release.precision_rank("Q4_K_M") == 4
+
+    base = kl_eval.clean_independent_control_doc(lossless=False)
+    for ref_p, cand_p in (
+        ("BF16", "FP8_E4M3"),
+        ("BF16", "MXFP8_E4M3"),
+        ("W4A16", "NVFP4_W4A4"),
+        ("W4A16", "FP4_E2M1"),
+        ("Q8_0", "Q4_K_M"),
+    ):
+        doc = copy.deepcopy(base)
+        doc["precision_matrix"][0]["reference_precision"] = ref_p
+        doc["precision_matrix"][0]["candidate_precision"] = cand_p
+        res = kl_eval.evaluate_kl_doc(doc, release_candidate=True)
+        assert not res.passed and "undisclosed precision drop" in res.line, f"{ref_p}->{cand_p}: {res.line}"
+        assert res.metrics["verdict"] == kl_eval.VERDICT_LOSSY_FAIL
+
+    # Unknown differing row-level and per-axis precision labels fail closed.
+    unk_row = copy.deepcopy(base)
+    unk_row["precision_matrix"][0]["reference_precision"] = "custom_fmt_a"
+    unk_row["precision_matrix"][0]["candidate_precision"] = "custom_fmt_b"
+    res_unk_row = kl_eval.evaluate_kl_doc(unk_row, release_candidate=True)
+    assert not res_unk_row.passed and "unverified precision change" in res_unk_row.line
+
+    unk_axis = copy.deepcopy(base)
+    unk_axis["precision_matrix"][0]["reference_activations"] = "custom_act_hi"
+    unk_axis["precision_matrix"][0]["candidate_activations"] = "custom_act_lo"
+    res_unk_ax = kl_eval.evaluate_kl_doc(unk_axis, release_candidate=True)
+    assert not res_unk_ax.passed and "unverified activations precision change" in res_unk_ax.line
+
+    # Identical unknown labels and preserved multi-token W4A16 remain valid.
+    same_unk = copy.deepcopy(base)
+    same_unk["precision_matrix"][0]["reference_precision"] = "custom_fmt_a"
+    same_unk["precision_matrix"][0]["candidate_precision"] = "custom_fmt_a"
+    same_unk["precision_matrix"][1]["reference_precision"] = "NVFP4_W4A16"
+    same_unk["precision_matrix"][1]["candidate_precision"] = "NVFP4_W4A16"
+    assert kl_eval.evaluate_kl_doc(same_unk, release_candidate=True).passed
+
+
+def test_per_regime_zero_and_invalid_budgets_fail_closed():
+    base = kl_eval.clean_independent_control_doc(lossless=False)
+
+    # Falsy 0.0 per-regime budget must be enforced, not ignored.
+    for budget_key, metric_key in (
+        ("max_mean_kl", "mean_kl"),
+        ("max_p99_kl", "p99_kl"),
+        ("max_peak_kl", "peak_kl"),
+    ):
+        doc = copy.deepcopy(base)
+        doc["regimes"]["decode"][budget_key] = 0.0
+        res = kl_eval.evaluate_kl_doc(doc, release_candidate=True)
+        assert not res.passed and metric_key in res.line, f"{budget_key}=0.0 unexpectedly passed: {res.line}"
+        assert res.metrics["verdict"] == kl_eval.VERDICT_LOSSY_FAIL
+
+    # Exact zero KL satisfies 0.0 per-regime budgets.
+    zero_ok = kl_eval.clean_independent_control_doc(lossless=True)
+    zero_ok["regimes"]["decode"]["max_mean_kl"] = 0.0
+    zero_ok["regimes"]["decode"]["max_p99_kl"] = 0.0
+    zero_ok["regimes"]["decode"]["max_peak_kl"] = 0.0
+    assert kl_eval.evaluate_kl_doc(zero_ok, release_candidate=True).passed
+
+    # Invalid per-regime budgets (negative, NaN, Inf, string, bool) fail closed.
+    for bad_val in (-0.01, float("nan"), float("inf"), "0.01", True):
+        doc = copy.deepcopy(base)
+        doc["regimes"]["prefill"]["max_mean_kl"] = bad_val
+        res = kl_eval.evaluate_kl_doc(doc, release_candidate=True)
+        assert not res.passed and "max_mean_kl must be finite and non-negative" in res.line
+
+
+def test_extract_side_does_not_leak_unprefixed_top_level_fields_into_reference():
+    doc = kl_eval.clean_independent_control_doc(lossless=False)
+    # Plant unprefixed top-level provenance keys and omit them from doc["reference"].
+    doc["build_digest"] = "sha256:" + "9" * 64
+    doc["weights_digest"] = "sha256:" + "c" * 64
+    doc["tokenizer_digest"] = "sha256:" + "d" * 64
+    del doc["reference"]["build_digest"]
+    del doc["reference"]["weights_digest"]
+    del doc["reference"]["tokenizer_digest"]
+    res = kl_eval.evaluate_kl_doc(doc, release_candidate=True)
+    assert not res.passed
+    assert "missing candidate or reference build_digest" in res.line
+    assert "missing candidate or reference weights_digest" in res.line
+    assert "missing candidate or reference tokenizer_digest" in res.line
+    assert res.metrics["verdict"] == kl_eval.VERDICT_LOSSY_FAIL
+
+    # Explicit ref_* prefixed top-level keys remain supported.
+    doc["ref_build_digest"] = "sha256:" + "b" * 64
+    doc["ref_weights_digest"] = "sha256:" + "c" * 64
+    doc["ref_tokenizer_digest"] = "sha256:" + "d" * 64
+    assert kl_eval.evaluate_kl_doc(doc, release_candidate=True).passed
+
+
+def test_selftest_rc_missing_kl_input_exercises_gate_dispatch(monkeypatch):
+    from recipe_testkit import selftest as sf
+    from recipe_testkit.gates import skipped
+
+    orig_gate = cli._gate
+
+    def fake_gate(name, given, client):
+        if name == "kl_eval" and given.release_candidate and not given.kl_cmd and not given.kl_receipt:
+            return skipped("kl_eval", "regressed skip")
+        return orig_gate(name, given, client)
+
+    monkeypatch.setattr(cli, "_gate", fake_gate)
+    args = cli.parser().parse_args(["selftest"])
+    assert sf.run_selftest(args) == 1

@@ -28,17 +28,32 @@ _VALID_ROW_VERDICTS = frozenset({"LOSSLESS", "PRECISION_MATCHED", "LOSSY"})
 _MULTI_ROW_REGIMES = frozenset({"prefill", "batched_decode", "verify", "verify16", "verify_mtp", "decode16", "m_ge_8"})
 
 # Higher rank = higher effective numerical precision (used to detect undisclosed drops).
+# Use alphanumeric boundaries so underscore-delimited names (e.g. FP8_E4M3, NVFP4_W4A4, Q4_K_M) match cleanly.
 _PRECISION_RANKS: tuple[tuple[re.Pattern[str], int], ...] = (
-    (re.compile(r"\b(?:fp64|float64)\b", re.IGNORECASE), 64),
-    (re.compile(r"\b(?:fp32|float32)\b", re.IGNORECASE), 32),
-    (re.compile(r"\b(?:tf32)\b", re.IGNORECASE), 24),
-    (re.compile(r"\b(?:bf16|bfloat16|fp16|float16|w16a16)\b", re.IGNORECASE), 16),
-    (re.compile(r"\b(?:w8a16|fp8_w8a16|int8_w8a16)\b", re.IGNORECASE), 12),
-    (re.compile(r"\b(?:mxfp8|fp8|e4m3|e5m2|w8a8|int8)\b", re.IGNORECASE), 8),
-    (re.compile(r"\b(?:w4a16|nvfp4_w4a16|fp4_w4a16|int4_w4a16|q4_w4a16)\b", re.IGNORECASE), 6),
-    (re.compile(r"\b(?:w4a8|fp4_w4a8|int4_w4a8)\b", re.IGNORECASE), 5),
-    (re.compile(r"\b(?:w4a4|nvfp4|mxfp4|fp4|e2m1|int4|q4)\b", re.IGNORECASE), 4),
-    (re.compile(r"\b(?:w2a16|int2|fp2)\b", re.IGNORECASE), 2),
+    (re.compile(r"(?<![A-Za-z0-9])(?:fp64|float64)(?![A-Za-z0-9])", re.IGNORECASE), 64),
+    (re.compile(r"(?<![A-Za-z0-9])(?:fp32|float32)(?![A-Za-z0-9])", re.IGNORECASE), 32),
+    (re.compile(r"(?<![A-Za-z0-9])(?:tf32)(?![A-Za-z0-9])", re.IGNORECASE), 24),
+    (re.compile(r"(?<![A-Za-z0-9])(?:bf16|bfloat16|fp16|float16|w16a16)(?![A-Za-z0-9])", re.IGNORECASE), 16),
+    (re.compile(r"(?<![A-Za-z0-9])(?:fp8_w8a16|int8_w8a16|w8a16)(?![A-Za-z0-9])", re.IGNORECASE), 12),
+    (re.compile(r"(?<![A-Za-z0-9])(?:mxfp8|fp8|e4m3|e5m2|w8a8|int8|q8)(?![A-Za-z0-9])", re.IGNORECASE), 8),
+    (re.compile(r"(?<![A-Za-z0-9])(?:q6)(?![A-Za-z0-9])", re.IGNORECASE), 7),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:nvfp4_w4a16|mxfp4_w4a16|fp4_w4a16|int4_w4a16|q4_w4a16|w4a16)(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        6,
+    ),
+    (re.compile(r"(?<![A-Za-z0-9])(?:nvfp4_w4a8|fp4_w4a8|int4_w4a8|w4a8|q5)(?![A-Za-z0-9])", re.IGNORECASE), 5),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:nvfp4_w4a4|mxfp4_w4a4|fp4_w4a4|w4a4|nvfp4|mxfp4|fp4|e2m1|int4|q4)(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        4,
+    ),
+    (re.compile(r"(?<![A-Za-z0-9])(?:q3|int3)(?![A-Za-z0-9])", re.IGNORECASE), 3),
+    (re.compile(r"(?<![A-Za-z0-9])(?:w2a16|int2|fp2|q2)(?![A-Za-z0-9])", re.IGNORECASE), 2),
 )
 
 
@@ -83,24 +98,40 @@ def _extract_side(doc: dict, side: str) -> dict:
     raw = doc.get(side)
     out = dict(raw) if isinstance(raw, dict) else {}
     prefix = "ref_" if side == "reference" else "cand_"
-    aliases = {
-        "engine": ("engine", "backend", "engine_name", f"{prefix}engine", f"{prefix}backend"),
-        "build_digest": ("build_digest", "binary_sha256", "binary_digest", f"{prefix}build_digest"),
-        "weights_digest": ("weights_digest", "weights_sha256", "weight_digest", f"{prefix}weights_digest"),
-        "tokenizer_digest": ("tokenizer_digest", "tokenizer_sha256", f"{prefix}tokenizer_digest"),
-        "template_digest": ("template_digest", "template_sha256", f"{prefix}template_digest"),
-        "model_revision": ("model_revision", "checkpoint_revision", f"{prefix}model_revision"),
-        "endpoint_id": ("endpoint_id", "backend_instance_id", "service_id", f"{prefix}endpoint_id"),
+    local_aliases = {
+        "engine": ("engine", "backend", "engine_name"),
+        "build_digest": ("build_digest", "binary_sha256", "binary_digest"),
+        "weights_digest": ("weights_digest", "weights_sha256", "weight_digest"),
+        "tokenizer_digest": ("tokenizer_digest", "tokenizer_sha256"),
+        "template_digest": ("template_digest", "template_sha256"),
+        "model_revision": ("model_revision", "checkpoint_revision"),
+        "endpoint_id": ("endpoint_id", "backend_instance_id", "service_id"),
     }
-    for canonical, keys in aliases.items():
+    top_aliases = {
+        "engine": (f"{prefix}engine", f"{prefix}backend"),
+        "build_digest": (f"{prefix}build_digest", f"{prefix}binary_sha256", f"{prefix}binary_digest"),
+        "weights_digest": (f"{prefix}weights_digest", f"{prefix}weights_sha256", f"{prefix}weight_digest"),
+        "tokenizer_digest": (f"{prefix}tokenizer_digest", f"{prefix}tokenizer_sha256"),
+        "template_digest": (f"{prefix}template_digest", f"{prefix}template_sha256"),
+        "model_revision": (f"{prefix}model_revision", f"{prefix}checkpoint_revision"),
+        "endpoint_id": (f"{prefix}endpoint_id", f"{prefix}backend_instance_id", f"{prefix}service_id"),
+    }
+    for canonical, keys in local_aliases.items():
         if out.get(canonical):
             continue
         for key in keys:
-            val = out.get(key) if key in out else doc.get(key)
+            val = out.get(key)
             if isinstance(val, str) and val.strip():
                 out[canonical] = val.strip()
                 break
-    if side == "candidate" and not out.get("engine") and isinstance(doc.get("backend"), str):
+        if out.get(canonical):
+            continue
+        for key in top_aliases[canonical]:
+            val = doc.get(key)
+            if isinstance(val, str) and val.strip():
+                out[canonical] = val.strip()
+                break
+    if side == "candidate" and not out.get("engine") and isinstance(doc.get("backend"), str) and doc["backend"].strip():
         out["engine"] = doc["backend"].strip()
     return out
 
@@ -175,6 +206,18 @@ def validate_provenance(doc: dict, *, required: bool) -> tuple[list[str], bool]:
     return problems, (not problems)
 
 
+def _check_precision_pair(label: str, axis: str | None, ref_p: str, cand_p: str) -> str | None:
+    ref_rank, cand_rank = precision_rank(ref_p), precision_rank(cand_p)
+    scope = f" {axis}" if axis else ""
+    if ref_rank is not None and cand_rank is not None:
+        if cand_rank < ref_rank:
+            return f"precision_matrix[{label}] undisclosed{scope} precision drop ({ref_p} -> {cand_p})"
+        return None
+    if _norm_precision(cand_p) != _norm_precision(ref_p):
+        return f"precision_matrix[{label}] unverified{scope} precision change ({ref_p} -> {cand_p})"
+    return None
+
+
 def validate_precision_matrix(
     doc: dict,
     *,
@@ -225,18 +268,15 @@ def validate_precision_matrix(
             all_lossless = False
             continue
 
-        ref_rank, cand_rank = precision_rank(ref_p), precision_rank(cand_p)
-        if ref_rank is not None and cand_rank is not None and cand_rank < ref_rank:
-            problems.append(f"precision_matrix[{label}] undisclosed precision drop ({ref_p} -> {cand_p})")
+        if err := _check_precision_pair(label, None, ref_p, cand_p):
+            problems.append(err)
             all_lossless = False
         for axis in ("weights", "activations", "kv", "accumulation"):
             r_ax = str(row.get(f"reference_{axis}") or "").strip()
             c_ax = str(row.get(f"candidate_{axis}") or "").strip()
-            if r_ax and c_ax:
-                rr, cr = precision_rank(r_ax), precision_rank(c_ax)
-                if rr is not None and cr is not None and cr < rr:
-                    problems.append(f"precision_matrix[{label}] undisclosed {axis} precision drop ({r_ax} -> {c_ax})")
-                    all_lossless = False
+            if r_ax and c_ax and (err := _check_precision_pair(label, axis, r_ax, c_ax)):
+                problems.append(err)
+                all_lossless = False
         if verdict == "LOSSLESS" and _norm_precision(cand_p) != _norm_precision(ref_p):
             problems.append(f"precision_matrix[{label}] claims LOSSLESS despite format change ({ref_p} -> {cand_p})")
             all_lossless = False
@@ -282,6 +322,17 @@ def _check_greedy(cell: dict, label: str, *, required: bool, min_match: float) -
     if g_rate < min_match:
         problems.append(f"{label}: greedy_match_rate {g_rate:.4f} < {min_match:.4f}")
     return problems, g_div
+
+
+def _effective_budget(cell: dict, key: str, caller_limit: float, label: str, problems: list[str]) -> float:
+    raw = cell.get(key)
+    if raw is None:
+        return caller_limit
+    parsed = finite_nonneg(raw)
+    if parsed is None:
+        problems.append(f"{label}: {key} must be finite and non-negative")
+        return caller_limit
+    return min(caller_limit, parsed)
 
 
 def validate_regime_cell(
@@ -332,9 +383,9 @@ def validate_regime_cell(
         if scored is None or (tok_int is not None and scored != tok_int):
             problems.append(f"{name}: scored_positions={cell.get('scored_positions')} mismatches tokens_compared")
 
-    eff_mean = min(max_mean_kl, float(cell["max_mean_kl"])) if finite_nonneg(cell.get("max_mean_kl")) else max_mean_kl
-    eff_peak = min(max_peak_kl, float(cell["max_peak_kl"])) if finite_nonneg(cell.get("max_peak_kl")) else max_peak_kl
-    eff_p99 = min(max_p99_kl, float(cell["max_p99_kl"])) if finite_nonneg(cell.get("max_p99_kl")) else max_p99_kl
+    eff_mean = _effective_budget(cell, "max_mean_kl", max_mean_kl, name, problems)
+    eff_peak = _effective_budget(cell, "max_peak_kl", max_peak_kl, name, problems)
+    eff_p99 = _effective_budget(cell, "max_p99_kl", max_p99_kl, name, problems)
 
     if mean_kl > eff_mean:
         problems.append(f"{name}: mean_kl {mean_kl:.5f} > {eff_mean:.5f}")

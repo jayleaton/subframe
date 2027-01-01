@@ -2,6 +2,7 @@
 //! Supports both the canonical SubFrame CLI array-form `regimes` schema and the PR #71
 //! testkit dict-form `regimes` schema (`kl_release.py`).
 
+use crate::precision_validate::validate_precision_matrix_if_present;
 use crate::provenance::{
     ELIGIBILITY_RELEASE, RELEASE_MIN_SCORED_POSITIONS, is_valid_sha256_hex, strip_sha256_prefix,
 };
@@ -19,9 +20,19 @@ const INVALID_ENGINES: &[&str] = &[
     "", "mock", "cpu_mock", "self", "none", "unknown", "default", "n/a",
 ];
 
+const RC_MAX_MEAN_KL: f64 = 0.05;
+const RC_MAX_P99_KL: f64 = 0.25;
+const RC_MAX_PEAK_KL: f64 = 0.50;
+const RC_MIN_TOP1_RATE: f64 = 0.96;
+const RC_MIN_GREEDY_MATCH: f64 = 0.96;
+
 fn finite_nonneg(v: Option<&Value>) -> Option<f64> {
     let f = v.and_then(Value::as_f64)?;
     (f.is_finite() && f >= 0.0).then_some(f)
+}
+
+fn finite_unit(v: Option<&Value>) -> Option<f64> {
+    finite_nonneg(v).filter(|&f| f <= 1.0)
 }
 
 fn pick_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> &'a str {
@@ -47,44 +58,125 @@ fn pick_sha256<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str
     None
 }
 
-fn validate_precision_matrix_if_present(obj: &Map<String, Value>) -> Result<(), String> {
-    let Some(raw) = obj.get("precision_matrix") else {
-        return Ok(());
-    };
-    let rows = raw
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .ok_or("precision_matrix must be a non-empty JSON array")?;
-    for (idx, row) in rows.iter().enumerate() {
-        let m = row
-            .as_object()
-            .ok_or_else(|| format!("precision_matrix[{idx}] must be an object"))?;
-        let verdict = m
-            .get("verdict")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase();
-        if !matches!(verdict.as_str(), "LOSSLESS" | "PRECISION_MATCHED" | "LOSSY") {
+fn effective_budget(
+    reg: &Map<String, Value>,
+    key: &str,
+    default_limit: f64,
+    name: &str,
+) -> Result<f64, String> {
+    match reg.get(key) {
+        None | Some(Value::Null) => Ok(default_limit),
+        Some(v) => finite_nonneg(Some(v))
+            .map(|parsed| default_limit.min(parsed))
+            .ok_or_else(|| format!("regime `{name}` has invalid `{key}`")),
+    }
+}
+
+fn validate_regime_budgets(
+    name: &str,
+    reg: &Map<String, Value>,
+    tokens: usize,
+) -> Result<(), String> {
+    let mean_kl = finite_nonneg(reg.get("mean_kl"))
+        .ok_or_else(|| format!("regime `{name}` has missing or non-finite `mean_kl`"))?;
+    let peak_kl = finite_nonneg(reg.get("peak_kl"))
+        .ok_or_else(|| format!("regime `{name}` has missing or non-finite `peak_kl`"))?;
+    let max_mean = effective_budget(reg, "max_mean_kl", RC_MAX_MEAN_KL, name)?;
+    let max_p99 = effective_budget(reg, "max_p99_kl", RC_MAX_P99_KL, name)?;
+    let max_peak = effective_budget(reg, "max_peak_kl", RC_MAX_PEAK_KL, name)?;
+
+    if mean_kl > max_mean {
+        return Err(format!(
+            "regime `{name}` mean_kl={mean_kl:.6} > {max_mean:.6}"
+        ));
+    }
+    if peak_kl > max_peak {
+        return Err(format!(
+            "regime `{name}` peak_kl={peak_kl:.6} > {max_peak:.6}"
+        ));
+    }
+    if let Some(raw_p99) = reg.get("p99_kl") {
+        let p99 = finite_nonneg(Some(raw_p99))
+            .ok_or_else(|| format!("regime `{name}` has invalid non-finite `p99_kl`"))?;
+        if p99 > max_p99 {
+            return Err(format!("regime `{name}` p99_kl={p99:.6} > {max_p99:.6}"));
+        }
+    }
+    for opt_field in ["tail_kl_mean", "tail_kl_peak"] {
+        if reg.contains_key(opt_field) && finite_nonneg(reg.get(opt_field)).is_none() {
             return Err(format!(
-                "precision_matrix[{idx}] has invalid verdict `{verdict}`"
+                "regime `{name}` has invalid non-finite `{opt_field}`"
             ));
         }
-        if verdict == "LOSSY"
-            || m.get("lossy_shortcut").and_then(Value::as_bool) == Some(true)
-            || m.get("precision_drop").and_then(Value::as_bool) == Some(true)
+    }
+    let top1 = finite_unit(reg.get("top1_match_rate"))
+        .ok_or_else(|| format!("regime `{name}` has invalid `top1_match_rate`"))?;
+    let top1_matches = reg
+        .get("top1_matches")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("regime `{name}` missing `top1_matches`"))?;
+    if top1_matches > tokens as u64 {
+        return Err(format!(
+            "regime `{name}` top1_matches={top1_matches} > tokens_compared={tokens}"
+        ));
+    }
+    let derived_top1 = top1_matches as f64 / tokens as f64;
+    if (derived_top1 - top1).abs() > 1e-4 {
+        return Err(format!(
+            "regime `{name}` top1_match_rate={top1:.4} disagrees with {top1_matches}/{tokens}"
+        ));
+    }
+    if derived_top1 < RC_MIN_TOP1_RATE || top1 < RC_MIN_TOP1_RATE {
+        return Err(format!(
+            "regime `{name}` top1_match_rate={top1:.4} < {RC_MIN_TOP1_RATE:.4}"
+        ));
+    }
+
+    let pg = reg.get("paired_greedy").and_then(Value::as_object);
+    let g_tokens = pg
+        .and_then(|o| o.get("tokens"))
+        .or_else(|| reg.get("greedy_tokens"))
+        .and_then(Value::as_u64);
+    let g_div = pg
+        .and_then(|o| o.get("divergences"))
+        .or_else(|| reg.get("greedy_divergences"))
+        .and_then(Value::as_u64);
+    let raw_g_rate = pg
+        .and_then(|o| o.get("match_rate"))
+        .or_else(|| reg.get("greedy_match_rate"));
+    let mut g_rate = match raw_g_rate {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            finite_unit(Some(v))
+                .ok_or_else(|| format!("regime `{name}` has invalid `greedy_match_rate`"))?,
+        ),
+    };
+    if let (Some(gt), Some(gd)) = (g_tokens, g_div) {
+        if gt == 0 || gd > gt {
+            return Err(format!(
+                "regime `{name}` has invalid paired_greedy counts ({gd}/{gt})"
+            ));
+        }
+        let derived = (gt - gd) as f64 / gt as f64;
+        if let Some(r) = g_rate
+            && (derived - r).abs() > 1e-4
         {
             return Err(format!(
-                "precision_matrix[{idx}] reports LOSSY precision drop"
+                "regime `{name}` greedy_match_rate={r:.4} disagrees with {gd}/{gt}"
             ));
         }
-        let rp = pick_str(m, &["reference_precision", "reference"]);
-        let cp = pick_str(m, &["candidate_precision", "candidate"]);
-        if rp.is_empty() || cp.is_empty() {
-            return Err(format!(
-                "precision_matrix[{idx}] missing reference_precision or candidate_precision"
-            ));
-        }
+        g_rate = Some(derived);
+    } else if g_div.is_some() {
+        return Err(format!(
+            "regime `{name}` has greedy_divergences without greedy_tokens"
+        ));
+    }
+    if let Some(rate) = g_rate
+        && rate < RC_MIN_GREEDY_MATCH
+    {
+        return Err(format!(
+            "regime `{name}` greedy_match_rate={rate:.4} < {RC_MIN_GREEDY_MATCH:.4}"
+        ));
     }
     Ok(())
 }
@@ -236,29 +328,7 @@ pub(crate) fn validate_release_kl_receipt(doc: &Value) -> Result<(), String> {
                 "regime `{name}` has tokens_compared={tokens} < {RELEASE_MIN_SCORED_POSITIONS}"
             ));
         }
-        for field in ["mean_kl", "peak_kl"] {
-            if finite_nonneg(reg.get(field)).is_none() {
-                return Err(format!(
-                    "regime `{name}` has missing or non-finite `{field}`"
-                ));
-            }
-        }
-        for opt_field in ["p99_kl", "tail_kl_mean", "tail_kl_peak"] {
-            if reg.contains_key(opt_field) && finite_nonneg(reg.get(opt_field)).is_none() {
-                return Err(format!(
-                    "regime `{name}` has invalid non-finite `{opt_field}`"
-                ));
-            }
-        }
-        let top1 = finite_nonneg(reg.get("top1_match_rate"))
-            .filter(|&v| v <= 1.0)
-            .ok_or_else(|| format!("regime `{name}` has invalid `top1_match_rate`"))?;
-        let top1_matches = reg.get("top1_matches").and_then(Value::as_u64);
-        if top1_matches.is_none() || (top1 == 0.0 && tokens > 0 && top1_matches == Some(0)) {
-            return Err(format!(
-                "regime `{name}` has missing or zero `top1_matches` (top1_match_rate={top1})"
-            ));
-        }
+        validate_regime_budgets(name, reg, tokens)?;
         if reg
             .get("logits_capture_off_mismatches")
             .and_then(Value::as_u64)

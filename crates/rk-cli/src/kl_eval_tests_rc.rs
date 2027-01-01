@@ -377,4 +377,70 @@ fn validate_release_kl_receipt_accepts_pr71_dict_form_and_join_rejects_null_dige
     let mut kl_off = base_kl();
     kl_off["regimes"][0]["logits_capture_off_mismatches"] = json!(1);
     assert!(verify_speed_quality_join(&base_bench(), &kl_off).is_err());
+
+    // Dict-form failing_minority_m8 (out-of-budget batched_decode) must fail closed.
+    let mut bad_m8 = pr71_doc.clone();
+    bad_m8["regimes"]["batched_decode"]["mean_kl"] = json!(1.423667);
+    bad_m8["regimes"]["batched_decode"]["p99_kl"] = json!(6.12);
+    bad_m8["regimes"]["batched_decode"]["peak_kl"] = json!(8.886328);
+    bad_m8["regimes"]["batched_decode"]["top1_matches"] = json!(140);
+    bad_m8["regimes"]["batched_decode"]["top1_match_rate"] = json!(140.0 / 256.0);
+    assert!(validate_release_kl_receipt(&bad_m8).is_err());
+
+    // Tighter per-cell budget (including 0.0) and paired_greedy < 0.96 must fail closed.
+    let mut tight_zero = pr71_doc.clone();
+    tight_zero["regimes"]["decode"]["max_mean_kl"] = json!(0.0);
+    assert!(validate_release_kl_receipt(&tight_zero).is_err());
+
+    let mut bad_greedy = pr71_doc.clone();
+    bad_greedy["regimes"]["decode"]["paired_greedy"] =
+        json!({"tokens": 256, "divergences": 20, "match_rate": 236.0 / 256.0});
+    assert!(validate_release_kl_receipt(&bad_greedy).is_err());
+
+    // CLI-form out-of-budget receipt with passed: true must still fail closed.
+    for (field, bad_val) in [
+        ("mean_kl", json!(0.12)),
+        ("p99_kl", json!(0.40)),
+        ("peak_kl", json!(0.90)),
+    ] {
+        let mut kl_oob = base_kl();
+        kl_oob["regimes"][1][field] = bad_val;
+        assert!(
+            validate_release_kl_receipt(&kl_oob).is_err(),
+            "out-of-budget CLI receipt `{field}` with passed=true must be rejected"
+        );
+    }
+    let mut kl_low_top1 = base_kl();
+    kl_low_top1["regimes"][2]["top1_matches"] = json!(230);
+    kl_low_top1["regimes"][2]["top1_match_rate"] = json!(230.0 / 256.0);
+    assert!(validate_release_kl_receipt(&kl_low_top1).is_err());
+
+    // Undisclosed precision drops, per-axis drops, unverified format shifts, and LOSSLESS format mismatches must fail closed.
+    let mut prec_drop = pr71_doc.clone();
+    prec_drop["precision_matrix"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "op": "router_experts_m_ge_8", "regime": "batched_decode",
+            "reference_precision": "W4A16", "candidate_precision": "W4A4",
+            "verdict": "PRECISION_MATCHED",
+        }));
+    let err = validate_release_kl_receipt(&prec_drop).unwrap_err();
+    assert!(err.contains("precision drop"), "{err}");
+
+    let mut axis_drop = pr71_doc.clone();
+    axis_drop["precision_matrix"][0]["reference_activations"] = json!("BF16");
+    axis_drop["precision_matrix"][0]["candidate_activations"] = json!("FP8_E4M3");
+    assert!(validate_release_kl_receipt(&axis_drop).is_err());
+
+    let mut unverified_fmt = pr71_doc.clone();
+    unverified_fmt["precision_matrix"][0]["reference_precision"] = json!("CUSTOM_A");
+    unverified_fmt["precision_matrix"][0]["candidate_precision"] = json!("CUSTOM_B");
+    assert!(validate_release_kl_receipt(&unverified_fmt).is_err());
+
+    let mut lossless_change = pr71_doc.clone();
+    lossless_change["precision_matrix"][0]["reference_precision"] = json!("W4A16");
+    lossless_change["precision_matrix"][0]["candidate_precision"] = json!("BF16");
+    lossless_change["precision_matrix"][0]["verdict"] = json!("LOSSLESS");
+    assert!(validate_release_kl_receipt(&lossless_change).is_err());
 }

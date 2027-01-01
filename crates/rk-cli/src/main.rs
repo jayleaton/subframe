@@ -19,6 +19,7 @@ mod kl_eval_session;
 mod kl_eval_spec_exec;
 mod manifest;
 mod new_cmd;
+mod precision_validate;
 mod profile;
 mod provenance;
 mod receipt_validate;

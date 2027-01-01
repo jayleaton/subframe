@@ -13,9 +13,15 @@ mod inspect;
 mod kl_eval;
 mod kl_eval_exec;
 mod kl_eval_io;
+mod kl_eval_policy;
+mod kl_eval_regime;
+mod kl_eval_session;
+mod kl_eval_spec_exec;
 mod manifest;
 mod new_cmd;
 mod profile;
+mod provenance;
+mod receipt_validate;
 mod serve;
 mod topology;
 mod worker;
@@ -236,6 +242,12 @@ mod tests {
         ])
         .expect("bench-decode succeeds");
         let bench: Value = serde_json::from_str(&bench_str).unwrap();
+        assert_eq!(bench["benchmark_kind"], "in_process_microbenchmark");
+        assert!(bench["provenance"]["core_build_sha256"].is_string());
+        assert_eq!(
+            bench["traced_regime"]["canonical_step_kind"],
+            "SF_STEP_DECODE"
+        );
         assert_eq!(bench["steps"], 16);
         assert!(bench["tokens_per_sec"].as_f64().unwrap() > 0.0);
         assert!(bench["wall_step_p50_us"].as_f64().unwrap() >= 0.0);
@@ -250,8 +262,9 @@ mod tests {
             "kl-eval".to_string(),
             "--core".to_string(),
             "mock".to_string(),
+            "--allow-self-reference".to_string(),
             "--mode".to_string(),
-            "decode16".to_string(),
+            "verify16".to_string(),
             "--tokens".to_string(),
             "32".to_string(),
             "--out".to_string(),
@@ -259,6 +272,8 @@ mod tests {
         ])
         .expect("kl-eval succeeds");
         let kl: Value = serde_json::from_str(&kl_str).unwrap();
+        assert_eq!(kl["eligibility"], "SELF_CONSISTENCY_ONLY");
+        assert_eq!(kl["independent_reference_verified"], false);
         assert_eq!(kl["tokens_compared"], 32);
         assert_eq!(kl["mean_kl"].as_f64().unwrap(), 0.0);
         assert_eq!(kl["peak_kl"].as_f64().unwrap(), 0.0);

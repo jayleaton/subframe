@@ -3,6 +3,8 @@
 pub(crate) use crate::stream::CoalescedEvent;
 pub use crate::stream::{InferenceStream, TokenEvent};
 
+pub use crate::teacher_force::{TeacherForceDispatch, weight_format_name};
+use crate::teacher_force::{build_teacher_force_dispatch, next_backend_instance_id};
 use rk_abi::{CoreCreateConfig, CoreLibrary, CoreMetadata, WeightLoadConfig};
 use rk_scheduler::{
     CoordinatorRendezvous, DrafterLoadConfig, EngineConfig, EngineError, EngineHandle,
@@ -160,6 +162,16 @@ pub struct TeacherForceResponse {
     pub top_k: u32,
     pub backend: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocab_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<TeacherForceDispatch>,
     pub rows: Vec<TeacherForceRow>,
 }
 
@@ -205,6 +217,7 @@ pub trait InferenceBackend: Send + Sync {
 /// `rk-kv` prefix caching, speculative decoding, deterministic sampling, and zero-alloc decode).
 pub struct SchedulerBackend {
     engine: Arc<EngineHandle>,
+    instance_id: String,
 }
 
 /// Convenience alias highlighting that `SchedulerBackend` drives `rk-mock-core` identically.
@@ -231,6 +244,7 @@ impl SchedulerBackend {
         .map_err(map_engine_error)?;
         Ok(Self {
             engine: Arc::new(engine),
+            instance_id: next_backend_instance_id(),
         })
     }
 
@@ -256,6 +270,7 @@ impl SchedulerBackend {
         .map_err(map_engine_error)?;
         Ok(Self {
             engine: Arc::new(engine),
+            instance_id: next_backend_instance_id(),
         })
     }
 
@@ -264,6 +279,7 @@ impl SchedulerBackend {
     pub fn from_handle(engine: EngineHandle) -> Self {
         Self {
             engine: Arc::new(engine),
+            instance_id: next_backend_instance_id(),
         }
     }
 
@@ -344,19 +360,28 @@ impl InferenceBackend for SchedulerBackend {
         req: TeacherForceRequest,
     ) -> oneshot::Receiver<Result<TeacherForceResponse, BackendError>> {
         let (tx, rx) = oneshot::channel();
-        let mode = match req.mode.as_str() {
-            "decode" => TeacherForceMode::Decode,
-            "prefill" => TeacherForceMode::Prefill,
-            "verify16" | "decode16" => TeacherForceMode::Verify16,
+        let (mode, canonical_mode) = match req.mode.as_str() {
+            "decode" => (TeacherForceMode::Decode, "decode"),
+            "prefill" => (TeacherForceMode::Prefill, "prefill"),
+            "verify" | "verify16" => (TeacherForceMode::Verify16, "verify"),
+            "decode16" => {
+                let _ = tx.send(Err(BackendError::invalid(
+                    "teacher_force mode `decode16` is removed (it previously aliased `verify16` replay); use `decode`, `prefill`, or `verify`/`verify16`",
+                )));
+                return rx;
+            }
             other => {
                 let _ = tx.send(Err(BackendError::invalid(format!(
-                    "unsupported teacher_force mode `{other}` (expected decode, prefill, verify16, or decode16)"
+                    "unsupported teacher_force mode `{other}` (expected decode, prefill, verify, or verify16)"
                 ))));
                 return rx;
             }
         };
 
         let engine = Arc::clone(&self.engine);
+        let instance_id = self.instance_id.clone();
+        let eval_start = req.eval_start.unwrap_or(0);
+        let chunk_size = req.chunk_size;
         tokio::task::spawn_blocking(move || {
             let meta = engine.metadata();
             let res = engine
@@ -364,7 +389,7 @@ impl InferenceBackend for SchedulerBackend {
                     token_ids: req.token_ids,
                     mode,
                     top_k: req.top_k,
-                    chunk_size: req.chunk_size,
+                    chunk_size,
                     eval_start: req.eval_start,
                 })
                 .map_err(map_engine_error)
@@ -378,11 +403,30 @@ impl InferenceBackend for SchedulerBackend {
                             row_lse: tf.row_lse[r],
                         });
                     }
+                    let dispatch = build_teacher_force_dispatch(
+                        canonical_mode,
+                        mode,
+                        eval_start,
+                        tf.rows,
+                        chunk_size,
+                        &meta,
+                    );
+                    let backend_identity = format!(
+                        "{}:{}:{}",
+                        meta.backend_name(),
+                        meta.model_id(),
+                        instance_id
+                    );
                     TeacherForceResponse {
-                        mode: req.mode,
+                        mode: canonical_mode.to_string(),
                         top_k: tf.top_k,
                         backend: meta.backend_name().to_string(),
                         model_id: meta.model_id().to_string(),
+                        vocab_size: Some(meta.model.vocab_size),
+                        server_instance_id: Some(instance_id),
+                        build_sha256: None,
+                        backend_identity: Some(backend_identity),
+                        dispatch: Some(dispatch),
                         rows,
                     }
                 });

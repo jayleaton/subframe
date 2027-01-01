@@ -19,17 +19,45 @@ use rk_abi::{
     decode_core_cap_flags, decode_dev_runtime_flags, decode_isa_feature_flags, decode_state_flags,
 };
 use rk_scheduler::EngineHealth;
-use rk_telemetry::MetricsRegistry;
+use rk_telemetry::{MetricsRegistry, Sha256, TokenHashDigest};
 use rk_tokenizer::{
     ChatFormatOptions, JinjaPromptFormatter, PromptFormatter, ThinkTags, Tokenizer, TokenizerConfig,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
+
+static NEXT_APP_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_app_instance_id() -> String {
+    let seq = NEXT_APP_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seed = format!("sf-server:{pid}:{seq}:{nanos}");
+    TokenHashDigest(Sha256::digest(seed.as_bytes())).hex64()[..32].to_string()
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(TokenHashDigest(hasher.finalize_clone()).hex64())
+}
 
 /// Atomic bundle pairing the active model generation with its matching tokenizer and template config.
 #[derive(Clone)]
@@ -51,6 +79,8 @@ pub struct AppState {
     reload_lock: Arc<AsyncMutex<()>>,
     pub metrics: Arc<MetricsRegistry>,
     next_req_id: Arc<AtomicU64>,
+    server_instance_id: String,
+    build_sha256: Option<String>,
 }
 
 impl AppState {
@@ -72,6 +102,15 @@ impl AppState {
         if let Some(p) = config.initial_core_path.as_ref() {
             loaded_cores.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
         }
+        let build_sha256 = config
+            .initial_core_path
+            .as_deref()
+            .and_then(sha256_file_hex)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| sha256_file_hex(&p))
+            });
         let generation = backend.generation();
         let snapshot = Arc::new(RuntimeSnapshot {
             generation,
@@ -88,6 +127,8 @@ impl AppState {
             reload_lock: Arc::new(AsyncMutex::new(())),
             metrics,
             next_req_id: Arc::new(AtomicU64::new(1)),
+            server_instance_id: next_app_instance_id(),
+            build_sha256,
         }
     }
 
@@ -354,10 +395,19 @@ async fn capabilities_handler(State(state): State<AppState>) -> impl IntoRespons
     let meta = state.backend.metadata();
     let core_caps: Value =
         serde_json::from_str(&meta.capabilities_json).unwrap_or_else(|_| json!({}));
+    let backend_identity = format!(
+        "{}:{}:{}",
+        meta.backend_name(),
+        meta.model_id(),
+        state.server_instance_id
+    );
     Json(json!({
         "abi_version": format!("{}.{}", meta.model.abi_version >> 16, meta.model.abi_version & 0xffff),
         "backend": meta.backend_name(),
         "model_id": meta.model_id(),
+        "server_instance_id": state.server_instance_id,
+        "build_sha256": state.build_sha256,
+        "backend_identity": backend_identity,
         "topology": topology_json(&state.config.topology),
         "core_capabilities_json": meta.capabilities_json,
         "core_capabilities": core_caps,
@@ -482,12 +532,25 @@ async fn teacher_force_handler(
             Some("top_k"),
         ));
     }
-    let res = state
+    let mut res = state
         .backend
         .teacher_force(req)
         .await
         .map_err(|_| ApiError::internal("teacher_force task cancelled"))?
         .map_err(ApiError::from_backend)?;
+    if res.server_instance_id.is_none() {
+        res.server_instance_id = Some(state.server_instance_id.clone());
+    }
+    if res.build_sha256.is_none() {
+        res.build_sha256 = state.build_sha256.clone();
+    }
+    if res.backend_identity.is_none() {
+        let inst = res
+            .server_instance_id
+            .as_deref()
+            .unwrap_or(&state.server_instance_id);
+        res.backend_identity = Some(format!("{}:{}:{inst}", res.backend, res.model_id));
+    }
     Ok(Json(res))
 }
 

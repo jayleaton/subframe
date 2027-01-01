@@ -265,8 +265,20 @@ fn cli_serve_auto_spawn_tp2_pp2_and_hybrid_tp2_pp2() {
         assert_eq!(out.chat_text, baseline.chat_text, "TP{tp}xPP{pp} chat");
         assert_eq!(out.sse_deltas, baseline.sse_deltas, "TP{tp}xPP{pp} SSE");
         assert_eq!(
-            out.teacher_force, baseline.teacher_force,
-            "TP{tp}xPP{pp} teacher_force"
+            out.teacher_force["rows"], baseline.teacher_force["rows"],
+            "TP{tp}xPP{pp} teacher_force rows"
+        );
+        assert_eq!(
+            out.teacher_force["dispatch"], baseline.teacher_force["dispatch"],
+            "TP{tp}xPP{pp} teacher_force dispatch"
+        );
+        assert_eq!(
+            out.teacher_force["build_sha256"],
+            baseline.teacher_force["build_sha256"]
+        );
+        assert_ne!(
+            out.teacher_force["server_instance_id"],
+            baseline.teacher_force["server_instance_id"]
         );
 
         drop(srv);

@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(4 * NW_K * 32) q4_tiled_i8_w128_m64_4mw_nt2_ke
         }
 
         const uint32_t kb = kb0 + (uint32_t)kw;
-        if (kb < nkb) {
+        if (kb < nkb && (uint32_t)mw < m_tiles) {
 #pragma unroll
             for (uint32_t g = 0u; g < 4u; ++g) {
                 const uint32_t kg = kb * 4u + g;
@@ -181,7 +181,7 @@ __global__ void __launch_bounds__(4 * NW_K * 32) q4_tiled_i8_w128_m64_4mw_kernel
         }
 
         const uint32_t kb = kb0 + (uint32_t)kw;
-        if (kb < nkb) {
+        if (kb < nkb && (uint32_t)mw < m_tiles) {
 #pragma unroll
             for (uint32_t g = 0u; g < 4u; ++g) {
                 const uint32_t kg = kb * 4u + g;

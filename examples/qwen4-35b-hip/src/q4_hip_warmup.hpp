@@ -12,6 +12,13 @@ extern "C" SfStatus q4_backend_warmup(
 ) {
     if (be == nullptr || params == nullptr) return SF_ERR_INVALID_ARG;
     if (!be->has_real_weights) return SF_OK;
+#ifdef Q4_ENABLE_TP2
+    /* TP=2 prewarms its own Q4Tp2GraphCache via q4_tp2_prewarm_graphs; avoid
+     * running the TP=1 q4_hip_backend_step_orig warmup across TP ranks. */
+    (void)opt_dr; (void)err; (void)err_cap;
+    return SF_OK;
+#else
+    if (be->comm.enabled != 0u) return SF_OK;
 
     uint32_t n_warm = (params->max_batch_slots > 0u && params->max_batch_slots < be->max_slots)
         ? params->max_batch_slots : be->max_slots;
@@ -33,11 +40,19 @@ extern "C" SfStatus q4_backend_warmup(
         for (uint32_t i = 0u; i < 64u; ++i) toks[i] = 100u + (i & 7u);
         for (uint32_t i = 0u; i < 8u; ++i) pos[i] = 1u;
 
-        const int has_dr = (opt_dr != nullptr && opt_dr->active);
-        const uint32_t max_w = has_dr
-            ? ((opt_dr->cfg.block_size > 1u) ? (opt_dr->cfg.block_size - 1u) : 7u) : 0u;
-        const uint32_t v_rows = has_dr ? (max_w + 1u) : 1u;
-        const uint32_t mode = has_dr ? SF_STEP_VERIFY_REPLAY : SF_STEP_DECODE;
+        /* Derive target warmup shape symmetrically across PP stages without
+         * depending on opt_dr->active (which is 0 on non-terminal PP stages). */
+        const int use_verify = (opt_dr != nullptr);
+        const int dr_active = (opt_dr != nullptr && opt_dr->active != 0u);
+        uint32_t max_w = 0u;
+        if (use_verify) {
+            max_w = (opt_dr->cfg.block_size > 1u) ? (opt_dr->cfg.block_size - 1u) : 7u;
+            if (params->max_draft_width > 0u && params->max_draft_width < max_w) {
+                max_w = params->max_draft_width;
+            }
+        }
+        const uint32_t v_rows = use_verify ? (max_w + 1u) : 1u;
+        const uint32_t mode = use_verify ? SF_STEP_VERIFY_REPLAY : SF_STEP_DECODE;
 
         auto warm_step = [&](uint32_t nb, uint32_t top_k, uint8_t cap_only) -> SfStatus {
             for (uint32_t b = 0u; b < nb; ++b) rcs[b] = v_rows;
@@ -86,7 +101,7 @@ extern "C" SfStatus q4_backend_warmup(
             if ((s = warm_step(nb, 64u, 1u)) != SF_OK) goto cleanup;
         }
 
-        if (has_dr && max_w > 0u) {
+        if (dr_active && max_w > 0u) {
             uint32_t anchors[8], widths[8], draft_toks[64], out_w[8];
             float confs[64];
             for (uint32_t b = 0u; b < 8u; ++b) { anchors[b] = 100u; widths[b] = max_w; }
@@ -180,6 +195,7 @@ cleanup:
     }
     (void)hipStreamSynchronize(be->stream);
     return s;
+#endif /* Q4_ENABLE_TP2 */
 }
 
 #endif /* Q4_HIP_WARMUP_HPP */

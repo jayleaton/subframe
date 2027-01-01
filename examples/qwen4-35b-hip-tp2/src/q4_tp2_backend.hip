@@ -43,6 +43,7 @@ static inline void q4_tp2_clear_all_graphs(Q4Backend *be) { q4_hip_clear_graphs(
 #define q4_hip_clear_graphs(be_) q4_tp2_clear_all_graphs(be_)
 #define q4_hip_load_all_weights(be_, md_, st_, err_, cap_) q4_tp2_load_all_weights((be_), (md_), (st_), (err_), (cap_))
 #define q4_hip_alloc_scratch(be_, err_, cap_) q4_tp2_post_alloc_scratch((be_), st, model_dir, (err_), (cap_))
+#define q4_backend_create q4_hip_backend_create_orig
 #define q4_backend_slot_snapshot q4_hip_backend_slot_snapshot_orig
 #define q4_backend_slot_rollback q4_hip_backend_slot_rollback_orig
 #define q4_backend_slot_commit_batch q4_hip_backend_slot_commit_batch_orig
@@ -55,6 +56,7 @@ static inline void q4_tp2_clear_all_graphs(Q4Backend *be) { q4_hip_clear_graphs(
 #undef q4_hip_clear_graphs
 #undef q4_hip_load_all_weights
 #undef q4_hip_alloc_scratch
+#undef q4_backend_create
 #undef q4_backend_slot_snapshot
 #undef q4_backend_slot_rollback
 #undef q4_backend_slot_commit_batch
@@ -62,6 +64,39 @@ static inline void q4_tp2_clear_all_graphs(Q4Backend *be) { q4_hip_clear_graphs(
 
 static SfStatus q4_tp2_load_all_weights(Q4Backend *be, const char *model_dir, Q4StIndex *st, char *err, size_t err_cap) {
     return q4_tp2_fast_load_all_weights(be, model_dir, st, err, err_cap);
+}
+
+extern "C" SfStatus q4_backend_create(
+    uint32_t device_index, uint32_t max_slots, uint32_t max_seq_len,
+    const Q4Topo *topo, const char *core_options_json,
+    Q4Backend **out_be, char *err, size_t err_cap
+) {
+    SfStatus s = q4_hip_backend_create_orig(
+        device_index, max_slots, max_seq_len, topo, core_options_json, out_be, err, err_cap);
+    if (s == SF_OK && *out_be != nullptr) {
+        (*out_be)->max_slots = (max_slots > 0u && max_slots <= 16u) ? max_slots : 16u;
+    }
+    return s;
+}
+
+static inline void q4_tp2_flush_pending_gdn_commits(Q4Backend *be, const uint32_t *slot_ids, uint32_t num_slots) {
+    if (!be->has_real_weights || be->h_step_pinned == nullptr || num_slots == 0u) return;
+    Q4SlotCommitMeta *cm = &be->h_step_pinned->commit_meta;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < num_slots && n < 16u; ++i) {
+        uint32_t sid = slot_ids[i];
+        if (sid >= be->max_slots || !be->slots[sid].in_use) continue;
+        Q4HipSlot *s = &be->slots[sid];
+        if (s->pending_gdn_acc == 0u || s->gdn_ssm == nullptr) continue;
+        cm->acc[n] = s->pending_gdn_acc; cm->gdn_ssm[n] = s->gdn_ssm;
+        cm->gdn_qkv_rep[n] = q4_slot_qkv_rep_ptr(s, s->pending_gdn_buf);
+        s->pending_gdn_acc = 0u; ++n;
+    }
+    if (n == 0u) return;
+    cm->num_slots = n;
+    (void)hipMemcpyAsync(be->d_commit_meta, cm, sizeof(Q4SlotCommitMeta), hipMemcpyHostToDevice, be->stream);
+    q4_gdn_commit_batch_kernel<<<dim3(16u, be->gdn_v_heads, be->local_gdn_layers * n), 128, 0, be->stream>>>(
+        be->d_commit_meta, be->gdn_k_heads, be->gdn_v_heads, Q4_MAX_VERIFY_ROWS, be->local_gdn_layers);
 }
 
 static inline void q4_tp2_flush_pending_snaps(Q4Backend *be, uint32_t mask) {
@@ -123,7 +158,7 @@ extern "C" void q4_backend_query_limits(const Q4Backend *be, SfCoreLimitsV1 *out
 extern "C" SfStatus q4_backend_slot_commit_batch(
     Q4Backend *be, const uint32_t *slot_ids, const uint32_t *accepted_tokens, uint32_t num_slots
 ) {
-    if (num_slots > 8u) return SF_ERR_INVALID_ARG;
+    if (num_slots > 16u) return SF_ERR_INVALID_ARG;
     uint32_t smask = 0u;
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t sid = slot_ids[i];
@@ -136,14 +171,14 @@ extern "C" SfStatus q4_backend_slot_commit_batch(
         for (uint32_t j = 0u; j < i; ++j) if (slot_ids[j] == sid) return SF_ERR_INVALID_ARG;
         if (accepted_tokens[i] > be->slots[sid].replay_count) return SF_ERR_INVALID_ARG;
     }
-    q4_flush_pending_gdn_commits(be, slot_ids, num_slots);
+    q4_tp2_flush_pending_gdn_commits(be, slot_ids, num_slots);
     int any_conv_ple = 0;
     Q4SlotCommitMeta cm_val{};
     cm_val.num_slots = num_slots;
     for (uint32_t i = 0u; i < num_slots; ++i) {
         Q4HipSlot *s = &be->slots[slot_ids[i]];
         uint32_t acc = accepted_tokens[i];
-        if (i < 8u) {
+        if (i < 16u) {
             cm_val.acc[i] = acc; cm_val.replay_cnt[i] = s->replay_count; cm_val.has_snap[i] = s->has_snap;
             cm_val.gdn_ssm[i] = s->gdn_ssm; cm_val.gdn_qkv_rep[i] = q4_slot_qkv_rep_ptr(s, s->gdn_rep_cur);
             cm_val.gdn_conv[i] = s->gdn_conv; cm_val.gdn_conv_snap[i] = s->gdn_conv_snap;
@@ -169,7 +204,7 @@ extern "C" SfStatus q4_backend_slot_commit_batch(
         s->has_snap = 0u;
         s->replay_count = 0u;
     }
-    if (be->has_real_weights && num_slots > 0u && num_slots <= 8u && any_conv_ple) {
+    if (be->has_real_weights && num_slots > 0u && num_slots <= 16u && any_conv_ple) {
         const uint32_t conv_le_u4 = (3u * be->gdn_conv_ch) >> 3u;
         const uint32_t ple_row_u4 = 8192u >> 3u;
         const uint32_t ple_tail_u4 = 9u * ple_row_u4;
@@ -218,12 +253,8 @@ extern "C" SfStatus q4_backend_step(
         snprintf(err, err_cap, "top_k=%u exceeds supported max top_k=64", in->top_k);
         return SF_ERR_UNSUPPORTED;
     }
-    if (in->num_slots > 8u) {
-        snprintf(err, err_cap, "num_slots=%u exceeds HIP backend limit 8", in->num_slots);
-        return SF_ERR_INVALID_ARG;
-    }
-    if (is_verify && in->total_tokens > be->max_logit_rows) {
-        snprintf(err, err_cap, "verify total_tokens=%u exceeds max_logit_rows=%u", in->total_tokens, be->max_logit_rows);
+    if (in->num_slots > 16u) {
+        snprintf(err, err_cap, "num_slots=%u exceeds HIP backend limit 16", in->num_slots);
         return SF_ERR_INVALID_ARG;
     }
     for (uint32_t b = 0u; b < in->num_slots; ++b) {
@@ -254,7 +285,7 @@ extern "C" SfStatus q4_backend_step(
                          int c_want_logits, int c_all_logits, uint32_t c_topk,
                          uint32_t *c_out_toks, uint32_t *c_out_tids, float *c_out_tvals, float *c_out_lse) -> SfStatus {
         Q4Tp2P4State *p4 = q4_tp2_get_p4(&be->comm);
-        const bool use_in64 = (M <= 64u && c_nslots <= 8u && be->cfg.hidden_size == 2048u
+        const bool use_in64 = (M <= 64u && c_nslots <= 16u && be->cfg.hidden_size == 2048u
                                && p4 != nullptr && p4->d_in64 != nullptr);
         const bool r1_async = (be->topo.tp_rank != 0u && use_in64 && opt_tel == nullptr && !c_all_logits
                                && p4->h_in64_r1_ring != nullptr);
@@ -300,7 +331,7 @@ extern "C" SfStatus q4_backend_step(
             ro += rc;
         }
         const int is_sparse = (max_pos >= be->cfg.indexer_budget) ? 1 : 0;
-        const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 8u
+        const int can_graph = (!capture_phase && M <= 64u && c_nslots <= 16u
                                && (in->mode != SF_STEP_PREFILL || M == 1u)
                                && (!c_want_logits || M <= be->max_logit_rows));
         const bool pad_verify = (use_in64 && can_graph && is_verify && M >= 1u && !c_all_logits
@@ -315,7 +346,7 @@ extern "C" SfStatus q4_backend_step(
         const uint32_t ple_r0 = sp_early_ple ? (be->comm.rank * ple_half) : 0u;
         const uint32_t ple_valid = (sp_early_ple && be->comm.rank == 1u && (M & 1u) != 0u) ? (ple_half - 1u) : ple_rows;
         if (use_in64) {
-            if (!is_verify) q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
+            if (!is_verify) q4_tp2_flush_pending_gdn_commits(be, c_sids, c_nslots);
             q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, is_verify ? 1 : 0, &h_in->slot_meta);
             if (M < 64u) memset(h_in->slot_meta.slot_of_row + M, 0xFF, 64u - M);
             if (M_run > M) {
@@ -368,12 +399,12 @@ extern "C" SfStatus q4_backend_step(
             Q4_HIP_CK(hipMemcpyAsync(be->d_token_ids, hb->tokens, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
             Q4_HIP_CK(hipMemcpyAsync(be->d_pos, hb->pos, (size_t)M * 4u, hipMemcpyHostToDevice, be->stream), err, err_cap);
             Q4_HIP_CK(hipMemcpyAsync(be->d_slot_rings, hb->rings, (size_t)M * sizeof(uint16_t *), hipMemcpyHostToDevice, be->stream), err, err_cap);
-            if (M <= 64u && c_nslots <= 8u) {
-                if (!is_verify) q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
+            if (M <= 64u && c_nslots <= 16u) {
+                if (!is_verify) q4_tp2_flush_pending_gdn_commits(be, c_sids, c_nslots);
                 q4_pack_slot_exec_meta(be, c_sids, c_rc, c_nslots, is_verify ? 1 : 0, &hb->slot_meta);
                 Q4_HIP_CK(hipMemcpyAsync(be->d_slot_meta, &hb->slot_meta, sizeof(Q4SlotExecMeta), hipMemcpyHostToDevice, be->stream), err, err_cap);
             } else {
-                q4_flush_pending_gdn_commits(be, c_sids, c_nslots);
+                q4_tp2_flush_pending_gdn_commits(be, c_sids, c_nslots);
             }
             if (do_ple) {
                 Q4_HIP_CK(hipMemcpyAsync(be->d_ple_emb, be->h_ple_pinned, (size_t)ple_rows * be->cfg.hidden_size * 2u, hipMemcpyHostToDevice, be->stream), err, err_cap);
@@ -381,7 +412,7 @@ extern "C" SfStatus q4_backend_step(
         }
         Q4Tp2GraphCache *gc = can_graph ? q4_tp2_get_graph_cache(be) : nullptr;
         if (can_graph && gc != nullptr) {
-            const uint32_t key_ns = (is_verify && c_nslots >= 2u) ? 8u : c_nslots;
+            const uint32_t key_ns = (is_verify && c_nslots >= 2u) ? 16u : c_nslots;
             const uint32_t key_tk = (unify_m16 || (use_in64 && c_topk > 0u && c_topk <= 64u)) ? 1u : c_topk;
             Q4GraphKey key{};
             key.mode = (in->mode == SF_STEP_PREFILL) ? SF_STEP_DECODE : in->mode;
@@ -500,30 +531,37 @@ extern "C" SfStatus q4_backend_step(
     const bool single_shot_ok = (in->num_slots == 1u || (in->num_slots <= be->max_logit_rows && max_rc <= Q4_TAP_RING_ROWS));
     if (single_shot_ok && in->total_tokens <= Q4_TP2_PREFILL_CHUNK
         && ((!all_rows && !is_verify) || in->total_tokens <= be->max_logit_rows)) {
-        SfStatus s = run_chunk(
-            in->slot_ids, in->pos_offsets, in->row_counts, in->num_slots,
-            in->token_ids, in->total_tokens, !no_logits, all_rows,
-            want_topk ? in->top_k : 0u,
-            out->out_tokens, out->out_top_ids, out->out_top_logits, out->out_row_lse
-        );
+        SfStatus s = run_chunk(in->slot_ids, in->pos_offsets, in->row_counts, in->num_slots,
+            in->token_ids, in->total_tokens, !no_logits, all_rows, want_topk ? in->top_k : 0u,
+            out->out_tokens, out->out_top_ids, out->out_top_logits, out->out_row_lse);
         if (s != SF_OK) return s;
+    } else if (is_verify) {
+        for (uint32_t b0 = 0u, tok_off = 0u; b0 < in->num_slots; ) {
+            uint32_t b1 = b0, sub_m = 0u;
+            while (b1 < in->num_slots && (sub_m == 0u || sub_m + in->row_counts[b1] <= be->max_logit_rows)) sub_m += in->row_counts[b1++];
+            SfStatus s = run_chunk(in->slot_ids + b0, in->pos_offsets + b0, in->row_counts + b0, b1 - b0,
+                in->token_ids + tok_off, sub_m, !no_logits, all_rows, want_topk ? in->top_k : 0u,
+                (!no_logits && out->out_tokens) ? (out->out_tokens + tok_off) : nullptr,
+                want_topk ? (out->out_top_ids + (size_t)tok_off * in->top_k) : nullptr,
+                want_topk ? (out->out_top_logits + (size_t)tok_off * in->top_k) : nullptr,
+                want_topk ? (out->out_row_lse + tok_off) : nullptr);
+            if (s != SF_OK) return s;
+            tok_off += sub_m; b0 = b1;
+        }
     } else {
         uint32_t tok_off = 0u, tk_off = 0u;
         for (uint32_t b = 0u; b < in->num_slots; ++b) {
             uint32_t sid = in->slot_ids[b], rem = in->row_counts[b], pos = in->pos_offsets[b];
-            uint32_t step_max = all_rows ? be->max_logit_rows : Q4_TP2_PREFILL_CHUNK;
+            const uint32_t step_max = all_rows ? be->max_logit_rows : Q4_TP2_PREFILL_CHUNK;
             while (rem > 0u) {
-                uint32_t take = (rem > step_max) ? step_max : rem;
-                int is_last = (rem == take);
-                int c_wl = all_rows ? 1 : (is_last && !no_logits);
-                SfStatus s = run_chunk(
-                    &sid, &pos, &take, 1u, in->token_ids + tok_off, take,
+                const uint32_t take = (rem > step_max) ? step_max : rem;
+                const int is_last = (rem == take), c_wl = all_rows ? 1 : (is_last && !no_logits);
+                SfStatus s = run_chunk(&sid, &pos, &take, 1u, in->token_ids + tok_off, take,
                     c_wl, all_rows, (want_topk && c_wl) ? in->top_k : 0u,
                     (!no_logits && is_last) ? (out->out_tokens + b) : nullptr,
                     (want_topk && c_wl) ? (out->out_top_ids + (size_t)tk_off * in->top_k) : nullptr,
                     (want_topk && c_wl) ? (out->out_top_logits + (size_t)tk_off * in->top_k) : nullptr,
-                    (want_topk && c_wl) ? (out->out_row_lse + tk_off) : nullptr
-                );
+                    (want_topk && c_wl) ? (out->out_row_lse + tk_off) : nullptr);
                 if (s != SF_OK) return s;
                 if (want_topk && c_wl) tk_off += all_rows ? take : 1u;
                 tok_off += take; pos += take; rem -= take;

@@ -7,6 +7,12 @@
 #ifndef Q4_TP2_FORWARD_HPP
 #define Q4_TP2_FORWARD_HPP
 
+#include "q4_slot_meta.h"
+#include "q4_hip_dflash.hpp"
+static_assert(sizeof(Q4SlotExecMeta::qsa_k) / sizeof(uint16_t *) == 16u, "Q4SlotExecMeta must be 16-slot");
+static_assert(sizeof(Q4SlotCommitMeta::gdn_ssm) / sizeof(float *) == 16u, "Q4SlotCommitMeta must be 16-slot");
+static_assert(sizeof(Q4DfProposeArgs::kv_lens) / sizeof(uint32_t) == 16u, "Q4DfProposeArgs must be 16-slot");
+static_assert(sizeof(Q4DfAbsorbArgs::tap_ring) / sizeof(uint16_t *) == 16u, "Q4DfAbsorbArgs must be 16-slot");
 #include "q4_hip_fused_exl3.hpp"
 #include "q4_tp2_dflash_run.hpp"
 #include "q4_hip_fused_hc.hpp"
@@ -183,9 +189,9 @@ static void q4_launch_forward_chunk(
     ep.begin(ph_ns != nullptr, stream);
     const uint32_t D = be->cfg.hidden_size;
     const int is_tp2 = (be->comm.enabled != 0u);
-    const bool use_meta = (M <= 64u && num_slots <= 8u);
+    const bool use_meta = (M <= 64u && num_slots <= 16u);
     const bool collapse_ns = (use_meta && is_verify && num_slots >= 2u);
-    const uint32_t meta_ns = collapse_ns ? ((M < 8u) ? M : 8u) : num_slots;
+    const uint32_t meta_ns = collapse_ns ? ((M < 16u) ? M : 16u) : num_slots;
     const uint32_t half_M = (M + 1u) >> 1u;
     const bool sp_eligible = (is_tp2 && !use_meta && M >= 256u && (half_M * 2u) <= Q4_TP2_PREFILL_CHUNK
                               && D == 2048u && be->cfg.hc_count == 4u
@@ -304,7 +310,7 @@ static void q4_launch_forward_chunk(
         };
         if (!L.is_full_attn) {
             const bool use_wy_w10 = (!use_meta && !is_verify && be->w10.arena != nullptr);
-            const bool use_gdn_fused = (use_meta && (is_verify || M <= 8u)
+            const bool use_gdn_fused = (use_meta && (is_verify || M <= 8u || M == num_slots)
                 && be->comm.gdn_qk_flags != nullptr && be->comm.gdn_part_ss != nullptr
                 && (L.gdn.in_a.kind == Q4_PROJ_F16 || L.gdn.in_a.kind == Q4_PROJ_BF16)
                 && L.gdn.in_b.kind == L.gdn.in_a.kind);

@@ -116,9 +116,9 @@ static SfStatus q4_tp2_comm_init(
     Q4_HIP_CK(hipMemset(comm->dev_block_done, 0, 64u), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&comm->hc_x_q, 64u * 8192u), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&comm->hc_x_sc, 64u * 64u * sizeof(float)), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_qk_flags, 512u * sizeof(uint32_t)), err, err_cap);
-    Q4_HIP_CK(hipMemset(comm->gdn_qk_flags, 0, 512u * sizeof(uint32_t)), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_part_ss, 8u * 32u * 8u * 4u * sizeof(float)), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_qk_flags, 1024u * sizeof(uint32_t)), err, err_cap);
+    Q4_HIP_CK(hipMemset(comm->gdn_qk_flags, 0, 1024u * sizeof(uint32_t)), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_part_ss, 16u * 32u * 8u * 4u * sizeof(float)), err, err_cap);
     Q4_HIP_CK(hipStreamCreateWithFlags(&comm->aux_stream, hipStreamNonBlocking), err, err_cap);
     for (int i = 0; i < 2; ++i) {
         Q4_HIP_CK(hipEventCreateWithFlags(&comm->wy_ready[i], hipEventDisableTiming), err, err_cap);

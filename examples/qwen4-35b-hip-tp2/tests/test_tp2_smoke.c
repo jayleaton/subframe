@@ -39,7 +39,7 @@ static void run_rank_smoke(uint32_t tp_rank) {
     cp.struct_size = (uint32_t)sizeof(cp);
     cp.abi_version = SF_ABI_VERSION;
     cp.device_index = tp_rank;
-    cp.max_batch_slots = 4u;
+    cp.max_batch_slots = 16u;
     cp.max_seq_len = 2048u;
     cp.topology = &topo;
 
@@ -54,35 +54,45 @@ static void run_rank_smoke(uint32_t tp_rank) {
     lp.model_dir = "mock/weights";
     assert(vt->core_load_weights(core, &lp) == SF_OK);
 
+    SfModelDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.struct_size = (uint32_t)sizeof(desc);
+    assert(vt->core_describe(core, &desc) == SF_OK);
+    assert(desc.max_batch_slots == 16u);
+
     char caps[512];
     size_t clen = 0u;
     assert(vt->core_capabilities_json(core, caps, sizeof(caps), &clen) == SF_OK);
     assert(strstr(caps, "\"tp_size\":2") != NULL);
 
-    uint32_t s0 = 0u;
-    assert(vt->slot_alloc(core, &s0) == SF_OK);
-    uint32_t toks[2] = { 11u, 22u };
-    uint32_t pos = 0u, rc = 2u, out_tok = 0u;
+    uint32_t slots[16];
+    uint32_t pos_arr[16], rc_arr[16], tok_arr[16], out_toks[16];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        assert(vt->slot_alloc(core, &slots[i]) == SF_OK);
+        pos_arr[i] = 0u; rc_arr[i] = 1u; tok_arr[i] = 11u + i; out_toks[i] = 0u;
+    }
     SfStepInput in;
     SfStepOutput out;
     memset(&in, 0, sizeof(in));
     memset(&out, 0, sizeof(out));
     in.struct_size = (uint32_t)sizeof(in);
     in.abi_version = SF_ABI_VERSION;
-    in.mode = SF_STEP_PREFILL;
+    in.mode = SF_STEP_DECODE;
     in.flags = SF_STEP_FLAG_DETERMINISTIC;
-    in.num_slots = 1u;
-    in.total_tokens = 2u;
-    in.slot_ids = &s0;
-    in.pos_offsets = &pos;
-    in.row_counts = &rc;
-    in.token_ids = toks;
+    in.num_slots = 16u;
+    in.total_tokens = 16u;
+    in.slot_ids = slots;
+    in.pos_offsets = pos_arr;
+    in.row_counts = rc_arr;
+    in.token_ids = tok_arr;
     out.struct_size = (uint32_t)sizeof(out);
     out.abi_version = SF_ABI_VERSION;
-    out.out_tokens = &out_tok;
-    out.out_tokens_cap = 1u;
+    out.out_tokens = out_toks;
+    out.out_tokens_cap = 16u;
     assert(vt->step(core, &in, &out, NULL) == SF_OK);
-    assert(vt->slot_free(core, s0) == SF_OK);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        assert(vt->slot_free(core, slots[i]) == SF_OK);
+    }
     vt->core_destroy(core);
 }
 

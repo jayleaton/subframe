@@ -18,8 +18,8 @@ struct Q4Tp2StepIn64 {
     Q4SlotExecMeta slot_meta;
     uint32_t       req_top_k;
     uint32_t       snap_mask;
-    uint16_t      *gdn_conv_snap[8];
-    uint16_t      *ple_tail_snap[8];
+    uint16_t      *gdn_conv_snap[16];
+    uint16_t      *ple_tail_snap[16];
     uint32_t       ple_epoch;
     uint32_t       actual_M;
     uint16_t       ple_emb[64u * 2048u];

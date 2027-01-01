@@ -6,10 +6,71 @@
  * modifying examples/qwen4-35b-hip/src/q4_core.c.
  */
 #include "subframe_ext.h"
+#include <pthread.h>
 
+#define sf_core_export_v1 q4_base_core_export_v1
 #define sf_core_query_extension_v1 q4_base_query_extension_v1
 #include "../../qwen4-35b-hip/src/q4_core.c"
+#undef sf_core_export_v1
 #undef sf_core_query_extension_v1
+
+static SfStatus tp2_core_create(const SfCoreCreateParams *params, SfCore **out_core) {
+    g_thread_err[0] = '\0';
+    if (params == NULL || out_core == NULL) {
+        copy_str(g_thread_err, sizeof(g_thread_err), "core_create received NULL pointer");
+        return SF_ERR_INVALID_ARG;
+    }
+    if (params->struct_size < (uint32_t)sizeof(SfCoreCreateParams)) {
+        copy_str(g_thread_err, sizeof(g_thread_err), "SfCoreCreateParams.struct_size too small");
+        return SF_ERR_INVALID_ARG;
+    }
+    if ((params->abi_version >> 16u) != SF_ABI_VERSION_MAJOR) {
+        copy_str(g_thread_err, sizeof(g_thread_err), "ABI major version mismatch");
+        return SF_ERR_ABI_MISMATCH;
+    }
+
+    SfCore *core = (SfCore *)calloc(1u, sizeof(SfCore));
+    if (core == NULL) {
+        copy_str(g_thread_err, sizeof(g_thread_err), "out of memory allocating SfCore");
+        return SF_ERR_OUT_OF_MEMORY;
+    }
+    q4_config_init_defaults(&core->cfg);
+    SfStatus st = init_topo(params->topology, &core->topo, g_thread_err, sizeof(g_thread_err));
+    if (st != SF_OK) { free(core); return st; }
+
+    core->device_index = params->device_index;
+    core->max_slots = (params->max_batch_slots == 0u || params->max_batch_slots > 16u)
+        ? 16u
+        : params->max_batch_slots;
+    core->max_seq_len = (params->max_seq_len == 0u) ? 131072u : params->max_seq_len;
+
+    st = q4_backend_create(
+        core->device_index,
+        core->max_slots,
+        core->max_seq_len,
+        &core->topo,
+        params->core_options_json,
+        &core->be,
+        g_thread_err,
+        sizeof(g_thread_err)
+    );
+    if (st != SF_OK) { free(core); return st; }
+    *out_core = core;
+    return SF_OK;
+}
+
+static SfCoreVtableV1 g_tp2_vtable;
+static pthread_once_t g_tp2_vtable_once = PTHREAD_ONCE_INIT;
+
+static void tp2_vtable_init(void) {
+    g_tp2_vtable = *q4_base_core_export_v1();
+    g_tp2_vtable.core_create = tp2_core_create;
+}
+
+const SfCoreVtableV1 *sf_core_export_v1(void) {
+    (void)pthread_once(&g_tp2_vtable_once, tp2_vtable_init);
+    return &g_tp2_vtable;
+}
 
 #ifdef Q4_BACKEND_HIP
 extern SfStatus q4_backend_warmup(

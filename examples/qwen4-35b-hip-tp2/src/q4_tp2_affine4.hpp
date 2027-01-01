@@ -477,7 +477,7 @@ extern "C" SfStatus q4_backend_draft_absorb(
         }
     }
     if (total_want == 0u) return SF_OK;
-    if (num_slots <= 8u && total_want <= 64u) {
+    if (num_slots <= 16u && total_want <= 64u) {
         Q4DfAbsorbArgs *aa = dr->h_abs_args;
         bool use_r0_map = false;
 #ifdef Q4_ENABLE_TP2

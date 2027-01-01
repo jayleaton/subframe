@@ -358,11 +358,11 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_s
     if (lim_s >= 2u) {
         const uint32_t m8_max = (lim_s * (lim_dw + 1u) < 64u) ? (lim_s * (lim_dw + 1u)) : 64u;
         for (uint32_t bm : { 8u, 16u }) if (bm <= m8_max) {
-            cap_target(SF_STEP_VERIFY_REPLAY, 8u, bm, fl_s, 1u, 0u, false);
-            cap_target(SF_STEP_VERIFY_REPLAY, 8u, bm, fl_g, 0u, 0u, false);
+            cap_target(SF_STEP_VERIFY_REPLAY, 16u, bm, fl_s, 1u, 0u, false);
+            cap_target(SF_STEP_VERIFY_REPLAY, 16u, bm, fl_g, 0u, 0u, false);
         }
         for (uint32_t bm : { 32u, 64u })
-            if (bm <= m8_max) cap_target(SF_STEP_VERIFY_REPLAY, 8u, bm, fl_s, 1u, 0u, (bm == 64u));
+            if (bm <= m8_max) cap_target(SF_STEP_VERIFY_REPLAY, 16u, bm, fl_s, 1u, 0u, (bm == 64u));
     }
     if (dr == nullptr || !dr->active) return;
     if (be->comm.df_abs_graphs_64 == nullptr) be->comm.df_abs_graphs_64 = calloc(64u, sizeof(Q4DfAbsorbGraphEntry));
@@ -403,6 +403,7 @@ static void q4_tp2_prewarm_graphs(Q4Backend *be, Q4DrafterBe *dr, uint32_t max_s
     cap_df(1u, lim_dw, 1u, true);
     for (uint32_t ns : { 2u, 3u, 4u, 5u, 6u, 7u, 8u })
         if (ns <= lim_s) cap_df(ns, lim_dw, 1u, (ns == 2u || ns == 4u || ns == 8u));
+    if (lim_s >= 16u) cap_df(16u, (lim_dw < 3u) ? lim_dw : 3u, 1u, true);
 }
 
 static SfStatus q4_df_run_graphed(
@@ -454,6 +455,11 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
     SfDraftProposeOutput *out, char *err, size_t err_cap
 ) {
     uint32_t max_w = (dr->cfg.block_size > 1u) ? (dr->cfg.block_size - 1u) : 7u;
+    if (in->num_slots > 0u && be->max_logit_rows > 0u) {
+        const uint32_t max_blk = be->max_logit_rows / in->num_slots;
+        const uint32_t lim_w = (max_blk > 1u) ? (max_blk - 1u) : 1u;
+        if (lim_w < max_w) max_w = lim_w;
+    }
     uint32_t batch_w = 0u;
     for (uint32_t b = 0u; b < in->num_slots; ++b) {
         uint32_t w = (in->target_widths[b] > max_w) ? max_w : in->target_widths[b];
@@ -469,7 +475,7 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
 
     if (!dr->active) { q4_df_fill_fallback_out(in, max_w, out); return SF_OK; }
 
-    if (total_rows > dr->max_draft_rows || draft_rows > be->max_logit_rows || in->num_slots > 8u) {
+    if (total_rows > dr->max_draft_rows || draft_rows > be->max_logit_rows || in->num_slots > 16u) {
         snprintf(err, err_cap, "draft batch rows %u > %u", total_rows, dr->max_draft_rows);
         return SF_ERR_INVALID_ARG;
     }

@@ -3,6 +3,7 @@
 use crate::kl_eval::{DispatchTrace, KlArgs, TeacherForceTrace, TopKRow};
 use crate::provenance::{
     ELIGIBILITY_SELF_ONLY, is_valid_sha256_hex, sha256_file_hex, sha256_tokens_hex,
+    strip_sha256_prefix,
 };
 use rk_tokenizer::{MockTokenizer, Tokenizer, load_from_dir, load_from_path_with_model_dir};
 use serde_json::{Value, json};
@@ -282,44 +283,23 @@ pub(crate) fn parse_http_trace(doc: &Value) -> Result<TeacherForceTrace, String>
     let rows_arr = doc["rows"].as_array().ok_or("missing `rows`")?;
     let rows = parse_rows(rows_arr)?;
     let dispatch = doc.get("dispatch").and_then(DispatchTrace::from_json);
+    let opt_s = |k: &str| doc.get(k).and_then(Value::as_str).map(str::to_string);
     Ok(TeacherForceTrace {
         source: "http".into(),
         backend: doc["backend"].as_str().unwrap_or("unknown").into(),
         model_id: doc["model_id"].as_str().unwrap_or("unknown").into(),
         vocab_size,
-        build_sha256: doc
-            .get("build_sha256")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        weights_sha256: doc
-            .get("weights_sha256")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        tokenizer_sha256: doc
-            .get("tokenizer_sha256")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        template_sha256: doc
-            .get("template_sha256")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        config_digest: doc
-            .get("config_digest")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        flags_digest: doc
-            .get("flags_digest")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        server_instance_id: doc
-            .get("server_instance_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        backend_identity: doc
-            .get("backend_identity")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        build_sha256: opt_s("build_sha256").or_else(|| opt_s("build_digest")),
+        weights_sha256: opt_s("weights_sha256").or_else(|| opt_s("weights_digest")),
+        tokenizer_sha256: opt_s("tokenizer_sha256").or_else(|| opt_s("tokenizer_digest")),
+        template_sha256: opt_s("template_sha256").or_else(|| opt_s("template_digest")),
+        config_digest: opt_s("config_digest"),
+        flags_digest: opt_s("flags_digest"),
+        server_instance_id: opt_s("server_instance_id").or_else(|| opt_s("endpoint_id")),
+        backend_identity: opt_s("backend_identity"),
         hardware: doc.get("hardware").cloned().unwrap_or(Value::Null),
+        weight_format: opt_s("weight_format")
+            .or_else(|| dispatch.as_ref().map(|d| d.weight_format.clone())),
         flags: doc
             .get("flags")
             .and_then(Value::as_array)
@@ -413,14 +393,42 @@ pub(crate) fn load_ref_logits_file(
         .as_object()
         .ok_or_else(|| format!("--ref-logits `{path}` must be a JSON object"))?;
 
-    if !allow_self_ref
-        && (obj.get("eligibility").and_then(Value::as_str) == Some(ELIGIBILITY_SELF_ONLY)
+    if !allow_self_ref {
+        let comp_kind = obj
+            .get("comparison_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let ref_obj = obj.get("reference").and_then(Value::as_object);
+        let has_derived = obj
+            .get("derived_from")
+            .or_else(|| ref_obj.and_then(|r| r.get("derived_from")))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if obj.get("eligibility").and_then(Value::as_str) == Some(ELIGIBILITY_SELF_ONLY)
+            || matches!(
+                comp_kind.as_str(),
+                "SELF_CONSISTENCY_ONLY" | "SELF" | "MOCK" | "MOCK_SELF" | "REPEATABILITY_ONLY"
+            )
             || obj.get("self_reference").and_then(Value::as_bool) == Some(true)
-            || obj.get("source_role").and_then(Value::as_str) == Some("candidate"))
-    {
-        return Err(format!(
-            "--ref-logits `{path}` is marked self-consistency/candidate-only and cannot be used as an independent reference"
-        ));
+            || obj.get("self_consistency_only").and_then(Value::as_bool) == Some(true)
+            || obj.get("circular_reference").and_then(Value::as_bool) == Some(true)
+            || obj.get("source_role").and_then(Value::as_str) == Some("candidate")
+            || ref_obj
+                .and_then(|r| r.get("independent"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            || ref_obj
+                .and_then(|r| r.get("circular"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            || has_derived
+        {
+            return Err(format!(
+                "--ref-logits `{path}` is marked self-consistency/circular/candidate-only and cannot be used as an independent reference"
+            ));
+        }
     }
 
     let sub = regime_name
@@ -452,23 +460,29 @@ pub(crate) fn load_ref_logits_file(
         return Err(format!("--ref-logits `{path}` has unverifiable `model_id`"));
     }
     let build_sha256 = pick_str("build_sha256")
+        .or_else(|| pick_str("build_digest"))
+        .or_else(|| pick_str("binary_sha256"))
         .filter(|s| is_valid_sha256_hex(s))
+        .map(|s| strip_sha256_prefix(&s).to_ascii_lowercase())
         .ok_or_else(|| {
-            format!("--ref-logits `{path}` missing valid 64-hex `build_sha256` provenance")
+            format!(
+                "--ref-logits `{path}` missing valid 64-hex `build_sha256`/`build_digest` provenance"
+            )
         })?;
 
-    // Verify exact input alignment (token_ids or token_ids_sha256 + eval_start).
+    // Verify exact input alignment (non-null token_ids array or valid 64-hex token_ids_sha256 + eval_start).
     let expected_sha = sha256_tokens_hex(expected_ids);
-    let has_ids = sub
+    let raw_ids = sub
         .and_then(|m| m.get("token_ids"))
         .or_else(|| obj.get("token_ids"));
-    let has_sha = pick_str("token_ids_sha256");
-    if has_ids.is_none() && has_sha.is_none() {
-        return Err(format!(
-            "--ref-logits `{path}` must include `token_ids` or `token_ids_sha256` to prove identical inputs"
-        ));
-    }
-    if let Some(arr) = has_ids.and_then(Value::as_array) {
+    let raw_sha = sub
+        .and_then(|m| m.get("token_ids_sha256"))
+        .or_else(|| obj.get("token_ids_sha256"));
+    let (mut verified_ids, mut verified_sha) = (false, false);
+    if let Some(val) = raw_ids {
+        let arr = val.as_array().ok_or_else(|| {
+            format!("--ref-logits `{path}` `token_ids` must be a JSON array, got {val}")
+        })?;
         let file_ids: Result<Vec<u32>, _> = arr
             .iter()
             .map(|v| {
@@ -485,23 +499,49 @@ pub(crate) fn load_ref_logits_file(
                 expected_ids.len()
             ));
         }
+        verified_ids = true;
     }
-    if let Some(sha) = has_sha
-        && !sha.eq_ignore_ascii_case(&expected_sha)
-    {
+    if let Some(val) = raw_sha {
+        let sha = val
+            .as_str()
+            .filter(|s| is_valid_sha256_hex(s))
+            .ok_or_else(|| {
+                format!(
+                    "--ref-logits `{path}` `token_ids_sha256` must be a valid 64-hex SHA-256 string"
+                )
+            })?;
+        if !strip_sha256_prefix(sha).eq_ignore_ascii_case(&expected_sha) {
+            return Err(format!(
+                "--ref-logits `{path}` token_ids_sha256 mismatch (file={sha}, expected={expected_sha})"
+            ));
+        }
+        verified_sha = true;
+    }
+    if !verified_ids && !verified_sha {
         return Err(format!(
-            "--ref-logits `{path}` token_ids_sha256 mismatch (file={sha}, expected={expected_sha})"
+            "--ref-logits `{path}` must include a valid `token_ids` array or 64-hex `token_ids_sha256` to prove identical inputs"
         ));
     }
-    if let Some(es) = sub
+    let raw_es = sub
         .and_then(|m| m.get("eval_start"))
-        .or_else(|| obj.get("eval_start"))
-        .and_then(Value::as_u64)
-        && (es as usize) != expected_eval_start
-    {
-        return Err(format!(
-            "--ref-logits `{path}` eval_start={es} does not match candidate eval_start={expected_eval_start}"
-        ));
+        .or_else(|| obj.get("eval_start"));
+    match raw_es {
+        Some(v) => {
+            let es = v.as_u64().ok_or_else(|| {
+                format!("--ref-logits `{path}` `eval_start` must be a non-negative integer")
+            })? as usize;
+            if es != expected_eval_start {
+                return Err(format!(
+                    "--ref-logits `{path}` eval_start={es} does not match candidate eval_start={expected_eval_start}"
+                ));
+            }
+        }
+        None if expected_eval_start > 0 => {
+            return Err(format!(
+                "--ref-logits `{path}` missing explicit `eval_start` (candidate eval_start={expected_eval_start})"
+            ));
+        }
+        None => {}
     }
 
     let rows_val = sub
@@ -535,14 +575,15 @@ pub(crate) fn load_ref_logits_file(
         model_id,
         vocab_size,
         build_sha256: Some(build_sha256),
-        weights_sha256: pick_str("weights_sha256"),
-        tokenizer_sha256: pick_str("tokenizer_sha256"),
-        template_sha256: pick_str("template_sha256"),
+        weights_sha256: pick_str("weights_sha256").or_else(|| pick_str("weights_digest")),
+        tokenizer_sha256: pick_str("tokenizer_sha256").or_else(|| pick_str("tokenizer_digest")),
+        template_sha256: pick_str("template_sha256").or_else(|| pick_str("template_digest")),
         config_digest: pick_str("config_digest"),
         flags_digest: pick_str("flags_digest"),
-        server_instance_id: pick_str("server_instance_id"),
+        server_instance_id: pick_str("server_instance_id").or_else(|| pick_str("endpoint_id")),
         backend_identity: Some(backend_identity),
         hardware: obj.get("hardware").cloned().unwrap_or(Value::Null),
+        weight_format: pick_str("weight_format").or_else(|| pick_str("precision")),
         flags,
         dispatch: None,
         rows,

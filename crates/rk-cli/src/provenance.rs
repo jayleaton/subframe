@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
+
+static CLI_BUILD_SHA256: OnceLock<String> = OnceLock::new();
 
 pub(crate) const RELEASE_MIN_SCORED_POSITIONS: usize = 256;
 pub(crate) const ELIGIBILITY_RELEASE: &str = "RELEASE_ELIGIBLE";
@@ -46,15 +49,27 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(TokenHashDigest(h.finalize_clone()).hex64())
 }
 
+pub(crate) fn strip_sha256_prefix(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix("sha256:")
+        .or_else(|| t.strip_prefix("SHA256:"))
+        .unwrap_or(t)
+}
+
 pub(crate) fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    let h = strip_sha256_prefix(s);
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(crate) fn cli_build_sha256() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| sha256_file_hex(&p).ok())
-        .unwrap_or_else(|| sha256_bytes_hex(env!("CARGO_PKG_VERSION").as_bytes()))
+    CLI_BUILD_SHA256
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| sha256_file_hex(&p).ok())
+                .unwrap_or_else(|| sha256_bytes_hex(env!("CARGO_PKG_VERSION").as_bytes()))
+        })
+        .clone()
 }
 
 pub(crate) fn core_build_sha256(core_spec: &str) -> Result<String, String> {
@@ -352,14 +367,19 @@ impl ArtifactProvenance {
     pub(crate) fn to_json(&self) -> Value {
         json!({
             "backend": self.backend,
+            "engine": self.backend,
             "model_id": self.model_id,
             "backend_identity": self.backend_identity,
             "build_sha256": self.core_build_sha256,
+            "build_digest": self.core_build_sha256,
             "core_build_sha256": self.core_build_sha256,
             "cli_build_sha256": self.cli_build_sha256,
             "weights_sha256": self.weights_sha256,
+            "weights_digest": self.weights_sha256,
             "tokenizer_sha256": self.tokenizer_sha256,
+            "tokenizer_digest": self.tokenizer_sha256,
             "template_sha256": self.template_sha256,
+            "template_digest": self.template_sha256,
             "aux_sha256": self.aux_sha256,
             "config_digest": self.config_digest,
             "flags_digest": self.flags_digest,
@@ -404,4 +424,38 @@ pub(crate) fn attach_microbenchmark_envelope(
             }),
         );
     }
+}
+
+pub(crate) fn trace_provenance_json(
+    tr: &crate::kl_eval::TeacherForceTrace,
+    is_ref: bool,
+    allow_self_ref: bool,
+) -> Value {
+    let mut doc = json!({
+        "source": tr.source,
+        "backend": tr.backend,
+        "engine": tr.backend,
+        "model_id": tr.model_id,
+        "vocab_size": tr.vocab_size,
+        "build_sha256": tr.build_sha256,
+        "build_digest": tr.build_sha256,
+        "weights_sha256": tr.weights_sha256,
+        "weights_digest": tr.weights_sha256,
+        "tokenizer_sha256": tr.tokenizer_sha256,
+        "tokenizer_digest": tr.tokenizer_sha256,
+        "template_sha256": tr.template_sha256,
+        "template_digest": tr.template_sha256,
+        "config_digest": tr.config_digest,
+        "flags_digest": tr.flags_digest,
+        "server_instance_id": tr.server_instance_id,
+        "endpoint_id": tr.server_instance_id,
+        "backend_identity": tr.backend_identity,
+        "weight_format": tr.weight_format,
+        "hardware": tr.hardware,
+        "flags": tr.flags,
+    });
+    if is_ref && let Some(obj) = doc.as_object_mut() {
+        obj.insert("independent".into(), json!(!allow_self_ref));
+    }
+    doc
 }

@@ -7,9 +7,9 @@ pub use crate::teacher_force::{TeacherForceDispatch, weight_format_name};
 use crate::teacher_force::{build_teacher_force_dispatch, next_backend_instance_id};
 use rk_abi::{CoreCreateConfig, CoreLibrary, CoreMetadata, WeightLoadConfig};
 use rk_scheduler::{
-    CoordinatorRendezvous, DrafterLoadConfig, EngineConfig, EngineError, EngineHandle,
-    EngineHealth, EventNotifier, ReloadConfig, SamplingParams, SubmitRequest, TeacherForceMode,
-    TeacherForceRequest as SchedTeacherForceRequest,
+    CoordinatorRendezvous, DEFAULT_PREFILL_CHUNK_COLD, DrafterLoadConfig, EngineConfig,
+    EngineError, EngineHandle, EngineHealth, EventNotifier, ReloadConfig, SamplingParams,
+    SubmitRequest, TeacherForceMode, TeacherForceRequest as SchedTeacherForceRequest,
 };
 use rk_telemetry::{LoadSnapshot, MetricsRegistry};
 use serde::{Deserialize, Serialize};
@@ -194,6 +194,9 @@ pub trait InferenceBackend: Send + Sync {
     fn generation(&self) -> u64 {
         0
     }
+    fn instance_id(&self) -> Option<&str> {
+        None
+    }
     fn submit(&self, req: InferenceRequest) -> Result<InferenceStream, BackendError>;
     fn submit_async(
         &self,
@@ -218,6 +221,7 @@ pub trait InferenceBackend: Send + Sync {
 pub struct SchedulerBackend {
     engine: Arc<EngineHandle>,
     instance_id: String,
+    prefill_chunk_cold: usize,
 }
 
 /// Convenience alias highlighting that `SchedulerBackend` drives `rk-mock-core` identically.
@@ -233,6 +237,7 @@ impl SchedulerBackend {
         engine_cfg: EngineConfig,
         metrics: Arc<MetricsRegistry>,
     ) -> Result<Self, BackendError> {
+        let prefill_chunk_cold = engine_cfg.prefill_chunk_cold.max(1);
         let engine = EngineHandle::spawn(
             library,
             create_cfg,
@@ -245,6 +250,7 @@ impl SchedulerBackend {
         Ok(Self {
             engine: Arc::new(engine),
             instance_id: next_backend_instance_id(),
+            prefill_chunk_cold,
         })
     }
 
@@ -258,6 +264,7 @@ impl SchedulerBackend {
         metrics: Arc<MetricsRegistry>,
         rendezvous: CoordinatorRendezvous,
     ) -> Result<Self, BackendError> {
+        let prefill_chunk_cold = engine_cfg.prefill_chunk_cold.max(1);
         let engine = EngineHandle::spawn_distributed(
             library,
             create_cfg,
@@ -271,6 +278,7 @@ impl SchedulerBackend {
         Ok(Self {
             engine: Arc::new(engine),
             instance_id: next_backend_instance_id(),
+            prefill_chunk_cold,
         })
     }
 
@@ -280,6 +288,7 @@ impl SchedulerBackend {
         Self {
             engine: Arc::new(engine),
             instance_id: next_backend_instance_id(),
+            prefill_chunk_cold: DEFAULT_PREFILL_CHUNK_COLD,
         }
     }
 
@@ -334,6 +343,10 @@ impl InferenceBackend for SchedulerBackend {
         self.engine.generation()
     }
 
+    fn instance_id(&self) -> Option<&str> {
+        Some(&self.instance_id)
+    }
+
     fn submit(&self, req: InferenceRequest) -> Result<InferenceStream, BackendError> {
         let (submit_req, notify) = build_submit_request(req);
         let req_stream = self.engine.submit(submit_req).map_err(map_engine_error)?;
@@ -380,6 +393,7 @@ impl InferenceBackend for SchedulerBackend {
 
         let engine = Arc::clone(&self.engine);
         let instance_id = self.instance_id.clone();
+        let prefill_chunk_cold = self.prefill_chunk_cold;
         let eval_start = req.eval_start.unwrap_or(0);
         let chunk_size = req.chunk_size;
         tokio::task::spawn_blocking(move || {
@@ -409,6 +423,7 @@ impl InferenceBackend for SchedulerBackend {
                         eval_start,
                         tf.rows,
                         chunk_size,
+                        prefill_chunk_cold,
                         &meta,
                     );
                     let backend_identity = format!(

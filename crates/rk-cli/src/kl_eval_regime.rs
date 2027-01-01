@@ -86,6 +86,11 @@ impl DispatchTrace {
             "create_flags": self.create_flags,
             "weight_format": self.weight_format,
             "dispatch_signature": self.dispatch_signature,
+            "trace_digest": if self.dispatch_signature.is_empty() {
+                String::new()
+            } else {
+                format!("sha256:{}", self.dispatch_signature)
+            },
         });
         if let Some(m) = obj.as_object_mut() {
             if let Some(vw) = self.verify_width {
@@ -196,14 +201,18 @@ impl RegimeSpec {
                         "regime `{trimmed}`: `decode` is single-slot M=1; use `batched_decode:<c>` or `prefill:<m>`"
                     ));
                 }
-                (RegimeKind::Decode, Some(1), 1, "decode_m1".to_string())
+                (RegimeKind::Decode, Some(1), 1, "decode".to_string())
             }
             "prefill" => {
                 let m = param.unwrap_or(DEFAULT_PREFILL_CHUNK_SIZE);
                 if m == 0 {
                     return Err(format!("regime `{trimmed}`: prefill chunk must be >= 1"));
                 }
-                (RegimeKind::Prefill, Some(m), 1, format!("prefill_m{m}"))
+                let label = match param {
+                    Some(v) => format!("prefill_m{v}"),
+                    None => "prefill".to_string(),
+                };
+                (RegimeKind::Prefill, Some(m), 1, label)
             }
             "batched_decode" => {
                 let c = param.unwrap_or(2);
@@ -212,12 +221,11 @@ impl RegimeSpec {
                         "regime `{trimmed}`: `batched_decode` requires slots >= 2 (got {c})"
                     ));
                 }
-                (
-                    RegimeKind::BatchedDecode,
-                    Some(1),
-                    c,
-                    format!("batched_decode_c{c}"),
-                )
+                let label = match param {
+                    Some(v) => format!("batched_decode_c{v}"),
+                    None => "batched_decode".to_string(),
+                };
+                (RegimeKind::BatchedDecode, Some(1), c, label)
             }
             "verify" | "verify16" => {
                 if let Some(w) = param
@@ -238,7 +246,11 @@ impl RegimeSpec {
                 if c == 0 {
                     return Err(format!("regime `{trimmed}`: `mtp` requires slots >= 1"));
                 }
-                (RegimeKind::Mtp, None, c, format!("mtp_c{c}"))
+                let label = match param {
+                    Some(v) => format!("mtp_c{v}"),
+                    None => "mtp".to_string(),
+                };
+                (RegimeKind::Mtp, None, c, label)
             }
             other => {
                 return Err(format!(
@@ -297,6 +309,16 @@ impl RegimeSpec {
         Ok(spec)
     }
 
+    pub(crate) fn canonical_mode_name(&self) -> &'static str {
+        match self.kind {
+            RegimeKind::Decode => "decode",
+            RegimeKind::Prefill => "prefill",
+            RegimeKind::BatchedDecode => "batched_decode",
+            RegimeKind::Verify => "verify",
+            RegimeKind::Mtp => "mtp",
+        }
+    }
+
     pub(crate) fn http_mode_str(&self) -> Result<&'static str, String> {
         match self.kind {
             RegimeKind::Decode => Ok("decode"),
@@ -314,7 +336,7 @@ impl RegimeSpec {
 pub(crate) fn default_release_regimes(meta: &CoreMetadata) -> Vec<RegimeSpec> {
     let mut out = vec![
         RegimeSpec {
-            name: "decode_m1".into(),
+            name: "decode".into(),
             kind: RegimeKind::Decode,
             chunk_size: Some(1),
             slots: 1,
@@ -342,7 +364,7 @@ pub(crate) fn default_release_regimes(meta: &CoreMetadata) -> Vec<RegimeSpec> {
             eval_start_override: None,
         },
         RegimeSpec {
-            name: "prefill_m256".into(),
+            name: "prefill".into(),
             kind: RegimeKind::Prefill,
             chunk_size: Some(256),
             slots: 1,
@@ -350,23 +372,31 @@ pub(crate) fn default_release_regimes(meta: &CoreMetadata) -> Vec<RegimeSpec> {
         },
     ];
     let max_slots = (meta.model.max_batch_slots as usize).max(2);
-    for c in [2usize, 4, 8] {
-        if c <= max_slots {
-            out.push(RegimeSpec {
-                name: format!("batched_decode_c{c}"),
-                kind: RegimeKind::BatchedDecode,
-                chunk_size: Some(1),
-                slots: c,
-                eval_start_override: None,
-            });
-        }
+    let batch_counts: Vec<usize> = [2usize, 4, 8]
+        .into_iter()
+        .filter(|&c| c <= max_slots)
+        .collect();
+    let max_batched = batch_counts.last().copied().unwrap_or(2);
+    for c in batch_counts {
+        let name = if c == max_batched {
+            "batched_decode".to_string()
+        } else {
+            format!("batched_decode_c{c}")
+        };
+        out.push(RegimeSpec {
+            name,
+            kind: RegimeKind::BatchedDecode,
+            chunk_size: Some(1),
+            slots: c,
+            eval_start_override: None,
+        });
     }
     if meta.features.recurrent_replay && meta.model.max_draft_width >= 1 {
         let w = (meta.model.max_draft_width as usize)
             .saturating_add(1)
             .clamp(2, DEFAULT_VERIFY_CHUNK_SIZE);
         out.push(RegimeSpec {
-            name: format!("verify_w{w}"),
+            name: "verify".into(),
             kind: RegimeKind::Verify,
             chunk_size: Some(w),
             slots: 1,
@@ -375,7 +405,7 @@ pub(crate) fn default_release_regimes(meta: &CoreMetadata) -> Vec<RegimeSpec> {
     }
     if meta.features.in_model_mtp {
         out.push(RegimeSpec {
-            name: "mtp_c1".into(),
+            name: "mtp".into(),
             kind: RegimeKind::Mtp,
             chunk_size: None,
             slots: 1,

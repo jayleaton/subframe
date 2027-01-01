@@ -1,7 +1,6 @@
 use super::*;
 use crate::kl_eval_io::{decode_chunked_bytes, parse_http_trace};
 use crate::kl_eval_policy::row_top_and_kld;
-use crate::receipt_validate::verify_speed_quality_join;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -432,7 +431,7 @@ fn p0_2_multi_regime_dispatch_coverage_and_negative_controls() {
     }
     let verify_reg = regimes.iter().find(|r| r["name"] == "verify_w8").unwrap();
     assert!(verify_reg["dispatch"]["rollback_commits"].as_u64().unwrap() >= 1);
-    let mtp_reg = regimes.iter().find(|r| r["name"] == "mtp_c1").unwrap();
+    let mtp_reg = regimes.iter().find(|r| r["name"] == "mtp").unwrap();
     assert!(mtp_reg["dispatch"]["mtp_steps"].as_u64().unwrap() >= 1);
     assert_eq!(mtp_reg["dispatch"]["paired_greedy_mismatches"], 0);
 
@@ -525,61 +524,4 @@ fn p0_2_multi_regime_dispatch_coverage_and_negative_controls() {
     assert_eq!(saved["regimes"][0]["passed"], true);
     assert_eq!(saved["regimes"][1]["passed"], false);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn p1_3_speed_quality_join_rejects_mismatched_digests_and_uncovered_regimes() {
-    let base_kl = || {
-        json!({
-            "eligibility": "RELEASE_ELIGIBLE",
-            "independent_reference_verified": true,
-            "passed": true,
-            "candidate": {
-                "build_sha256": "a".repeat(64), "weights_sha256": "w".repeat(64),
-                "config_digest": "c".repeat(64), "flags_digest": "f".repeat(64),
-            },
-            "regimes": [{
-                "name": "decode_m1", "passed": true, "logits_capture_off_mismatches": 0,
-                "dispatch": {"canonical_step_kind": "SF_STEP_DECODE", "slots": 1, "max_row_count": 1},
-            }],
-        })
-    };
-    let base_bench = || {
-        json!({
-            "benchmark_kind": "in_process_microbenchmark",
-            "provenance": {
-                "core_build_sha256": "a".repeat(64), "weights_sha256": "w".repeat(64),
-                "config_digest": "c".repeat(64), "flags_digest": "f".repeat(64),
-            },
-            "traced_regime": {
-                "regime_kind": "decode", "canonical_step_kind": "SF_STEP_DECODE",
-                "slots": 1, "row_count": 1, "verify_width": null, "mtp_enabled": false, "logits_capture": false,
-            }
-        })
-    };
-    verify_speed_quality_join(&base_bench(), &base_kl()).expect("matching join passes");
-    for field in [
-        "core_build_sha256",
-        "weights_sha256",
-        "config_digest",
-        "flags_digest",
-    ] {
-        let mut b = base_bench();
-        b["provenance"][field] = json!("z".repeat(64));
-        assert!(verify_speed_quality_join(&b, &base_kl()).is_err());
-    }
-    let mut batched = base_bench();
-    batched["traced_regime"]["slots"] = json!(4);
-    assert!(verify_speed_quality_join(&batched, &base_kl()).is_err());
-    let mut mtp = base_bench();
-    mtp["traced_regime"]["canonical_step_kind"] = json!("SF_STEP_DECODE_MTP");
-    mtp["traced_regime"]["mtp_enabled"] = json!(true);
-    assert!(verify_speed_quality_join(&mtp, &base_kl()).is_err());
-    let mut prefill = base_bench();
-    prefill["traced_regime"]["canonical_step_kind"] = json!("SF_STEP_PREFILL");
-    prefill["traced_regime"]["row_count"] = json!(256);
-    assert!(verify_speed_quality_join(&prefill, &base_kl()).is_err());
-    let mut kl_off = base_kl();
-    kl_off["regimes"][0]["logits_capture_off_mismatches"] = json!(1);
-    assert!(verify_speed_quality_join(&base_bench(), &kl_off).is_err());
 }

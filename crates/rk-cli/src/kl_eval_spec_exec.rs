@@ -85,7 +85,7 @@ pub(crate) fn run_verify(
             st.step_count += 1;
             if sm == SF_STEP_VERIFY_REPLAY {
                 let do_rollback =
-                    block_idx.is_multiple_of(2) && take >= 3 && offset + take < eval_slice.len();
+                    block_idx.is_multiple_of(2) && take >= 2 && offset + take < eval_slice.len();
                 let commit = if do_rollback { take - 1 } else { take };
                 sess.slot_commit(slot, commit as u32)?;
                 if do_rollback {

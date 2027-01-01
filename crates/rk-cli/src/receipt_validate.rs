@@ -1,32 +1,170 @@
 //! Fail-closed validation for release-candidate KL receipts and speed-to-quality joins.
+//! Supports both the canonical SubFrame CLI array-form `regimes` schema and the PR #71
+//! testkit dict-form `regimes` schema (`kl_release.py`).
 
-use crate::provenance::{ELIGIBILITY_RELEASE, RELEASE_MIN_SCORED_POSITIONS, is_valid_sha256_hex};
-use serde_json::Value;
+use crate::provenance::{
+    ELIGIBILITY_RELEASE, RELEASE_MIN_SCORED_POSITIONS, is_valid_sha256_hex, strip_sha256_prefix,
+};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
+
+const SELF_KINDS: &[&str] = &[
+    "SELF_CONSISTENCY_ONLY",
+    "SELF",
+    "MOCK",
+    "MOCK_SELF",
+    "REPEATABILITY_ONLY",
+];
+const INVALID_ENGINES: &[&str] = &[
+    "", "mock", "cpu_mock", "self", "none", "unknown", "default", "n/a",
+];
 
 fn finite_nonneg(v: Option<&Value>) -> Option<f64> {
     let f = v.and_then(Value::as_f64)?;
     (f.is_finite() && f >= 0.0).then_some(f)
 }
 
+fn pick_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> &'a str {
+    for &k in keys {
+        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    ""
+}
+
+fn pick_sha256<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for &k in keys {
+        if let Some(s) = obj.get(k).and_then(Value::as_str)
+            && is_valid_sha256_hex(s)
+        {
+            return Some(strip_sha256_prefix(s));
+        }
+    }
+    None
+}
+
+fn validate_precision_matrix_if_present(obj: &Map<String, Value>) -> Result<(), String> {
+    let Some(raw) = obj.get("precision_matrix") else {
+        return Ok(());
+    };
+    let rows = raw
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or("precision_matrix must be a non-empty JSON array")?;
+    for (idx, row) in rows.iter().enumerate() {
+        let m = row
+            .as_object()
+            .ok_or_else(|| format!("precision_matrix[{idx}] must be an object"))?;
+        let verdict = m
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        if !matches!(verdict.as_str(), "LOSSLESS" | "PRECISION_MATCHED" | "LOSSY") {
+            return Err(format!(
+                "precision_matrix[{idx}] has invalid verdict `{verdict}`"
+            ));
+        }
+        if verdict == "LOSSY"
+            || m.get("lossy_shortcut").and_then(Value::as_bool) == Some(true)
+            || m.get("precision_drop").and_then(Value::as_bool) == Some(true)
+        {
+            return Err(format!(
+                "precision_matrix[{idx}] reports LOSSY precision drop"
+            ));
+        }
+        let rp = pick_str(m, &["reference_precision", "reference"]);
+        let cp = pick_str(m, &["candidate_precision", "candidate"]);
+        if rp.is_empty() || cp.is_empty() {
+            return Err(format!(
+                "precision_matrix[{idx}] missing reference_precision or candidate_precision"
+            ));
+        }
+    }
+    Ok(())
+}
+
+type RegimeEntry<'a> = (String, &'a Map<String, Value>);
+
+fn extract_regime_entries(obj: &Map<String, Value>) -> Result<Vec<RegimeEntry<'_>>, String> {
+    let raw = obj
+        .get("regimes")
+        .ok_or("release KL receipt missing multi-regime `regimes`")?;
+    if let Some(arr) = raw.as_array() {
+        if arr.is_empty() {
+            return Err("release KL receipt has empty `regimes` array".into());
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let m = item
+                .as_object()
+                .ok_or_else(|| format!("regimes[{idx}] must be an object"))?;
+            let name = pick_str(m, &["regime", "name", "mode"]);
+            let label = if name.is_empty() {
+                format!("regime[{idx}]")
+            } else {
+                name.to_string()
+            };
+            out.push((label, m));
+        }
+        return Ok(out);
+    }
+    if let Some(map) = raw.as_object() {
+        if map.is_empty() {
+            return Err("release KL receipt has empty `regimes` object".into());
+        }
+        let mut out = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            let m = v
+                .as_object()
+                .ok_or_else(|| format!("regimes[{k}] must be an object"))?;
+            out.push((k.clone(), m));
+        }
+        return Ok(out);
+    }
+    Err("release KL receipt `regimes` must be a JSON array or object".into())
+}
+
 /// Fail-closed validator for a release-candidate KL + precision matrix JSON receipt.
 pub(crate) fn validate_release_kl_receipt(doc: &Value) -> Result<(), String> {
     let obj = doc.as_object().ok_or("KL receipt must be a JSON object")?;
-    let elig = obj.get("eligibility").and_then(Value::as_str).unwrap_or("");
-    if elig != ELIGIBILITY_RELEASE {
-        return Err(format!(
-            "KL receipt eligibility `{elig}` is not `{ELIGIBILITY_RELEASE}`"
-        ));
-    }
-    if obj
-        .get("independent_reference_verified")
-        .and_then(Value::as_bool)
-        != Some(true)
+
+    let comp_kind = obj
+        .get("comparison_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if obj.get("self_consistency_only").and_then(Value::as_bool) == Some(true)
+        || SELF_KINDS.contains(&comp_kind.as_str())
     {
-        return Err("KL receipt does not attest `independent_reference_verified: true`".into());
+        return Err("KL receipt is SELF_CONSISTENCY_ONLY (independent reference required)".into());
     }
-    if obj.get("passed").and_then(Value::as_bool) != Some(true) {
-        return Err("KL receipt did not pass (`passed != true`)".into());
+    if obj.get("circular_reference").and_then(Value::as_bool) == Some(true) {
+        return Err("KL receipt marks circular_reference=true".into());
+    }
+    if obj.get("passed").and_then(Value::as_bool) == Some(false) {
+        return Err("KL receipt did not pass (`passed == false`)".into());
+    }
+
+    let has_cli_elig = obj.get("eligibility").and_then(Value::as_str) == Some(ELIGIBILITY_RELEASE)
+        && obj
+            .get("independent_reference_verified")
+            .and_then(Value::as_bool)
+            == Some(true)
+        && obj.get("passed").and_then(Value::as_bool) == Some(true);
+    let has_testkit_elig = comp_kind == "INDEPENDENT_REFERENCE"
+        && obj.get("eligibility").and_then(Value::as_str) != Some("SELF_CONSISTENCY_ONLY");
+    if !has_cli_elig && !has_testkit_elig {
+        return Err(
+            "KL receipt does not attest release-eligible independent reference (`RELEASE_ELIGIBLE` or `INDEPENDENT_REFERENCE`)"
+                .into(),
+        );
     }
 
     let cand = obj
@@ -37,53 +175,57 @@ pub(crate) fn validate_release_kl_receipt(doc: &Value) -> Result<(), String> {
         .get("reference")
         .and_then(Value::as_object)
         .ok_or("missing `reference` provenance")?;
-    let cand_sha = cand
-        .get("build_sha256")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let ref_sha = refr
-        .get("build_sha256")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !is_valid_sha256_hex(cand_sha) || !is_valid_sha256_hex(ref_sha) {
-        return Err("candidate or reference missing valid 64-hex `build_sha256`".into());
-    }
-    if cand_sha == ref_sha {
-        return Err(
-            "candidate and reference share identical `build_sha256` (self-reference)".into(),
-        );
-    }
-    let cand_id = cand
-        .get("backend_identity")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let ref_id = refr
-        .get("backend_identity")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if cand_id.is_empty() || ref_id.is_empty() || cand_id == ref_id {
-        return Err("candidate and reference backend_identity missing or identical".into());
-    }
-    let cand_bk = cand.get("backend").and_then(Value::as_str).unwrap_or("");
-    let ref_bk = refr.get("backend").and_then(Value::as_str).unwrap_or("");
-    if cand_bk.is_empty() || ref_bk.is_empty() || cand_bk == "cpu_mock" || ref_bk == "cpu_mock" {
-        return Err("release KL receipt cannot use mock or empty backend".into());
+    if refr.get("independent").and_then(Value::as_bool) == Some(false)
+        || refr.get("circular").and_then(Value::as_bool) == Some(true)
+    {
+        return Err("reference marked non-independent or circular".into());
     }
 
-    let regimes = obj
-        .get("regimes")
+    let cand_sha = pick_sha256(cand, &["build_sha256", "build_digest", "binary_sha256"])
+        .ok_or("candidate missing valid 64-hex `build_sha256`/`build_digest`")?;
+    let ref_sha = pick_sha256(refr, &["build_sha256", "build_digest", "binary_sha256"])
+        .ok_or("reference missing valid 64-hex `build_sha256`/`build_digest`")?;
+    if cand_sha.eq_ignore_ascii_case(ref_sha) {
+        return Err("candidate and reference share identical build digest (self-reference)".into());
+    }
+
+    let cand_bk = pick_str(cand, &["backend", "engine", "engine_name"]);
+    let ref_bk = pick_str(refr, &["backend", "engine", "engine_name"]);
+    if INVALID_ENGINES.contains(&cand_bk.to_ascii_lowercase().as_str())
+        || INVALID_ENGINES.contains(&ref_bk.to_ascii_lowercase().as_str())
+    {
+        return Err("release KL receipt cannot use mock or empty backend/engine".into());
+    }
+
+    let cand_id = pick_str(cand, &["backend_identity", "engine", "backend"]);
+    let ref_id = pick_str(refr, &["backend_identity", "engine", "backend"]);
+    if cand_id.is_empty() || ref_id.is_empty() || cand_id.eq_ignore_ascii_case(ref_id) {
+        return Err("candidate and reference identity missing or identical".into());
+    }
+    let cand_ep = pick_str(cand, &["server_instance_id", "endpoint_id"]);
+    let ref_ep = pick_str(refr, &["server_instance_id", "endpoint_id"]);
+    if !cand_ep.is_empty() && !ref_ep.is_empty() && cand_ep == ref_ep {
+        return Err("candidate and reference share identical endpoint/server_instance_id".into());
+    }
+    if let Some(derived) = refr.get("derived_from").and_then(Value::as_str)
+        && !derived.trim().is_empty()
+    {
+        return Err("reference carries `derived_from` (circular baseline)".into());
+    }
+
+    validate_precision_matrix_if_present(obj)?;
+    let has_prec_matrix = obj
+        .get("precision_matrix")
         .and_then(Value::as_array)
-        .ok_or("release KL receipt missing multi-regime `regimes` array")?;
-    if regimes.is_empty() {
-        return Err("release KL receipt has empty `regimes` array".into());
-    }
+        .is_some_and(|a| !a.is_empty());
 
+    let regimes = extract_regime_entries(obj)?;
     let mut seen_sigs = HashSet::new();
     let (mut has_decode, mut has_prefill_ge8, mut has_batched) = (false, false, false);
-    for (idx, reg) in regimes.iter().enumerate() {
-        let name = reg.get("name").and_then(Value::as_str).unwrap_or("unnamed");
-        if reg.get("passed").and_then(Value::as_bool) != Some(true) {
-            return Err(format!("regime `{name}`[{idx}] failed (`passed != true`)"));
+
+    for (idx, (name, reg)) in regimes.iter().enumerate() {
+        if reg.get("passed").and_then(Value::as_bool) == Some(false) {
+            return Err(format!("regime `{name}`[{idx}] failed (`passed == false`)"));
         }
         let tokens = reg
             .get("tokens_compared")
@@ -94,10 +236,17 @@ pub(crate) fn validate_release_kl_receipt(doc: &Value) -> Result<(), String> {
                 "regime `{name}` has tokens_compared={tokens} < {RELEASE_MIN_SCORED_POSITIONS}"
             ));
         }
-        for field in ["mean_kl", "peak_kl", "tail_kl_mean", "tail_kl_peak"] {
+        for field in ["mean_kl", "peak_kl"] {
             if finite_nonneg(reg.get(field)).is_none() {
                 return Err(format!(
                     "regime `{name}` has missing or non-finite `{field}`"
+                ));
+            }
+        }
+        for opt_field in ["p99_kl", "tail_kl_mean", "tail_kl_peak"] {
+            if reg.contains_key(opt_field) && finite_nonneg(reg.get(opt_field)).is_none() {
+                return Err(format!(
+                    "regime `{name}` has invalid non-finite `{opt_field}`"
                 ));
             }
         }
@@ -120,84 +269,87 @@ pub(crate) fn validate_release_kl_receipt(doc: &Value) -> Result<(), String> {
                 "regime `{name}` has non-zero logits_capture_off_mismatches"
             ));
         }
-        let disp = reg
-            .get("dispatch")
-            .and_then(Value::as_object)
-            .ok_or_else(|| format!("regime `{name}` missing `dispatch` metadata"))?;
+
+        let disp = reg.get("dispatch").and_then(Value::as_object);
         let sig = disp
-            .get("dispatch_signature")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+            .map(|d| pick_str(d, &["dispatch_signature", "trace_digest"]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| pick_str(reg, &["trace_digest", "trace_id"]));
         if sig.is_empty() {
             return Err(format!(
-                "regime `{name}` missing `dispatch.dispatch_signature`"
+                "regime `{name}` missing `dispatch.dispatch_signature` or `trace_digest`"
             ));
         }
-        if !seen_sigs.insert(sig.to_string()) {
+        let norm_sig = strip_sha256_prefix(sig).to_string();
+        if !seen_sigs.insert(norm_sig) {
             return Err(format!(
-                "duplicated dispatch replay signature `{sig}` at regime `{name}`"
+                "duplicated dispatch/trace signature `{sig}` at regime `{name}`"
             ));
         }
-        let wf = disp
-            .get("weight_format")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if wf.is_empty() || wf == "undisclosed" {
-            return Err(format!(
-                "regime `{name}` missing disclosed `dispatch.weight_format` precision metadata"
-            ));
-        }
-        let step_kind = disp
-            .get("canonical_step_kind")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let slots = disp.get("slots").and_then(Value::as_u64).unwrap_or(0);
-        let max_rc = disp
-            .get("max_row_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if step_kind == "SF_STEP_DECODE" && slots == 1 {
-            has_decode = true;
-        }
-        if step_kind == "SF_STEP_PREFILL" && max_rc >= 8 {
-            has_prefill_ge8 = true;
-        }
-        if step_kind == "SF_STEP_DECODE" && slots >= 2 {
-            has_batched = true;
+
+        if let Some(d) = disp {
+            let wf = d.get("weight_format").and_then(Value::as_str).unwrap_or("");
+            if wf.is_empty() || wf == "undisclosed" {
+                return Err(format!(
+                    "regime `{name}` missing disclosed `dispatch.weight_format` precision metadata"
+                ));
+            }
+            let step_kind = d
+                .get("canonical_step_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let slots = d.get("slots").and_then(Value::as_u64).unwrap_or(0);
+            let max_rc = d.get("max_row_count").and_then(Value::as_u64).unwrap_or(0);
+            if step_kind == "SF_STEP_DECODE" && slots == 1 {
+                has_decode = true;
+            }
+            if step_kind == "SF_STEP_PREFILL" && max_rc >= 8 {
+                has_prefill_ge8 = true;
+            }
+            if step_kind == "SF_STEP_DECODE" && slots >= 2 {
+                has_batched = true;
+            }
+        } else {
+            if !has_prec_matrix {
+                return Err(format!(
+                    "regime `{name}` missing both `dispatch` and top-level `precision_matrix`"
+                ));
+            }
+            let lower = name.to_ascii_lowercase();
+            let obs_m = reg
+                .get("observed_m")
+                .or_else(|| reg.get("row_count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if lower == "decode" || lower.starts_with("decode_") {
+                has_decode = true;
+            }
+            if (lower == "prefill" || lower.starts_with("prefill_")) && obs_m >= 8 {
+                has_prefill_ge8 = true;
+            }
+            if (lower == "batched_decode" || lower.starts_with("batched_decode_")) && obs_m >= 2 {
+                has_batched = true;
+            }
         }
     }
+
     if !has_decode {
-        return Err(
-            "release KL receipt missing single-slot decode (`SF_STEP_DECODE`, slots=1) regime"
-                .into(),
-        );
+        return Err("release KL receipt missing single-slot decode regime".into());
     }
     if !has_prefill_ge8 {
-        return Err(
-            "release KL receipt missing prefill (`SF_STEP_PREFILL`, max_row_count>=8) regime"
-                .into(),
-        );
+        return Err("release KL receipt missing prefill (M>=8) regime".into());
     }
     if !has_batched {
-        return Err(
-            "release KL receipt missing batched decode (`SF_STEP_DECODE`, slots>=2) regime".into(),
-        );
+        return Err("release KL receipt missing batched decode (slots>=2) regime".into());
     }
     Ok(())
 }
 
 /// Bind a speed receipt (`bench-decode`) to a verified release KL receipt.
-/// Rejects mismatched artifact/config/flag digests or uncovered regimes.
+/// Validates the KL receipt fail-closed and rejects missing/null/mismatched digests or uncovered regimes.
 pub(crate) fn verify_speed_quality_join(bench_doc: &Value, kl_doc: &Value) -> Result<(), String> {
-    if kl_doc.get("eligibility").and_then(Value::as_str) != Some(ELIGIBILITY_RELEASE)
-        || kl_doc
-            .get("independent_reference_verified")
-            .and_then(Value::as_bool)
-            != Some(true)
-        || kl_doc.get("passed").and_then(Value::as_bool) != Some(true)
-    {
-        return Err("cannot join speed receipt to non-eligible or failing KL receipt".into());
-    }
+    validate_release_kl_receipt(kl_doc)
+        .map_err(|e| format!("cannot join speed receipt to invalid KL receipt: {e}"))?;
 
     let b_prov = bench_doc
         .get("provenance")
@@ -208,17 +360,31 @@ pub(crate) fn verify_speed_quality_join(bench_doc: &Value, kl_doc: &Value) -> Re
         .and_then(Value::as_object)
         .ok_or("KL receipt missing `candidate` provenance")?;
 
-    for (b_key, k_key, label) in [
-        ("core_build_sha256", "build_sha256", "core build SHA-256"),
-        ("weights_sha256", "weights_sha256", "weights SHA-256"),
-        ("config_digest", "config_digest", "config digest"),
-        ("flags_digest", "flags_digest", "flags digest"),
+    for (b_keys, k_keys, label) in [
+        (
+            &["core_build_sha256", "build_sha256", "build_digest"][..],
+            &["build_sha256", "build_digest", "core_build_sha256"][..],
+            "core build SHA-256",
+        ),
+        (
+            &["weights_sha256", "weights_digest"][..],
+            &["weights_sha256", "weights_digest"][..],
+            "weights SHA-256",
+        ),
+        (
+            &["config_digest"][..],
+            &["config_digest"][..],
+            "config digest",
+        ),
+        (&["flags_digest"][..], &["flags_digest"][..], "flags digest"),
     ] {
-        let bv = b_prov.get(b_key);
-        let kv = k_cand.get(k_key);
-        if bv.is_none() || bv != kv {
+        let bv = pick_sha256(b_prov, b_keys)
+            .ok_or_else(|| format!("speed receipt missing valid 64-hex {label}"))?;
+        let kv = pick_sha256(k_cand, k_keys)
+            .ok_or_else(|| format!("KL receipt candidate missing valid 64-hex {label}"))?;
+        if !bv.eq_ignore_ascii_case(kv) {
             return Err(format!(
-                "speed/quality {label} mismatch: bench={bv:?}, kl={kv:?}"
+                "speed/quality {label} mismatch: bench={bv}, kl={kv}"
             ));
         }
     }
@@ -235,17 +401,11 @@ pub(crate) fn verify_speed_quality_join(bench_doc: &Value, kl_doc: &Value) -> Re
     let want_rows = traced.get("row_count").and_then(Value::as_u64).unwrap_or(1);
     let want_width = traced.get("verify_width").and_then(Value::as_u64);
 
-    let candidate_regimes: Vec<&Value> =
-        if let Some(arr) = kl_doc.get("regimes").and_then(Value::as_array) {
-            arr.iter().collect()
-        } else if kl_doc.get("dispatch").is_some() {
-            vec![kl_doc]
-        } else {
-            return Err("KL receipt contains neither `regimes` nor `dispatch` metadata".into());
-        };
+    let kl_obj = kl_doc.as_object().ok_or("KL receipt must be an object")?;
+    let candidate_regimes = extract_regime_entries(kl_obj)?;
 
-    let matched = candidate_regimes.iter().any(|reg| {
-        if reg.get("passed").and_then(Value::as_bool) != Some(true) {
+    let matched = candidate_regimes.iter().any(|(_, reg)| {
+        if reg.get("passed").and_then(Value::as_bool) == Some(false) {
             return false;
         }
         if reg

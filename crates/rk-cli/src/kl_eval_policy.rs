@@ -1,6 +1,9 @@
 //! Argument parsing, independent-reference enforcement, KL math, and regime scoring for `kl-eval`.
 
-use crate::kl_eval::{KlArgs, RowKlSample, TeacherForceTrace, TopKRow};
+use crate::kl_eval::{
+    DEFAULT_RELEASE_MIN_TOP_K, DEFAULT_RELEASE_MIN_TOP1_RATE, KlArgs, RowKlSample,
+    TeacherForceTrace, TopKRow,
+};
 use crate::kl_eval_io::normalize_http_url;
 use crate::kl_eval_regime::{RegimeKind, RegimeSpec};
 use crate::provenance::{RELEASE_MIN_SCORED_POSITIONS, core_build_sha256, is_valid_sha256_hex};
@@ -62,16 +65,21 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
             "--ref-model" => cfg.ref_model = Some(next_arg(args, &mut i, a)?.into()),
             "--seed" => cfg.seed = Some(parse_u64(next_arg(args, &mut i, a)?, a)?),
             "--max-mean-kl" => cfg.max_mean_kl = parse_f64(next_arg(args, &mut i, a)?, a)?,
+            "--max-p99-kl" => cfg.max_p99_kl = parse_f64(next_arg(args, &mut i, a)?, a)?,
             "--max-peak-kl" => cfg.max_peak_kl = parse_f64(next_arg(args, &mut i, a)?, a)?,
             "--max-tail-kl" => cfg.max_tail_kl = parse_f64(next_arg(args, &mut i, a)?, a)?,
             "--min-top1-rate" => {
                 cfg.min_top1_rate = parse_f64(next_arg(args, &mut i, a)?, a)?;
+                cfg.min_top1_explicit = true;
                 if cfg.min_top1_rate > 1.0 {
                     return Err("--min-top1-rate must be <= 1.0".into());
                 }
             }
             "--min-scored-positions" => {
                 cfg.min_scored_positions = Some(parse_usize(next_arg(args, &mut i, a)?, a)?);
+            }
+            "--precision-matrix" => {
+                cfg.precision_matrix = Some(next_arg(args, &mut i, a)?.into());
             }
             "--out" => cfg.out = Some(next_arg(args, &mut i, a)?.into()),
             "--json" => {}
@@ -88,12 +96,19 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Option<KlArgs>, String> {
     if cfg.release_matrix && cfg.allow_self_reference {
         return Err("--release-matrix cannot be combined with --allow-self-reference".into());
     }
-    if cfg.release_matrix
-        && !cfg.tokens_explicit
-        && cfg.tokens_file.is_none()
-        && cfg.prompt_file.is_none()
-    {
-        cfg.tokens = RELEASE_MIN_SCORED_POSITIONS + 16;
+    if cfg.release_matrix {
+        if !cfg.tokens_explicit && cfg.tokens_file.is_none() && cfg.prompt_file.is_none() {
+            cfg.tokens = RELEASE_MIN_SCORED_POSITIONS + 16;
+        }
+        if !cfg.min_top1_explicit {
+            cfg.min_top1_rate = DEFAULT_RELEASE_MIN_TOP1_RATE;
+        }
+        if cfg.top_k < DEFAULT_RELEASE_MIN_TOP_K {
+            return Err(format!(
+                "--release-matrix requires --top-k >= {DEFAULT_RELEASE_MIN_TOP_K} (got {})",
+                cfg.top_k
+            ));
+        }
     }
     let ref_sources = usize::from(cfg.ref_logits.is_some())
         + usize::from(cfg.ref_core.is_some())
@@ -363,32 +378,16 @@ pub(crate) fn verify_independent_traces(
     Ok(())
 }
 
-pub(crate) fn trace_provenance_json(tr: &TeacherForceTrace) -> Value {
-    json!({
-        "source": tr.source,
-        "backend": tr.backend,
-        "model_id": tr.model_id,
-        "vocab_size": tr.vocab_size,
-        "build_sha256": tr.build_sha256,
-        "weights_sha256": tr.weights_sha256,
-        "tokenizer_sha256": tr.tokenizer_sha256,
-        "template_sha256": tr.template_sha256,
-        "config_digest": tr.config_digest,
-        "flags_digest": tr.flags_digest,
-        "server_instance_id": tr.server_instance_id,
-        "backend_identity": tr.backend_identity,
-        "hardware": tr.hardware,
-        "flags": tr.flags,
-    })
-}
-
 pub(crate) struct RegimeScore {
     pub(crate) entry: Value,
     pub(crate) failures: Vec<String>,
     pub(crate) mean_kl: f64,
+    pub(crate) p95_kl: f64,
+    pub(crate) p99_kl: f64,
     pub(crate) peak_kl: f64,
     pub(crate) tail_kl_mean: f64,
     pub(crate) tail_kl_peak: f64,
+    pub(crate) bit_identical: bool,
     pub(crate) top1: usize,
     pub(crate) n: usize,
     pub(crate) miss_c: usize,
@@ -419,6 +418,7 @@ pub(crate) fn score_regime(
     let mut kls = Vec::with_capacity(n);
     let mut tail_kls = Vec::with_capacity(n);
     let (mut top1, mut miss_c, mut miss_r, mut ref_e) = (0, 0, 0, 0);
+    let mut all_ids_eq = true;
     for (i, (r, c)) in refr.rows.iter().zip(cand.rows.iter()).enumerate() {
         let s = row_top_and_kld(r, c, refr.vocab_size, cand.vocab_size)
             .map_err(|e| format!("regime `{}` row {i}: {e}", spec.name))?;
@@ -428,6 +428,9 @@ pub(crate) fn score_regime(
         miss_r += usize::from(s.missing_support > 0);
         ref_e += s.ref_support;
         top1 += usize::from(r.top_ids[0] == c.top_ids[0]);
+        if r.top_ids != c.top_ids || s.kl != 0.0 {
+            all_ids_eq = false;
+        }
     }
     let mean_kl = kls.iter().sum::<f64>() / (n as f64);
     let tail_kl_mean = tail_kls.iter().sum::<f64>() / (n as f64);
@@ -456,6 +459,12 @@ pub(crate) fn score_regime(
         reg_failures.push(format!(
             "regime `{}` mean_kl={mean_kl:.6} > max {}",
             spec.name, cfg.max_mean_kl
+        ));
+    }
+    if p99_kl > cfg.max_p99_kl {
+        reg_failures.push(format!(
+            "regime `{}` p99_kl={p99_kl:.6} > max {}",
+            spec.name, cfg.max_p99_kl
         ));
     }
     if peak_kl > cfg.max_peak_kl {
@@ -507,10 +516,48 @@ pub(crate) fn score_regime(
     }
 
     let passed = reg_failures.is_empty();
+    let observed_m = cand
+        .dispatch
+        .as_ref()
+        .map(|d| match spec.kind {
+            RegimeKind::Prefill | RegimeKind::Verify => d.max_row_count.max(1),
+            RegimeKind::Decode | RegimeKind::BatchedDecode | RegimeKind::Mtp => {
+                d.slots.max(1).saturating_mul(d.max_row_count.max(1))
+            }
+        })
+        .unwrap_or_else(|| spec.slots.max(1));
+    let trace_digest = cand
+        .dispatch
+        .as_ref()
+        .filter(|d| !d.dispatch_signature.is_empty())
+        .map(|d| format!("sha256:{}", d.dispatch_signature));
+    let (g_tokens, g_div) = cand
+        .dispatch
+        .as_ref()
+        .filter(|d| d.paired_greedy_tokens > 0)
+        .map(|d| (d.paired_greedy_tokens, d.paired_greedy_mismatches))
+        .unwrap_or((n, n.saturating_sub(top1)));
+    let g_rate = if g_tokens > 0 {
+        ((g_tokens.saturating_sub(g_div)) as f64) / (g_tokens as f64)
+    } else {
+        0.0
+    };
+    let bit_identical = all_ids_eq
+        && mean_kl == 0.0
+        && p99_kl == 0.0
+        && peak_kl == 0.0
+        && miss_c == 0
+        && g_div == 0;
     let entry = json!({
+        "regime": spec.name,
         "name": spec.name,
+        "mode": spec.canonical_mode_name(),
+        "observed_m": observed_m,
+        "trace_digest": trace_digest,
         "eval_start": eval_start,
         "tokens_compared": n,
+        "scored_positions": n,
+        "top_k": cfg.top_k,
         "mean_kl": mean_kl,
         "peak_kl": peak_kl,
         "p95_kl": p95_kl,
@@ -519,6 +566,13 @@ pub(crate) fn score_regime(
         "tail_kl_peak": tail_kl_peak,
         "top1_matches": top1,
         "top1_match_rate": top1_rate,
+        "paired_greedy": {
+            "tokens": g_tokens,
+            "divergences": g_div,
+            "match_rate": g_rate,
+        },
+        "greedy_match_rate": g_rate,
+        "bit_identical_logits": bit_identical,
         "missing_support_count": miss_c,
         "missing_support_rows": miss_r,
         "ref_support_entries": ref_e,
@@ -531,9 +585,12 @@ pub(crate) fn score_regime(
         entry,
         failures: reg_failures,
         mean_kl,
+        p95_kl,
+        p99_kl,
         peak_kl,
         tail_kl_mean,
         tail_kl_peak,
+        bit_identical,
         top1,
         n,
         miss_c,

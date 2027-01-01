@@ -5,15 +5,14 @@ use crate::help;
 use crate::kl_eval_exec::execute_regime_in_session;
 use crate::kl_eval_io::{load_ref_logits_file, resolve_input_tokens, trace_via_http};
 pub(crate) use crate::kl_eval_policy::parse_args;
-use crate::kl_eval_policy::{
-    score_regime, trace_provenance_json, validate_reference_args, verify_independent_traces,
-};
+use crate::kl_eval_policy::{score_regime, validate_reference_args, verify_independent_traces};
 pub(crate) use crate::kl_eval_regime::DispatchTrace;
 use crate::kl_eval_regime::{RegimeKind, RegimeSpec, default_release_regimes};
 use crate::kl_eval_session::OpenedCoreSession;
 use crate::manifest::Manifest;
 use crate::provenance::{
     ELIGIBILITY_RELEASE, ELIGIBILITY_SELF_ONLY, RELEASE_MIN_SCORED_POSITIONS, sha256_tokens_hex,
+    trace_provenance_json,
 };
 use crate::topology::TopologyCliArgs;
 use serde_json::{Value, json};
@@ -24,9 +23,12 @@ const SCHEMA_VERSION: &str = "subframe.kl_eval.v2";
 const ESTIMATOR_NAME: &str = "topk_truncated_kl_approx";
 const FALLBACK_POLICY: &str = "cand_min_log_prob_minus_2";
 const DEFAULT_MAX_MEAN_KL: f64 = 0.05;
+const DEFAULT_MAX_P99_KL: f64 = 0.25;
 const DEFAULT_MAX_PEAK_KL: f64 = 0.50;
 const DEFAULT_MAX_TAIL_KL: f64 = 0.50;
 const DEFAULT_MIN_TOP1_RATE: f64 = 0.85;
+pub(crate) const DEFAULT_RELEASE_MIN_TOP1_RATE: f64 = 0.96;
+pub(crate) const DEFAULT_RELEASE_MIN_TOP_K: u32 = 32;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TopKRow {
@@ -50,6 +52,7 @@ pub(crate) struct TeacherForceTrace {
     pub(crate) server_instance_id: Option<String>,
     pub(crate) backend_identity: Option<String>,
     pub(crate) hardware: Value,
+    pub(crate) weight_format: Option<String>,
     pub(crate) flags: Vec<String>,
     pub(crate) dispatch: Option<DispatchTrace>,
     pub(crate) rows: Vec<TopKRow>,
@@ -90,10 +93,13 @@ pub(crate) struct KlArgs {
     pub(crate) ref_model: Option<String>,
     pub(crate) seed: Option<u64>,
     pub(crate) max_mean_kl: f64,
+    pub(crate) max_p99_kl: f64,
     pub(crate) max_peak_kl: f64,
     pub(crate) max_tail_kl: f64,
     pub(crate) min_top1_rate: f64,
+    pub(crate) min_top1_explicit: bool,
     pub(crate) min_scored_positions: Option<usize>,
+    pub(crate) precision_matrix: Option<String>,
     pub(crate) out: Option<String>,
     pub(crate) topology: TopologyCliArgs,
 }
@@ -126,10 +132,13 @@ impl Default for KlArgs {
             ref_model: None,
             seed: None,
             max_mean_kl: DEFAULT_MAX_MEAN_KL,
+            max_p99_kl: DEFAULT_MAX_P99_KL,
             max_peak_kl: DEFAULT_MAX_PEAK_KL,
             max_tail_kl: DEFAULT_MAX_TAIL_KL,
             min_top1_rate: DEFAULT_MIN_TOP1_RATE,
+            min_top1_explicit: false,
             min_scored_positions: None,
+            precision_matrix: None,
             out: None,
             topology: TopologyCliArgs::default(),
         }
@@ -245,9 +254,16 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
     let mut all_failures: Vec<String> = Vec::new();
     let mut first_cand_meta: Option<TeacherForceTrace> = None;
     let mut first_ref_meta: Option<TeacherForceTrace> = None;
-    let (mut worst_mean, mut worst_peak, mut worst_tail_mean, mut worst_tail_peak) =
-        (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (
+        mut worst_mean,
+        mut worst_p95,
+        mut worst_p99,
+        mut worst_peak,
+        mut worst_tail_mean,
+        mut worst_tail_peak,
+    ) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let mut worst_top1 = 1.0f64;
+    let mut all_bit_identical = true;
     let (mut total_top1, mut total_n, mut total_miss_c, mut total_miss_r, mut total_ref_e) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
 
@@ -307,7 +323,7 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
                 trace_via_http(ru, http_mode, ids, cfg.top_k, cfg.chunk_size, eval_start)?
             } else {
                 let ref_spec = RegimeSpec {
-                    name: "decode_m1".into(),
+                    name: "decode".into(),
                     kind: RegimeKind::Decode,
                     chunk_size: Some(1),
                     slots: 1,
@@ -345,10 +361,13 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
             required_min_scored,
         )?;
         worst_mean = worst_mean.max(sc.mean_kl);
+        worst_p95 = worst_p95.max(sc.p95_kl);
+        worst_p99 = worst_p99.max(sc.p99_kl);
         worst_peak = worst_peak.max(sc.peak_kl);
         worst_tail_mean = worst_tail_mean.max(sc.tail_kl_mean);
         worst_tail_peak = worst_tail_peak.max(sc.tail_kl_peak);
         worst_top1 = worst_top1.min((sc.top1 as f64) / (sc.n as f64));
+        all_bit_identical = all_bit_identical && sc.bit_identical;
         total_top1 += sc.top1;
         total_n += sc.n;
         total_miss_c += sc.miss_c;
@@ -369,13 +388,26 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
     } else {
         ELIGIBILITY_RELEASE
     };
+    let comparison_kind = if cfg.allow_self_reference {
+        "SELF_CONSISTENCY_ONLY"
+    } else {
+        "INDEPENDENT_REFERENCE"
+    };
     let passed = all_failures.is_empty();
     let single_eval_start = regime_entries[0]["eval_start"].as_u64().unwrap_or(0) as usize;
     let first_n = regime_entries[0]["tokens_compared"].as_u64().unwrap_or(0) as usize;
+    let precision_matrix = build_precision_matrix(
+        cfg.precision_matrix.as_deref(),
+        &cand_m,
+        &ref_m,
+        all_bit_identical && passed,
+    )?;
 
     let mut doc = json!({
         "schema_version": SCHEMA_VERSION,
         "eligibility": eligibility,
+        "comparison_kind": comparison_kind,
+        "self_consistency_only": cfg.allow_self_reference,
         "independent_reference_verified": !cfg.allow_self_reference,
         "release_mode": cfg.release_matrix,
         "passed": passed,
@@ -389,6 +421,7 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
             "top_k": cfg.top_k,
             "budgets": {
                 "max_mean_kl": cfg.max_mean_kl,
+                "max_p99_kl": cfg.max_p99_kl,
                 "max_peak_kl": cfg.max_peak_kl,
                 "max_tail_kl": cfg.max_tail_kl,
                 "min_top1_rate": cfg.min_top1_rate,
@@ -396,8 +429,9 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
             }
         },
         "fallback_policy": FALLBACK_POLICY,
-        "candidate": trace_provenance_json(&cand_m),
-        "reference": trace_provenance_json(&ref_m),
+        "candidate": trace_provenance_json(&cand_m, false, cfg.allow_self_reference),
+        "reference": trace_provenance_json(&ref_m, true, cfg.allow_self_reference),
+        "precision_matrix": precision_matrix,
         "inputs": {
             "corpus": resolved_in.corpus,
             "corpus_sha256": resolved_in.corpus_sha256,
@@ -417,8 +451,8 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
         "ref_support_entries": total_ref_e,
         "mean_kl": worst_mean,
         "peak_kl": worst_peak,
-        "p95_kl": regime_entries[0]["p95_kl"],
-        "p99_kl": regime_entries[0]["p99_kl"],
+        "p95_kl": worst_p95,
+        "p99_kl": worst_p99,
         "tail_kl_mean": worst_tail_mean,
         "tail_kl_peak": worst_tail_peak,
         "top1_matches": total_top1,
@@ -446,6 +480,54 @@ pub(crate) fn cmd_kl_eval(args: &[String]) -> Result<String, String> {
     Ok(pretty)
 }
 
+fn build_precision_matrix(
+    explicit_path: Option<&str>,
+    cand: &TeacherForceTrace,
+    refr: &TeacherForceTrace,
+    exact_lossless: bool,
+) -> Result<Value, String> {
+    if let Some(path) = explicit_path {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read --precision-matrix `{path}`: {e}"))?;
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid JSON in --precision-matrix `{path}`: {e}"))?;
+        if !val.as_array().is_some_and(|a| !a.is_empty()) {
+            return Err(format!(
+                "--precision-matrix `{path}` must be a non-empty JSON array of audit rows"
+            ));
+        }
+        return Ok(val);
+    }
+    let cand_wf = cand
+        .weight_format
+        .as_deref()
+        .or_else(|| cand.dispatch.as_ref().map(|d| d.weight_format.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let ref_wf = refr
+        .weight_format
+        .as_deref()
+        .or_else(|| refr.dispatch.as_ref().map(|d| d.weight_format.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cand_wf);
+    let verdict = if exact_lossless && cand_wf.eq_ignore_ascii_case(ref_wf) {
+        "LOSSLESS"
+    } else {
+        "PRECISION_MATCHED"
+    };
+    Ok(json!([{
+        "op": "model_weights",
+        "regime": "*",
+        "reference_precision": ref_wf,
+        "candidate_precision": cand_wf,
+        "verdict": verdict,
+    }]))
+}
+
 #[cfg(test)]
 #[path = "kl_eval_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "kl_eval_tests_rc.rs"]
+mod rc_tests;

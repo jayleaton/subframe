@@ -195,17 +195,27 @@ fn run_testkit_subcommand(
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--testkit-dir" => {
-                testkit_dir = Some(next_arg(args, &mut i, "--testkit-dir")?.to_string());
+        let a = args[i].as_str();
+        if a == "--testkit-dir" {
+            testkit_dir = Some(next_arg(args, &mut i, "--testkit-dir")?.to_string());
+        } else if let Some(val) = a.strip_prefix("--testkit-dir=") {
+            if val.is_empty() {
+                return Err("--testkit-dir= requires a non-empty path".into());
             }
-            "--release-candidate" if subcommand == "gate" => {
-                release_candidate = true;
+            testkit_dir = Some(val.to_string());
+        } else if subcommand == "gate" && a == "--release-candidate" {
+            release_candidate = true;
+        } else if subcommand == "gate" && a == "--kl-receipt" {
+            kl_receipt = Some(next_arg(args, &mut i, "--kl-receipt")?.to_string());
+        } else if subcommand == "gate"
+            && let Some(val) = a.strip_prefix("--kl-receipt=")
+        {
+            if val.is_empty() {
+                return Err("--kl-receipt= requires a non-empty path".into());
             }
-            "--kl-receipt" if subcommand == "gate" => {
-                kl_receipt = Some(next_arg(args, &mut i, "--kl-receipt")?.to_string());
-            }
-            _ => forward.push(args[i].clone()),
+            kl_receipt = Some(val.to_string());
+        } else {
+            forward.push(args[i].clone());
         }
         i += 1;
     }
@@ -417,6 +427,26 @@ mod tests {
         let good_p = tmp_json("good", &good);
         validate_release_candidate_gate_args(&[], Some(&good_p.display().to_string()))
             .expect("valid release receipt passes");
+        // Equals-form --kl-receipt=<path> is parsed (reports read error on nonexistent path, not missing-KL)
+        let eq_err = cmd_gate(&[
+            "--release-candidate".into(),
+            "--kl-receipt=/nonexistent/kl_rc_receipt.json".into(),
+        ])
+        .unwrap_err();
+        assert!(
+            eq_err.contains("failed to read --kl-receipt `/nonexistent/kl_rc_receipt.json`"),
+            "{eq_err}"
+        );
+
+        // Equals-form --kl-cmd=<cmd> with forbidden self-ref is rejected
+        assert!(
+            validate_release_candidate_gate_args(
+                &["--kl-cmd=subframe kl-eval --core lib.so --allow-self-reference".into()],
+                None
+            )
+            .is_err()
+        );
+
         let _ = std::fs::remove_file(&good_p);
 
         // Negative controls on receipts:

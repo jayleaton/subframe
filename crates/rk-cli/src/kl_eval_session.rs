@@ -27,14 +27,9 @@ pub(crate) struct OpenedCoreSession {
     coord: Option<CoordinatorCluster>,
     worker_group: Option<WorkerProcessGroup>,
     pub(crate) meta: CoreMetadata,
-    pub(crate) active_topo: TopologyConfig,
     pub(crate) create_flags: u32,
     pub(crate) det_flag: u32,
-    core_spec: String,
-    model_dir: String,
-    tokenizer_opt: Option<String>,
-    aux_dir: Option<String>,
-    core_options_json: Option<String>,
+    provenance: ArtifactProvenance,
 }
 
 impl Drop for OpenedCoreSession {
@@ -172,35 +167,31 @@ impl OpenedCoreSession {
         } else {
             0
         };
+        let provenance = ArtifactProvenance::from_loaded_core(
+            spec,
+            model,
+            cfg.tokenizer.as_deref(),
+            launch.weights.aux_dir.as_deref(),
+            launch.create.core_options_json.as_deref(),
+            launch.create.flags,
+            det_flag != 0,
+            &active_topo,
+            &meta,
+        )?;
         Ok(Self {
             _lib: lib,
             core,
             coord,
             worker_group,
             meta,
-            active_topo,
             create_flags: launch.create.flags,
             det_flag,
-            core_spec: spec.to_string(),
-            model_dir: model.to_string(),
-            tokenizer_opt: cfg.tokenizer.clone(),
-            aux_dir: launch.weights.aux_dir,
-            core_options_json: launch.create.core_options_json,
+            provenance,
         })
     }
 
-    pub(crate) fn provenance(&self) -> Result<ArtifactProvenance, String> {
-        ArtifactProvenance::from_loaded_core(
-            &self.core_spec,
-            &self.model_dir,
-            self.tokenizer_opt.as_deref(),
-            self.aux_dir.as_deref(),
-            self.core_options_json.as_deref(),
-            self.create_flags,
-            self.det_flag != 0,
-            &self.active_topo,
-            &self.meta,
-        )
+    pub(crate) fn provenance(&self) -> &ArtifactProvenance {
+        &self.provenance
     }
 
     pub(crate) fn slot_alloc(&mut self) -> Result<u32, String> {

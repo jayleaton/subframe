@@ -93,7 +93,7 @@ templates-check:
 	$(SUBFRAME_BIN) new c-core --lang c --backend cpu --dir target/templates-check/c-core
 	$(MAKE) -C target/templates-check/c-core CC="$(CC)"
 	cd target/templates-check/c-core && $(SUBFRAME_ABS) check-abi
-	if (cd target/templates-check/c-core && $(SUBFRAME_ABS) kl-eval --tokens 4 >/dev/null 2>&1); then echo "expected kl-eval to reject core without SF_CORE_CAP_LOGITS_TOPK"; exit 1; fi
+	if (cd target/templates-check/c-core && $(SUBFRAME_ABS) kl-eval --tokens 4 --allow-self-reference >/dev/null 2>&1); then echo "expected kl-eval to reject core without SF_CORE_CAP_LOGITS_TOPK"; exit 1; fi
 	$(MAKE) -C target/templates-check/c-core clean
 	$(MAKE) -C target/templates-check/c-core CC="$(CC)" BACKEND=cuda
 	cd target/templates-check/c-core && $(SUBFRAME_ABS) check-abi
@@ -120,7 +120,7 @@ examples-check:
 		$(MAKE) -C "$$dir" CC="$(CC)" ZIG="$(ZIG)" BACKEND=cpu; \
 		$(MAKE) -C "$$dir" CC="$(CC)" ZIG="$(ZIG)" BACKEND=cpu test; \
 		lib="$$(awk -F'"' '/library/ {print $$2; exit}' "$$dir/subframe.toml" | sed -E 's/\.(so|dylib)$$/.$(LIB_EXT)/')"; \
-		(cd "$$dir" && $(SUBFRAME_ABS) check-abi --core "$$lib" && $(SUBFRAME_ABS) kl-eval --core "$$lib" --mode decode --tokens 8 --ref-core "$$lib" >/dev/null); \
+		(cd "$$dir" && $(SUBFRAME_ABS) check-abi --core "$$lib" && $(SUBFRAME_ABS) kl-eval --core "$$lib" --mode decode --tokens 8 --ref-core "$$lib" --allow-self-reference >/dev/null); \
 		$(MAKE) -C "$$dir" clean; \
 	done
 

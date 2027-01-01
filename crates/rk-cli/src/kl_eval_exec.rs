@@ -347,21 +347,22 @@ pub(crate) fn execute_regime_in_session(
         dispatch_signature,
     };
 
-    let prov = sess.provenance()?;
+    let prov = sess.provenance();
     Ok(TeacherForceTrace {
         source: "core".into(),
-        backend: prov.backend,
-        model_id: prov.model_id,
+        backend: prov.backend.clone(),
+        model_id: prov.model_id.clone(),
         vocab_size: Some(sess.meta.model.vocab_size),
-        build_sha256: Some(prov.core_build_sha256),
-        weights_sha256: prov.weights_sha256,
-        tokenizer_sha256: prov.tokenizer_sha256,
-        template_sha256: prov.template_sha256,
-        config_digest: Some(prov.config_digest),
-        flags_digest: Some(prov.flags_digest),
+        build_sha256: Some(prov.core_build_sha256.clone()),
+        weights_sha256: prov.weights_sha256.clone(),
+        tokenizer_sha256: prov.tokenizer_sha256.clone(),
+        template_sha256: prov.template_sha256.clone(),
+        config_digest: Some(prov.config_digest.clone()),
+        flags_digest: Some(prov.flags_digest.clone()),
         server_instance_id: None,
-        backend_identity: Some(prov.backend_identity),
-        hardware: prov.hardware,
+        backend_identity: Some(prov.backend_identity.clone()),
+        hardware: prov.hardware.clone(),
+        weight_format: Some(prov.weight_format.clone()),
         flags: step_flags,
         dispatch: Some(dispatch),
         rows,

@@ -32,6 +32,7 @@ typedef struct Q4PlePool {
     pthread_t        threads[Q4_TP2_PLE_WORKERS];
     pthread_t        pf_threads[Q4_TP2_PLE_PF_THREADS];
     uint32_t         pf_started;
+    _Atomic uint32_t pf_target;
     _Atomic int      pf_stop;
     _Atomic int      pf_busy;
     _Atomic uint64_t pf_p1_next;
@@ -142,8 +143,11 @@ static void *q4_tp2_ple_prefetch_main(void *arg) {
     free(mc_vec);
 
     atomic_fetch_add_explicit(&p->pf_p1_done, 1u, memory_order_release);
-    while (!atomic_load_explicit(&p->pf_stop, memory_order_relaxed)
-           && atomic_load_explicit(&p->pf_p1_done, memory_order_acquire) < p->pf_started) {
+    while (!atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) {
+        uint32_t target = atomic_load_explicit(&p->pf_target, memory_order_acquire);
+        if (target > 0u && atomic_load_explicit(&p->pf_p1_done, memory_order_acquire) >= target) {
+            break;
+        }
         struct timespec ts = { 0, 500000L };
         nanosleep(&ts, NULL);
     }
@@ -422,7 +426,7 @@ void q4_st_gather_ple_bf16(
     }
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
     const int has_mmap = (p != NULL && p->ple_mmap != NULL);
-    const int pf_warming = (p != NULL && p->pf_started > 0u
+    const int pf_warming = (p != NULL && atomic_load_explicit(&p->pf_target, memory_order_acquire) > 0u
         && atomic_load_explicit(&p->pf_done_chunks, memory_order_relaxed) < p->pf_total_chunks);
     /* Direct pread avoids cold-PTE faults on small decode steps; large prefill uses zero-syscall mmap. */
     if (total_heads <= 128u || p == NULL) {
@@ -481,6 +485,7 @@ void q4_tp2_start_ple_prefetch(Q4StIndex *idx) {
     if (p == NULL || p->pf_started > 0u || p->ple_mmap == NULL || p->ple_file_size == 0ull) return;
     p->pf_fd = idx->ple_fd;
     p->pf_total_chunks = p->pf_num_chunks;
+    atomic_store_explicit(&p->pf_target, 0u, memory_order_relaxed);
     atomic_store_explicit(&p->pf_stop, 0, memory_order_relaxed);
     atomic_store_explicit(&p->pf_busy, 0, memory_order_relaxed);
     atomic_store_explicit(&p->pf_p1_next, 0ull, memory_order_relaxed);
@@ -491,6 +496,7 @@ void q4_tp2_start_ple_prefetch(Q4StIndex *idx) {
         if (pthread_create(&p->pf_threads[i], NULL, q4_tp2_ple_prefetch_main, p) != 0) break;
         p->pf_started += 1u;
     }
+    atomic_store_explicit(&p->pf_target, p->pf_started, memory_order_release);
 }
 
 void q4_tp2_release_weight_shards(Q4StIndex *idx, const char *model_dir, int start_ple_prefetch) {

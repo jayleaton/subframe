@@ -74,7 +74,8 @@ extern "C" SfStatus q4_backend_create(
     SfStatus s = q4_hip_backend_create_orig(
         device_index, max_slots, max_seq_len, topo, core_options_json, out_be, err, err_cap);
     if (s == SF_OK && *out_be != nullptr) {
-        (*out_be)->max_slots = (max_slots > 0u && max_slots <= 16u) ? max_slots : 16u;
+        const uint32_t slot_cap = (*out_be)->comm.enabled ? 16u : 8u;
+        (*out_be)->max_slots = (max_slots > 0u && max_slots <= slot_cap) ? max_slots : slot_cap;
     }
     return s;
 }
@@ -158,7 +159,7 @@ extern "C" void q4_backend_query_limits(const Q4Backend *be, SfCoreLimitsV1 *out
 extern "C" SfStatus q4_backend_slot_commit_batch(
     Q4Backend *be, const uint32_t *slot_ids, const uint32_t *accepted_tokens, uint32_t num_slots
 ) {
-    if (num_slots > 16u) return SF_ERR_INVALID_ARG;
+    if (num_slots > be->max_slots) return SF_ERR_INVALID_ARG;
     uint32_t smask = 0u;
     for (uint32_t i = 0u; i < num_slots; ++i) {
         uint32_t sid = slot_ids[i];
@@ -231,10 +232,7 @@ extern "C" SfStatus q4_backend_step(
     Q4Backend *be, const SfStepInput *in, SfStepOutput *out,
     SfStepTelemetry *opt_tel, char *err, size_t err_cap
 ) {
-    Q4Tp2StepHostBuf *hb = (Q4Tp2StepHostBuf *)be->comm.step_host_8k;
-    if (!be->comm.enabled || !be->has_real_weights || hb == nullptr) {
-        return q4_hip_backend_step_orig(be, in, out, opt_tel, err, err_cap);
-    }
+    if (!be->comm.enabled) return q4_hip_backend_step_orig(be, in, out, opt_tel, err, err_cap);
     const uint64_t t0 = q4_now_ns();
     const int want_topk = (in->flags & SF_STEP_FLAG_RETURN_TOPK) != 0u;
     const int all_rows = (in->flags & SF_STEP_FLAG_ALL_ROW_LOGITS) != 0u;
@@ -253,8 +251,8 @@ extern "C" SfStatus q4_backend_step(
         snprintf(err, err_cap, "top_k=%u exceeds supported max top_k=64", in->top_k);
         return SF_ERR_UNSUPPORTED;
     }
-    if (in->num_slots > 16u) {
-        snprintf(err, err_cap, "num_slots=%u exceeds HIP backend limit 16", in->num_slots);
+    if (in->num_slots > be->max_slots) {
+        snprintf(err, err_cap, "num_slots=%u exceeds HIP backend limit %u", in->num_slots, be->max_slots);
         return SF_ERR_INVALID_ARG;
     }
     for (uint32_t b = 0u; b < in->num_slots; ++b) {
@@ -272,6 +270,9 @@ extern "C" SfStatus q4_backend_step(
             be->slots[sid].replay_count = in->row_counts[b];
         }
     }
+    if (!be->has_real_weights) return q4_tp2_mock_step(be, in, out, opt_tel, t0, q4_now_ns);
+    Q4Tp2StepHostBuf *hb = (Q4Tp2StepHostBuf *)be->comm.step_host_8k;
+    if (hb == nullptr) return SF_ERR_INTERNAL;
 
     Q4_HIP_CK(hipSetDevice((int)be->device_index), err, err_cap);
     uint32_t graphs_replayed = 0u;

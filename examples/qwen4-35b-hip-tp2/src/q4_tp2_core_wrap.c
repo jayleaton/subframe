@@ -39,8 +39,9 @@ static SfStatus tp2_core_create(const SfCoreCreateParams *params, SfCore **out_c
     if (st != SF_OK) { free(core); return st; }
 
     core->device_index = params->device_index;
-    core->max_slots = (params->max_batch_slots == 0u || params->max_batch_slots > 16u)
-        ? 16u
+    const uint32_t slot_cap = (core->topo.tp_size > 1u) ? 16u : 8u;
+    core->max_slots = (params->max_batch_slots == 0u || params->max_batch_slots > slot_cap)
+        ? slot_cap
         : params->max_batch_slots;
     core->max_seq_len = (params->max_seq_len == 0u) ? 131072u : params->max_seq_len;
 

@@ -497,3 +497,37 @@ static SfStatus q4_tp2_fast_upload_proj(
     }
     return q4_upload_proj(st, base_suffix, is_lm_prefixed, col_spans, num_col_spans, row_start, row_count, out_p, total_bytes, err, err_cap);
 }
+
+static inline SfStatus q4_tp2_mock_step(
+    Q4Backend *be, const SfStepInput *in, SfStepOutput *out,
+    SfStepTelemetry *opt_tel, uint64_t t0, uint64_t (*now_ns)(void)
+) {
+    const int want_topk = (in->flags & SF_STEP_FLAG_RETURN_TOPK) != 0u;
+    const int all_rows = (in->flags & SF_STEP_FLAG_ALL_ROW_LOGITS) != 0u;
+    const int no_logits = (in->flags & SF_STEP_FLAG_PREFILL_NO_LOGITS) != 0u;
+    const int is_verify = (in->mode == SF_STEP_VERIFY_REPLAY);
+    uint32_t ro = 0u, tr = 0u;
+    for (uint32_t b = 0u; b < in->num_slots; ++b) {
+        uint32_t rc = in->row_counts[b], last_tok = 0u;
+        for (uint32_t r = 0u; r < rc; ++r) {
+            uint32_t tok = (in->token_ids[ro + r] * 2654435761u + in->pos_offsets[b] + r) % be->cfg.vocab_size;
+            last_tok = tok;
+            if (is_verify) out->out_tokens[ro + r] = tok;
+            if (want_topk && (is_verify || all_rows || r + 1u == rc)) {
+                for (uint32_t k = 0u; k < in->top_k; ++k) {
+                    out->out_top_ids[(size_t)tr * in->top_k + k] = (tok + k) % be->cfg.vocab_size;
+                    out->out_top_logits[(size_t)tr * in->top_k + k] = 10.0f - (float)k;
+                }
+                out->out_row_lse[tr++] = 10.45f;
+            }
+        }
+        if (!is_verify) {
+            be->slots[in->slot_ids[b]].seq_len = in->pos_offsets[b] + rc;
+            be->slots[in->slot_ids[b]].prefill_no_logits = (uint8_t)no_logits;
+            if (!no_logits) out->out_tokens[b] = last_tok;
+        }
+        ro += rc;
+    }
+    if (opt_tel != nullptr) { opt_tel->core_host_ns = now_ns() - t0; opt_tel->total_launches = 1u; }
+    return SF_OK;
+}

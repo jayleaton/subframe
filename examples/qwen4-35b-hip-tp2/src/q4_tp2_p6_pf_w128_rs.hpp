@@ -33,7 +33,7 @@ __global__ void Q4_TP2_W128_LB512 q4_tp2_w128_rs_256x256_persist_k(
     const uint32_t gy = __builtin_amdgcn_readfirstlane(gridDim.y);
     const uint32_t half_M = M >> 1u;
     const uint32_t half_y = Aligned ? (half_M >> 8u) : ((half_M + 255u) >> 8u);
-    const uint32_t n_pairs = Aligned ? (half_y / gy) : ((half_y > by_g) ? ((half_y - 1u - by_g) / gy + 1u) : 0u);
+    const uint32_t n_pairs = (half_y > by_g) ? ((half_y - 1u - by_g) / gy + 1u) : 0u;
     const uint32_t peer_r0 = (1u - rs.rank) * half_M;
     const uint32_t local_r0 = rs.rank * half_M;
     const uint32_t nb_m = N >> 7u, nb0 = bx * 2u;

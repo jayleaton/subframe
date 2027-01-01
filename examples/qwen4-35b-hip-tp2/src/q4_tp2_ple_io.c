@@ -421,9 +421,10 @@ void q4_st_gather_ple_bf16(
         return;
     }
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
+    const int has_mmap = (p != NULL && p->ple_mmap != NULL);
     const int pf_warming = (p != NULL && p->pf_started > 0u
         && atomic_load_explicit(&p->pf_done_chunks, memory_order_relaxed) < p->pf_total_chunks);
-    /* Direct pread avoids mmap cold-PTE minor faults & PTE bloat while reading RAM-resident page cache. */
+    /* Direct pread avoids cold-PTE faults on small decode steps; large prefill uses zero-syscall mmap. */
     if (total_heads <= 128u || p == NULL) {
         if (pf_warming) atomic_store_explicit(&p->pf_busy, 1, memory_order_relaxed);
         q4_ple_pread_range(idx, row_ids, 0u, total_heads, dim, dst_bf16);
@@ -436,7 +437,7 @@ void q4_st_gather_ple_bf16(
     p->row_ids = row_ids;
     p->dst_bf16 = dst_bf16;
     p->total_heads = total_heads;
-    p->hot_fast = 2u;
+    p->hot_fast = has_mmap ? 1u : 2u;
     p->block_sz = (total_heads <= 256u) ? 16u : ((total_heads <= 1024u) ? 32u : Q4_TP2_PLE_BLOCK);
     atomic_store_explicit(&p->next_item, 0u, memory_order_relaxed);
     p->active_workers = Q4_TP2_PLE_WORKERS;

@@ -8,7 +8,7 @@ use crate::sampler::sample_from_topk_keyed;
 use crate::scheduler::Scheduler;
 use crate::scheduler_steps::record_step_telemetry_parts;
 use crate::spec::{allocate_batch_widths_bucketed, allocate_batch_widths_with_draft};
-use crate::verify_bucket::{compute_graft_cap, fill_geometric_surv, match_greedy_drafts};
+use crate::verify_bucket::{fill_geometric_surv, match_greedy_drafts};
 use rk_abi::{
     SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_VERIFY_REPLAY,
     SfSlotSamplingParamsV1, StepInputView, StepOutputView, StepTelemetryView,
@@ -70,21 +70,25 @@ impl Scheduler {
                         .select_width(rem, slot.first_decode_step)
                         .min(batched_cap)
                 };
-            let desired = self
+            let width_ctx = DraftWidthContext {
+                request_id: slot.request_id,
+                verify_batch_size: n,
+                remaining_tokens: rem,
+                first_decode_step: slot.first_decode_step,
+                max_draft_width: max_w as u32,
+                batched_cap,
+                drafter_emits_confidences: self.drafter_emits_confidences,
+                spec_accept_ema: slot.spec_accept_ema,
+                default_width,
+            };
+            let desired = self.policy.select_draft_width(&width_ctx).min(rem_cap);
+            let mut graft_cap = self
                 .policy
-                .select_draft_width(&DraftWidthContext {
-                    request_id: slot.request_id,
-                    verify_batch_size: n,
-                    remaining_tokens: rem,
-                    first_decode_step: slot.first_decode_step,
-                    max_draft_width: max_w as u32,
-                    batched_cap,
-                    drafter_emits_confidences: self.drafter_emits_confidences,
-                    spec_accept_ema: slot.spec_accept_ema,
-                    default_width,
-                })
+                .select_graft_width(&width_ctx, desired)
                 .min(rem_cap);
-            let graft_cap = compute_graft_cap(desired, default_width, rem_cap, n, verify_budget);
+            if n == 1 {
+                graft_cap = graft_cap.min(verify_budget.saturating_sub(1) as u32);
+            }
             self.scratch.draft_slot_ids.push(slot.core_slot_id);
             self.scratch.draft_pos_offsets.push(slot.pos);
             self.scratch.draft_anchors.push(slot.anchor_token);

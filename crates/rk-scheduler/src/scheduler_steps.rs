@@ -90,18 +90,34 @@ impl Scheduler {
         Ok(())
     }
 
+    #[inline]
+    fn decode_step_flags(&self, extra: u32) -> u32 {
+        self.deterministic_step_flag()
+            | extra
+            | (u32::from(self.config.capture_phase) * SF_STEP_FLAG_CAPTURE_PHASE)
+    }
+
     fn run_mtp_batch(&mut self) -> Result<(), EngineError> {
+        let total = self.scratch.decode_mtp_idx.len();
+        let step = self.decode_slot_budget(total);
+        for start in (0..total).step_by(step) {
+            self.run_mtp_range(start, (start + step).min(total))?;
+        }
+        Ok(())
+    }
+
+    fn run_mtp_range(&mut self, batch_start: usize, batch_end: usize) -> Result<(), EngineError> {
         let mtp_max_w = self.spec_limits.mtp_max_draft_width;
         assert!(
             mtp_max_w > 0,
             "run_mtp_batch requires positive mtp_max_draft_width"
         );
-        let n = self.scratch.decode_mtp_idx.len();
+        let n = batch_end - batch_start;
         self.scratch.clear_step_inputs();
 
         let mut any_sampled = false;
         for i in 0..n {
-            let idx = self.scratch.decode_mtp_idx[i];
+            let idx = self.scratch.decode_mtp_idx[batch_start + i];
             let slot = self.active[idx].as_ref().expect("active slot");
             self.scratch.slot_ids.push(slot.core_slot_id);
             self.scratch.pos_offsets.push(slot.pos);
@@ -111,7 +127,7 @@ impl Scheduler {
         }
         if any_sampled {
             for i in 0..n {
-                let idx = self.scratch.decode_mtp_idx[i];
+                let idx = self.scratch.decode_mtp_idx[batch_start + i];
                 let slot = self.active[idx].as_mut().expect("active slot");
                 let params = if slot.temperature > 0.0 {
                     SfSlotSamplingParamsV1 {
@@ -128,13 +144,7 @@ impl Scheduler {
             }
         }
 
-        let flags = self.deterministic_step_flag()
-            | SF_STEP_FLAG_USE_MTP
-            | if self.config.capture_phase {
-                SF_STEP_FLAG_CAPTURE_PHASE
-            } else {
-                0
-            };
+        let flags = self.decode_step_flags(SF_STEP_FLAG_USE_MTP);
         let mut tel = StepTelemetryView::new(
             self.config
                 .capture_phase
@@ -187,7 +197,7 @@ impl Scheduler {
         let max_seq = self.model_desc.max_seq_len;
         let mut cursor = 0usize;
         for i in 0..n {
-            let idx = self.scratch.decode_mtp_idx[i];
+            let idx = self.scratch.decode_mtp_idx[batch_start + i];
             let raw_emitted = self.scratch.out_accepted_counts[i] as usize;
             if raw_emitted == 0 {
                 continue;
@@ -253,11 +263,24 @@ impl Scheduler {
     }
 
     fn run_plain_decode_batch(&mut self) -> Result<(), EngineError> {
-        let n = self.scratch.decode_plain_idx.len();
+        let total = self.scratch.decode_plain_idx.len();
+        let step = self.decode_slot_budget(total);
+        for start in (0..total).step_by(step) {
+            self.run_plain_decode_range(start, (start + step).min(total))?;
+        }
+        Ok(())
+    }
+
+    fn run_plain_decode_range(
+        &mut self,
+        batch_start: usize,
+        batch_end: usize,
+    ) -> Result<(), EngineError> {
+        let n = batch_end - batch_start;
         self.scratch.clear_step_inputs();
 
         for i in 0..n {
-            let idx = self.scratch.decode_plain_idx[i];
+            let idx = self.scratch.decode_plain_idx[batch_start + i];
             let slot = self.active[idx].as_ref().expect("active slot");
             self.scratch.slot_ids.push(slot.core_slot_id);
             self.scratch.pos_offsets.push(slot.pos);
@@ -265,12 +288,7 @@ impl Scheduler {
             self.scratch.token_ids.push(slot.anchor_token);
         }
 
-        let flags = self.deterministic_step_flag()
-            | if self.config.capture_phase {
-                SF_STEP_FLAG_CAPTURE_PHASE
-            } else {
-                0
-            };
+        let flags = self.decode_step_flags(0);
         let mut tel = StepTelemetryView::new(
             self.config
                 .capture_phase
@@ -313,7 +331,7 @@ impl Scheduler {
         );
 
         for i in 0..n {
-            let idx = self.scratch.decode_plain_idx[i];
+            let idx = self.scratch.decode_plain_idx[batch_start + i];
             let tok = self.scratch.out_tokens[i];
             let prev_anchor = self.scratch.token_ids[i];
             self.copy_indices[idx].push_token(prev_anchor);
@@ -330,11 +348,24 @@ impl Scheduler {
     }
 
     fn run_sampled_decode_batch(&mut self) -> Result<(), EngineError> {
-        let n = self.scratch.decode_sampled_idx.len();
+        let total = self.scratch.decode_sampled_idx.len();
+        let step = self.decode_slot_budget(total);
+        for start in (0..total).step_by(step) {
+            self.run_sampled_decode_range(start, (start + step).min(total))?;
+        }
+        Ok(())
+    }
+
+    fn run_sampled_decode_range(
+        &mut self,
+        batch_start: usize,
+        batch_end: usize,
+    ) -> Result<(), EngineError> {
+        let n = batch_end - batch_start;
         self.scratch.clear_step_inputs();
 
         for i in 0..n {
-            let idx = self.scratch.decode_sampled_idx[i];
+            let idx = self.scratch.decode_sampled_idx[batch_start + i];
             let slot = self.active[idx].as_ref().expect("active slot");
             self.scratch.slot_ids.push(slot.core_slot_id);
             self.scratch.pos_offsets.push(slot.pos);
@@ -345,7 +376,7 @@ impl Scheduler {
         let mut max_req_k = 0u32;
         let mut any_unbounded = false;
         for i in 0..n {
-            let idx = self.scratch.decode_sampled_idx[i];
+            let idx = self.scratch.decode_sampled_idx[batch_start + i];
             if let Some(s) = self.active[idx].as_ref() {
                 match s.top_k {
                     Some(tk) => max_req_k = max_req_k.max(tk.clamp(1, self.sampling_policy.top_k)),
@@ -358,13 +389,7 @@ impl Scheduler {
         } else {
             max_req_k
         };
-        let flags = self.deterministic_step_flag()
-            | SF_STEP_FLAG_RETURN_TOPK
-            | if self.config.capture_phase {
-                SF_STEP_FLAG_CAPTURE_PHASE
-            } else {
-                0
-            };
+        let flags = self.decode_step_flags(SF_STEP_FLAG_RETURN_TOPK);
         let mut tel = StepTelemetryView::new(
             self.config
                 .capture_phase
@@ -408,7 +433,7 @@ impl Scheduler {
 
         let k_usize = top_k as usize;
         for i in 0..n {
-            let idx = self.scratch.decode_sampled_idx[i];
+            let idx = self.scratch.decode_sampled_idx[batch_start + i];
             let prev_anchor = self.scratch.token_ids[i];
             self.copy_indices[idx].push_token(prev_anchor);
             let base = i * k_usize;

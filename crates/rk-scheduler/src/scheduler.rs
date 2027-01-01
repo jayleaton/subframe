@@ -221,6 +221,13 @@ impl Scheduler {
         budget.max(1)
     }
 
+    #[inline]
+    pub(crate) fn decode_slot_budget(&self, total: usize) -> usize {
+        self.core_max_logit_rows
+            .map_or(total, |lim| total.min(lim.max(1)))
+            .max(1)
+    }
+
     pub(crate) fn set_generation(&mut self, generation: u64) {
         self.generation = generation;
     }

@@ -77,32 +77,6 @@ fn expected_tokens_for_widths(widths: &[u32], surv_grid: &[f32], surv_stride: us
     exp
 }
 
-/// Compute the per-slot `CopyIndex` graft width ceiling.
-///
-/// Uncaps `CopyIndex::graft_tail` from `step1_width` up to `rem_cap` (`min(rem - 1, max_w)`)
-/// while honoring explicit `SchedulerPolicy::select_draft_width` reductions (`desired == 0` or
-/// `desired < default_width`) and single-slot `verify_budget`.
-#[inline]
-pub(crate) fn compute_graft_cap(
-    desired: u32,
-    default_width: u32,
-    rem_cap: u32,
-    n: usize,
-    verify_budget: usize,
-) -> u32 {
-    let mut cap = if desired == 0 {
-        0
-    } else if desired < default_width {
-        desired
-    } else {
-        rem_cap
-    };
-    if n == 1 {
-        cap = cap.min(verify_budget.saturating_sub(1) as u32);
-    }
-    cap
-}
-
 /// Fill geometric survival probabilities `p^1, p^2, ..., p^avail` into `surv_grid[grid_base..]`.
 #[inline]
 pub(crate) fn fill_geometric_surv(

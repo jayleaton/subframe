@@ -14,8 +14,9 @@ pub(crate) use crate::slot::{
 };
 use crate::spec::{CopyIndex, PairState, VerifyLatencyCurve, Vl3Calibrator};
 use rk_abi::{
-    AbiError, CoreHandle, CoreMetadata, DrafterHandle, SF_DRAFTER_FLAG_EMITS_CONFIDENCES,
-    SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SfModelDesc, StepTelemetryView,
+    AbiError, CoreHandle, CoreMetadata, DrafterHandle, SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB,
+    SF_DRAFTER_FLAG_EMITS_CONFIDENCES, SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB, SfModelDesc,
+    StepTelemetryView,
 };
 use rk_kv::{PrefixCache, PrefixCacheConfig};
 use rk_telemetry::{MetricsRegistry, PhaseRing};
@@ -54,6 +55,10 @@ pub struct Scheduler {
     pub(crate) core_supports_vision: bool,
     pub(crate) drafter_emits_confidences: bool,
     pub(crate) drafter_requires_prefill_absorb: bool,
+    pub(crate) drafter_supports_batched_prefill_absorb: bool,
+    pub(crate) core_max_verify_tokens: Option<usize>,
+    pub(crate) core_max_logit_rows: Option<usize>,
+    pub(crate) core_max_prefill_tokens: Option<usize>,
     pub(crate) generation: u64,
     pub(crate) physical_slot_state_uncertain: Option<String>,
     pub(crate) health: Option<Arc<EngineHealthTracker>>,
@@ -101,6 +106,11 @@ impl Scheduler {
             d_desc.is_some_and(|d| (d.drafter_flags & SF_DRAFTER_FLAG_EMITS_CONFIDENCES) != 0);
         let drafter_requires_prefill_absorb = d_desc
             .is_some_and(|d| (d.drafter_flags & SF_DRAFTER_FLAG_REQUIRES_PREFILL_ABSORB) != 0);
+        let drafter_supports_batched_prefill_absorb =
+            d_desc.is_some_and(|d| (d.drafter_flags & SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB) != 0);
+        let core_max_verify_tokens = features.max_verify_tokens.map(|v| v as usize);
+        let core_max_logit_rows = features.max_logit_rows.map(|v| v as usize);
+        let core_max_prefill_tokens = features.max_prefill_tokens.map(|v| v as usize);
 
         let kv_cfg = config.prefix_cache_override.unwrap_or_else(|| {
             PrefixCacheConfig::from_model_desc(&model_desc, config.scheduler.kv_budget)
@@ -168,6 +178,10 @@ impl Scheduler {
             core_supports_vision: features.vision_encode,
             drafter_emits_confidences,
             drafter_requires_prefill_absorb,
+            drafter_supports_batched_prefill_absorb,
+            core_max_verify_tokens,
+            core_max_logit_rows,
+            core_max_prefill_tokens,
             generation: 0,
             physical_slot_state_uncertain: None,
             health: None,
@@ -181,6 +195,37 @@ impl Scheduler {
         } else {
             0
         }
+    }
+
+    #[inline]
+    pub(crate) fn verify_row_budget(&self, n: usize) -> usize {
+        let mut budget = self.scratch.max_step_tokens;
+        if n > 1 {
+            budget = budget.min(256);
+        }
+        if let Some(lim) = self.core_max_verify_tokens {
+            budget = budget.min(lim.max(1));
+        }
+        if let Some(lim) = self.core_max_logit_rows {
+            budget = budget.min(lim.max(1));
+        }
+        budget.max(1)
+    }
+
+    #[inline]
+    pub(crate) fn prefill_token_budget(&self) -> usize {
+        let mut budget = self.scratch.max_step_tokens;
+        if let Some(lim) = self.core_max_prefill_tokens {
+            budget = budget.min(lim.max(1));
+        }
+        budget.max(1)
+    }
+
+    #[inline]
+    pub(crate) fn decode_slot_budget(&self, total: usize) -> usize {
+        self.core_max_logit_rows
+            .map_or(total, |lim| total.min(lim.max(1)))
+            .max(1)
     }
 
     pub(crate) fn set_generation(&mut self, generation: u64) {

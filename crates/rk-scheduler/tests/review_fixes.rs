@@ -475,23 +475,23 @@ fn s1_batched_final_prefill_respects_max_step_tokens_and_s3_clamps_draft_width()
     let _guard = SPY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset_spies();
 
-    // max_batch_slots = 4, max_draft_width = 7 -> max_step_tokens = 32;
-    // submit 4 prompts of 12 tokens each (total 48 > 32) so final prefill must split across ticks.
+    // max_batch_slots = 4, target max_draft_width = 14 (MTP) -> max_step_tokens = 60;
+    // submit 4 prompts of 20 tokens each (total 80 > 60) so batched final prefill splits ticks.
     let mut cfg = base_engine_cfg(4, 128);
     cfg.spec_mode = SpecMode::Draft;
     cfg.enable_speculation = true;
-    cfg.prefill_chunk_cold = 12;
-    cfg.prefill_chunk_mixed = 12;
+    cfg.prefill_chunk_cold = 20;
+    cfg.prefill_chunk_mixed = 20;
     let metrics = Arc::new(MetricsRegistry::new());
     let (core, drafter) = make_spy_core(7);
     let mut sched =
         Scheduler::new(core, Some(drafter), cfg, Some(Arc::clone(&metrics))).expect("sched");
 
-    // S1: 4 concurrent 12-token prompts (48 tokens total > max_step_tokens=32).
+    // S1: 4 concurrent 20-token prompts (80 tokens total > max_step_tokens=60).
     // S3: max_tokens=3 < max_draft_width=7 exercises draft-width clamping & VL3 calibration bounds.
     let mut streams = Vec::new();
     for i in 0..4u32 {
-        let p: Vec<u32> = (0..12).map(|k| 100 + i * 20 + k).collect();
+        let p: Vec<u32> = (0..20).map(|k| 100 + i * 25 + k).collect();
         streams.push(
             sched
                 .submit(SubmitRequest::new(
@@ -514,10 +514,10 @@ fn s1_batched_final_prefill_respects_max_step_tokens_and_s3_clamps_draft_width()
         assert_eq!(reason, Some(FinishReason::Length));
         assert_eq!(toks.len(), 3);
     }
+    let max_seen = MAX_STEP_TOKENS_SEEN.load(Ordering::Acquire);
     assert!(
-        MAX_STEP_TOKENS_SEEN.load(Ordering::Acquire) <= 32,
-        "batched final prefill exceeded max_step_tokens=32: saw {}",
-        MAX_STEP_TOKENS_SEEN.load(Ordering::Acquire)
+        max_seen > 20 && max_seen <= 60,
+        "batched final prefill must batch >1 slot and stay <= max_step_tokens=60: saw {max_seen}"
     );
     let drafted = metrics
         .speculative_draft_tokens_total

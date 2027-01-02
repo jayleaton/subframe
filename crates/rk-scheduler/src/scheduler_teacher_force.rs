@@ -99,7 +99,11 @@ impl Scheduler {
         eval_start: usize,
     ) -> Result<TeacherForceResponse, EngineError> {
         let det_flag = self.deterministic_step_flag();
-        let cold_chunk = self.config.prefill_chunk_cold.max(1);
+        let cold_chunk = self
+            .config
+            .prefill_chunk_cold
+            .min(self.prefill_token_budget())
+            .max(1);
 
         // Warm up prefix [0..eval_start) without computing/returning logits.
         let mut warm_pos = 0usize;
@@ -140,9 +144,12 @@ impl Scheduler {
 
         match mode {
             TeacherForceMode::Prefill => {
+                let logit_cap = self.core_max_logit_rows.map_or(cold_chunk, |l| l.max(1));
                 let chunk = chunk_size
                     .map_or(DEFAULT_PREFILL_ALL_ROW_CHUNK, |c| (c as usize).max(1))
-                    .min(cold_chunk);
+                    .min(cold_chunk)
+                    .min(logit_cap)
+                    .max(1);
                 let mut out_tok = [0u32; 1];
                 let mut offset = 0usize;
                 while offset < rows {
@@ -212,11 +219,14 @@ impl Scheduler {
                 }
             }
             TeacherForceMode::Verify16 => {
-                let max_verify = (self.model_desc.max_draft_width as usize).saturating_add(1);
+                let max_verify = (self.model_desc.max_draft_width as usize)
+                    .saturating_add(1)
+                    .min(self.verify_row_budget(1))
+                    .max(1);
                 let width = chunk_size
                     .map_or(DEFAULT_VERIFY_CHUNK, |c| (c as usize).max(2))
                     .min(max_verify)
-                    .max(2);
+                    .max(1);
                 let mut out_tok_buf = vec![0u32; width];
                 let mut offset = 0usize;
 

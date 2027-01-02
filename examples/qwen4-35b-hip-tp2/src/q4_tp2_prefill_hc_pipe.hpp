@@ -72,27 +72,35 @@ void q4_tp2_sp_hc_planar_step(
         }
     }
     if (aux != nullptr) {
-        const uint32_t mc0 = kStripe, mc1 = half_M - kStripe;
+        /* Balance Stripe 0 hc_mix_ag (256-aligned = exact persistent waves) vs Stripe 1 rs+gates. */
+        const uint32_t mc0 = (half_M <= 3072u)
+            ? (((half_M - 1024u) + 31u) & ~31u)
+            : (((half_M * 5u) / 8u + 31u) & ~31u);
+        const uint32_t mc1 = half_M - mc0;
         int8_t *aq1 = act_q + (size_t)mc0 * 256u;
         float *asc1 = act_sc + (size_t)mc0 * 2u;
+
         if (do_inject) {
-            q4_tp2_rs_inject_planar_rinv_k<<<dim3(1u, mc0, 1u), 256u, 0, stream>>>(
+            q4_tp2_p13_rs_inject_planar_rinv_k<true><<<dim3(1u, mc0, 1u), 256u, 0, stream>>>(
                 local_my_half, local_recv_base, dev_epoch, slot_u16,
                 h_planar, inj_in, rinv, rank, 0u, mc0, h_ss, eps);
         }
-        q4_tp2_hc_gates_i8_planar_k<2><<<dim3(1u, (mc0 + 31u) >> 5u, 1u), 256u, 0, stream>>>(
+        q4_tp2_p13_hc_gates_i8_planar_bm32_k<<<dim3(1u, (mc0 + 31u) >> 5u, 1u), 256u, 0, stream>>>(
             h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
             0, (int)mc0, (int)w->n_down, h_ss);
+
+        uint32_t gy0 = (mc0 + 63u) >> 6u;
+        if (gy0 > 4u) gy0 = 4u;
         (void)hipEventRecord(aux->ev_ready[0], stream);
         (void)hipStreamWaitEvent(aux->stream, aux->ev_ready[0], 0);
-        q4_tp2_hc_mix_ag_planar_k<<<dim3(16u, 2u, 1u), 256u, 0, aux->stream>>>(
+        q4_tp2_p13_hc_mix_ag_planar_k<1><<<dim3(16u, gy0, 1u), 256u, 0, aux->stream>>>(
             act_q, act_sc, w->up_q, w->up_sc, h_planar, rinv, hc_norm,
             local_mixed, peer_mixed, peer_flag, local_flag, dev_epoch, dev_block_done,
-            0, (int)mc0, half_M, h_ss, 32u, 0);
+            0, (int)mc0, half_M, h_ss, 16u * gy0, 0);
         (void)hipEventRecord(aux->ev_free[0], aux->stream);
 
         if (do_inject) {
-            q4_tp2_rs_inject_planar_rinv_k<<<dim3(1u, mc1, 1u), 256u, 0, stream>>>(
+            q4_tp2_p13_rs_inject_planar_rinv_k<true><<<dim3(1u, mc1, 1u), 256u, 0, stream>>>(
                 local_my_half, local_recv_base, dev_epoch, slot_u16,
                 h_planar, inj_in, rinv, rank, mc0, mc1, h_ss, eps);
         }
@@ -101,14 +109,14 @@ void q4_tp2_sp_hc_planar_step(
                 h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, aq1, asc1, inj_out,
                 (int)mc0, (int)mc1, (int)w->n_down, h_ss);
         } else {
-            q4_tp2_hc_gates_i8_planar_k<2><<<dim3(1u, (mc1 + 31u) >> 5u, 1u), 256u, 0, stream>>>(
+            q4_tp2_p13_hc_gates_i8_planar_bm32_k<<<dim3(1u, (mc1 + 31u) >> 5u, 1u), 256u, 0, stream>>>(
                 h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, aq1, asc1, inj_out,
                 (int)mc0, (int)mc1, (int)w->n_down, h_ss);
         }
         (void)hipStreamWaitEvent(stream, aux->ev_free[0], 0);
         uint32_t gy1 = (mc1 + 63u) >> 6u;
         if (gy1 > 4u) gy1 = 4u;
-        q4_tp2_hc_mix_ag_planar_k<<<dim3(16u, gy1, 1u), 256u, 0, stream>>>(
+        q4_tp2_p13_hc_mix_ag_planar_k<1><<<dim3(16u, gy1, 1u), 256u, 0, stream>>>(
             aq1, asc1, w->up_q, w->up_sc, h_planar, rinv, hc_norm,
             local_mixed, peer_mixed, peer_flag, local_flag, dev_epoch, dev_block_done,
             (int)mc0, (int)mc1, half_M, h_ss, 16u * gy1, 1);
@@ -117,25 +125,39 @@ void q4_tp2_sp_hc_planar_step(
             const uint32_t mc = (half_M - m0 < kStripe) ? (half_M - m0) : kStripe;
             const int is_last = (m0 + mc >= half_M) ? 1 : 0;
             if (do_inject) {
-                q4_tp2_rs_inject_planar_rinv_k<<<dim3(1u, mc, 1u), 256u, 0, stream>>>(
-                    local_my_half, local_recv_base, dev_epoch, slot_u16,
-                    h_planar, inj_in, rinv, rank, m0, mc, h_ss, eps);
+                if (half_M <= 1280u) {
+                    q4_tp2_p13_rs_inject_planar_rinv_k<false><<<dim3(1u, mc, 1u), 256u, 0, stream>>>(
+                        local_my_half, local_recv_base, dev_epoch, slot_u16,
+                        h_planar, inj_in, rinv, rank, m0, mc, h_ss, eps);
+                } else {
+                    q4_tp2_p13_rs_inject_planar_rinv_k<true><<<dim3(1u, mc, 1u), 256u, 0, stream>>>(
+                        local_my_half, local_recv_base, dev_epoch, slot_u16,
+                        h_planar, inj_in, rinv, rank, m0, mc, h_ss, eps);
+                }
             }
             if (mc <= 1024u) {
                 q4_tp2_hc_gates_i8_planar_k<1><<<dim3(1u, (mc + 15u) >> 4u, 1u), 256u, 0, stream>>>(
                     h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
                     (int)m0, (int)mc, (int)w->n_down, h_ss);
             } else {
-                q4_tp2_hc_gates_i8_planar_k<2><<<dim3(1u, (mc + 31u) >> 5u, 1u), 256u, 0, stream>>>(
+                q4_tp2_p13_hc_gates_i8_planar_bm32_k<<<dim3(1u, (mc + 31u) >> 5u, 1u), 256u, 0, stream>>>(
                     h_planar, rinv, hc_norm, w->dn_q, w->dn_sc, act_q, act_sc, inj_out,
                     (int)m0, (int)mc, (int)w->n_down, h_ss);
             }
             uint32_t gy = (mc + 63u) >> 6u;
-            if (gy > 4u) gy = 4u;
-            q4_tp2_hc_mix_ag_planar_k<<<dim3(16u, gy, 1u), 256u, 0, stream>>>(
-                act_q, act_sc, w->up_q, w->up_sc, h_planar, rinv, hc_norm,
-                local_mixed, peer_mixed, peer_flag, local_flag, dev_epoch, dev_block_done,
-                (int)m0, (int)mc, half_M, h_ss, 16u * gy, is_last);
+            const uint32_t gy_cap = (half_M <= 2048u) ? 4u : 8u;
+            if (gy > gy_cap) gy = gy_cap;
+            if (half_M <= 2048u) {
+                q4_tp2_p13_hc_mix_ag_planar_k<0><<<dim3(16u, gy, 1u), 256u, 0, stream>>>(
+                    act_q, act_sc, w->up_q, w->up_sc, h_planar, rinv, hc_norm,
+                    local_mixed, peer_mixed, peer_flag, local_flag, dev_epoch, dev_block_done,
+                    (int)m0, (int)mc, half_M, h_ss, 16u * gy, is_last);
+            } else {
+                q4_tp2_p13_hc_mix_ag_planar_k<1><<<dim3(16u, gy, 1u), 256u, 0, stream>>>(
+                    act_q, act_sc, w->up_q, w->up_sc, h_planar, rinv, hc_norm,
+                    local_mixed, peer_mixed, peer_flag, local_flag, dev_epoch, dev_block_done,
+                    (int)m0, (int)mc, half_M, h_ss, 16u * gy, is_last);
+            }
         }
     }
     if (peer_mixed != nullptr && ag_tmp != nullptr && half_M > 0u && half_M <= 4096u) {

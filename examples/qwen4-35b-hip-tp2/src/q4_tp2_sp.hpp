@@ -11,136 +11,71 @@
 #ifdef Q4_ENABLE_TP2
 
 void q4_tp2_sp_bind_aux(const Q4W10Scratch *sc);
-
-void q4_tp2_sp_hc_planar_init(
-    const uint16_t *h_interleaved, uint16_t *h_planar, float *rinv,
-    uint32_t half_M, float eps, hipStream_t stream
-);
-
-void q4_tp2_sp_hc_planar_1row_final(
-    const float *local_last_f32, const uint16_t *local_recv_base, const uint32_t *dev_epoch,
-    size_t slot_u16, uint32_t lr, uint32_t half_M, const uint16_t *h_planar, const uint16_t *inj_sp,
-    const float *scale, uint16_t *x_out, uint32_t rank, float eps, hipStream_t stream
-);
-
-void q4_tp2_sp_hc_planar_step(
-    const float *local_my_half, const uint16_t *local_recv_base,
-    uint16_t *h_planar, float *rinv, const float *hc_norm,
-    const Q4W10HcWeights *w, const uint16_t *inj_in, void *inj_out,
-    int8_t *act_q, float *act_sc,
+void q4_tp2_sp_hc_planar_init(const uint16_t *h_interleaved, uint16_t *h_planar, float *rinv,
+    uint32_t half_M, float eps, hipStream_t stream);
+void q4_tp2_sp_hc_planar_1row_final(const float *local_last_f32, const uint16_t *local_recv_base,
+    const uint32_t *dev_epoch, size_t slot_u16, uint32_t lr, uint32_t half_M, const uint16_t *h_planar,
+    const uint16_t *inj_sp, const float *scale, uint16_t *x_out, uint32_t rank, float eps, hipStream_t stream);
+void q4_tp2_sp_hc_planar_step(const float *local_my_half, const uint16_t *local_recv_base,
+    uint16_t *h_planar, float *rinv, const float *hc_norm, const Q4W10HcWeights *w,
+    const uint16_t *inj_in, void *inj_out, int8_t *act_q, float *act_sc,
     uint16_t *local_mixed, uint16_t *peer_mixed, uint8_t *ag_tmp,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rank, size_t slot_u16, uint32_t half_M, float eps, int do_inject, hipStream_t stream
-);
-
-void q4_tp2_bcast_bf16_large(
-    const uint16_t *src_bf16, uint16_t *dst_bf16,
-    uint16_t *peer_recv_base, const uint16_t *local_recv_base,
+    uint32_t rank, size_t slot_u16, uint32_t half_M, float eps, int do_inject, hipStream_t stream);
+void q4_tp2_bcast_bf16_large(const uint16_t *src_bf16, uint16_t *dst_bf16,
+    uint16_t *peer_recv_base, const uint16_t *local_recv_base, uint32_t *peer_flag, uint32_t *local_flag,
+    uint32_t *dev_epoch, uint32_t *dev_block_done, uint32_t rank, size_t slot_u16, size_t n_u16, hipStream_t stream);
+void q4_tp2_hc_gates_mix_ag_prefill(const void *x_norm, const int8_t *x_q, const float *x_sc,
+    const Q4W10HcWeights *w, void *act, void *inj_out, uint16_t *local_mixed, uint16_t *peer_mixed,
     uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rank, size_t slot_u16, size_t n_u16, hipStream_t stream
-);
-
-void q4_tp2_hc_gates_mix_ag_prefill(
-    const void *x_norm, const int8_t *x_q, const float *x_sc,
-    const Q4W10HcWeights *w, void *act, void *inj_out,
-    uint16_t *local_mixed, uint16_t *peer_mixed,
-    uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rows, hipStream_t stream
-);
-
-void q4_tp2_hc_ar_norm_gates_mix_m1(
-    const void *h_in, const float *local_branch_f32, const void *inj_in, void *h_out, void *x_out,
-    const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed,
-    void *hc_work, float eps,
-    uint16_t *peer_recv_base, const uint16_t *local_recv_base,
-    uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch,
-    uint32_t rank, size_t slot_u16, hipStream_t stream
-);
-
-void q4_tp2_hc_ar_norm_gates_mix_iu8(
-    void *h_inout, const float *local_branch_f32, const void *inj_in, void *x_out,
-    int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w,
-    void *act, void *inj_out, void *mixed, void *hc_work, float eps,
-    uint16_t *peer_recv_base, const uint16_t *local_recv_base,
-    uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rank, size_t slot_u16, uint32_t rows, hipStream_t stream
-);
-
-void q4_tp2_w10_gdn_wy_prefill(
-    const void *qkv_bf16, const float *conv_w, uint16_t *conv_state_bf16,
+    uint32_t rows, hipStream_t stream);
+void q4_tp2_hc_ar_norm_gates_mix_m1(const void *h_in, const float *local_branch_f32, const void *inj_in,
+    void *h_out, void *x_out, const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out,
+    void *mixed, void *hc_work, float eps, uint16_t *peer_recv_base, const uint16_t *local_recv_base,
+    uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t rank, size_t slot_u16, hipStream_t stream);
+void q4_tp2_hc_ar_norm_gates_mix_iu8(void *h_inout, const float *local_branch_f32, const void *inj_in,
+    void *x_out, int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w,
+    void *act, void *inj_out, void *mixed, void *hc_work, float eps, uint16_t *peer_recv_base,
+    const uint16_t *local_recv_base, uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch,
+    uint32_t *dev_block_done, uint32_t rank, size_t slot_u16, uint32_t rows, hipStream_t stream);
+void q4_tp2_w10_gdn_wy_prefill(const void *qkv_bf16, const float *conv_w, uint16_t *conv_state_bf16,
     const void *a_bf16, const void *b_bf16, const float *a_log, const float *dt_bias,
     float *ssm_state_f32, const float *norm_w, const void *z_bf16, void *out_bf16,
-    uint32_t rows, uint32_t key_heads, uint32_t value_heads,
-    int sigmoid_gate, float eps, Q4W10Scratch *sc, hipStream_t stream,
-    hipStream_t aux_stream, hipEvent_t wy_ready[2], hipEvent_t wy_free[2]
-);
-
-void q4_tp2_w10_qsa_prefill_v2(
-    const void *qg_bf16, const void *k_raw_bf16, const void *v_raw_bf16, const void *idx_qkv_bf16,
-    const float *q_norm, const float *k_norm, const float *iq_norm, const float *ik_norm,
+    uint32_t rows, uint32_t key_heads, uint32_t value_heads, int sigmoid_gate, float eps,
+    Q4W10Scratch *sc, hipStream_t stream, hipStream_t aux_stream, hipEvent_t wy_ready[2], hipEvent_t wy_free[2]);
+void q4_tp2_w10_qsa_prefill_v2(const void *qg_bf16, const void *k_raw_bf16, const void *v_raw_bf16,
+    const void *idx_qkv_bf16, const float *q_norm, const float *k_norm, const float *iq_norm, const float *ik_norm,
     void *k_cache_bf16, void *v_cache_bf16, void *idx_raw_cache_bf16, void *idx_pool_cache_bf16,
-    const uint32_t *pos, void *out_bf16,
-    uint32_t rows, uint32_t pos_start, uint32_t heads, uint32_t kv_heads, uint32_t idx_heads,
-    uint32_t max_seq, int is_sparse, float scale, float theta, float eps,
-    Q4W10Scratch *sc, hipStream_t stream
-);
-
-void q4_tp2_fast_logits_topk(
-    const float *logits, float *part_max, uint32_t *part_idx, double *part_sum,
-    uint32_t *out_tok, float *out_max, float *out_lse,
-    uint32_t *out_ids, float *out_vals,
-    uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k,
-    Q4W10Scratch *sc, hipStream_t stream
-);
-
-int q4_tp2_head2b_topk16(
-    const Q4W10HeadScreen *hs, const void *x_bf16, uint32_t rows, uint32_t vocab_start,
-    uint32_t top_k, float *d_out_max, uint32_t *d_out_top_ids, float *d_out_top_vals,
-    Q4W10Scratch *sc, hipStream_t stream
-);
-
-int q4_tp2_w4a8_dense_m64_sk(
-    const void *x_bf16, int count,
-    const void *const *t_ptrs, const void *const *suh_ptrs, const void *const *svh_ptrs,
-    void *const *y_ptrs, const uint32_t *ns, const int *y_is_f32,
-    uint32_t halves, uint32_t M, uint32_t K,
-    Q4W10Scratch *sc, hipStream_t stream
-);
-
-void q4_tp2_dense_f16_wmma(
-    const uint16_t *x_bf16, const uint16_t *w_f16, void *y_out,
-    int out_is_f32, uint32_t M, uint32_t K, uint32_t N, hipStream_t stream
-);
-
-void q4_tp2_gdn_gnorm_out(
-    const float *y_f32, const float *norm_w, const uint16_t *z_bf16, uint16_t *out_bf16,
-    uint32_t total_heads, uint32_t use_silu, float eps, hipStream_t stream
-);
-
-void q4_tp2_moe_router_f16_wmma(
-    const void *x_bf16, const void *router257_f16,
-    uint32_t *top_ids, float *top_w, float *sh_raw,
-    uint32_t M, uint32_t K, uint32_t experts, uint32_t top_k, uint32_t wts_stride,
-    hipStream_t stream
-);
-
+    const uint32_t *pos, void *out_bf16, uint32_t rows, uint32_t pos_start, uint32_t heads, uint32_t kv_heads,
+    uint32_t idx_heads, uint32_t max_seq, int is_sparse, float scale, float theta, float eps,
+    Q4W10Scratch *sc, hipStream_t stream);
+void q4_tp2_fast_logits_topk(const float *logits, float *part_max, uint32_t *part_idx, double *part_sum,
+    uint32_t *out_tok, float *out_max, float *out_lse, uint32_t *out_ids, float *out_vals,
+    uint32_t rows, uint32_t vocab_local, uint32_t vocab_offset, uint32_t top_k, Q4W10Scratch *sc, hipStream_t stream);
+int q4_tp2_head2b_topk16(const Q4W10HeadScreen *hs, const void *x_bf16, uint32_t rows, uint32_t vocab_start,
+    uint32_t top_k, float *d_out_max, uint32_t *d_out_top_ids, float *d_out_top_vals, Q4W10Scratch *sc, hipStream_t stream);
+int q4_tp2_w4a8_dense_m64_sk(const void *x_bf16, int count, const void *const *t_ptrs, const void *const *suh_ptrs,
+    const void *const *svh_ptrs, void *const *y_ptrs, const uint32_t *ns, const int *y_is_f32,
+    uint32_t halves, uint32_t M, uint32_t K, Q4W10Scratch *sc, hipStream_t stream);
+void q4_tp2_dense_f16_wmma(const uint16_t *x_bf16, const uint16_t *w_f16, void *y_out,
+    int out_is_f32, uint32_t M, uint32_t K, uint32_t N, hipStream_t stream);
+void q4_tp2_gdn_gnorm_out(const float *y_f32, const float *norm_w, const uint16_t *z_bf16, uint16_t *out_bf16,
+    uint32_t total_heads, uint32_t use_silu, float eps, hipStream_t stream);
+void q4_tp2_moe_router_f16_wmma(const void *x_bf16, const void *router257_f16, uint32_t *top_ids, float *top_w,
+    float *sh_raw, uint32_t M, uint32_t K, uint32_t experts, uint32_t top_k, uint32_t wts_stride, hipStream_t stream);
 int q4_tp2_moe_prefill_sp_rs_i8g16(
-    const void *x_bf16, const uint32_t *top_ids, const float *top_w, const float *sh_gate,
+    const void *x_bf16, const void *router257_f16, uint32_t *top_ids, float *top_w, float *sh_gate,
     const void *exp_g_tr, const void *exp_g_suh, const void *exp_g_svh,
     const void *exp_u_tr, const void *exp_u_suh, const void *exp_u_svh,
     const void *exp_d_tr, const void *exp_d_suh, const void *exp_d_svh,
-    size_t gu_stride_bytes, size_t dn_stride_bytes,
-    uint32_t gu_halves, uint32_t dn_halves,
+    size_t gu_stride_bytes, size_t dn_stride_bytes, uint32_t gu_halves, uint32_t dn_halves,
     const void *sh_g_tr, const void *sh_g_suh, const void *sh_g_svh,
     const void *sh_u_tr, const void *sh_u_suh, const void *sh_u_svh,
     const void *sh_d_tr, const void *sh_d_suh, const void *sh_d_svh,
-    uint32_t sh_gu_halves, uint32_t sh_dn_halves,
-    float *local_out_f32, uint16_t *peer_recv_base,
-    uint32_t *peer_flag, uint32_t *local_flag, uint32_t *dev_epoch, uint32_t *dev_block_done,
-    uint32_t rank, size_t slot_u16,
-    uint32_t M, uint32_t D, uint32_t inter_local, uint32_t experts,
-    Q4W10Scratch *sc, hipStream_t stream
-);
+    uint32_t sh_gu_halves, uint32_t sh_dn_halves, const void *const *sh_w128,
+    float *local_out_f32, uint16_t *peer_recv_base, uint32_t *peer_flag, uint32_t *local_flag,
+    uint32_t *dev_epoch, uint32_t *dev_block_done, uint32_t rank, size_t slot_u16,
+    uint32_t M, uint32_t D, uint32_t inter_local, uint32_t experts, Q4W10Scratch *sc, hipStream_t stream);
 
 /* TP=2 dense dispatch: W128 INT8 + EXL3 (mm16/mm_pr M<=64, Split-K W4A8 M=65..255, W4A8 M>255). */
 template <int OUT_F32>
@@ -170,7 +105,8 @@ static inline int q4_tp2_try_dense_exl3_same(
 template <int OUT_F32>
 static inline int q4_tp2_try_dense_exl3(
     const uint16_t *x_bf16, const Q4DevProj *const *ps, void *const *outs,
-    uint32_t count, uint32_t M, Q4W10Scratch *sc, hipStream_t stream
+    uint32_t count, uint32_t M, Q4W10Scratch *sc, hipStream_t stream,
+    const uint32_t *d_actual_M = nullptr
 ) {
     if (M == 0u || count == 0u || count > 4u || sc == nullptr || sc->arena == nullptr) return 0;
     if (M >= 256u) q4_tp2_sp_bind_aux(sc);
@@ -182,7 +118,7 @@ static inline int q4_tp2_try_dense_exl3(
         else if (ps[i]->kind == Q4_PROJ_EXL3) { ep[ne] = ps[i]; eo[ne++] = outs[i]; }
         else return 0;
     }
-    if (nw > 0u && !q4_tp2_w128_dispatch<OUT_F32>(x_bf16, wp, wo, nw, M, sc, stream)) return 0;
+    if (nw > 0u && !q4_tp2_w128_dispatch<OUT_F32>(x_bf16, wp, wo, nw, M, sc, stream, nullptr, d_actual_M)) return 0;
     if (ne == 0u) return 1;
     uint32_t done_mask = 0u;
     for (uint32_t i = 0u; i < ne; ++i) {
@@ -227,7 +163,7 @@ static inline void q4_tp2_launch_moe_layer(
     _Float16 *mid_xh, _Float16 *xh_scratch, uint16_t *sh_g_bf16, uint16_t *sh_u_bf16,
     float *sh_gate_f32, float *sh_out_f32, float *down_tmp_f32, void *y_out,
     uint32_t M, uint32_t D, uint32_t inter, uint32_t num_experts,
-    int is_tp2, int sp_active, const Q4Tp2Comm *comm, int *out_rs_pushed, hipStream_t stream
+    int is_tp2, int sp_active, const Q4Tp2Comm *comm, const void *const *sh_w128, int *out_rs_pushed, hipStream_t stream
 ) {
     if (out_rs_pushed != nullptr) *out_rs_pushed = 0;
     if (moe.w10.ready && w10 != nullptr && w10->arena != nullptr && y_out != nullptr
@@ -248,25 +184,23 @@ static inline void q4_tp2_launch_moe_layer(
             }
             return;
         }
-        if (moe.router257.kind == Q4_PROJ_F16 && (D & 31u) == 0u) {
-            q4_tp2_moe_router_f16_wmma(
-                x_bf16, moe.router257.w, top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream
-            );
-        } else if (moe.router257.kind == Q4_PROJ_BF16 || moe.router257.kind == Q4_PROJ_F16) {
-            q4_w10_moe_router_prefill(
-                x_bf16, moe.router257.w, (moe.router257.kind == Q4_PROJ_F16) ? 1 : 0,
-                top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream
-            );
-        } else {
-            q4_project<1>(x_bf16, moe.router257, router_logits, xh_scratch, M, stream);
-            q4_router_topk8_kernel<2><<<M, 32, 0, stream>>>(
-                router_logits, top_ids, top_w, M, num_experts, sh_gate_f32
-            );
+        const int sp_fused_router = (sp_active && is_tp2 && comm != nullptr && comm->enabled
+                                     && moe.router257.kind == Q4_PROJ_F16 && (D & 31u) == 0u && M >= 128u) ? 1 : 0;
+        if (!sp_fused_router) {
+            if (moe.router257.kind == Q4_PROJ_F16 && (D & 31u) == 0u) {
+                q4_tp2_moe_router_f16_wmma(x_bf16, moe.router257.w, top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream);
+            } else if (moe.router257.kind == Q4_PROJ_BF16 || moe.router257.kind == Q4_PROJ_F16) {
+                q4_w10_moe_router_prefill(x_bf16, moe.router257.w, (moe.router257.kind == Q4_PROJ_F16) ? 1 : 0,
+                                          top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream);
+            } else {
+                q4_project<1>(x_bf16, moe.router257, router_logits, xh_scratch, M, stream);
+                q4_router_topk8_kernel<2><<<M, 32, 0, stream>>>(router_logits, top_ids, top_w, M, num_experts, sh_gate_f32);
+            }
         }
         if (sp_active && is_tp2 && comm != nullptr && comm->enabled) {
             const size_t slot_u16 = comm->slot_bytes / sizeof(uint16_t);
             if (q4_tp2_moe_prefill_sp_rs_i8g16(
-                    x_bf16, top_ids, top_w, sh_gate_f32,
+                    x_bf16, sp_fused_router ? moe.router257.w : nullptr, top_ids, top_w, sh_gate_f32,
                     moe.exp_gate_trellis, moe.exp_gate_suh, moe.exp_gate_svh,
                     moe.exp_up_trellis, moe.exp_up_suh, moe.exp_up_svh,
                     moe.exp_dn_trellis, moe.exp_dn_suh, moe.exp_dn_svh,
@@ -274,13 +208,15 @@ static inline void q4_tp2_launch_moe_layer(
                     moe.sh_gate_proj.w, moe.sh_gate_proj.suh, moe.sh_gate_proj.svh,
                     moe.sh_up_proj.w, moe.sh_up_proj.suh, moe.sh_up_proj.svh,
                     moe.sh_down_proj.w, moe.sh_down_proj.suh, moe.sh_down_proj.svh,
-                    moe.w10.sh_gu_halves, moe.w10.sh_dn_halves,
+                    moe.w10.sh_gu_halves, moe.w10.sh_dn_halves, sh_w128,
                     static_cast<float *>(y_out), (uint16_t *)comm->peer_recv,
                     comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->dev_block_done,
                     comm->rank, slot_u16, M, D, inter, num_experts, w10, stream)) {
                 if (out_rs_pushed != nullptr) *out_rs_pushed = 1;
                 return;
             }
+            if (sp_fused_router)
+                q4_tp2_moe_router_f16_wmma(x_bf16, moe.router257.w, top_ids, top_w, sh_gate_f32, M, D, num_experts, 8u, 8u, stream);
         }
         q4_w10_w4a8_moe_prefill(
             x_bf16, top_ids, top_w, sh_gate_f32, 8u,
@@ -524,7 +460,8 @@ static inline void q4_tp2_rs_hc_norm_inject_bf16(
     const size_t peer_off = (size_t)(1u - comm->rank) * n;
     if (!rs_already_pushed) {
         uint32_t blocks = (uint32_t)(((n >> 4u) + 255u) / 256u);
-        if (blocks > 32u) blocks = 32u;
+        const uint32_t max_blk = (half_M <= 128u) ? 32u : 64u;
+        if (blocks > max_blk) blocks = max_blk;
         if (blocks == 0u) blocks = 1u;
         q4_tp2_push_sync_f16_kernel<<<blocks, 256u, 0, stream>>>(
             local_full_f32 + peer_off, (uint16_t *)comm->peer_recv, comm->peer_flag,
@@ -546,7 +483,8 @@ static inline void q4_tp2_allgather_bf16(
     const size_t my_off = (size_t)comm->rank * n;
     const size_t peer_off = (size_t)(1u - comm->rank) * n;
     uint32_t blocks = (uint32_t)(((n >> 3u) + 255u) / 256u);
-    if (blocks > 32u) blocks = 32u;
+    const uint32_t max_blk = (half_M <= 128u) ? 32u : 64u;
+    if (blocks > max_blk) blocks = max_blk;
     q4_tp2_push_sync_u16_kernel<<<blocks, 256u, 0, stream>>>(
         buf_bf16 + my_off, (uint16_t *)comm->peer_recv, comm->peer_flag, comm->local_flag,
         comm->dev_epoch, comm->dev_block_done, slot_u16, n

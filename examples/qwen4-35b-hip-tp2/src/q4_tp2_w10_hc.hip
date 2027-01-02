@@ -105,7 +105,10 @@ q4_tp2_hc_ar_norm_gates_mix_m1_k(const Q4Tp2HcArM1Args tp) {
         if (tid < 256) reinterpret_cast<u32x4 *>(tp.peer_recv_base + off)[tid] = lb_f16;
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
-        if (tid == 0) __atomic_store_n(tp.peer_flag + 16u, ep, __ATOMIC_RELEASE);
+        if (tid == 0) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(tp.peer_flag + 16u, ep, __ATOMIC_RELEASE);
+        }
     }
 
     /* Overlap ALL HBM prefetches (h_in, scale, wsc, first two 512B W_down bursts) with PCIe RTT! */

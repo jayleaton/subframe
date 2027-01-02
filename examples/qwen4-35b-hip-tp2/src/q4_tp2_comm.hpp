@@ -54,17 +54,14 @@ struct Q4Tp2Comm {
     void              *step_host_8k;    /* pinned Q4Tp2StepHostBuf sized for 8192-row prefill */
     void              *tp2_graphs_256;  /* 256-entry TP=2 verify graph cache */
     void              *df_abs_graphs_64;/* 64-entry direct-indexed DFlash2 absorb graph cache */
+    void              *p4_state; void (*p4_cleanup)(void *); /* Pass-4 W128 shared expert & coalesced IO */
 };
 
 static SfStatus q4_sock_write_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
-    size_t done = 0u;
-    while (done < n) {
+    for (size_t done = 0u; done < n; ) {
         ssize_t r = write(fd, p + done, n - done);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return SF_ERR_IO;
-        }
+        if (r < 0) { if (errno == EINTR) continue; return SF_ERR_IO; }
         if (r == 0) return SF_ERR_IO;
         done += (size_t)r;
     }
@@ -73,13 +70,9 @@ static SfStatus q4_sock_write_all(int fd, const void *buf, size_t n) {
 
 static SfStatus q4_sock_read_all(int fd, void *buf, size_t n) {
     uint8_t *p = (uint8_t *)buf;
-    size_t done = 0u;
-    while (done < n) {
+    for (size_t done = 0u; done < n; ) {
         ssize_t r = read(fd, p + done, n - done);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return SF_ERR_IO;
-        }
+        if (r < 0) { if (errno == EINTR) continue; return SF_ERR_IO; }
         if (r == 0) return SF_ERR_IO;
         done += (size_t)r;
     }
@@ -95,11 +88,7 @@ static SfStatus q4_tp2_comm_init(
     size_t err_cap
 ) {
     memset(comm, 0, sizeof(*comm));
-    if (topo == NULL || topo->tp_size <= 1u) {
-        comm->enabled = 0u;
-        comm->world_size = 1u;
-        return SF_OK;
-    }
+    if (topo == NULL || topo->tp_size <= 1u) { comm->enabled = 0u; comm->world_size = 1u; return SF_OK; }
     if (topo->tp_size != 2u) {
         snprintf(err, err_cap, "q4_tp2_comm supports tp_size=2, got %u", topo->tp_size);
         return SF_ERR_UNSUPPORTED;
@@ -127,9 +116,9 @@ static SfStatus q4_tp2_comm_init(
     Q4_HIP_CK(hipMemset(comm->dev_block_done, 0, 64u), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&comm->hc_x_q, 64u * 8192u), err, err_cap);
     Q4_HIP_CK(hipMalloc((void **)&comm->hc_x_sc, 64u * 64u * sizeof(float)), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_qk_flags, 512u * sizeof(uint32_t)), err, err_cap);
-    Q4_HIP_CK(hipMemset(comm->gdn_qk_flags, 0, 512u * sizeof(uint32_t)), err, err_cap);
-    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_part_ss, 8u * 32u * 8u * 4u * sizeof(float)), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_qk_flags, 1024u * sizeof(uint32_t)), err, err_cap);
+    Q4_HIP_CK(hipMemset(comm->gdn_qk_flags, 0, 1024u * sizeof(uint32_t)), err, err_cap);
+    Q4_HIP_CK(hipMalloc((void **)&comm->gdn_part_ss, 16u * 32u * 8u * 4u * sizeof(float)), err, err_cap);
     Q4_HIP_CK(hipStreamCreateWithFlags(&comm->aux_stream, hipStreamNonBlocking), err, err_cap);
     for (int i = 0; i < 2; ++i) {
         Q4_HIP_CK(hipEventCreateWithFlags(&comm->wy_ready[i], hipEventDisableTiming), err, err_cap);
@@ -245,6 +234,7 @@ static void q4_tp2_comm_destroy(Q4Tp2Comm *comm) {
     }
     if (comm->aux_stream != nullptr) (void)hipStreamDestroy(comm->aux_stream);
     if (comm->step_host_8k != nullptr) (void)hipHostFree(comm->step_host_8k);
+    if (comm->p4_state != nullptr && comm->p4_cleanup != nullptr) comm->p4_cleanup(comm->p4_state);
     memset(comm, 0, sizeof(*comm));
 }
 
@@ -309,7 +299,7 @@ __global__ void __launch_bounds__(512) q4_tp2_ar_f32_to_bf16_kernel(
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (threadIdx.x == 0) {
-        __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE); __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
         while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
@@ -357,6 +347,7 @@ __global__ void __launch_bounds__(32) q4_tp2_sync_epoch_kernel(
     if (threadIdx.x == 0) {
         uint32_t ep = (*dev_epoch) + 1u;
         *dev_epoch = ep;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
         while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -433,33 +424,26 @@ static inline void q4_tp2_allreduce_f32_to_bf16(
 
 /* Single-block graph-capturable P2P merge of sharded lm_head summaries (Rank 0 <-> Rank 1). */
 __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
-    uint32_t       *__restrict__ out_tok,
-    const float    *__restrict__ local_max,
-    float          *__restrict__ out_lse,
-    uint32_t       *__restrict__ out_ids,
-    float          *__restrict__ out_vals,
-    uint32_t       *__restrict__ peer_recv_base,
-    const uint32_t *__restrict__ local_recv_base,
-    uint32_t       *__restrict__ peer_flag,
-    uint32_t       *__restrict__ local_flag,
-    uint32_t       *__restrict__ dev_epoch,
-    size_t          slot_u32,
-    uint32_t        rows,
-    uint32_t        top_k
+    uint32_t *__restrict__ out_tok, const float *__restrict__ local_max, float *__restrict__ out_lse,
+    uint32_t *__restrict__ out_ids, float *__restrict__ out_vals,
+    uint32_t *__restrict__ peer_recv_base, const uint32_t *__restrict__ local_recv_base,
+    uint32_t *__restrict__ peer_flag, uint32_t *__restrict__ local_flag, uint32_t *__restrict__ dev_epoch,
+    size_t slot_u32, uint32_t rows, uint32_t top_k, const uint32_t *__restrict__ d_top_k, uint32_t in_stride,
+    uint32_t *__restrict__ dst_tok = nullptr, float *__restrict__ dst_lse = nullptr,
+    uint32_t *__restrict__ dst_ids = nullptr, float *__restrict__ dst_vals = nullptr
 ) {
     __shared__ uint32_t s_ep;
-    if (threadIdx.x == 0) {
-        s_ep = (*dev_epoch) + 1u;
-        *dev_epoch = s_ep;
-    }
+    if (threadIdx.x == 0) { s_ep = (*dev_epoch) + 1u; *dev_epoch = s_ep; }
     __syncthreads();
     const uint32_t ep = s_ep;
     const size_t off = (size_t)(ep & 1u) * slot_u32;
     uint32_t *__restrict__ p_dst = peer_recv_base + off;
     const uint32_t *__restrict__ l_rcv = local_recv_base + off;
 
-    const uint32_t K = (out_ids != nullptr && out_vals != nullptr && top_k > 0u)
-        ? ((top_k > 64u) ? 64u : top_k) : 0u;
+    const uint32_t eff_k = (d_top_k != nullptr) ? *d_top_k : top_k;
+    const uint32_t K = (out_ids != nullptr && out_vals != nullptr && eff_k > 0u)
+        ? ((eff_k > 64u) ? 64u : eff_k) : 0u;
+    const uint32_t rd_s = (in_stride > 0u) ? in_stride : eff_k;
     const uint32_t stride = 4u + 2u * K;
 
     __shared__ uint32_t s_ids[64][64];
@@ -471,13 +455,13 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
         else if (w == 1u) dst2[1] = make_uint2((out_lse != nullptr) ? __float_as_uint(out_lse[r]) : 0u, 0u);
         else {
             const uint32_t k = w - 2u;
-            dst2[w] = make_uint2(out_ids[(size_t)r * top_k + k], __float_as_uint(out_vals[(size_t)r * top_k + k]));
+            dst2[w] = make_uint2(out_ids[(size_t)r * rd_s + k], __float_as_uint(out_vals[(size_t)r * rd_s + k]));
         }
     }
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (threadIdx.x == 0) {
-        __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE); __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
         while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
@@ -495,29 +479,42 @@ __global__ void __launch_bounds__(256) q4_tp2_merge_logits_kernel(
                 const bool pn = !(p_max == p_max), ln = !(l_max == l_max);
                 const bool p_wins = (pn || ln) ? (pn && (!ln || p_tok < l_tok))
                                                : (p_max > l_max || (p_max == l_max && p_tok < l_tok));
-                if (p_wins) out_tok[r] = p_tok;
+                if (dst_tok != nullptr) dst_tok[r] = p_wins ? p_tok : l_tok;
+                else if (p_wins) out_tok[r] = p_tok;
             }
-            if (out_lse != nullptr) {
+            if (out_lse != nullptr && (d_top_k == nullptr || eff_k > 0u)) {
                 const double a = (double)out_lse[r], b = (double)__uint_as_float(rcv[2]);
                 const double hi = (a >= b) ? a : b, lo = (a >= b) ? b : a;
-                out_lse[r] = (float)(hi + log1p(exp(lo - hi)));
+                ((dst_lse != nullptr) ? dst_lse : out_lse)[r] = (float)(hi + log1p(exp(lo - hi)));
             }
             if (K > 0u) {
                 uint32_t i = 0u, j = 0u;
-                const size_t base = (size_t)r * top_k;
+                const size_t rbase = (size_t)r * rd_s;
                 for (uint32_t o = 0u; o < K; ++o) {
-                    const uint32_t li = out_ids[base + i]; const float lv = out_vals[base + i];
+                    const uint32_t li = out_ids[rbase + i]; const float lv = out_vals[rbase + i];
                     const uint32_t pi = rcv[4u + 2u * j + 0u]; const float pv = __uint_as_float(rcv[4u + 2u * j + 1u]);
                     if (lv > pv || (lv == pv && li < pi)) { s_ids[threadIdx.x][o] = li; s_vals[threadIdx.x][o] = lv; ++i; }
                     else { s_ids[threadIdx.x][o] = pi; s_vals[threadIdx.x][o] = pv; ++j; }
                 }
+            }
+        }
+        if (K > 0u) {
+            __syncthreads();
+            if (threadIdx.x < 64u && r < rows) {
+                const size_t wbase = (size_t)r * eff_k;
+                uint32_t *w_ids = (dst_ids != nullptr) ? dst_ids : out_ids;
+                float *w_vals = (dst_vals != nullptr) ? dst_vals : out_vals;
                 for (uint32_t o = 0u; o < K; ++o) {
-                    out_ids[base + o] = s_ids[threadIdx.x][o];
-                    out_vals[base + o] = s_vals[threadIdx.x][o];
+                    w_ids[wbase + o] = s_ids[threadIdx.x][o];
+                    w_vals[wbase + o] = s_vals[threadIdx.x][o];
                 }
             }
         }
         if (r0 + 64u < rows) __syncthreads();
+    }
+    if (dst_tok != nullptr || dst_lse != nullptr || dst_ids != nullptr || dst_vals != nullptr) {
+        __syncthreads();
+        if (threadIdx.x == 0) __atomic_thread_fence(__ATOMIC_RELEASE);
     }
 }
 
@@ -535,11 +532,12 @@ __global__ void __launch_bounds__(256) q4_tp2_bcast_bf16_kernel(
     const size_t off = (size_t)(ep & 1u) * slot_u16, n8 = n_u16 >> 3u;
     if (rank == src_rank) {
         uint4 *__restrict__ p_dst = reinterpret_cast<uint4 *>(peer_recv_base + off);
+        uint4 *__restrict__ l_dst = (dst_bf16 != nullptr && dst_bf16 != src_bf16) ? reinterpret_cast<uint4 *>(dst_bf16) : nullptr;
         const uint4 *__restrict__ l_src = reinterpret_cast<const uint4 *>(src_bf16);
-        for (size_t i = threadIdx.x; i < n8; i += blockDim.x) p_dst[i] = l_src[i];
+        for (size_t i = threadIdx.x; i < n8; i += blockDim.x) { const uint4 v = l_src[i]; p_dst[i] = v; if (l_dst) l_dst[i] = v; }
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
-        if (threadIdx.x == 0) __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
+        if (threadIdx.x == 0) { __atomic_thread_fence(__ATOMIC_RELEASE); __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE); }
     } else {
         if (threadIdx.x == 0) {
             while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
@@ -554,25 +552,21 @@ __global__ void __launch_bounds__(256) q4_tp2_bcast_bf16_kernel(
 
 static inline void q4_tp2_merge_logits(
     const Q4Tp2Comm *comm, uint32_t *out_tok, const float *local_max, float *out_lse,
-    uint32_t *out_ids, float *out_vals, uint32_t rows, uint32_t top_k, hipStream_t stream
+    uint32_t *out_ids, float *out_vals, uint32_t rows, uint32_t top_k, hipStream_t stream,
+    const uint32_t *d_top_k = nullptr, uint32_t in_stride = 0u,
+    uint32_t *dst_tok = nullptr, float *dst_lse = nullptr, uint32_t *dst_ids = nullptr, float *dst_vals = nullptr
 ) {
     if (comm == nullptr || !comm->enabled) return;
     q4_tp2_merge_logits_kernel<<<1, 256, 0, stream>>>(
-        out_tok, local_max, out_lse, out_ids, out_vals,
-        (uint32_t *)comm->peer_recv, (const uint32_t *)comm->local_recv,
-        comm->peer_flag, comm->local_flag, comm->dev_epoch,
-        comm->slot_bytes / sizeof(uint32_t), rows, top_k);
+        out_tok, local_max, out_lse, out_ids, out_vals, (uint32_t *)comm->peer_recv, (const uint32_t *)comm->local_recv,
+        comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->slot_bytes / sizeof(uint32_t), rows, top_k, d_top_k, in_stride,
+        dst_tok, dst_lse, dst_ids, dst_vals);
 }
 
-static inline void q4_tp2_bcast_bf16(
-    const Q4Tp2Comm *comm, const uint16_t *src_bf16, uint16_t *dst_bf16,
-    size_t n_u16, hipStream_t stream, uint32_t src_rank = 0u
-) {
+static inline void q4_tp2_bcast_bf16(const Q4Tp2Comm *comm, const uint16_t *src_bf16, uint16_t *dst_bf16, size_t n_u16, hipStream_t stream, uint32_t src_rank = 0u) {
     if (comm == nullptr || !comm->enabled) return;
-    q4_tp2_bcast_bf16_kernel<<<1, 256, 0, stream>>>(
-        src_bf16, dst_bf16, (uint16_t *)comm->peer_recv, (const uint16_t *)comm->local_recv,
-        comm->peer_flag, comm->local_flag, comm->dev_epoch,
-        comm->rank, src_rank, comm->slot_bytes / sizeof(uint16_t), n_u16);
+    q4_tp2_bcast_bf16_kernel<<<1, 256, 0, stream>>>(src_bf16, dst_bf16, (uint16_t *)comm->peer_recv, (const uint16_t *)comm->local_recv,
+        comm->peer_flag, comm->local_flag, comm->dev_epoch, comm->rank, src_rank, comm->slot_bytes / sizeof(uint16_t), n_u16);
 }
 
 #else
@@ -586,9 +580,10 @@ static inline void q4_tp2_allreduce_f32_to_bf16(
     const Q4Tp2Comm *c, const float *in, uint16_t *out, uint32_t r, uint32_t h, hipStream_t s
 ) { (void)c; (void)in; (void)out; (void)r; (void)h; (void)s; }
 static inline void q4_tp2_merge_logits(
-    const Q4Tp2Comm *c, uint32_t *t, const float *m, float *l,
-    uint32_t *i, float *v, uint32_t r, uint32_t k, hipStream_t s
-) { (void)c; (void)t; (void)m; (void)l; (void)i; (void)v; (void)r; (void)k; (void)s; }
+    const Q4Tp2Comm *c, uint32_t *t, const float *m, float *l, uint32_t *i, float *v, uint32_t r, uint32_t k,
+    hipStream_t s, const uint32_t *dk = nullptr, uint32_t is = 0u, uint32_t *dt = nullptr, float *dl = nullptr,
+    uint32_t *di = nullptr, float *dv = nullptr
+) { (void)c; (void)t; (void)m; (void)l; (void)i; (void)v; (void)r; (void)k; (void)s; (void)dk; (void)is; (void)dt; (void)dl; (void)di; (void)dv; }
 static inline void q4_tp2_bcast_bf16(
     const Q4Tp2Comm *c, const uint16_t *src, uint16_t *dst, size_t n, hipStream_t s, uint32_t sr = 0u
 ) { (void)c; (void)src; (void)dst; (void)n; (void)s; (void)sr; }

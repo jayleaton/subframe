@@ -145,3 +145,70 @@ def test_scrub_tightened_rules_and_negative_controls(tmp_path: Path):
         (probe_dir / "host.txt").write_text(f"endpoint = {dotted_host}\n")
         host_report = scrub.check(probe_dir)
         assert "machine host names" in host_report.render(), f"missed {dotted_host}"
+
+
+def _commit_all(root: Path, env: dict[str, str], msg: str) -> None:
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "--no-verify", "-m", msg], cwd=root, check=True, capture_output=True, env=env)
+
+
+def test_scrub_history_catches_removed_path_hostname_and_out_file_separately(tmp_path: Path):
+    # 1. Clean full history passes both tree and --history checks.
+    clean_repo = tmp_path / "clean_hist"
+    clean_repo.mkdir()
+    env = _init_repo(clean_repo)
+    (clean_repo / "README.md").write_text("# Clean Repo\nLoopback 127.0.0.1 only.\n")
+    _commit_all(clean_repo, env, "init clean repo")
+    (clean_repo / "notes.md").write_text("Updated docs.\n")
+    _commit_all(clean_repo, env, "add clean notes")
+    assert scrub.check(clean_repo, history=True).findings == {}
+    assert cli.main(["publish-check", str(clean_repo), "--history"]) == 0
+
+    # 2. Planted removed private path: tree clean, --history catches it.
+    path_repo = tmp_path / "removed_path"
+    path_repo.mkdir()
+    env = _init_repo(path_repo)
+    leaked_file = path_repo / "notes.txt"
+    leaked_file.write_text("weights = " + "/" + "home/" + "alice/models\n")
+    _commit_all(path_repo, env, "add temp notes")
+    leaked_file.unlink()
+    (path_repo / "README.md").write_text("# Sanitized\n")
+    _commit_all(path_repo, env, "remove private path")
+    assert scrub.check(path_repo, history=False).findings == {}
+    path_report = scrub.check(path_repo, history=True)
+    assert "home directories" in path_report.render()
+    assert cli.main(["publish-check", str(path_repo), "--history"]) == 1
+
+    # 3. Planted removed private hostname: tree clean, --history catches both body and path.
+    host_repo = tmp_path / "removed_host"
+    host_repo.mkdir()
+    env = _init_repo(host_repo)
+    host_file = host_repo / ("box." + "local.txt")
+    host_file.write_text("target = " + "devbox." + "lan\n")
+    _commit_all(host_repo, env, "add host note")
+    host_file.unlink()
+    (host_repo / "README.md").write_text("# Sanitized\n")
+    _commit_all(host_repo, env, "remove host note")
+    assert scrub.check(host_repo, history=False).findings == {}
+    host_report = scrub.check(host_repo, history=True)
+    rendered_host = host_report.render()
+    assert "machine host names" in rendered_host
+    assert "history path " + host_file.name in rendered_host
+    assert cli.main(["publish-check", str(host_repo), "--history"]) == 1
+
+    # 4. Planted removed .out artifact (binary/empty): tree clean, --history catches forbidden filename.
+    out_repo = tmp_path / "removed_out"
+    out_repo.mkdir()
+    env = _init_repo(out_repo)
+    artifact = out_repo / "run_trace.out"
+    artifact.write_bytes(b"\x00\x01\x02binary-dump")
+    _commit_all(out_repo, env, "accidentally add build output")
+    artifact.unlink()
+    (out_repo / "README.md").write_text("# Sanitized\n")
+    _commit_all(out_repo, env, "delete build output")
+    assert scrub.check(out_repo, history=False).findings == {}
+    out_report = scrub.check(out_repo, history=True)
+    rendered_out = out_report.render()
+    assert "history: files that should not be published" in rendered_out
+    assert "run_trace.out" in rendered_out
+    assert cli.main(["publish-check", str(out_repo), "--history"]) == 1

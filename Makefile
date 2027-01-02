@@ -33,7 +33,7 @@ else
 LIB_EXT := so
 endif
 
-.PHONY: check ci-local secret-scan rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check examples-check web-generate web-build web-test web-lint web-dev web-check deploy-check railway-doctor railway-plan railway-apply railway-setup railway-up railway-verify py-lint py-test selftest scrub shell names lines whitespace
+.PHONY: check ci-local secret-scan rust-check rust-fmt rust-clippy rust-test abi-check primitives-check templates-check examples-check web-generate web-build web-test web-lint web-dev web-check deploy-check railway-doctor railway-plan railway-apply railway-setup railway-up railway-verify py-lint py-test selftest scrub publish-check-history shell names lines whitespace
 
 check: rust-check abi-check primitives-check templates-check examples-check web-check py-lint py-test selftest scrub shell names lines whitespace
 
@@ -181,6 +181,19 @@ selftest:
 
 scrub:
 	PYTHONPATH=$(TESTKIT_PYTHONPATH) python3 -m recipe_testkit publish-check .
+
+publish-check-history:
+	@revs="$(REVS)"; \
+	if [ -z "$$revs" ]; then \
+		if git rev-parse --verify -q origin/dev >/dev/null 2>&1; then revs="origin/dev..HEAD"; \
+		elif git rev-parse --verify -q origin/main >/dev/null 2>&1; then revs="origin/main..HEAD"; \
+		else revs="HEAD"; fi; \
+	fi; \
+	if [ "$$revs" = "--all" ]; then \
+		PYTHONPATH=$(TESTKIT_PYTHONPATH) python3 -m recipe_testkit publish-check --history .; \
+	else \
+		PYTHONPATH=$(TESTKIT_PYTHONPATH) python3 -m recipe_testkit publish-check --history --revs "$$revs" .; \
+	fi
 
 shell:
 	@if [ -n "$(SHELL_SCRIPTS)" ]; then shellcheck $(SHELL_SCRIPTS); fi

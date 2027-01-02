@@ -46,4 +46,4 @@ After adding or integrating primitives, run:
 ```sh
 make primitives-check
 ```
-And compile your core with `-std=c11 -Wall -Wextra -Werror -Wpedantic -Wpadded` (or `-std=c++17`), then run `subframe check-abi`.
+And compile your core with `-std=c11 -Wall -Wextra -Werror -Wpedantic -Wpadded` (or `-std=c++17`), then run `subframe check-abi`. Before shipping or cutting a release candidate that adopts new primitives, follow the canonical release verification workflow in [`subframe-verify`](../subframe-verify/SKILL.md) (fail-closed `subframe gate --release-candidate`, independent-reference KL + precision matrix, negative controls, and `make publish-check-history`).

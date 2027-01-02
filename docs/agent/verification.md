@@ -22,7 +22,7 @@ After pushing a PR branch, run `make ci-local RAN="make check"` to attest that e
 | **Web / Docs** | `web-check` | `gofmt`, `golangci-lint` (`depguard`/`forbidigo`/`mnd`), `namelint`, test-boundary & UI API-path checks, `go test -race ./...`, and static `CGO_ENABLED=0` `bin/server` build |
 | **Static / Lint / Parity** | `py-lint` | `uvx ruff@0.17.6 check` and `format --check` on `testkit` and `scripts` |
 | **Synthetic Selftest** | `py-test` | `PYTHONPATH=testkit/src pytest -q testkit/tests` |
-| **Synthetic Selftest** | `selftest` | `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest` (all 13 gates green clean, red on planted fault) |
+| **Synthetic Selftest** | `selftest` | `PYTHONPATH=testkit/src python3 -m recipe_testkit selftest` (all 13 gates green clean / red on planted fault, plus RC KL positive controls and planted faults) |
 | **Static / Lint / Parity** | `scrub` | `PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check .` |
 | **Static / Lint / Parity** | `shell` | `shellcheck scripts/*.sh` |
 | **Static / Lint / Parity** | `names` | `python3 scripts/real_names.py --selftest` and repo scan (no real model/recipe/machine names in shared code) |
@@ -31,11 +31,15 @@ After pushing a PR branch, run `make ci-local RAN="make check"` to attest that e
 
 ## 2. Public-Identifier Hygiene (Tree + Full Git History)
 
-Required before opening or updating any PR:
+Tree-only `make scrub` runs inside `make check` (safe in shallow CI clones), while full-history scanning is required before opening, updating, or releasing any branch (`make publish-check-history` is intentionally separate from `make check` so shallow CI clones stay green):
 
 ```sh
-PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history .
+make publish-check-history                          # outgoing refs (origin/dev..HEAD, else origin/main..HEAD, else HEAD)
+make publish-check-history REVS=--all               # full history across all refs (standalone public releases)
+PYTHONPATH=testkit/src python3 -m recipe_testkit publish-check --history --revs origin/dev..HEAD .
 ```
+
+`publish-check --history` scans commit identities, commit messages, historical forbidden filenames (e.g. `.out`, `.log`, `.env`, keys, dumps, weights, profiler artifacts) and path patterns across all scanned refs, as well as every reachable text blob.
 
 Expected: `publish-check: PASS (<N> files and <M> commit(s) clean)`.
 
@@ -80,7 +84,7 @@ subframe kl-eval --url http://127.0.0.1:8080 --ref-url http://127.0.0.1:8081 \
   --mode prefill --tokens 256 --top-k 64 --out kl_prefill.json
 ```
 
-Self-consistency check (`--core mock --ref-core mock`) must report `mean_kl == 0.0`, `peak_kl == 0.0`, `top1_match_rate == 1.0`, `missing_support_count == 0`. For real accuracy verification, always pair `--core`/`--url` with an independent `--ref-core`/`--ref-url` and gate the output JSON with `recipe_testkit` (`kl_eval` requires `tokens_compared >= min_tokens`).
+Self-consistency check (`--core mock --ref-core mock`) must report `mean_kl == 0.0`, `peak_kl == 0.0`, `top1_match_rate == 1.0`, `missing_support_count == 0`, and is strictly **self-consistency only** (ineligible for release). For real accuracy verification, always pair `--core`/`--url` with an independent `--ref-core`/`--ref-url` across required regimes (`decode`, `prefill`, `batched_decode`, plus any recipe-declared regimes) with `>= 256` scored positions per regime and a `precision_matrix` audit, then gate with `subframe gate --release-candidate` (which emits `LOSSLESS` or `PRECISION_MATCHED` on pass and `LOSSY_FAIL` on any failure).
 
 ## 6. Zero-Allocation Scheduler Receipt (`ZERO_ALLOC_SCHEDULER_RECEIPT`)
 
@@ -101,8 +105,16 @@ ZERO_ALLOC_SCHEDULER_RECEIPT: plain=0 verify_replay=0 mtp=0 sampled=0
 # Quick smoke gate on stand-in mock server via subframe wrapper
 subframe gate --mock --quick
 
-# Full 13-gate selftest (clean PASS + planted-fault FAIL for every gate)
+# Full 13-gate + RC KL planted-fault selftest (clean PASS + planted-fault FAIL for every gate and RC KL cheat)
 PYTHONPATH=testkit/src python3 -m recipe_testkit selftest
+
+# Fail-closed release-candidate gate (mandatory independent-ref multi-regime KL + precision matrix, 0 skips allowed)
+subframe gate --release-candidate --url http://127.0.0.1:8080 --model my-core \
+  --hashes gates/hashes.json --long-context 8192 --mmlu testkit:mmlu200 \
+  --grounded testkit:office-grounded --tool-chains testkit:office-tools \
+  --kl-receipt receipts/kl_matrix.json \
+  --head '{"kit":"subframe-0.1","dev":false,"recipe":"my-core","machine":{"gpu_sku":"cpu","gpu_count":0,"card_topology":"none"}}' \
+  --receipt receipts/gate_rc.json
 
 # Gate a running OpenAI-compatible server and emit a verified receipt
 subframe gate --url http://127.0.0.1:8080 --model my-core \
@@ -116,7 +128,7 @@ subframe gate --url http://127.0.0.1:8080 --model my-core \
 PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 ```
 
-**Fail-closed execution:** `subframe gate` / `recipe_testkit gate` exits non-zero when `0` gates execute (all skipped or empty selection) or when any gate explicitly requested via `--only` or `--quick` is skipped due to missing inputs. Unrequested optional skips report partial coverage.
+**Fail-closed execution & `--release-candidate` mode:** `subframe gate` / `recipe_testkit gate` exits non-zero when `0` gates execute (all skipped or empty selection) or when any gate explicitly requested via `--only` or `--quick` is skipped due to missing inputs. With `--release-candidate`, `--quick` and `--skip kl_eval` are rejected, **any** skipped gate fails the run, and `kl_eval` fails closed (`verdict: "LOSSY_FAIL"`) unless `--kl-cmd` or `--kl-receipt` passes independent-reference provenance, multi-regime raw counts (`>= 256` per required regime; default `decode,prefill,batched_decode`), finite values, top-K support, mean/p99/peak KL, top-1 (`>= 0.96`), paired greedy parity, and `precision_matrix` validation (emitting `LOSSLESS` only with exact math + bit-identical logits, `PRECISION_MATCHED` otherwise, or `LOSSY_FAIL` on any violation). See [`skills/subframe-verify/SKILL.md`](../../skills/subframe-verify/SKILL.md) for the canonical release workflow and negative controls.
 
 **Receipt `--head` schema (required with `--receipt`):** JSON object containing `kit`, `dev`, and `recipe`; when `machine` is included, it MUST be an object with keys `gpu_sku`, `gpu_count`, and `card_topology`. Receipts reject private filesystem paths, IP addresses, URLs, and emails.
 
@@ -136,7 +148,7 @@ PYTHONPATH=testkit/src python3 -m recipe_testkit receipt receipts/gate.json
 | `image_prefix_cache` | *(none)* | Sends OpenAI `image_url` PNG turns alongside shared-prefix text turns; verifies vision reuse/invalidation on multimodal servers and fail-closed 4xx without prefix-cache eviction on text-only servers |
 | `cold_warm` | *(none)* | Verifies cold request (`cached_tokens == 0`) vs warm shared-prefix speedup (`warm_ttft < cold_ttft`, `cached_tokens > 0`, steady decode tok/s) |
 | `coding_acceptance` | *(none)* | Real instruction-tuned weights |
-| `kl_eval` | `--kl-cmd "<cmd>"` | Core advertising `SF_CORE_CAP_LOGITS_TOPK` (`{url}`, `{model}`, `{out}` placeholders) |
+| `kl_eval` | `--kl-cmd` or `--kl-receipt` | Core advertising `SF_CORE_CAP_LOGITS_TOPK` (`{url}`, `{model}`, `{out}` placeholders); mandatory with multi-regime KL + precision matrix under `--release-candidate` |
 
 ### Minimal `gates/hashes.json` (Schema 1)
 

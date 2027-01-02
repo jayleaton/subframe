@@ -65,7 +65,10 @@ PUBLIC_EMAIL = re.compile(
     r"|.*@(([a-z0-9-]+\.)*example\.(com|org|net)|invalid)",
     re.IGNORECASE,
 )
-UNPUBLISHABLE = re.compile(r"\.(log|out|pem|key|p12|pfx|safetensors|gguf|bin)$|(^|/)\.env$|(^|/)id_(rsa|ecdsa|ed25519)")
+UNPUBLISHABLE = re.compile(
+    r"\.(log|out|pem|key|p12|pfx|safetensors|gguf|bin|dmp|hprof|heap|prof|nsys-rep|ncu-rep)$"
+    r"|(^|/)\.env$|(^|/)id_(rsa|ecdsa|ed25519)"
+)
 POSIX_CLASSES = {
     "[:space:]": r"\s",
     "[:alnum:]": "a-zA-Z0-9",
@@ -168,7 +171,7 @@ def scan_tree(root: Path, active: list[Rule], allow: re.Pattern[str] | None) -> 
 
 
 def scan_history(root: Path, report: Report, active: list[Rule], allow, revs: str | None, authors: set[str]) -> None:
-    """Scan commit identities, commit messages, and reachable text blobs across history."""
+    """Scan commit identities, messages, historical filenames, and reachable text blobs across history."""
     selection = [revs] if revs else ["--all"]
     rev_list = _git(root, "rev-list", *selection).split()
     report.commits = len(rev_list)
@@ -183,9 +186,30 @@ def scan_history(root: Path, report: Report, active: list[Rule], allow, revs: st
         sha, _, body = message.strip("\n").partition("\0")
         if sha:
             scan_text(report, f"history message {sha}", "", body, active, allow)
+    for path in _history_paths(root, selection):
+        if path in (LOCAL_LIST, ALLOW_LIST):
+            continue
+        if UNPUBLISHABLE.search(path) and not (allow and allow.search(f"history path {path}")):
+            report.add("history: files that should not be published", path)
+        scan_text(report, "history path ", path, path, active, allow)
     for path, text in _blobs(root, selection):
         if path not in (LOCAL_LIST, ALLOW_LIST):
             scan_text(report, "history ", path, text, active, allow)
+
+
+def _history_paths(root: Path, selection: list[str]) -> list[str]:
+    """Return every unique file path touched or reachable across commits in selection."""
+    seen: dict[str, None] = {}
+    raw = _git(root, "log", "-m", "--format=%x00", "--name-only", "-z", *selection)
+    for entry in raw.split("\0"):
+        path = entry.strip("\n")
+        if path:
+            seen.setdefault(path, None)
+    for line in _git(root, "rev-list", "--objects", *selection).splitlines():
+        _, _, path = line.partition(" ")
+        if path:
+            seen.setdefault(path, None)
+    return list(seen)
 
 
 def check(root: Path, history: bool = False, revs: str | None = None) -> Report:

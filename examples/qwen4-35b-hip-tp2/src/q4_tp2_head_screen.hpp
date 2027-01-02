@@ -202,17 +202,16 @@ tp2_tighten_k(
     const float *__restrict__ l_rcv = local_recv_base + off;
 
     if (tid < M) { const float lv = best_val[tid]; local_best[tid] = lv; p_dst[tid] = lv; }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(peer_flag, ep, __ATOMIC_RELEASE);
         while (__atomic_load_n(local_flag, __ATOMIC_RELAXED) < ep) __builtin_amdgcn_s_sleep(1);
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
     }
     __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (tid < M) {
-        const float lv = local_best[tid], pv = l_rcv[tid];
+        const float lv = local_best[tid], pv = __builtin_nontemporal_load(l_rcv + tid);
         const float gv = (!(lv == lv) || !(pv == pv)) ? __int_as_float(0xff800000) : fmaxf(lv, pv);
         s_best[tid] = gv;
         best_val[tid] = gv;

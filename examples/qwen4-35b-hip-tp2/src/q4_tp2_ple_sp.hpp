@@ -67,20 +67,20 @@ __global__ void __launch_bounds__(256) q4_tp2_ple_gate_planar_k(
     float dot = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const float kn = round_k<2>((k[j] * rk) * ks[j]);
-        const float qn = round_k<2>((q[j] * rq) * qs[j]);
-        dot += round_k<2>(kn * qn);
+        const float kn = (k[j] * rk) * ks[j];
+        const float qn = (q[j] * rq) * qs[j];
+        dot = fmaf(kn, qn, dot);
     }
     dot = q4_ple_sp_block_sum(dot, smem);
-    const float g1 = round_k<2>(round_k<2>(dot) / round_k<2>(sqrtf(2048.0f)));
-    const float root = round_k<2>(sqrtf(fmaxf(fabsf(g1), 1e-6f)));
-    const float g2 = round_k<2>((g1 < 0.0f) ? -root : ((g1 > 0.0f) ? root : 0.0f));
-    const float gate = round_k<2>(1.0f / (1.0f + expf(-g2)));
+    const float g1 = dot / sqrtf(2048.0f);
+    const float root = sqrtf(fmaxf(fabsf(g1), 1e-6f));
+    const float g2 = (g1 < 0.0f) ? -root : ((g1 > 0.0f) ? root : 0.0f);
+    const float gate = 1.0f / (1.0f + expf(-g2));
 
     float sc = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        v[j] = round_k<2>(gate * v[j]);
+        v[j] = gate * v[j];
         sc = fmaf(v[j], v[j], sc);
     }
     const float rc = rsqrtf(q4_ple_sp_block_sum(sc, smem) * (1.0f / 2048.0f) + eps);
@@ -154,14 +154,17 @@ __global__ void __launch_bounds__(256) q4_tp2_ple_conv_planar_rinv_k(
         ? tail_rank0
         : (local_recv_base + (size_t)(dev_epoch[0] & 1u) * slot_u16);
 
-    uint4 c_u[4];
+    typedef uint32_t u32x4_nt __attribute__((ext_vector_type(4)));
+    u32x4_nt c_u[4];
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
         const int sr = (int)r - 9 + t * 3;
         const uint16_t *src = (sr < 0)
             ? (tail_p + (size_t)(sr + 9) * wide + s_off)
             : (normed + (size_t)sr * wide + s_off);
-        c_u[t] = *reinterpret_cast<const uint4 *>(src);
+        c_u[t] = (sr < 0 && rank != 0u)
+            ? __builtin_nontemporal_load(reinterpret_cast<const u32x4_nt *>(src))
+            : *reinterpret_cast<const u32x4_nt *>(src);
     }
     const uint4 g_u = *reinterpret_cast<const uint4 *>(gated + (size_t)r * wide + s_off);
     uint16_t *hp_row = h_planar + (size_t)s * (size_t)h_ss + (size_t)r * Q4_TP2_HCP_RS + d0;
@@ -180,10 +183,9 @@ __global__ void __launch_bounds__(256) q4_tp2_ple_conv_planar_rinv_k(
         const float c2 = bf16_to_float(reinterpret_cast<const uint16_t *>(&c_u[2])[j]);
         const float c3 = bf16_to_float(reinterpret_cast<const uint16_t *>(&c_u[3])[j]);
         const float acc = fmaf(c3, w.w, fmaf(c2, w.z, fmaf(c1, w.y, c0 * w.x)));
-        const float acc_r = round_k<2>(acc);
-        const float silu_v = acc_r / (1.0f + expf(-acc_r));
-        const float res = bf16_to_float(gp[j]) + round_k<2>(silu_v);
-        const float h_new = round_k<2>(bf16_to_float(hp[j]) + round_k<2>(res));
+        const float silu_v = acc / (1.0f + expf(-acc));
+        const float res = bf16_to_float(gp[j]) + silu_v;
+        const float h_new = bf16_to_float(hp[j]) + res;
         ho[j] = float_to_bf16(h_new);
         sum = fmaf(h_new, h_new, sum);
     }
@@ -211,12 +213,13 @@ __global__ void __launch_bounds__(256) q4_tp2_ple_copy_tail_from_recv_k(
     size_t                       slot_u16
 ) {
     const uint32_t ep = dev_epoch[0];
-    const uint4 *__restrict__ src = reinterpret_cast<const uint4 *>(local_recv_base + (size_t)(ep & 1u) * slot_u16);
-    uint4 *__restrict__ dst = reinterpret_cast<uint4 *>(ple_tail);
+    typedef uint32_t u32x4_nt __attribute__((ext_vector_type(4)));
+    const u32x4_nt *__restrict__ src = reinterpret_cast<const u32x4_nt *>(local_recv_base + (size_t)(ep & 1u) * slot_u16);
+    u32x4_nt *__restrict__ dst = reinterpret_cast<u32x4_nt *>(ple_tail);
     constexpr size_t n8 = (9u * 8192u) >> 3u;
     const size_t tid = (size_t)blockIdx.x * 256u + threadIdx.x;
     const size_t stride = (size_t)gridDim.x * 256u;
-    for (size_t i = tid; i < n8; i += stride) dst[i] = src[i];
+    for (size_t i = tid; i < n8; i += stride) dst[i] = __builtin_nontemporal_load(src + i);
 }
 
 } /* anonymous namespace */

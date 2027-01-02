@@ -30,12 +30,9 @@ BACKEND_OBJ := \
 	build/q4_hip_backend_tp2.o \
 	build/q4_tp2_w10_hc.o \
 	build/q4_tp2_w10_hc_iu8.o \
-	build/q4_tp2_w10_gdn_hc.o \
 	build/q4_tp2_w10_hc_sp.o \
 	build/q4_tp2_w10_moe.o \
-	build/q4_tp2_w10_w4a8.o \
-	build/q4_tp2_w10_w4a8_sk.o \
-	build/q4_w10_ptw1.o \
+	build/q4_tp2_exl3_prefill.o \
 	build/q4_w10_head2b.o \
 	build/q4_tp2_w10_df_head2b.o \
 	build/q4_tp2_w10_topk.o \
@@ -74,19 +71,19 @@ build/q4_ple_io.o: src/q4_tp2_ple_io.c ../qwen4-35b-hip/src/q4_safetensors.h ../
 build/q4_cpu_smoke.o: ../qwen4-35b-hip/src/q4_cpu_smoke.c ../qwen4-35b-hip/src/q4_types.h | build
 	$(CC) $(CFLAGS) $(BACKEND_DEFS) $(INCLUDES) -c $< -o $@
 
-build/q4_hip_backend_tp2.o: src/q4_tp2_backend.hip src/q4_tp2_fast_load.hpp src/q4_tp2_hc_load.hpp src/q4_tp2_shard_prefetch.hpp src/q4_tp2_forward.hpp src/q4_tp2_p4_state.hpp src/q4_tp2_p4_helpers.hpp src/q4_tp2_gdn_hc_api.hpp src/q4_tp2_gdn_fused.hpp src/q4_tp2_dflash_run.hpp src/q4_tp2_df_fused.hpp src/q4_tp2_df_a4_fused.hpp src/q4_tp2_affine4.hpp src/q4_tp2_df_bigram.hpp src/q4_tp2_df_stage.hpp src/q4_tp2_affine4_prefill.hpp src/q4_tp2_affine4_fused.hpp src/q4_tp2_sp.hpp src/q4_tp2_w128_i8.hpp src/q4_tp2_w128_m64_fp16.hpp src/q4_tp2_w128_iu8_pq.hpp src/q4_tp2_w128_prefill.hpp src/q4_tp2_w128_prefill_rs.hpp src/q4_tp2_p6_pf_w128.hpp src/q4_tp2_p6_pf_w128_rs.hpp src/q4_tp2_comm.hpp src/q4_tp2_shard.hpp ../../primitives/common/sf_comm_topo.h ../../primitives/hip/sf_hip_comm.h ../qwen4-35b-hip/src/q4_hip_backend.hip src/q4_slot_meta.h ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_w10_setup.hpp ../qwen4-35b-hip/src/q4_hip_common.hpp ../qwen4-35b-hip/src/q4_hip_math.hpp ../qwen4-35b-hip/src/q4_hip_dense.hpp ../qwen4-35b-hip/src/q4_hip_exl3.hpp ../qwen4-35b-hip/src/q4_hip_tiled_i8.hpp ../qwen4-35b-hip/src/q4_hip_attn.hpp ../qwen4-35b-hip/src/q4_hip_qsa_idx.hpp ../qwen4-35b-hip/src/q4_hip_moe_router.hpp ../qwen4-35b-hip/src/q4_hip_moe_prefill.hpp ../qwen4-35b-hip/src/q4_hip_moe.hpp src/q4_hip_dflash.hpp ../qwen4-35b-hip/src/q4_hip_loader.hpp ../qwen4-35b-hip/src/q4_hip_fused_hc.hpp ../qwen4-35b-hip/src/q4_hip_hc_wmma.hpp ../qwen4-35b-hip/src/q4_hip_batch_attn.hpp ../qwen4-35b-hip/src/q4_hip_fused_exl3.hpp ../qwen4-35b-hip/src/q4_hip_dflash_run.hpp | build
+build/q4_hip_backend_tp2.o: src/q4_tp2_backend.hip src/q4_tp2_fast_load.hpp src/q4_tp2_hc_load.hpp src/q4_tp2_shard_prefetch.hpp src/q4_tp2_forward.hpp src/q4_tp2_p4_state.hpp src/q4_tp2_p4_helpers.hpp src/q4_tp2_gdn_fused.hpp src/q4_tp2_dflash_run.hpp src/q4_tp2_df_fused.hpp src/q4_tp2_df_a4_fused.hpp src/q4_tp2_affine4.hpp src/q4_tp2_df_bigram.hpp src/q4_tp2_df_stage.hpp src/q4_tp2_affine4_prefill.hpp src/q4_tp2_affine4_fused.hpp src/q4_tp2_sp.hpp src/q4_tp2_exl3_api.hpp src/q4_tp2_comm.hpp src/q4_tp2_shard.hpp ../../primitives/common/sf_comm_topo.h ../../primitives/hip/sf_hip_comm.h ../qwen4-35b-hip/src/q4_hip_backend.hip src/q4_slot_meta.h ../qwen4-35b-hip/src/q4_w10_api.hpp ../qwen4-35b-hip/src/q4_w10_setup.hpp ../qwen4-35b-hip/src/q4_hip_common.hpp ../qwen4-35b-hip/src/q4_hip_math.hpp ../qwen4-35b-hip/src/q4_hip_dense.hpp ../qwen4-35b-hip/src/q4_hip_exl3.hpp ../qwen4-35b-hip/src/q4_hip_tiled_i8.hpp ../qwen4-35b-hip/src/q4_hip_attn.hpp ../qwen4-35b-hip/src/q4_hip_qsa_idx.hpp ../qwen4-35b-hip/src/q4_hip_moe_router.hpp ../qwen4-35b-hip/src/q4_hip_moe_prefill.hpp ../qwen4-35b-hip/src/q4_hip_moe.hpp src/q4_hip_dflash.hpp ../qwen4-35b-hip/src/q4_hip_loader.hpp ../qwen4-35b-hip/src/q4_hip_fused_hc.hpp ../qwen4-35b-hip/src/q4_hip_hc_wmma.hpp ../qwen4-35b-hip/src/q4_hip_batch_attn.hpp ../qwen4-35b-hip/src/q4_hip_fused_exl3.hpp ../qwen4-35b-hip/src/q4_hip_dflash_run.hpp | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
 build/q4_tp2_w10_moe.o: src/q4_tp2_w10_moe.hip src/q4_tp2_moe_router.hpp src/q4_tp2_moe_verify.hpp src/q4_tp2_moe_verify_bodies.hpp src/q4_tp2_moe_fused.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp src/q4_slot_meta.h | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
-build/q4_tp2_w10_hc_iu8.o: src/q4_tp2_w10_hc_iu8.hip src/q4_tp2_hc_util.hpp src/q4_tp2_hc_router.hpp src/q4_tp2_hc_w128.hpp src/q4_tp2_hc_body.hpp src/q4_tp2_moe_verify.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp src/q4_slot_meta.h | build
+build/q4_tp2_w10_hc_iu8.o: src/q4_tp2_w10_hc_iu8.hip src/q4_tp2_hc_util.hpp src/q4_tp2_hc_router.hpp src/q4_tp2_hc_body.hpp src/q4_tp2_moe_verify.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp src/q4_slot_meta.h | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
-build/q4_tp2_w10_gdn_hc.o: src/q4_tp2_w10_gdn_hc.hip src/q4_tp2_gdn_hc_api.hpp src/q4_tp2_hc_util.hpp src/q4_tp2_hc_router.hpp src/q4_tp2_hc_w128.hpp src/q4_tp2_hc_body.hpp src/q4_tp2_moe_verify.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp src/q4_slot_meta.h | build
+build/q4_tp2_w10_hc_sp.o: src/q4_tp2_w10_hc_sp.hip src/q4_tp2_hc_planar.hpp src/q4_tp2_p13_pf_hc.hpp src/q4_tp2_ple_sp.hpp src/q4_tp2_prefill_hc_pipe.hpp src/q4_tp2_prefill_router.hpp src/q4_tp2_prefill_moe_sp.hpp src/q4_tp2_moe_pf_f16.hpp src/q4_tp2_p6_pf_moe_route.hpp src/q4_tp2_exl3_api.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp src/q4_slot_meta.h | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
-build/q4_tp2_w10_hc_sp.o: src/q4_tp2_w10_hc_sp.hip src/q4_tp2_hc_planar.hpp src/q4_tp2_ple_sp.hpp src/q4_tp2_prefill_hc_pipe.hpp src/q4_tp2_prefill_router.hpp src/q4_tp2_prefill_moe_sp.hpp src/q4_tp2_p5_pf_moe.hpp src/q4_tp2_p6_pf_moe_route.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp src/q4_slot_meta.h | build
+build/q4_tp2_exl3_prefill.o: src/q4_tp2_exl3_prefill.hip src/q4_tp2_exl3_api.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp src/q4_slot_meta.h | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@
 
 build/q4_tp2_w10_gdn_wy.o: src/q4_tp2_w10_gdn_wy.hip src/q4_tp2_gdn_wy_dv32.hpp src/q4_tp2_p6_pf_gdn.hpp ../qwen4-35b-hip/src/q4_w10_api.hpp src/q4_slot_meta.h | build

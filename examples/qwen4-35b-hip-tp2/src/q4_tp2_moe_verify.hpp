@@ -153,7 +153,7 @@ __device__ __forceinline__ void router_select_group_compact(
             const int q = row * slots + lane;
             const int qb = pack_routed ? (row * 8 + lane) : q;
             const int qw = qb >> 5;
-            wts[q] = round_bf16(my_ev / total);
+            wts[q] = my_ev / total;
             atomicOr(&sm.mask[my_idx][qw], 1u << (qb & 31));
             if constexpr (NWORDS > 2) atomicOr(&sm.wmask[my_idx], 1u << qw);
             atomicOr(&sm.active_bits[my_idx >> 5], 1u << (my_idx & 31));
@@ -168,9 +168,8 @@ __device__ __forceinline__ void router_select_group_compact(
             } else {
                 raw_g = *gl(row_l + E);
             }
-            const float gate = round_bf16(raw_g);
             const int q = row * slots + top_k;
-            wts[q] = round_bf16(1.f / (1.f + expf(-gate)));
+            wts[q] = 1.f / (1.f + expf(-raw_g));
         }
     }
     __syncthreads();
@@ -299,7 +298,7 @@ struct DownVerifyArgs {
     const int *members;
     const uint32_t *work_items;
     const int *work_meta;
-    __half *y_out;
+    float *y_out;
     int I, D, P, slots, top_k;
     const __half *xd;
     void *out;

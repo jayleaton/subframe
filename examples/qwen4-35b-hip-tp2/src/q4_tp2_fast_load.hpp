@@ -1,7 +1,7 @@
 #pragma once
 /*
  * q4_tp2_fast_load.hpp — Multi-threaded, double-buffered pinned-DMA TP=2 weight loader
- * with GPU HC INT8 quant+W12-pack, pre-allocated MoE staging, async projection uploads,
+ * with lossless GPU HC FP16 WMMA-pack, pre-allocated MoE staging, async projection uploads,
  * and progressive weight-shard page-cache eviction (POSIX_FADV_DONTNEED).
  */
 
@@ -218,8 +218,62 @@ static SfStatus q4_tp2_fast_build_moe_table(
 static SfStatus q4_tp2_fast_load_all_weights(
     Q4Backend *be, const char *model_dir, Q4StIndex *st, char *err, size_t err_cap
 ) {
-    if (be->topo.tp_size <= 1u || be->topo.pp_size > 1u || st == nullptr)
-        return q4_hip_load_all_weights(be, model_dir, st, err, err_cap);
+    if (be->topo.tp_size <= 1u || be->topo.pp_size > 1u || st == nullptr) {
+        SfStatus s0 = q4_hip_load_all_weights(be, model_dir, st, err, err_cap);
+        if (s0 != SF_OK || st == nullptr || be->cfg.hc_count != 4u || be->cfg.hidden_size != 2048u) return s0;
+        /* Repack single-GPU fallback HC weights into lossless FP16 WMMA layout expected by TP=2 kernels. */
+        Q4Tp2LoadPool pool; pool.init();
+        Q4Tp2HcScratch hs{};
+        SfStatus s1 = hs.init(err, err_cap);
+        auto repack_hc = [&](const char *pfx, int has_inj, Q4DevHc *hc) -> SfStatus {
+            if (hc->hc_norm != nullptr) { (void)hipFree(hc->hc_norm); hc->hc_norm = nullptr; }
+            if (hc->w10.dn_q != nullptr) { (void)hipFree(hc->w10.dn_q); hc->w10.dn_q = nullptr; }
+            if (hc->w10.dn_sc != nullptr) { (void)hipFree(hc->w10.dn_sc); hc->w10.dn_sc = nullptr; }
+            if (hc->w10.up_q != nullptr) { (void)hipFree(hc->w10.up_q); hc->w10.up_q = nullptr; }
+            if (hc->w10.up_sc != nullptr) { (void)hipFree(hc->w10.up_sc); hc->w10.up_sc = nullptr; }
+            return q4_tp2_fast_load_hc(&pool, &hs, st, pfx, has_inj, hc, &be->weight_vram_bytes, be->stream, err, err_cap);
+        };
+        for (uint32_t i = be->layer_start; s1 == SF_OK && i < be->layer_end; ++i) {
+            char pfx[96];
+            snprintf(pfx, sizeof(pfx), "layers.%u.attn_hyper_connection", i);
+            s1 = repack_hc(pfx, 1, &be->layers[i].ahc);
+            if (s1 != SF_OK) break;
+            snprintf(pfx, sizeof(pfx), "layers.%u.mlp_hyper_connection", i);
+            s1 = repack_hc(pfx, 1, &be->layers[i].mhc);
+        }
+        if (s1 == SF_OK && be->has_lm_head)
+            s1 = repack_hc("hyper_connection_mixer", 0, &be->final_hc);
+        /* Restore lossless native BF16/F16 PLE kv_proj on TP=1 fallback (undo q4_hip_loader TILED_I8). */
+        if (s1 == SF_OK && be->ple.enabled && be->ple.kv_proj.kind != Q4_PROJ_BF16 && be->ple.kv_proj.kind != Q4_PROJ_F16) {
+            char k1[256], k2[256];
+            Q4TensorView va{}, vb_tv{};
+            snprintf(k1, sizeof(k1), "layers.%u.ple.key_proj.weight", be->ple.layer_id);
+            snprintf(k2, sizeof(k2), "layers.%u.ple.value_proj.weight", be->ple.layer_id);
+            if (q4_st_find_lm(st, k1, &va) && q4_st_find_lm(st, k2, &vb_tv)
+                && va.dtype == vb_tv.dtype && va.shape[1] == vb_tv.shape[1]) {
+                if (be->ple.kv_proj.w != nullptr) (void)hipFree(be->ple.kv_proj.w);
+                if (be->ple.kv_proj.suh != nullptr) (void)hipFree(be->ple.kv_proj.suh);
+                void *dkv = nullptr;
+                const size_t tot_kv = va.nbytes + vb_tv.nbytes;
+                if (hipMalloc(&dkv, tot_kv) != hipSuccess) s1 = SF_ERR_BACKEND;
+                else if (hipMemcpyAsync(dkv, va.data, va.nbytes, hipMemcpyHostToDevice, be->stream) != hipSuccess
+                         || hipMemcpyAsync((uint8_t *)dkv + va.nbytes, vb_tv.data, vb_tv.nbytes, hipMemcpyHostToDevice, be->stream) != hipSuccess) {
+                    (void)hipFree(dkv);
+                    s1 = SF_ERR_BACKEND;
+                } else {
+                    memset(&be->ple.kv_proj, 0, sizeof(be->ple.kv_proj));
+                    be->ple.kv_proj.kind = (va.dtype == Q4_DTYPE_F16) ? Q4_PROJ_F16 : Q4_PROJ_BF16;
+                    be->ple.kv_proj.K = (uint32_t)va.shape[1];
+                    be->ple.kv_proj.N = (uint32_t)(va.shape[0] + vb_tv.shape[0]);
+                    be->ple.kv_proj.w = dkv;
+                }
+            }
+        }
+        if (s1 == SF_OK && hipStreamSynchronize(be->stream) != hipSuccess) s1 = SF_ERR_BACKEND;
+        hs.destroy();
+        pool.destroy();
+        return s1;
+    }
 
     Q4Tp2ShardPfState pf;
     const int is_r0 = (be->topo.tp_rank == 0u) ? 1 : 0;
@@ -231,24 +285,10 @@ static SfStatus q4_tp2_fast_load_all_weights(
     Q4Tp2LoadPool pool; pool.init();
     Q4Tp2HcScratch hs{};
     Q4Tp2MoeStage mstage{};
-    float *d_wtmp = nullptr; size_t d_wtmp_cap = 0u;
-    hipEvent_t w128_ev[2] = { nullptr, nullptr };
-    void *w128_old[2][24]; int w128_n[2] = { 0, 0 }; uint8_t w128_armed[2] = { 0u, 0u };
-    Q4Tp2P4State *p4_early = nullptr;
     SfStatus s = hs.init(err, err_cap);
     if (s != SF_OK) goto done;
     if (hipEventCreateWithFlags(&mstage.ev[0], hipEventDisableTiming) != hipSuccess
-        || hipEventCreateWithFlags(&mstage.ev[1], hipEventDisableTiming) != hipSuccess
-        || hipEventCreateWithFlags(&w128_ev[0], hipEventDisableTiming) != hipSuccess
-        || hipEventCreateWithFlags(&w128_ev[1], hipEventDisableTiming) != hipSuccess) { s = SF_ERR_BACKEND; goto done; }
-    if (be->comm.enabled && be->cfg.num_layers <= 64u && be->comm.p4_state == nullptr) {
-        p4_early = (Q4Tp2P4State *)calloc(1u, sizeof(Q4Tp2P4State));
-        if (p4_early != nullptr) {
-            p4_early->num_layers = be->cfg.num_layers;
-            be->comm.p4_state = p4_early;
-            be->comm.p4_cleanup = q4_tp2_p4_state_destroy;
-        }
-    }
+        || hipEventCreateWithFlags(&mstage.ev[1], hipEventDisableTiming) != hipSuccess) { s = SF_ERR_BACKEND; goto done; }
 
     {   /* Pre-scan max 16-expert MoE staging chunk (16x smaller hipHostMalloc & finer intra-layer DMA overlap!). */
         size_t max_moe_need = 0u;
@@ -283,7 +323,7 @@ static SfStatus q4_tp2_fast_load_all_weights(
         } else { snprintf(err, err_cap, "missing embed_tokens"); s = SF_ERR_WEIGHTS; goto done; }
     }
 
-    {   /* 2. PLE (upload raw BF16/F16 async; direct GPU -> INT8_W32_TILED in init_w128_and_p4!) */
+    {   /* 2. PLE (upload native BF16/F16 kv_proj async — strictly lossless, zero INT8 conversion) */
         uint32_t ple_lid = be->cfg.ple.layer_id;
         char k1[256], k2[256]; Q4TensorView probe{};
         snprintf(k1, sizeof(k1), "layers.%u.ple.key_proj.weight", ple_lid);
@@ -327,20 +367,6 @@ static SfStatus q4_tp2_fast_load_all_weights(
             be->ple.kv_proj.N = (uint32_t)(va.shape[0] + vb_tv.shape[0]);
             be->ple.kv_proj.w = dkv;
             *vb += tot_kv;
-            if ((be->ple.kv_proj.N & 15u) == 0u && (be->ple.kv_proj.K & 127u) == 0u) {
-                void *nw = nullptr, *ns = nullptr;
-                const size_t wb = (size_t)be->ple.kv_proj.N * be->ple.kv_proj.K;
-                const size_t sb = (size_t)be->ple.kv_proj.N * (be->ple.kv_proj.K >> 5u) * 2u;
-                if (hipMalloc(&nw, wb) == hipSuccess && hipMalloc(&ns, sb) == hipSuccess) {
-                    q4_tp2_pack_half_to_tiled_i8_k<<<dim3(be->ple.kv_proj.N >> 4u, be->ple.kv_proj.K >> 7u), 128, 0, be->stream>>>(
-                        (const uint16_t *)dkv, (uint64_t *)nw, (uint16_t *)ns, be->ple.kv_proj.K,
-                        (be->ple.kv_proj.kind == Q4_PROJ_F16) ? 1 : 0);
-                    w128_old[0][w128_n[0]++] = dkv;
-                    *vb = *vb + wb + sb - tot_kv;
-                    be->ple.kv_proj.w = nw; be->ple.kv_proj.suh = ns; be->ple.kv_proj.svh = nullptr;
-                    be->ple.kv_proj.k_bits = 0u; be->ple.kv_proj.kind = Q4_PROJ_INT8_W32_TILED;
-                } else { if (nw) (void)hipFree(nw); if (ns) (void)hipFree(ns); }
-            }
             snprintf(k1, sizeof(k1), "layers.%u.ple.norm_key.weight", ple_lid);
             if ((s = q4_tp2_fast_upload_f32_vec(&hs.tbl, st, k1, 0u, 8192u, 1, &be->ple.key_norm, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             snprintf(k1, sizeof(k1), "layers.%u.ple.norm_query.weight", ple_lid);
@@ -436,28 +462,6 @@ static SfStatus q4_tp2_fast_load_all_weights(
             if ((s = q4_tp2_fast_upload_proj(&pool, &hs.proj, st, pfx, 1, nullptr, 0u, rank * be->sh_inter_local, be->sh_inter_local, &L->moe.sh_down_proj, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             if ((s = q4_tp2_fast_load_moe_experts(&pool, &mstage, st, i, be->cfg.num_experts, tp, rank, &L->moe, vb, be->stream, err, err_cap)) != SF_OK) goto done;
             if ((s = q4_tp2_fast_build_moe_table(&hs, st, i, be->sh_inter_local, &L->moe, vb, be->stream, err, err_cap)) != SF_OK) goto done;
-            {   /* Overlap per-layer EXL3->W128 + sh_w128 GPU conversion with next layer NVMe/CPU copy! */
-                const uint32_t ws = i & 1u;
-                if (w128_armed[ws]) {
-                    Q4_HIP_CK(hipEventSynchronize(w128_ev[ws]), err, err_cap);
-                    for (int k = 0; k < w128_n[ws]; ++k) if (w128_old[ws][k] != nullptr) (void)hipFree(w128_old[ws][k]);
-                    w128_n[ws] = 0; w128_armed[ws] = 0u;
-                }
-                Q4DevProj *ps[5]; int np = 0;
-                if (!L->is_full_attn) { ps[np++] = &L->gdn.in_qkv; ps[np++] = &L->gdn.in_z; ps[np++] = &L->gdn.out_proj; }
-                else { ps[np++] = &L->qsa.q_proj; ps[np++] = &L->qsa.k_proj; ps[np++] = &L->qsa.v_proj; ps[np++] = &L->qsa.o_proj; ps[np++] = &L->qsa.idx_qkv; }
-                for (int j = 0; j < np; ++j)
-                    if ((s = q4_tp2_convert_proj_to_w128(ps[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, w128_old[ws], &w128_n[ws])) != SF_OK) goto done;
-                if (p4_early != nullptr && L->moe.sh_gate_proj.kind == Q4_PROJ_EXL3 && L->moe.sh_gate_proj.k_bits == 8u
-                    && L->moe.sh_up_proj.kind == Q4_PROJ_EXL3 && L->moe.sh_up_proj.k_bits == 8u
-                    && L->moe.sh_down_proj.kind == Q4_PROJ_EXL3 && L->moe.sh_down_proj.k_bits == 8u) {
-                    if ((s = q4_tp2_clone_exl3_to_w128(&L->moe.sh_gate_proj, &p4_early->sh_w128[i][0], &p4_early->sh_w128[i][1], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
-                        || (s = q4_tp2_clone_exl3_to_w128(&L->moe.sh_up_proj, &p4_early->sh_w128[i][2], &p4_early->sh_w128[i][3], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
-                        || (s = q4_tp2_clone_exl3_to_w128(&L->moe.sh_down_proj, &p4_early->sh_w128[i][4], &p4_early->sh_w128[i][5], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto done;
-                }
-                if (hipEventRecord(w128_ev[ws], be->stream) != hipSuccess) { s = SF_ERR_BACKEND; goto done; }
-                w128_armed[ws] = 1u;
-            }
             q4_tp2_shard_pf_step(&pf, i, is_r0);
         }
     }
@@ -471,16 +475,11 @@ static SfStatus q4_tp2_fast_load_all_weights(
     if (hipStreamSynchronize(be->stream) != hipSuccess) s = SF_ERR_BACKEND;
 
 done:
-    if (w128_n[0] > 0 || w128_n[1] > 0) (void)hipStreamSynchronize(be->stream);
     for (int b = 0; b < 2; ++b) {
-        if (w128_armed[b]) (void)hipEventSynchronize(w128_ev[b]);
-        for (int k = 0; k < w128_n[b]; ++k) if (w128_old[b][k] != nullptr) (void)hipFree(w128_old[b][k]);
-        if (w128_ev[b] != nullptr) (void)hipEventDestroy(w128_ev[b]);
         if (mstage.armed[b]) (void)hipEventSynchronize(mstage.ev[b]);
         if (mstage.ev[b] != nullptr) (void)hipEventDestroy(mstage.ev[b]);
         if (mstage.buf[b] != nullptr) (void)hipHostFree(mstage.buf[b]);
     }
-    if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     hs.destroy();
     pool.destroy();
     q4_tp2_shard_pf_stop(&pf);

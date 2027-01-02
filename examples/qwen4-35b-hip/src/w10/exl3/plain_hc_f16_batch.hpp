@@ -444,10 +444,12 @@ q4_w10_hc_gates_f16_xnorm_b(
     const int xr = tid >> 3, xc = (tid & 7) * 8;
     const int rr = min(xr, R - 1);
     for (int k64 = 0; k64 < K / 64; ++k64) {
-        const u32x4 raw = *gl(reinterpret_cast<const u32x4*>(x_bf16 + (long long)(m0 + rr) * K + k64 * 64 + xc));
-        float vf[8];
-        unpack_bf16x8(raw, vf);
-        *reinterpret_cast<u32x4*>(&sm_x[xr][xc]) = hc_pack8_f16(vf);
+        if (xr < 16) {
+            const u32x4 raw = *gl(reinterpret_cast<const u32x4*>(x_bf16 + (long long)(m0 + rr) * K + k64 * 64 + xc));
+            float vf[8];
+            unpack_bf16x8(raw, vf);
+            *reinterpret_cast<u32x4*>(&sm_x[xr][xc]) = hc_pack8_f16(vf);
+        }
         lds_barrier();
 #pragma unroll
         for (int s = 0; s < 4; ++s) {

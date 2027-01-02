@@ -180,12 +180,16 @@ struct Q4DevMoe {
     Q4DevProj     sh_gate_proj; /* [sh_inter_local, 2048] */
     Q4DevProj     sh_up_proj;   /* [sh_inter_local, 2048] */
     Q4DevProj     sh_down_proj; /* [2048, sh_inter_local] */
+    Q4DevProj     sh_gate_w128; /* optional W128 copy for fast prefill */
+    Q4DevProj     sh_up_w128;   /* optional W128 copy for fast prefill */
+    Q4DevProj     sh_down_w128; /* optional W128 copy for fast prefill */
     Q4W10MoeTable w10;          /* Wave 10 257-expert pointer/scale table */
     uint32_t  expert_start; /* 0 on TP1/Rank0, 128 on Rank1 */
     uint32_t  expert_count; /* 256 on TP1, 128 on TP2 */
     uint32_t  gu_k_bits;    /* EXL3 k_bits for gate/up */
     uint32_t  dn_k_bits;    /* EXL3 k_bits for down */
     /* Contiguous packed arrays across local experts for zero-indirection MoE dispatch! */
+    void     *exp_slab;         /* optional single contiguous slab backing all 9 expert arrays */
     void     *exp_gate_trellis; /* [expert_count, ...] */
     void     *exp_gate_suh;     /* [expert_count, 2048] F16 */
     void     *exp_gate_svh;     /* [expert_count, 512] F16 */
@@ -260,6 +264,7 @@ struct Q4HipSlot {
     /* DFlash2 target hidden-state tap ring: [tap_ring_rows, 5 * 2048] BF16 */
     uint16_t *tap_ring;
     uint32_t  tap_written;
+    uint8_t  *slot_slab;        /* single contiguous slab backing all per-slot GPU arrays */
 };
 
 #endif /* Q4_HIP_COMMON_HPP */

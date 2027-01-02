@@ -366,10 +366,14 @@ tf_exl3_w4a8_route_scatter(const int* __restrict__ pick, int pairs, int experts,
     route_scatter_body(pick, pairs, experts, seg_off, members, inv_pos, sh);
 }
 
-// Token-outer 2-wave MoE rot_in (reads x[tok] once into registers across all top_k experts; K <= 2048, bf16).
+// Token-outer 2-wave (TP=2 compat) & 4-wave (2x occupancy, ~56 VGPRs) MoE rot_in (K <= 2048, bf16).
 extern "C" __global__ void __launch_bounds__(64)
 tf_exl3_w4a8_moe_rot_in_tok(const Exl3W4A8MoeRotInTokArgs a) {
-    moe_rot_in_tok_body(a);
+    moe_rot_in_tok_body<2>(a);
+}
+extern "C" __global__ void __launch_bounds__(128)
+tf_exl3_w4a8_moe_rot_in_tok_4w(const Exl3W4A8MoeRotInTokArgs a) {
+    moe_rot_in_tok_body<4>(a);
 }
 
 // Rotates x against up to 4 suh vectors and emits per-row int8 quantized activations + (scale, sum).

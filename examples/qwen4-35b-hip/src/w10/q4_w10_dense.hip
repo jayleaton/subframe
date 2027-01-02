@@ -56,6 +56,36 @@ tf_exl3_mm_pr_k16_mt4(const tf_exl3::Exl3MmArgs a) {
     tf_exl3::mm_pr_body<16, 4>(a, (int)blockIdx.x);
 }
 
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_blk_k12_mt1(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<12, 1, true>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_blk_k16_mt1(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<16, 1, true>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_blk_k12_mt2(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<12, 2, true>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_blk_k16_mt2(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<16, 2, true>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_blk_k12_mt4(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<12, 4, true>(a, (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_mm_pr_blk_k16_mt4(const tf_exl3::Exl3MmArgs a) {
+    tf_exl3::mm_pr_body<16, 4, true>(a, (int)blockIdx.x);
+}
+
 int q4_w10_mm16_dense(
     const void *x_bf16, int count,
     const void *const *t_ptrs, const void *const *suh_ptrs, const void *const *svh_ptrs,
@@ -147,5 +177,80 @@ int q4_w10_mm16_dense(
         if (halves == 12u) tf_exl3_mm_pr_k12_mt4<<<grid, 256u, 0, stream>>>(a);
         else               tf_exl3_mm_pr_k16_mt4<<<grid, 256u, 0, stream>>>(a);
     }
+    return 1;
+}
+
+int q4_w10_mm_pr_logits(
+    const void *x_bf16, const void *t_ptr, const void *suh_ptr, const void *svh_ptr,
+    float *y_f32, float **out_bmax, uint32_t **out_bidx, double **out_bsum,
+    int want_lse, int skip_y_store,
+    uint32_t halves, uint32_t M, uint32_t K, uint32_t N,
+    Q4W10Scratch *sc, hipStream_t stream
+) {
+    if (M == 0u || M > 64u || (K & 127u) != 0u || (N & 127u) != 0u) return 0;
+    if (halves != 12u && halves != 16u) return 0;
+    if (sc == nullptr || sc->arena == nullptr) return 0;
+    const uint32_t nb = N >> 7u;
+    if (nb == 0u || nb > 2048u) return 0;
+
+    auto al256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+    const size_t xh_b = al256((size_t)M * K * sizeof(uint16_t));
+    const size_t bm_b = al256((size_t)M * nb * sizeof(float));
+    const size_t bi_b = al256((size_t)M * nb * sizeof(uint32_t));
+    const size_t bs_b = want_lse ? al256((size_t)M * nb * sizeof(double)) : 0u;
+    if (xh_b + bm_b + bi_b + bs_b > sc->arena_bytes) return 0;
+
+    uint8_t *base = sc->arena;
+    __half *xh = (__half *)base;
+    float *bmax = (float *)(base + xh_b);
+    uint32_t *bidx = (uint32_t *)(base + xh_b + bm_b);
+    double *bsum = want_lse ? (double *)(base + xh_b + bm_b + bi_b) : nullptr;
+
+    tf_exl3::Exl3PrRotArgs ra{};
+    ra.x = x_bf16;
+    ra.suh[0] = (const __half *)suh_ptr;
+    ra.xh[0] = xh;
+    ra.count = 1;
+    ra.x_kind = 2;
+    ra.M = (int)M;
+    ra.K = (int)K;
+    tf_exl3_mm_rot_f16_group<<<dim3(K >> 7u, (M + 7u) >> 3u, 1u), 256u, 0, stream>>>(ra);
+
+    tf_exl3::Exl3MmArgs a{};
+    a.x[0] = xh;
+    a.suh[0] = (const __half *)suh_ptr;
+    a.T[0] = (const uint32_t *)t_ptr;
+    a.stride_k[0] = (long long)((N / 4u) * halves);
+    a.stride_nb[0] = (long long)(32u * halves);
+    a.svh[0] = (const __half *)svh_ptr;
+    a.y[0] = y_f32;
+    a.bmax_out = bmax;
+    a.bidx_out = bidx;
+    a.bsum_out = bsum;
+    a.skip_y_store = skip_y_store;
+    a.N[0] = (int)N;
+    a.nb_prefix[0] = 0;
+    a.nb_prefix[1] = (int)nb;
+    a.x_kind = 2;
+    a.y_kind = 0;
+    a.M = (int)M;
+    a.K = (int)K;
+    a.SK = 1;
+    a.count = 1;
+
+    dim3 grid(nb, 1u, 1u);
+    if (M <= 16u) {
+        if (halves == 12u) tf_exl3_mm_pr_blk_k12_mt1<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm_pr_blk_k16_mt1<<<grid, 256u, 0, stream>>>(a);
+    } else if (M <= 32u) {
+        if (halves == 12u) tf_exl3_mm_pr_blk_k12_mt2<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm_pr_blk_k16_mt2<<<grid, 256u, 0, stream>>>(a);
+    } else {
+        if (halves == 12u) tf_exl3_mm_pr_blk_k12_mt4<<<grid, 256u, 0, stream>>>(a);
+        else               tf_exl3_mm_pr_blk_k16_mt4<<<grid, 256u, 0, stream>>>(a);
+    }
+    *out_bmax = bmax;
+    *out_bidx = bidx;
+    *out_bsum = bsum;
     return 1;
 }

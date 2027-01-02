@@ -23,11 +23,11 @@ static __device__ __forceinline__ void q4_fwht128(float (&v)[4], int lane) {
     v[0] = a + c; v[1] = b + d; v[2] = a - c; v[3] = b - d;
 #if defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
     auto bfly = [&](int mask, auto xchg) {
-        const bool neg = (lane & mask) != 0;
+        const float s = (lane & mask) ? -1.0f : 1.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float o = __uint_as_float(xchg(__float_as_uint(v[j])));
-            v[j] = neg ? (o - v[j]) : (v[j] + o);
+            v[j] = __builtin_fmaf(v[j], s, o);
         }
     };
     bfly(1, [](uint32_t u) { return (uint32_t)__builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true); });
@@ -522,13 +522,14 @@ static inline void q4_project(
     void           *y_out,
     _Float16       *xh_scratch,
     uint32_t        M,
-    hipStream_t     stream
+    hipStream_t     stream,
+    int             pre_quant = 0
 ) {
     if (p.kind == Q4_PROJ_INT8_W32_TILED || p.kind == Q4_PROJ_INT4_W32_TILED
         || p.kind == Q4_PROJ_AFFINE4_W32_TILED || p.kind == Q4_PROJ_INT8_W128_TILED) {
         const Q4DevProj *pp = &p;
         void *yo = y_out;
-        q4_project_tiled_i8_multi<OUT_F32>(x_bf16, &pp, &yo, 1u, M, stream, xh_scratch);
+        q4_project_tiled_i8_multi<OUT_F32>(x_bf16, &pp, &yo, 1u, M, stream, xh_scratch, pre_quant);
         return;
     }
     if (p.kind == Q4_PROJ_EXL3) {

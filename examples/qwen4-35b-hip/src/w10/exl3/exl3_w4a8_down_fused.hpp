@@ -345,10 +345,13 @@ struct Exl3W4A8MoeRotInTokArgs {
     int m0;
 };
 
-// Token-outer 2-wave (64 thr) MoE rot_in: loads x[tok] once into registers across all top_k experts (K <= 2048, bf16).
+// Token-outer NW-wave (NW=2: 64T, NW=4: 128T) MoE rot_in: NT x loads, pipelined suh loads, deferred s_sum fusion.
+template <int NW = 2>
 __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArgs& a) {
-    __shared__ float s_max[2][2][2];
-    __shared__ int s_sum[2][2][2];
+    static_assert(NW == 2 || NW == 4, "NW must be 2 or 4");
+    constexpr int NP = 16 / NW;
+    __shared__ float s_max[2][2][NW];
+    __shared__ int s_sum[2][2][NW];
     const int tok = a.m0 + static_cast<int>(blockIdx.x);
     if (tok >= a.M) return;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -357,48 +360,62 @@ __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArg
     const uint16_t* xb = static_cast<const uint16_t*>(a.x) + src;
     const bool has_u = (a.xu_q != nullptr);
 
-    u32x2 rx[8];
+    u32x2 rx[NP];
 #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-        const int kb = wave + 2 * p;
-        if (kb < n_kb) rx[p] = *gl(reinterpret_cast<const u32x2*>(xb + kb * 128 + 4 * lane));
+    for (int p = 0; p < NP; ++p) {
+        const int kb = wave + NW * p;
+        if (kb < n_kb) rx[p] = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x2*>(xb + kb * 128 + 4 * lane)));
     }
+
+    float* prev_xsm = nullptr;
+    int prev_dst = -1, prev_sb = 0, prev_mi = 0;
+    float prev_sc = 0.f;
 
     auto emit_one = [&](const __half* suh, long long e_off, int8_t* xq, float* xsc, float* xsm,
                         int dst_r, int sb, int m_idx) {
         const long long dst = static_cast<long long>(dst_r) * a.K;
-        float reg[8][4], mg = 0.f;
+        float reg[NP][4], mg = 0.f;
+        float sv_cur[4];
+        if (wave < n_kb) load4_f16(suh, e_off + wave * 128 + 4 * lane, sv_cur);
 #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            const int kb = wave + 2 * p;
+        for (int p = 0; p < NP; ++p) {
+            const int kb = wave + NW * p;
             if (kb < n_kb) {
-                const int col = kb * 128 + 4 * lane;
-                float sv[4];
-                load4_f16(suh, e_off + col, sv);
+                float sv_nxt[4];
+                if (p + 1 < NP && kb + NW < n_kb) {
+                    load4_f16(suh, e_off + (kb + NW) * 128 + 4 * lane, sv_nxt);
+                }
                 float v[4] = {
-                    __uint_as_float((rx[p][0] & 0xffffu) << 16) * sv[0],
-                    __uint_as_float(rx[p][0] & 0xffff0000u) * sv[1],
-                    __uint_as_float((rx[p][1] & 0xffffu) << 16) * sv[2],
-                    __uint_as_float(rx[p][1] & 0xffff0000u) * sv[3],
+                    __uint_as_float((rx[p][0] & 0xffffu) << 16) * sv_cur[0],
+                    __uint_as_float(rx[p][0] & 0xffff0000u) * sv_cur[1],
+                    __uint_as_float((rx[p][1] & 0xffffu) << 16) * sv_cur[2],
+                    __uint_as_float(rx[p][1] & 0xffff0000u) * sv_cur[3],
                 };
                 fwht128(v, lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    reg[p][j] = v[j] * kHadScale;
-                    mg = fmaxf(mg, fabsf(reg[p][j]));
+                    reg[p][j] = v[j];
+                    mg = fmaxf(mg, fabsf(v[j]));
+                    if (p + 1 < NP) sv_cur[j] = sv_nxt[j];
                 }
             }
         }
         mg = wave_max_f32(mg);
         if (lane == 0) s_max[sb][m_idx][wave] = mg;
         lds_barrier();
-        const float am = fmaxf(s_max[sb][m_idx][0], s_max[sb][m_idx][1]);
-        const float sc = am > 0.f ? (am * (1.f / 127.f)) : 0.f;
+        if (prev_dst >= 0 && wave == 0 && lane == 0) {
+            int psum = s_sum[prev_sb][prev_mi][0] + s_sum[prev_sb][prev_mi][1];
+            if constexpr (NW == 4) psum += s_sum[prev_sb][prev_mi][2] + s_sum[prev_sb][prev_mi][3];
+            prev_xsm[prev_dst] = prev_sc * static_cast<float>(psum);
+        }
+        float am = fmaxf(s_max[sb][m_idx][0], s_max[sb][m_idx][1]);
+        if constexpr (NW == 4) am = fmaxf(am, fmaxf(s_max[sb][m_idx][2], s_max[sb][m_idx][3]));
+        const float sc = am > 0.f ? (am * (kHadScale * (1.f / 127.f))) : 0.f;
         const float inv = am > 0.f ? (127.f / am) : 0.f;
         int qs = 0;
 #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            const int kb = wave + 2 * p;
+        for (int p = 0; p < NP; ++p) {
+            const int kb = wave + NW * p;
             if (kb < n_kb) {
                 const long long col = static_cast<long long>(kb) * 128 + 4 * lane;
                 __builtin_nontemporal_store(quant4_i8(reg[p], inv, qs), reinterpret_cast<uint32_t*>(xq + dst + col));
@@ -406,11 +423,8 @@ __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArg
         }
         qs = wave_sum_i32(qs);
         if (lane == 0) s_sum[sb][m_idx][wave] = qs;
-        lds_barrier();
-        if (wave == 0 && lane == 0) {
-            xsc[dst_r] = sc;
-            xsm[dst_r] = sc * static_cast<float>(s_sum[sb][m_idx][0] + s_sum[sb][m_idx][1]);
-        }
+        if (wave == 0 && lane == 0) xsc[dst_r] = sc;
+        prev_xsm = xsm; prev_dst = dst_r; prev_sb = sb; prev_mi = m_idx; prev_sc = sc;
     };
 
     int iter = 0;
@@ -424,6 +438,14 @@ __device__ __forceinline__ void moe_rot_in_tok_body(const Exl3W4A8MoeRotInTokArg
         const long long e_off = static_cast<long long>(e) * a.K;
         emit_one(a.suh_g, e_off, a.xg_q, a.xg_scale, a.xg_sum, dst_r, sb, 0);
         if (has_u) emit_one(a.suh_u, e_off, a.xu_q, a.xu_scale, a.xu_sum, dst_r, sb, 1);
+    }
+    if (prev_dst >= 0) {
+        lds_barrier();
+        if (wave == 0 && lane == 0) {
+            int psum = s_sum[prev_sb][prev_mi][0] + s_sum[prev_sb][prev_mi][1];
+            if constexpr (NW == 4) psum += s_sum[prev_sb][prev_mi][2] + s_sum[prev_sb][prev_mi][3];
+            prev_xsm[prev_dst] = prev_sc * static_cast<float>(psum);
+        }
     }
 }
 
@@ -472,7 +494,7 @@ __device__ __forceinline__ void moe_silu_rot_in_body(const Exl3W4A8MoeSiluRotArg
                 for (int j = 0; j < 4; ++j) v[j] = swiglu_act(gv[j], uv[j], a.limit, a.act_mode) * sv[j];
                 fwht128(v, lane);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) { reg[c][j] = v[j] * kHadScale; amax = fmaxf(amax, fabsf(reg[c][j])); }
+                for (int j = 0; j < 4; ++j) { reg[c][j] = v[j]; amax = fmaxf(amax, fabsf(v[j])); }
             }
         }
     } else {
@@ -484,11 +506,11 @@ __device__ __forceinline__ void moe_silu_rot_in_body(const Exl3W4A8MoeSiluRotArg
             for (int j = 0; j < 4; ++j) v[j] = swiglu_act(gv[j], uv[j], a.limit, a.act_mode) * sv[j];
             fwht128(v, lane);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(v[j] * kHadScale));
+            for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(v[j]));
         }
     }
     amax = wave_max_f32(amax);
-    const float sc = amax > 0.f ? (amax * (1.f / 127.f)) : 0.f, inv = amax > 0.f ? (127.f / amax) : 0.f;
+    const float sc = amax > 0.f ? (amax * (kHadScale * (1.f / 127.f))) : 0.f, inv = amax > 0.f ? (127.f / amax) : 0.f;
     int qs = 0;
     if (chunks <= 4) {
 #pragma unroll
@@ -502,8 +524,7 @@ __device__ __forceinline__ void moe_silu_rot_in_body(const Exl3W4A8MoeSiluRotArg
 #pragma unroll
             for (int j = 0; j < 4; ++j) v[j] = swiglu_act(gv[j], uv[j], a.limit, a.act_mode) * sv[j];
             fwht128(v, lane);
-            float o4[4] = {v[0] * kHadScale, v[1] * kHadScale, v[2] * kHadScale, v[3] * kHadScale};
-            *reinterpret_cast<uint32_t*>(a.dst_q + base + col) = quant4_i8(o4, inv, qs);
+            *reinterpret_cast<uint32_t*>(a.dst_q + base + col) = quant4_i8(v, inv, qs);
         }
     }
     qs = wave_sum_i32(qs);

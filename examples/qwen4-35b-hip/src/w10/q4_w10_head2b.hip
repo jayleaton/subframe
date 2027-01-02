@@ -16,27 +16,64 @@
 
 namespace {
 
+/* Direct single-pass EXL3 trellis decode + N-FWHT for one 128-row K-group (128x less HBM than eye*W!). */
+template <int K2>
 __global__ void __launch_bounds__(256)
-q4_w10_fill_eye16_k(__half *__restrict__ eye, uint32_t K, uint32_t col_start) {
-    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
-    if (idx >= 16u * K) return;
-    const uint32_t r = idx / K;
-    const uint32_t c = idx % K;
-    eye[idx] = __float2half_rn((c == col_start + r) ? 1.0f : 0.0f);
+q4_w10_dequant_group128_k(
+    const uint32_t *__restrict__ T, float *__restrict__ d_w,
+    uint32_t g, uint32_t N, long long stride_k, long long stride_nb
+) {
+#if TF_DEVICE_WMMA_GFX12
+    constexpr int TW = 4 * K2;
+    const uint32_t nb = blockIdx.x;
+    const uint32_t kt_sub = blockIdx.y;
+    const int wave = (int)(threadIdx.x >> 5u);
+    const int lane = (int)(threadIdx.x & 31u);
+    __shared__ uint32_t ws[8][64];
+    __shared__ float s_blk[16][128];
+
+    const uint32_t kt = g * 8u + kt_sub;
+    const uint32_t *tile = T + (size_t)nb * (size_t)stride_nb + (size_t)kt * (size_t)stride_k + (size_t)wave * (size_t)TW;
+    for (int i = lane; i < TW; i += 32) ws[wave][i] = tile[i];
+    __builtin_amdgcn_wave_barrier();
+
+    const tf::exl3::CompactWin<K2> win(lane);
+    const tf::exl3::f16x8 b = tf::exl3::decode_tile_b<K2>(ws[wave], win);
+    const int col16 = wave * 16 + (lane & 15);
+    const int r_base = (lane >> 4) * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s_blk[r_base + i][col16] = static_cast<float>(b[i]);
+    tf_exl3::lds_barrier();
+
+    const uint32_t col = nb * 128u + (uint32_t)(lane * 4);
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint32_t r = (uint32_t)(wave + pass * 8);
+        float v[4];
+        const float4 q = *reinterpret_cast<const float4 *>(&s_blk[r][lane * 4]);
+        v[0] = q.x; v[1] = q.y; v[2] = q.z; v[3] = q.w;
+        tf_exl3::fwht128(v, lane);
+        const float4 o = make_float4(v[0] * tf_exl3::kHadScale, v[1] * tf_exl3::kHadScale,
+                                     v[2] * tf_exl3::kHadScale, v[3] * tf_exl3::kHadScale);
+        *reinterpret_cast<float4 *>(d_w + (size_t)(kt_sub * 16u + r) * N + col) = o;
+    }
+#else
+    (void)T; (void)d_w; (void)g; (void)N; (void)stride_k; (void)stride_nb;
+    __builtin_trap();
+#endif
 }
 
-__global__ void __launch_bounds__(256)
-q4_w10_fill_ones_h_k(__half *__restrict__ dst, uint32_t N) {
-    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
-    if (idx < N) dst[idx] = __float2half_rn(1.0f);
-}
-
-__global__ void __launch_bounds__(256)
-q4_w10_scale_w_svh_k(float *__restrict__ w, const __half *__restrict__ svh, uint32_t N) {
-    const uint32_t j = blockIdx.x * 256u + threadIdx.x;
-    if (j >= N) return;
-    const float s = __half2float(svh[j]);
-    for (uint32_t i = 0u; i < 128u; ++i) w[(size_t)i * N + j] *= s;
+static inline void q4_launch_dequant_group128(
+    uint32_t k2, const uint32_t *T, float *d_w, uint32_t g, uint32_t N,
+    long long stride_k, long long stride_nb, dim3 grid, hipStream_t s
+) {
+    switch (k2) {
+        case 8u:  q4_w10_dequant_group128_k<8><<<grid, 256u, 0, s>>>(T, d_w, g, N, stride_k, stride_nb); break;
+        case 10u: q4_w10_dequant_group128_k<10><<<grid, 256u, 0, s>>>(T, d_w, g, N, stride_k, stride_nb); break;
+        case 12u: q4_w10_dequant_group128_k<12><<<grid, 256u, 0, s>>>(T, d_w, g, N, stride_k, stride_nb); break;
+        case 16u: q4_w10_dequant_group128_k<16><<<grid, 256u, 0, s>>>(T, d_w, g, N, stride_k, stride_nb); break;
+        default: break;
+    }
 }
 
 __device__ __forceinline__ uint16_t q4_f32_to_f16_ftz(float f) {
@@ -176,15 +213,6 @@ q4_w10_head_list_topk_k(
     }
 }
 
-__global__ void __launch_bounds__(256)
-q4_w10_mm16_norot_k8(const tf_exl3::Exl3MmArgs a) { tf_exl3::mm16_body<8, false, 4>(a, (int)blockIdx.x); }
-__global__ void __launch_bounds__(256)
-q4_w10_mm16_norot_k10(const tf_exl3::Exl3MmArgs a) { tf_exl3::mm16_body<10, false, 4>(a, (int)blockIdx.x); }
-__global__ void __launch_bounds__(256)
-q4_w10_mm16_norot_k12(const tf_exl3::Exl3MmArgs a) { tf_exl3::mm16_body<12, false, 4>(a, (int)blockIdx.x); }
-__global__ void __launch_bounds__(256)
-q4_w10_mm16_norot_k16(const tf_exl3::Exl3MmArgs a) { tf_exl3::mm16_body<16, false, 4>(a, (int)blockIdx.x); }
-
 template <int K2>
 __global__ void __launch_bounds__(256)
 q4_w10_mm16_list_k(const tf_exl3::Exl3MmArgs a, const int *__restrict__ list) {
@@ -201,16 +229,6 @@ q4_w10_mm32_list_k(const tf_exl3::Exl3MmArgs a, const int *__restrict__ list) {
     tf_exl3::mm32_body<K2, false, 4>(a, blk);
 }
 
-static inline void q4_launch_mm16_norot(uint32_t k2, const tf_exl3::Exl3MmArgs &a, dim3 grid, hipStream_t s) {
-    switch (k2) {
-        case 8u:  q4_w10_mm16_norot_k8<<<grid, 256u, 0, s>>>(a); break;
-        case 10u: q4_w10_mm16_norot_k10<<<grid, 256u, 0, s>>>(a); break;
-        case 12u: q4_w10_mm16_norot_k12<<<grid, 256u, 0, s>>>(a); break;
-        case 16u: q4_w10_mm16_norot_k16<<<grid, 256u, 0, s>>>(a); break;
-        default: break;
-    }
-}
-
 static inline void q4_launch_mm_list(
     uint32_t k2, uint32_t cnt, const tf_exl3::Exl3MmArgs &a, const int *list, uint32_t grid_n, hipStream_t s
 ) {
@@ -223,11 +241,12 @@ static inline void q4_launch_mm_list(
             default: break;
         }
     } else {
+        dim3 g(grid_n, 1u, (cnt + 31u) >> 5u);
         switch (k2) {
-            case 8u:  q4_w10_mm32_list_k<8><<<grid_n, 256u, 0, s>>>(a, list); break;
-            case 10u: q4_w10_mm32_list_k<10><<<grid_n, 256u, 0, s>>>(a, list); break;
-            case 12u: q4_w10_mm32_list_k<12><<<grid_n, 256u, 0, s>>>(a, list); break;
-            case 16u: q4_w10_mm32_list_k<16><<<grid_n, 256u, 0, s>>>(a, list); break;
+            case 8u:  q4_w10_mm32_list_k<8><<<g, 256u, 0, s>>>(a, list); break;
+            case 10u: q4_w10_mm32_list_k<10><<<g, 256u, 0, s>>>(a, list); break;
+            case 12u: q4_w10_mm32_list_k<12><<<g, 256u, 0, s>>>(a, list); break;
+            case 16u: q4_w10_mm32_list_k<16><<<g, 256u, 0, s>>>(a, list); break;
             default: break;
         }
     }
@@ -292,17 +311,16 @@ int q4_w10_head_screen_build(
     const size_t s2b_b    = (size_t)(K >> 7u) * N * 2u;
     const size_t xh_b     = (size_t)max_rows * K * 2u;
     const size_t yf_b     = (size_t)32u * N * sizeof(float);
-    const size_t bmax_b   = (size_t)32u * nb * sizeof(float);
+    const size_t bmax_b   = (size_t)64u * nb * sizeof(float);
     const size_t bub4_b   = (size_t)32u * nb * 4u * sizeof(float);
     const size_t xst_b    = (size_t)(32u + 32u * (K >> 5u)) * sizeof(float);
-    const size_t list_b   = (size_t)32u * 64u * sizeof(int);
+    const size_t list_b   = (size_t)64u * 64u * sizeof(int);
     const size_t best_b   = (size_t)32u * sizeof(float);
     const size_t kreq_b   = (size_t)32u * sizeof(int);
     const size_t ns2_b    = (size_t)nb;
     const size_t surv_b   = (size_t)nb * sizeof(int);
     const size_t flg_b    = 2u * sizeof(unsigned);
 
-    __half *d_eye = nullptr, *d_ones = nullptr;
     float *d_w = nullptr, *d_wsq = nullptr;
     auto am = [](auto **p, size_t b) { return hipMalloc((void **)p, b) == hipSuccess; };
     if (!am(&out->codes4, c4_b) || !am(&out->scales4, s4_b)
@@ -316,11 +334,8 @@ int q4_w10_head_screen_build(
         || !am(&out->local_best, best_b) || !am(&out->k_req, kreq_b)
         || !am(&out->need_s2, ns2_b) || !am(&out->surv_list, surv_b)
         || !am(&out->flags, flg_b)
-        || !am(&d_eye, (size_t)16u * K * 2u) || !am(&d_ones, (size_t)N * 2u)
         || !am(&d_w, (size_t)128u * N * sizeof(float))
         || !am(&d_wsq, (size_t)3u * N * sizeof(float))) {
-        if (d_eye)  (void)hipFree(d_eye);
-        if (d_ones) (void)hipFree(d_ones);
         if (d_w)    (void)hipFree(d_w);
         if (d_wsq)  (void)hipFree(d_wsq);
         q4_w10_head_screen_free(out);
@@ -328,31 +343,14 @@ int q4_w10_head_screen_build(
     }
 
     (void)hipMemsetAsync(out->flags, 0, flg_b, stream);
-    q4_w10_fill_ones_h_k<<<(N + 255u) / 256u, 256u, 0, stream>>>(d_ones, N);
 
     const uint32_t G = K >> 7u;
+    const long long stride_k = (long long)((N / 4u) * halves);
+    const long long stride_nb = (long long)(32u * halves);
     for (uint32_t g = 0u; g < G; ++g) {
-        for (uint32_t r0 = 0u; r0 < 128u; r0 += 16u) {
-            q4_w10_fill_eye16_k<<<(16u * K + 255u) / 256u, 256u, 0, stream>>>(d_eye, K, g * 128u + r0);
-            tf_exl3::Exl3MmArgs ma{};
-            ma.x[0] = d_eye;
-            ma.suh[0] = nullptr;
-            ma.T[0] = (const uint32_t *)trellis;
-            ma.stride_k[0] = (long long)((N / 4u) * halves);
-            ma.stride_nb[0] = (long long)(32u * halves);
-            ma.svh[0] = d_ones; /* unscaled rotated columns for certified enorm bounds */
-            ma.y[0] = d_w + (size_t)r0 * N;
-            ma.N[0] = (int)N;
-            ma.nb_prefix[0] = 0;
-            ma.nb_prefix[1] = (int)nb;
-            ma.x_kind = 1;
-            ma.y_kind = 0;
-            ma.M = 16;
-            ma.K = (int)K;
-            ma.SK = 1;
-            ma.count = 1;
-            q4_launch_mm16_norot(halves, ma, dim3(nb, 1u, 1u), stream);
-        }
+        q4_launch_dequant_group128(
+            halves, (const uint32_t *)trellis, d_w, g, N, stride_k, stride_nb, dim3(nb, 8u, 1u), stream
+        );
         tf_exl3::HeadScreenPackArgs pa{};
         pa.w = d_w;
         pa.svh = (const __half *)svh;
@@ -366,17 +364,12 @@ int q4_w10_head_screen_build(
         pa.g = (int)g;
         pa.n_groups = (int)G;
         pa.N = (int)N;
-        tf_exl3_head_screen_pack<<<nb, 128u, 0, stream>>>(pa);
-
-        q4_w10_scale_w_svh_k<<<(N + 255u) / 256u, 256u, 0, stream>>>(d_w, (const __half *)svh, N);
-        tf_exl3_head_screen_2b_pack<<<nb, 128u, 0, stream>>>(
-            d_w, (tf_exl3::u32x4 *)out->codes2b, (__half *)out->scales2b, (int)g, (int)N
+        tf_exl3_head_screen_pack_all<<<nb, 128u, 0, stream>>>(
+            pa, (tf_exl3::u32x4 *)out->codes2b, (__half *)out->scales2b
         );
     }
 
     const hipError_t e = hipStreamSynchronize(stream);
-    (void)hipFree(d_eye);
-    (void)hipFree(d_ones);
     (void)hipFree(d_w);
     (void)hipFree(d_wsq);
     if (e != hipSuccess) {
@@ -517,8 +510,8 @@ int q4_w10_head_screen_draft_topk(
         x_bf16, (const __half *)h->suh, (__half *)h->xh, K, rows
     );
 
-    for (uint32_t r0 = 0u; r0 < rows; r0 += 32u) {
-        const uint32_t cnt = (rows - r0 < 32u) ? (rows - r0) : 32u;
+    for (uint32_t r0 = 0u; r0 < rows; r0 += 64u) {
+        const uint32_t cnt = (rows - r0 < 64u) ? (rows - r0) : 64u;
         const __half *xh_c = (const __half *)h->xh + (size_t)r0 * K;
 
         tf_exl3::HeadScreen2bArgs a{};
@@ -529,7 +522,8 @@ int q4_w10_head_screen_draft_topk(
         if (cnt == 1u)       tf_exl3_head_screen_2b_m1<<<nb_grid, 128u, 0, stream>>>(a);
         else if (cnt <= 4u)  tf_exl3_head_screen_2b_m4<<<nb_grid, 128u, 0, stream>>>(a);
         else if (cnt <= 16u) tf_exl3_head_screen_2b_w12_m16<<<nb_grid, 128u, 0, stream>>>(a);
-        else                 tf_exl3_head_screen_2b_w12_m32<<<nb_grid, 128u, 0, stream>>>(a);
+        else if (cnt <= 32u) tf_exl3_head_screen_2b_w12_m32<<<nb_grid, 128u, 0, stream>>>(a);
+        else                 tf_exl3_head_screen_2b_w12_m64<<<nb_grid, 256u, 0, stream>>>(a);
 
         tf_exl3_head_screen_pick<<<cnt, 512u, 0, stream>>>(h->bmax, h->list, (int)nb_grid, kDraftHot);
         q4_w10_dedup_list_k<<<1u, 256u, 0, stream>>>(h->list, h->uniq_list, (int)(cnt * kDraftHot), (int)nb, head_blks, tail_blk0);

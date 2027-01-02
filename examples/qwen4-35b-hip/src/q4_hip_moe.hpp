@@ -6,6 +6,7 @@
 #define Q4_HIP_MOE_HPP
 
 #include "q4_hip_moe_prefill.hpp"
+#include "q4_hip_sh_w128.hpp"
 
 template <int K_BITS, int NT, int WAVES_K>
 static __device__ __forceinline__ void q4_moe_stream_nt(
@@ -254,11 +255,11 @@ static inline void q4_launch_moe_layer(
         if (M <= 64u && moe.router257.w != nullptr) {
 #ifdef Q4_ENABLE_TP2
             q4_project<1>(x_bf16, moe.router257, router_logits, xh_scratch, M, stream);
-#else
-            q4_w10_router257_wmma(x_bf16, moe.router257.w, moe.router257.kind == Q4_PROJ_F16,
-                                  router_logits, M, D, w10, stream);
-#endif
             q4_w10_moe_decode_verify(router_logits, x_bf16, &moe.w10, y_out, is_tp2, M, D, num_experts, 8u, w10, stream);
+#else
+            q4_w10_moe_router_verify(moe.router257.w, moe.router257.kind == Q4_PROJ_F16, router_logits,
+                                     x_bf16, &moe.w10, y_out, is_tp2, M, D, num_experts, 8u, w10, stream);
+#endif
             return;
         }
         uint32_t wts_stride = 8u;
@@ -278,6 +279,10 @@ static inline void q4_launch_moe_layer(
             q4_project<1>(x_bf16, moe.sh_gate, sh_gate_f32, xh_scratch, M, stream);
             q4_router_topk8_kernel<0><<<M, 32, 0, stream>>>(router_logits, top_ids, top_w, M, num_experts);
         }
+        const bool use_sh_w128 = (moe.sh_gate_w128.kind == Q4_PROJ_INT8_W128_TILED
+            && moe.sh_up_w128.kind == Q4_PROJ_INT8_W128_TILED
+            && moe.sh_down_w128.kind == Q4_PROJ_INT8_W128_TILED
+            && (inter & 127u) == 0u && (D & 127u) == 0u);
         q4_w10_w4a8_moe_prefill(
             x_bf16, top_ids, top_w, sh_gate_f32, wts_stride,
             moe.exp_gate_trellis, moe.exp_gate_suh, moe.exp_gate_svh,
@@ -289,7 +294,9 @@ static inline void q4_launch_moe_layer(
             moe.sh_down_proj.w, moe.sh_down_proj.suh, moe.sh_down_proj.svh,
             moe.w10.sh_gu_halves, moe.w10.sh_dn_halves,
             y_out, is_tp2, hc_h, hc_inj, hc_part_sq, h_rs, h_ss,
-            M, D, inter, num_experts, w10, stream
+            M, D, inter, num_experts, w10, stream,
+            use_sh_w128 ? q4_w128_shared_expert_prefill_cb : nullptr,
+            use_sh_w128 ? (const void *)&moe : nullptr
         );
         return;
     }

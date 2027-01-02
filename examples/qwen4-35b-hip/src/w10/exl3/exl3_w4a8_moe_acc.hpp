@@ -71,6 +71,7 @@ struct Exl3W4A8MoeCombineI32Args {
     int h_row_stride;
     int h_stream_stride;
     int slice_idx;
+    int reuse_mode;  // 0: legacy (nb0+nb_slice<nb_d), >0: zero slab for reuse, <0: skip zeroing
 };
 
 // Deterministic fixed-point int32 atomic-accumulating MoE Down into L3-pinned slab acc[nb_loc][M][128] (2 WGs/CU).
@@ -198,7 +199,7 @@ __device__ __forceinline__ void w4a8_moe_combine_hc_i32_body(const Exl3W4A8MoeCo
     const int row = a.m0 + static_cast<int>(blockIdx.y);
     if (nb_loc >= a.nb_slice || row >= a.M) return;
     const int nb = a.nb0 + nb_loc, nb_d = a.D >> 7, col = nb * 128 + 4 * lane;
-    const bool has_next_slice = (a.nb0 + a.nb_slice < nb_d);
+    const bool has_next_slice = (a.reuse_mode > 0) ? true : ((a.reuse_mode < 0) ? false : (a.nb0 + a.nb_slice < nb_d));
 
     const long long row_id = static_cast<long long>(nb_loc) * a.M + row;
     const long long aoff = row_id * 128 + 4 * lane;

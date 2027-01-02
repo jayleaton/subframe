@@ -40,6 +40,10 @@ typedef struct Q4PlePool {
     const uint8_t  *pf_mmap;
     uint64_t        pf_file_size;
     int             pf_fd;
+    char          **evict_paths;
+    uint32_t        evict_count;
+    _Atomic int     evict_claimed;
+    _Atomic int     evict_done;
     pthread_mutex_t mu;
     pthread_cond_t  cv_work;
     pthread_cond_t  cv_done;
@@ -72,8 +76,42 @@ static uint64_t q4_read_mem_available_bytes(void) {
     return avail_kb * 1024ull;
 }
 
+static void q4_evict_shard_paths(char **paths, uint32_t count) {
+#ifdef POSIX_FADV_DONTNEED
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (paths[i] == NULL) continue;
+        int fd = open(paths[i], O_RDONLY);
+        if (fd >= 0) {
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            close(fd);
+        }
+    }
+#else
+    (void)paths;
+    (void)count;
+#endif
+}
+
 static void *q4_ple_prefetch_main(void *arg) {
     Q4PlePool *p = (Q4PlePool *)arg;
+    /* Defer shard eviction & PLE warming while draft_load / warmup / PLE gather owns NVMe. */
+    while (atomic_load_explicit(&p->pf_busy, memory_order_acquire)
+           && !atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) {
+        usleep(2000);
+    }
+    if (atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) return NULL;
+    /* Evict GPU weight shards asynchronously before warming PLE so cold boot doesn't stall. */
+    if (p->evict_count > 0u) {
+        if (atomic_exchange_explicit(&p->evict_claimed, 1, memory_order_acq_rel) == 0) {
+            q4_evict_shard_paths(p->evict_paths, p->evict_count);
+            atomic_store_explicit(&p->evict_done, 1, memory_order_release);
+        } else {
+            while (!atomic_load_explicit(&p->evict_done, memory_order_acquire)
+                   && !atomic_load_explicit(&p->pf_stop, memory_order_relaxed)) {
+                usleep(2000);
+            }
+        }
+    }
     uint8_t *buf = (uint8_t *)malloc((size_t)Q4_PLE_PF_CHUNK);
     if (buf == NULL) return NULL;
     const long pg = sysconf(_SC_PAGESIZE);
@@ -123,21 +161,31 @@ static void *q4_ple_prefetch_main(void *arg) {
     return NULL;
 }
 
+static inline uint64_t q4_ple_row_offset(const Q4StIndex *idx, uint64_t row, uint64_t row_bytes) {
+    const uint32_t ns = idx->ple_num_shards;
+    uint32_t sid = 0u;
+    if (ns > 1u) {
+        uint32_t lo = 0u, hi = ns - 1u;
+        while (lo < hi) {
+            uint32_t mid = (lo + hi + 1u) >> 1u;
+            if (row >= idx->ple_shards[mid].row_start) lo = mid;
+            else hi = mid - 1u;
+        }
+        sid = lo;
+    }
+    const uint64_t local = row - idx->ple_shards[sid].row_start;
+    if (local < idx->ple_shards[sid].num_rows) {
+        return idx->ple_shards[sid].file_offset + local * row_bytes;
+    }
+    return UINT64_MAX;
+}
+
 static inline void q4_ple_read_one(
     const Q4StIndex *idx, uint64_t row, uint32_t dim, uint16_t *dst
 ) {
     const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
-    uint64_t per_shard = idx->ple_shards[0].num_rows;
-    uint32_t sid = (per_shard > 0ull) ? (uint32_t)(row / per_shard) : 0u;
-    if (sid >= idx->ple_num_shards) sid = idx->ple_num_shards - 1u;
-    while (sid > 0u && row < idx->ple_shards[sid].row_start) --sid;
-    while (sid + 1u < idx->ple_num_shards
-           && row >= idx->ple_shards[sid].row_start + idx->ple_shards[sid].num_rows) {
-        ++sid;
-    }
-    uint64_t local = row - idx->ple_shards[sid].row_start;
-    if (local < idx->ple_shards[sid].num_rows) {
-        uint64_t off = idx->ple_shards[sid].file_offset + local * (uint64_t)row_bytes;
+    const uint64_t off = q4_ple_row_offset(idx, row, (uint64_t)row_bytes);
+    if (off != UINT64_MAX) {
         if (idx->ple_mmap != NULL && off + (uint64_t)row_bytes <= idx->ple_file_size) {
             memcpy(dst, idx->ple_mmap + off, row_bytes);
             return;
@@ -157,6 +205,37 @@ static inline void q4_ple_read_one(
         }
     }
     memset(dst, 0, row_bytes);
+}
+
+static inline void q4_ple_read_range(
+    const Q4StIndex *idx, const uint32_t *row_ids, uint32_t i0, uint32_t i1,
+    uint32_t dim, uint16_t *dst
+) {
+    const size_t row_bytes = (size_t)dim * sizeof(uint16_t);
+    if (idx->ple_mmap != NULL) {
+        const uint8_t *base = idx->ple_mmap;
+        const uint64_t fsz = idx->ple_file_size;
+        const uint32_t pf_dist = 8u;
+        for (uint32_t i = i0; i < i1; ++i) {
+            if (i + pf_dist < i1) {
+                const uint64_t poff = q4_ple_row_offset(idx, (uint64_t)row_ids[i + pf_dist], (uint64_t)row_bytes);
+                if (poff != UINT64_MAX && poff + (uint64_t)row_bytes <= fsz) {
+                    __builtin_prefetch(base + poff, 0, 0);
+                    __builtin_prefetch(base + poff + 128u, 0, 0);
+                }
+            }
+            const uint64_t off = q4_ple_row_offset(idx, (uint64_t)row_ids[i], (uint64_t)row_bytes);
+            if (off != UINT64_MAX && off + (uint64_t)row_bytes <= fsz) {
+                memcpy(dst + (size_t)i * dim, base + off, row_bytes);
+            } else {
+                memset(dst + (size_t)i * dim, 0, row_bytes);
+            }
+        }
+        return;
+    }
+    for (uint32_t i = i0; i < i1; ++i) {
+        q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
+    }
 }
 
 static void *q4_ple_worker_main(void *arg) {
@@ -184,9 +263,7 @@ static void *q4_ple_worker_main(void *arg) {
             if (i0 >= total) break;
             uint32_t i1 = i0 + Q4_PLE_BLOCK;
             if (i1 > total) i1 = total;
-            for (uint32_t i = i0; i < i1; ++i) {
-                q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst + (size_t)i * dim);
-            }
+            q4_ple_read_range(idx, row_ids, i0, i1, dim, dst);
         }
 
         pthread_mutex_lock(&p->mu);
@@ -263,9 +340,17 @@ void q4_ple_prefetch_start(Q4StIndex *idx) {
     }
 }
 
+void q4_ple_prefetch_pause(const Q4StIndex *idx, int pause) {
+    if (idx == NULL || idx->ple_pool == NULL) return;
+    Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
+    atomic_store_explicit(&p->pf_busy, pause ? 1 : 0, memory_order_release);
+}
+
 void q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir) {
     if (idx == NULL) return;
+#ifdef Q4_ENABLE_TP2
     for (uint32_t i = 0u; i < idx->num_entries; ++i) free(idx->entries[i].name);
+#endif
     free(idx->entries);
     idx->entries = NULL;
     idx->num_entries = 0u;
@@ -273,17 +358,36 @@ void q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir) {
     free(idx->buckets);
     idx->buckets = NULL;
     idx->bucket_mask = 0u;
+    Q4PlePool *pool = (Q4PlePool *)idx->ple_pool;
+    char **deferred = NULL;
+    uint32_t def_n = 0u;
+    if (pool != NULL && model_dir != NULL && idx->num_shards > 0u) {
+        deferred = (char **)calloc(idx->num_shards, sizeof(char *));
+    }
     for (uint32_t i = 0u; i < idx->num_shards; ++i) {
         sf_mmap_close(&idx->shards[i].mmap);
+#ifndef Q4_ENABLE_TP2
+        if (idx->shards[i].fd >= 0) { close(idx->shards[i].fd); idx->shards[i].fd = -1; }
+        free(idx->shards[i].name_arena);
+        idx->shards[i].name_arena = NULL;
+#endif
 #ifdef POSIX_FADV_DONTNEED
         if (model_dir != NULL && idx->shards[i].filename != NULL) {
             char spath[1024];
             int n = snprintf(spath, sizeof(spath), "%s/%s", model_dir, idx->shards[i].filename);
             if (n > 0 && (size_t)n < sizeof(spath)) {
-                int fd = open(spath, O_RDONLY);
-                if (fd >= 0) {
-                    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-                    close(fd);
+                if (deferred != NULL) {
+                    char *dup = (char *)malloc((size_t)n + 1u);
+                    if (dup != NULL) {
+                        memcpy(dup, spath, (size_t)n + 1u);
+                        deferred[def_n++] = dup;
+                    }
+                } else {
+                    int fd = open(spath, O_RDONLY);
+                    if (fd >= 0) {
+                        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                        close(fd);
+                    }
                 }
             }
         }
@@ -291,6 +395,16 @@ void q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir) {
         (void)model_dir;
 #endif
         free(idx->shards[i].filename);
+    }
+    if (deferred != NULL) {
+        if (def_n > 0u) {
+            pool->evict_paths = deferred;
+            pool->evict_count = def_n;
+            atomic_store_explicit(&pool->evict_claimed, 0, memory_order_relaxed);
+            atomic_store_explicit(&pool->evict_done, 0, memory_order_relaxed);
+        } else {
+            free(deferred);
+        }
     }
     free(idx->shards);
     idx->shards = NULL;
@@ -304,6 +418,12 @@ void q4_ple_pool_destroy(Q4StIndex *idx) {
         atomic_store_explicit(&p->pf_stop, 1, memory_order_relaxed);
         for (uint32_t i = 0u; i < p->pf_started; ++i) {
             pthread_join(p->pf_threads[i], NULL);
+        }
+        if (p->evict_paths != NULL) {
+            for (uint32_t i = 0u; i < p->evict_count; ++i) free(p->evict_paths[i]);
+            free(p->evict_paths);
+            p->evict_paths = NULL;
+            p->evict_count = 0u;
         }
         q4_st_gather_ple_wait(idx);
         pthread_mutex_lock(&p->mu);
@@ -343,10 +463,8 @@ void q4_st_gather_ple_start(
         return;
     }
     Q4PlePool *p = (Q4PlePool *)idx->ple_pool;
-    if (p == NULL || total_heads < 16u) {
-        for (uint32_t i = 0u; i < total_heads; ++i) {
-            q4_ple_read_one(idx, (uint64_t)row_ids[i], dim, dst_bf16 + (size_t)i * dim);
-        }
+    if (p == NULL || total_heads <= 128u) {
+        q4_ple_read_range(idx, row_ids, 0u, total_heads, dim, dst_bf16);
         return;
     }
     pthread_mutex_lock(&p->mu);

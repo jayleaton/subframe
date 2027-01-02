@@ -18,6 +18,10 @@ struct Exl3MmArgs {
     void* y[4];
     float* z;
     unsigned int* flags;
+    float* bmax_out;
+    uint32_t* bidx_out;
+    double* bsum_out;
+    int skip_y_store;
     int N[4];
     int nb_prefix[5];
     int x_kind;

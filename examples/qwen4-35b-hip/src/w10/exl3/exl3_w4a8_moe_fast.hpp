@@ -32,10 +32,10 @@ __device__ __forceinline__ i32x2 w4a8_moe_decode_mirror(const uint32_t* tw, cons
         const uint32_t* tp = tw + h0;
         const uint32_t r0 = tp[0], r1 = tp[1], r2 = tp[2], r3 = tp[3], r4 = tp[4], r5 = tp[5];
         const bool c1 = (o0 >= 24), c2 = (o0 >= 16), c3 = (o0 >= 8);
-        p[0] = decode_pair_s<D>(__builtin_amdgcn_alignbit(r0, o0 ? r1 : r0, (32 - o0) & 31));
-        p[1] = decode_pair_s<D>(__builtin_amdgcn_alignbit(c1 ? r2 : r1, c1 ? (o0 == 24 ? r2 : r3) : r2, (24 - o0) & 31));
-        p[2] = decode_pair_s<D>(__builtin_amdgcn_alignbit(c2 ? r3 : r2, c2 ? (o0 == 16 ? r3 : r4) : r3, (16 - o0) & 31));
-        p[3] = decode_pair_s<D>(__builtin_amdgcn_alignbit(c3 ? r4 : r3, c3 ? (o0 == 8 ? r4 : r5) : r4, (8 - o0) & 31));
+        p[0] = decode_pair_s<D>(__builtin_amdgcn_alignbit(r0, r1, w.sh0));
+        p[1] = decode_pair_s<D>(__builtin_amdgcn_alignbit(c1 ? r2 : r1, c1 ? r3 : r2, (w.sh0 - 8) & 31));
+        p[2] = decode_pair_s<D>(__builtin_amdgcn_alignbit(c2 ? r3 : r2, c2 ? r4 : r3, (w.sh0 - 16) & 31));
+        p[3] = decode_pair_s<D>(__builtin_amdgcn_alignbit(c3 ? r4 : r3, c3 ? r5 : r4, (w.sh0 - 24) & 31));
     } else {
         return decode_tile_b_u8<K2>(tw, w);
     }

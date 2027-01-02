@@ -461,3 +461,11 @@ SfStatus q4_backend_draft_propose_sampled(
     (void)slot_sampling;
     return q4_backend_draft_propose(be, dr, in, out, err, err_cap);
 }
+
+SfStatus q4_backend_warmup(
+    Q4Backend *be, Q4DrafterBe *opt_dr, const SfWarmupParamsV1 *params,
+    char *err, size_t err_cap
+) {
+    (void)be; (void)opt_dr; (void)params; (void)err; (void)err_cap;
+    return SF_OK;
+}

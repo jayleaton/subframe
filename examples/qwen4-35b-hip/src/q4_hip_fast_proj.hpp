@@ -226,6 +226,19 @@ static inline SfStatus q4_upload_stacked_f16_proj_fast(
         return q4_upload_stacked_f16_proj(st, suffix_a, suffix_b, out_p, total_bytes, err, err_cap);
     }
     const size_t tot_raw = va.nbytes + vb.nbytes;
+#ifndef Q4_ENABLE_TP2
+    /* Lossless TP=1: keep native FP16/BF16 stacked PLE kv_proj weights (zero INT8 quantization). */
+    void *dw = nullptr;
+    Q4_HIP_CK(hipMalloc(&dw, tot_raw), err, err_cap);
+    SfStatus s = fl->stage_tv_parallel_to_dev_async(&va, static_cast<uint8_t *>(dw), stream, err, err_cap);
+    if (s != SF_OK) { (void)hipFree(dw); return s; }
+    s = fl->stage_tv_parallel_to_dev_async(&vb, static_cast<uint8_t *>(dw) + va.nbytes, stream, err, err_cap);
+    if (s != SF_OK) { (void)hipFree(dw); return s; }
+    out_p->kind = (va.dtype == Q4_DTYPE_F16) ? Q4_PROJ_F16 : Q4_PROJ_BF16;
+    out_p->K = K; out_p->N = N; out_p->w = dw;
+    if (total_bytes != nullptr) *total_bytes += tot_raw;
+    return SF_OK;
+#else
     SfStatus s = fl->ensure_dev(tot_raw, err, err_cap);
     if (s != SF_OK) return s;
     if ((s = fl->stage_tv_parallel_to_dev_async(&va, fl->d_raw, stream, err, err_cap)) != SF_OK) return s;
@@ -233,21 +246,6 @@ static inline SfStatus q4_upload_stacked_f16_proj_fast(
 
     const uint32_t nt = N >> 4u, ng = K >> 5u;
     const size_t wb = (size_t)N * K;
-#ifndef Q4_ENABLE_TP2
-    if ((N & 127u) == 0u && (K & 127u) == 0u) {
-        const size_t sb = (size_t)N * 2u;
-        void *dw = nullptr, *ds = nullptr;
-        Q4_HIP_CK(hipMalloc(&dw, wb), err, err_cap);
-        Q4_HIP_CK(hipMalloc(&ds, sb), err, err_cap);
-        q4_raw_row_amax_to_f16_kernel<<<N, 256u, 0, stream>>>(fl->d_raw, va.dtype, (uint16_t *)ds, K);
-        q4_pack_raw_to_tiled_i8_w128_kernel<<<dim3(nt, K >> 7u), 128u, 0, stream>>>(
-            fl->d_raw, va.dtype, (uint4 *)dw, (const uint16_t *)ds, K);
-        out_p->kind = Q4_PROJ_INT8_W128_TILED;
-        out_p->K = K; out_p->N = N; out_p->w = dw; out_p->suh = ds;
-        if (total_bytes != nullptr) *total_bytes += wb + sb;
-        return SF_OK;
-    }
-#endif
     const size_t sb = (size_t)N * ng * 2u;
     void *dw = nullptr, *ds = nullptr;
     Q4_HIP_CK(hipMalloc(&dw, wb), err, err_cap);
@@ -258,6 +256,7 @@ static inline SfStatus q4_upload_stacked_f16_proj_fast(
     out_p->K = K; out_p->N = N; out_p->w = dw; out_p->suh = ds;
     if (total_bytes != nullptr) *total_bytes += wb + sb;
     return SF_OK;
+#endif
 }
 
 static inline SfStatus q4_df_upload_norm_fast(

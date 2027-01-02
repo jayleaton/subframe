@@ -212,9 +212,9 @@ __global__ void __launch_bounds__(256) q4_moe_wmma_gu_fused_t128_kernel(
             float vm[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float gv = q4_round_bf16((vg[j] * Q4_HAD_SCALE) * (float)gsv[j]);
-                const float uv = q4_round_bf16((vu[j] * Q4_HAD_SCALE) * (float)usv[j]);
-                vm[j] = q4_round_bf16(q4_silu(gv) * uv) * (float)dsu[j];
+                const float gv = (vg[j] * Q4_HAD_SCALE) * (float)gsv[j];
+                const float uv = (vu[j] * Q4_HAD_SCALE) * (float)usv[j];
+                vm[j] = (q4_silu(gv) * uv) * (float)dsu[j];
             }
             q4_fwht128(vm, lane);
             const q4_h4 om = { (_Float16)(vm[0] * Q4_HAD_SCALE), (_Float16)(vm[1] * Q4_HAD_SCALE),

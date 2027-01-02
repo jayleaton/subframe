@@ -10,6 +10,7 @@
 #include "q4_hip_tiled_i8_w128_prefill.hpp"
 #include "q4_safetensors.h"
 #include "q4_hip_fast_load.hpp"
+#include "q4_hip_hc_f16_load.hpp"
 #include "../../qwen4-35b-hip-tp2/src/q4_tp2_shard.hpp"
 
 #include <vector>
@@ -18,10 +19,12 @@ static inline void q4_w10_free_hc(Q4W10HcWeights *w) {
     if (w->slab) {
         (void)hipFree(w->slab);
     } else {
-        if (w->dn_q)  (void)hipFree(w->dn_q);
-        if (w->dn_sc) (void)hipFree(w->dn_sc);
-        if (w->up_q)  (void)hipFree(w->up_q);
-        if (w->up_sc) (void)hipFree(w->up_sc);
+        if (w->dn_q)   (void)hipFree(w->dn_q);
+        if (w->dn_sc)  (void)hipFree(w->dn_sc);
+        if (w->up_q)   (void)hipFree(w->up_q);
+        if (w->up_sc)  (void)hipFree(w->up_sc);
+        if (w->dn_f16) (void)hipFree(w->dn_f16);
+        if (w->up_f16) (void)hipFree(w->up_f16);
     }
     memset(w, 0, sizeof(*w));
 }
@@ -74,7 +77,7 @@ static SfStatus q4_w10_alloc_scratch(Q4W10Scratch *sc, char *err, size_t err_cap
     return SF_OK;
 }
 
-static SfStatus q4_w10_load_hc_weights(
+[[maybe_unused]] static SfStatus q4_w10_load_hc_weights(
     const Q4StIndex *st, const char *prefix, int has_inject,
     Q4W10HcWeights *w, size_t *bytes, char *err, size_t err_cap
 ) {
@@ -276,8 +279,14 @@ static inline int q4_w10_try_dense_exl3(
                 }
             }
             if (gc > 0) {
+#ifdef Q4_ENABLE_TP2
                 if (!q4_w10_w4a8_dense_group(x_bf16, gc, t_ptrs, suh_ptrs, svh_ptrs,
                                              y_ptrs, ns, y_f32, kb * 2u, M, K, sc, stream)) return 0;
+#else
+                if (!q4_w10_mm_pr_prefill_group(x_bf16, gc, t_ptrs, suh_ptrs, svh_ptrs,
+                                                y_ptrs, ns, y_f32, kb * 2u, M, K,
+                                                sc->arena, sc->arena_bytes, stream)) return 0;
+#endif
                 handled += (uint32_t)gc;
             }
         }

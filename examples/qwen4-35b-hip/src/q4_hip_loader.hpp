@@ -216,7 +216,18 @@ static SfStatus q4_load_hc(
     SfStatus s = q4_upload_f32_vec_fast(st, key, 0u, 8192u, 1, &hc->hc_norm, fl, stream, bytes, err, err_cap);
     if (s != SF_OK) return s;
 
-    /* Prefer GPU-quantized Wave 10 packed INT8 WMMA HC weights (zero duplicate VRAM). */
+#ifndef Q4_ENABLE_TP2
+    /* Lossless TP=1: pack native FP16 WMMA HC weights (zero INT8 quantization). */
+    if (fl != nullptr && stream != nullptr) {
+        s = q4_w10_load_hc_f16_weights_gpu(st, prefix, has_inject, &hc->w10, fl, stream, bytes, err, err_cap);
+        if (s != SF_OK) return s;
+        if (hc->w10.dn_f16 != nullptr) return SF_OK;
+    }
+    s = q4_w10_load_hc_f16_weights(st, prefix, has_inject, &hc->w10, bytes, err, err_cap);
+    if (s != SF_OK) return s;
+    if (hc->w10.dn_f16 != nullptr) return SF_OK;
+#else
+    /* TP=2: GPU-quantized Wave 10 packed INT8 WMMA HC weights. */
     if (fl != nullptr && stream != nullptr) {
         s = q4_w10_load_hc_weights_gpu(st, prefix, has_inject, &hc->w10, fl, stream, bytes, err, err_cap);
         if (s != SF_OK) return s;
@@ -225,6 +236,7 @@ static SfStatus q4_load_hc(
     s = q4_w10_load_hc_weights(st, prefix, has_inject, &hc->w10, bytes, err, err_cap);
     if (s != SF_OK) return s;
     if (hc->w10.dn_q != nullptr) return SF_OK;
+#endif
 
     snprintf(key, sizeof(key), "%s.input_mix_weight_down", prefix);
     s = q4_upload_proj_hc_i8(st, key, &hc->down, bytes, err, err_cap);
@@ -251,7 +263,8 @@ static SfStatus q4_hip_alloc_scratch(Q4Backend *be, char *err, size_t err_cap) {
     const uint32_t M_dec = M, M_f32 = M;
 #else
     const bool has_planar = (be->topo.tp_size <= 1u && be->w10.arena != nullptr
-        && be->layers[be->layer_start].ahc.w10.dn_q != nullptr && be->layers[be->layer_start].moe.w10.ready != 0u);
+        && (be->layers[be->layer_start].ahc.w10.dn_f16 != nullptr || be->layers[be->layer_start].ahc.w10.dn_q != nullptr)
+        && be->layers[be->layer_start].moe.w10.ready != 0u);
     const uint32_t M_dec = has_planar ? 128u : M, M_f32 = (be->topo.tp_size > 1u) ? M : 64u;
 #endif
     const size_t h_elems = (size_t)4u * ((size_t)M * Q4_H_ROW_STRIDE + Q4_H_STREAM_PAD);
@@ -400,9 +413,6 @@ static SfStatus q4_hip_load_all_weights(
     float *d_wtmp = nullptr;
     size_t d_wtmp_cap = 0u;
     SfStatus s = SF_OK;
-#ifndef Q4_ENABLE_TP2
-    std::vector<void *> defer_free;
-#endif
     uint32_t ple_lid = be->cfg.ple.layer_id;
     bool ple_wanted = false;
     {
@@ -531,22 +541,11 @@ static SfStatus q4_hip_load_all_weights(
         if ((s = q4_load_moe_experts_fast(st, i, be->cfg.num_experts, tp, rank, &L->moe, &fl, be->stream, vb, err, err_cap)) != SF_OK) goto load_done;
         if ((s = q4_w10_build_moe_table(st, i, be->sh_inter_local, &L->moe, vb, err, err_cap, be->stream, &fl)) != SF_OK) goto load_done;
 
-        /* Convert this layer's dense EXL3 projections to W128 right away on GPU (overlaps next layer NVMe!). */
+        /* Keep native EXL3/FP16 precision on TP=1 (zero W128 INT8 conversion); fallback tiled i8 only when unbacked. */
         Q4DevProj *ps[8];
         int np = 0;
-#ifndef Q4_ENABLE_TP2
-        Q4DevProj *p128[8]; int n128 = 0;
-        if (!L->is_full_attn) { p128[n128++] = &L->gdn.in_qkv; p128[n128++] = &L->gdn.in_z; p128[n128++] = &L->gdn.out_proj; }
-        else { p128[n128++] = &L->qsa.q_proj; p128[n128++] = &L->qsa.k_proj; p128[n128++] = &L->qsa.v_proj; p128[n128++] = &L->qsa.o_proj; p128[n128++] = &L->qsa.idx_qkv; }
-        for (int j = 0; j < n128; ++j) if ((s = q4_convert_proj_to_tiled_i8_w128(p128[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
-        if (L->moe.w10.ready) {
-            if ((s = q4_build_tiled_i8_w128_copy(&L->moe.sh_gate_proj, &L->moe.sh_gate_w128, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
-            if ((s = q4_build_tiled_i8_w128_copy(&L->moe.sh_up_proj, &L->moe.sh_up_w128, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
-            if ((s = q4_build_tiled_i8_w128_copy(&L->moe.sh_down_proj, &L->moe.sh_down_w128, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
-        }
-#endif
-        if (!L->ahc.w10.dn_q) { ps[np++] = &L->ahc.down; ps[np++] = &L->ahc.up; }
-        if (!L->mhc.w10.dn_q) { ps[np++] = &L->mhc.down; ps[np++] = &L->mhc.up; }
+        if (!L->ahc.w10.dn_f16 && !L->ahc.w10.dn_q) { ps[np++] = &L->ahc.down; ps[np++] = &L->ahc.up; }
+        if (!L->mhc.w10.dn_f16 && !L->mhc.w10.dn_q) { ps[np++] = &L->mhc.down; ps[np++] = &L->mhc.up; }
         if (!L->moe.w10.ready) { ps[np++] = &L->moe.sh_gate_proj; ps[np++] = &L->moe.sh_up_proj; ps[np++] = &L->moe.sh_down_proj; }
         for (int j = 0; j < np; ++j) if ((s = q4_convert_proj_to_tiled_i8(ps[j], &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto load_done;
 #ifndef Q4_ENABLE_TP2
@@ -567,21 +566,14 @@ static SfStatus q4_hip_load_all_weights(
     }
 #ifdef Q4_ENABLE_TP2
     if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK) goto load_done;
-#else
-    if (be->ple.enabled && (s = q4_convert_proj_to_tiled_i8_w128(&be->ple.kv_proj, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap, &defer_free)) != SF_OK) goto load_done;
 #endif
-    if (be->has_lm_head && !be->final_hc.w10.dn_q && ((s = q4_convert_proj_to_tiled_i8(&be->final_hc.down, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
-        || (s = q4_convert_proj_to_tiled_i8(&be->final_hc.up, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK)) goto load_done;
+    if (be->has_lm_head && !be->final_hc.w10.dn_f16 && !be->final_hc.w10.dn_q
+        && ((s = q4_convert_proj_to_tiled_i8(&be->final_hc.down, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK
+            || (s = q4_convert_proj_to_tiled_i8(&be->final_hc.up, &d_wtmp, &d_wtmp_cap, vb, be->stream, err, err_cap)) != SF_OK)) goto load_done;
     warmer.finish();
     fl.destroy(be->stream);
 
 load_done:
-#ifndef Q4_ENABLE_TP2
-    if (!defer_free.empty()) {
-        if (s != SF_OK) (void)hipStreamSynchronize(be->stream);
-        for (void *ptr : defer_free) (void)hipFree(ptr);
-    }
-#endif
     if (d_wtmp != nullptr) (void)hipFree(d_wtmp);
     return s;
 }

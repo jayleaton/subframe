@@ -7,7 +7,8 @@ use crate::policy::DraftWidthContext;
 use crate::sampler::sample_from_topk_keyed;
 use crate::scheduler::Scheduler;
 use crate::scheduler_steps::record_step_telemetry_parts;
-use crate::spec::{allocate_batch_widths_marginal, allocate_batch_widths_with_draft};
+use crate::spec::{allocate_batch_widths_bucketed, allocate_batch_widths_with_draft};
+use crate::verify_bucket::{fill_geometric_surv, match_greedy_drafts};
 use rk_abi::{
     SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_RETURN_TOPK, SF_STEP_VERIFY_REPLAY,
     SfSlotSamplingParamsV1, StepInputView, StepOutputView, StepTelemetryView,
@@ -16,14 +17,31 @@ use std::time::Instant;
 
 impl Scheduler {
     pub(crate) fn run_verify_replay_batch(&mut self) -> Result<(), EngineError> {
-        let n = self.scratch.decode_verify_idx.len();
+        let total = self.scratch.decode_verify_idx.len();
+        let max_per_step = self.verify_row_budget(total);
+        let mut start = 0usize;
+        while start < total {
+            let end = (start + max_per_step).min(total);
+            self.run_verify_replay_range(start, end)?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn run_verify_replay_range(
+        &mut self,
+        batch_start: usize,
+        batch_end: usize,
+    ) -> Result<(), EngineError> {
+        let n = batch_end - batch_start;
         let max_w = self.spec_limits.verify_max_draft_width as usize;
         let stride = self.scratch.draft_stride;
         assert!(
             max_w > 0 && max_w <= stride,
-            "run_verify_replay_batch requires 0 < verify_max_draft_width <= draft_stride"
+            "invalid verify_max_draft_width"
         );
         let max_seq = self.model_desc.max_seq_len;
+        let verify_budget = self.verify_row_budget(n).max(n);
 
         self.scratch.draft_slot_ids.clear();
         self.scratch.draft_pos_offsets.clear();
@@ -35,17 +53,16 @@ impl Scheduler {
         let single_pass_block_drafter =
             self.drafter_emits_confidences && self.pair_state.step1_width >= max_w as u32;
         for i in 0..n {
-            let idx = self.scratch.decode_verify_idx[i];
+            let idx = self.scratch.decode_verify_idx[batch_start + i];
             let slot = self.active[idx].as_ref().expect("active slot");
             let rem = slot
                 .max_tokens
                 .saturating_sub(slot.generated_tokens)
                 .min(max_seq.saturating_sub(slot.pos));
+            let rem_cap = rem.saturating_sub(1).min(max_w as u32);
             let default_width =
                 if single_pass_block_drafter || (n > 1 && self.drafter_emits_confidences) {
-                    // Confidence-emitting block drafters propose at step1_width in one GPU pass,
-                    // then marginal dE(k)/dT water-filling selects the optimal per-slot verify width.
-                    batched_cap.min(rem.saturating_sub(1))
+                    batched_cap.min(rem_cap)
                 } else if n == 1 {
                     self.pair_state.select_width(rem, slot.first_decode_step)
                 } else {
@@ -53,33 +70,34 @@ impl Scheduler {
                         .select_width(rem, slot.first_decode_step)
                         .min(batched_cap)
                 };
-            let desired = self
+            let width_ctx = DraftWidthContext {
+                request_id: slot.request_id,
+                verify_batch_size: n,
+                remaining_tokens: rem,
+                first_decode_step: slot.first_decode_step,
+                max_draft_width: max_w as u32,
+                batched_cap,
+                drafter_emits_confidences: self.drafter_emits_confidences,
+                spec_accept_ema: slot.spec_accept_ema,
+                default_width,
+            };
+            let desired = self.policy.select_draft_width(&width_ctx).min(rem_cap);
+            let mut graft_cap = self
                 .policy
-                .select_draft_width(&DraftWidthContext {
-                    request_id: slot.request_id,
-                    verify_batch_size: n,
-                    remaining_tokens: rem,
-                    first_decode_step: slot.first_decode_step,
-                    max_draft_width: max_w as u32,
-                    batched_cap,
-                    drafter_emits_confidences: self.drafter_emits_confidences,
-                    spec_accept_ema: slot.spec_accept_ema,
-                    default_width,
-                })
-                .min(max_w as u32)
-                .min(rem.saturating_sub(1));
+                .select_graft_width(&width_ctx, desired)
+                .min(rem_cap);
+            if n == 1 {
+                graft_cap = graft_cap.min(verify_budget.saturating_sub(1) as u32);
+            }
             self.scratch.draft_slot_ids.push(slot.core_slot_id);
             self.scratch.draft_pos_offsets.push(slot.pos);
             self.scratch.draft_anchors.push(slot.anchor_token);
             self.scratch.draft_desired_widths.push(desired);
+            self.scratch.draft_graft_caps[i] = graft_cap;
             self.scratch.draft_max_rem.push(rem);
         }
 
-        let draft_budget = if n > 1 {
-            self.scratch.max_step_tokens.min(256).max(n)
-        } else {
-            self.scratch.max_step_tokens
-        };
+        let draft_budget = verify_budget;
         allocate_batch_widths_with_draft(
             &self.scratch.draft_desired_widths,
             &self.scratch.draft_max_rem,
@@ -88,27 +106,23 @@ impl Scheduler {
             &mut self.scratch.draft_target_widths[..n],
         );
 
-        // When batching multiple slots with a drafter that does not emit per-step confidences,
-        // cap each slot's draft target width via the verify latency curve BEFORE invoking the
-        // drafter so high-concurrency batches do not waste drafter rows that marginal allocation
-        // would immediately discard.
         if n > 1 && self.cluster.has_drafter() && !self.drafter_emits_confidences {
             for i in 0..n {
-                let idx = self.scratch.decode_verify_idx[i];
+                let idx = self.scratch.decode_verify_idx[batch_start + i];
                 let slot_p = self.active[idx]
                     .as_ref()
                     .map_or(0.65, |s| s.spec_accept_ema.clamp(0.10, 0.92));
                 let avail = (self.scratch.draft_target_widths[i] as usize).min(max_w);
-                let grid_base = i * stride;
-                let mut surv = 1.0f32;
-                for j in 0..avail {
-                    surv *= slot_p;
-                    self.scratch.verify_step_surv[grid_base + j] = surv;
-                }
+                fill_geometric_surv(
+                    &mut self.scratch.verify_step_surv,
+                    i * stride,
+                    avail,
+                    slot_p,
+                );
                 self.scratch.verify_avail_widths[i] = avail as u32;
             }
             let min_k_floor = if n >= 4 { 1 } else { 3 };
-            let _ = allocate_batch_widths_marginal(
+            let _ = allocate_batch_widths_bucketed(
                 &self.verify_curve,
                 &self.scratch.verify_avail_widths[..n],
                 &self.scratch.verify_step_surv,
@@ -127,7 +141,7 @@ impl Scheduler {
             let mut draft_any_sampled = false;
             self.scratch.slot_sampling.clear();
             for i in 0..n {
-                let idx = self.scratch.decode_verify_idx[i];
+                let idx = self.scratch.decode_verify_idx[batch_start + i];
                 let slot = self.active[idx].as_ref().expect("active slot");
                 if slot.temperature > 0.0 {
                     draft_any_sampled = true;
@@ -178,12 +192,13 @@ impl Scheduler {
             let draft_buf_len = self.scratch.draft_out_tokens.len();
             let conf_buf_len = self.scratch.draft_out_confidences.len();
             for i in 0..n {
-                let idx = self.scratch.decode_verify_idx[i];
+                let idx = self.scratch.decode_verify_idx[batch_start + i];
                 let raw_reported = self.scratch.draft_out_widths[i] as usize;
                 let avail = draft_buf_len.saturating_sub(cursor);
                 let raw_k = raw_reported.min(max_w).min(avail);
                 let grid_base = i * stride;
                 let max_for_slot = (self.scratch.draft_target_widths[i] as usize).min(max_w);
+                let graft_cap = (self.scratch.draft_graft_caps[i] as usize).min(max_w);
 
                 let calibrated_k =
                     if n == 1 && have_confs && raw_k > 0 && !single_pass_block_drafter {
@@ -204,7 +219,7 @@ impl Scheduler {
                 self.scratch.verify_draft_grid[grid_base..grid_base + calibrated_k]
                     .copy_from_slice(&self.scratch.draft_out_tokens[cursor..cursor + calibrated_k]);
 
-                let final_k = if self.config.enable_copy_draft {
+                let final_k = if self.config.enable_copy_draft && graft_cap > 0 {
                     let confs = have_confs.then(|| {
                         let c_end = (cursor + calibrated_k).min(conf_buf_len);
                         &self.scratch.draft_out_confidences[cursor..c_end]
@@ -213,7 +228,7 @@ impl Scheduler {
                         self.scratch.draft_anchors[i],
                         &mut self.scratch.verify_draft_grid[grid_base..grid_base + max_w],
                         calibrated_k,
-                        max_for_slot,
+                        graft_cap,
                         confs,
                         0.45,
                     )
@@ -271,9 +286,9 @@ impl Scheduler {
         } else {
             // Pure CopyIndex speculative drafting (no external drafter).
             for i in 0..n {
-                let idx = self.scratch.decode_verify_idx[i];
+                let idx = self.scratch.decode_verify_idx[batch_start + i];
                 let grid_base = i * stride;
-                let cap = (self.scratch.draft_target_widths[i] as usize).min(max_w);
+                let cap = (self.scratch.draft_graft_caps[i] as usize).min(max_w);
                 let k = self.copy_indices[idx].propose_copy(
                     self.scratch.draft_anchors[i],
                     &mut self.scratch.verify_draft_grid[grid_base..grid_base + max_w],
@@ -283,11 +298,7 @@ impl Scheduler {
                     let slot_p = self.active[idx]
                         .as_ref()
                         .map_or(0.65, |s| s.spec_accept_ema.clamp(0.10, 0.92));
-                    let mut surv = 1.0f32;
-                    for j in 0..k {
-                        surv *= slot_p;
-                        self.scratch.verify_step_surv[grid_base + j] = surv;
-                    }
+                    fill_geometric_surv(&mut self.scratch.verify_step_surv, grid_base, k, slot_p);
                     self.scratch.verify_avail_widths[i] = k as u32;
                 }
                 self.scratch.verify_calibrated_widths[i] = 0;
@@ -296,18 +307,17 @@ impl Scheduler {
         }
 
         if n > 1 {
-            let max_batch_rows = self.scratch.max_step_tokens.min(256).max(n);
             let min_k_floor = if self.cluster.has_drafter() {
                 if n < 4 { 3 } else { 1 }
             } else {
                 0
             };
-            let _ = allocate_batch_widths_marginal(
+            let _ = allocate_batch_widths_bucketed(
                 &self.verify_curve,
                 &self.scratch.verify_avail_widths[..n],
                 &self.scratch.verify_step_surv,
                 stride,
-                max_batch_rows,
+                verify_budget,
                 draft_us,
                 min_k_floor,
                 &mut self.scratch.verify_draft_widths[..n],
@@ -329,7 +339,7 @@ impl Scheduler {
                 .token_ids
                 .extend_from_slice(&self.scratch.verify_draft_grid[grid_base..grid_base + k]);
 
-            let idx = self.scratch.decode_verify_idx[i];
+            let idx = self.scratch.decode_verify_idx[batch_start + i];
             if let Some(slot) = self.active[idx].as_mut() {
                 slot.in_verify = true;
             }
@@ -339,7 +349,7 @@ impl Scheduler {
         let mut max_req_k = 0u32;
         let mut any_unbounded = false;
         for i in 0..n {
-            let idx = self.scratch.decode_verify_idx[i];
+            let idx = self.scratch.decode_verify_idx[batch_start + i];
             if let Some(s) = self.active[idx].as_ref()
                 && s.temperature > 0.0
             {
@@ -359,16 +369,8 @@ impl Scheduler {
         };
         let total_tokens = self.scratch.token_ids.len();
         let flags = self.deterministic_step_flag()
-            | if any_sampled {
-                SF_STEP_FLAG_RETURN_TOPK
-            } else {
-                0
-            }
-            | if self.config.capture_phase {
-                SF_STEP_FLAG_CAPTURE_PHASE
-            } else {
-                0
-            };
+            | (u32::from(any_sampled) * SF_STEP_FLAG_RETURN_TOPK)
+            | (u32::from(self.config.capture_phase) * SF_STEP_FLAG_CAPTURE_PHASE);
         let mut tel = StepTelemetryView::new(
             self.config
                 .capture_phase
@@ -420,7 +422,7 @@ impl Scheduler {
         let mut conf_offset = 0usize;
         let conf_buf_len = self.scratch.draft_out_confidences.len();
         for i in 0..n {
-            let idx = self.scratch.decode_verify_idx[i];
+            let idx = self.scratch.decode_verify_idx[batch_start + i];
             let k = self.scratch.verify_draft_widths[i] as usize;
             let raw_reported = self.scratch.draft_out_widths[i] as usize;
             let calibrated_k = self.scratch.verify_calibrated_widths[i] as usize;
@@ -468,18 +470,13 @@ impl Scheduler {
                 }
                 (acc, commit)
             } else {
-                let mut acc = 0usize;
-                while acc < k
-                    && self.scratch.verify_draft_grid[grid_base + acc]
-                        == self.scratch.out_tokens[out_offset + acc]
-                {
-                    acc += 1;
-                }
+                let acc = match_greedy_drafts(
+                    &self.scratch.verify_draft_grid[grid_base..grid_base + k],
+                    &self.scratch.out_tokens[out_offset..out_offset + k],
+                );
                 let mut commit = (acc + 1).min(max_emit);
-                // Stop immediately if a committed token triggers EOS/stop.
                 for j in 0..commit {
-                    let tok = self.scratch.out_tokens[out_offset + j];
-                    if self.is_stop_token(idx, tok) {
+                    if self.is_stop_token(idx, self.scratch.out_tokens[out_offset + j]) {
                         commit = j + 1;
                         break;
                     }
@@ -542,7 +539,7 @@ impl Scheduler {
         // Emit verified tokens, advance anchor/pos/CopyIndex, and retire completed slots.
         let mut out_offset = 0usize;
         for i in 0..n {
-            let idx = self.scratch.decode_verify_idx[i];
+            let idx = self.scratch.decode_verify_idx[batch_start + i];
             let k = self.scratch.verify_draft_widths[i] as usize;
             let commit_count = self.scratch.commit_accepted_counts[i] as usize;
             let prev_anchor = self.scratch.draft_anchors[i];

@@ -109,3 +109,4 @@ This mounts all 10 canonical endpoints (`/health`, `/metrics`, `/v1/load`, `/v1/
 - [ ] Run `cargo run -p subframe --example custom_adapters` when swapping custom adapters.
 - [ ] Verify `GET /health`, `GET /v1/models`, `GET /v1/capabilities`, and `POST /v1/chat/completions` (both `stream: false` and `stream: true` ending in `data: [DONE]`).
 - [ ] Verify graceful shutdown via `RunningServer::shutdown().await` (or `shutdown` future in `serve`/`serve_on`).
+- [ ] Before shipping or cutting a release candidate, follow the canonical release verification workflow in [`subframe-verify`](../subframe-verify/SKILL.md) (fail-closed `subframe gate --release-candidate`, independent-reference KL + precision matrix, negative controls, and `make publish-check-history`).

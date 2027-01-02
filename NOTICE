@@ -1,0 +1,87 @@
+SubFrame
+Copyright 2026 Jay Leaton
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Notices
+================================================================================
+
+1. TensorFold (HIP helper headers in examples/)
+--------------------------------------------------------------------------------
+Certain HIP helper headers under examples/ (`common/arch.hpp`, `common/dot2.hpp`,
+`common/vec.hpp`, `flashnext/sparse.hpp`, and `ops/common.hpp`) are copied or
+derived from TensorFold at commit c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0 under
+the Apache License, Version 2.0. Modified files carry prominent modification
+notices in their file headers per Apache-2.0 Section 4(b).
+
+Upstream NOTICE reproduced verbatim:
+
+    TensorFold
+    Copyright 2026 TensorFold contributors
+    https://github.com/ashhart/TensorFold
+
+    TensorFold is licensed under the Apache License, Version 2.0 (LICENSE) from 0.6.0.
+    Releases up to 0.5.0 were MIT-licensed, and code written before 0.6.0 keeps its
+    MIT notice in LICENSES/MIT.txt. Third-party code and its licenses are listed in
+    THIRD_PARTY_NOTICES.md.
+
+Upstream pre-0.6.0 MIT notice (from TensorFold LICENSES/MIT.txt):
+
+    MIT License
+
+    Copyright (c) 2026 TensorFold contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+2. ExLlamaV3 (EXL3 trellis format and mul1 codebook reference in examples/)
+--------------------------------------------------------------------------------
+Example model cores implementing EXL3 quantized projections reference the EXL3
+trellis format and `mul1` codebook from ExLlamaV3:
+
+    ExLlamaV3
+    https://github.com/turboderp-org/exllamav3
+    MIT License
+
+    Copyright (c) 2025 Turboderp
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+3. Per-Example and Testkit Notices
+--------------------------------------------------------------------------------
+Additional model-specific and dataset-specific third-party notices are maintained
+alongside their respective components:
+- Per-example notices: examples/*/NOTICE
+- Verification prompt set notices: testkit/src/recipe_testkit/sets/NOTICE

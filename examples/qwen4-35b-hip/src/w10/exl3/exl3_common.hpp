@@ -126,11 +126,11 @@ __device__ __forceinline__ void fwht128(float (&v)[4], int lane) {
     v[3] = b - d;
 #if defined(__GFX11__) || defined(__GFX12__)
     auto bfly = [&](int mask, auto xchg) {
-        const bool neg = (lane & mask) != 0;
+        const float s = (lane & mask) ? -1.0f : 1.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float o = __uint_as_float(xchg(__float_as_uint(v[j])));
-            v[j] = neg ? (o - v[j]) : (v[j] + o);
+            v[j] = __builtin_fmaf(v[j], s, o);
         }
     };
     bfly(1, [](uint32_t u) { return static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true)); });
@@ -336,6 +336,16 @@ __device__ __forceinline__ f16x8 decode_tile_b(const uint32_t* tw, const Compact
         own[1] = decode_pair<D>(__builtin_amdgcn_alignbit(r1, r2, w.sh0));
         own[2] = decode_pair<D>(__builtin_amdgcn_alignbit(r2, r3, w.sh0));
         own[3] = decode_pair<D>(__builtin_amdgcn_alignbit(r3, r4, w.sh0));
+    } else if constexpr (K2 == 10) {
+        const int hi0 = w.s0 >> 5, o0 = w.s0 & 31;
+        auto wrap40 = [](int x) -> int { return x >= 40 ? x - 40 : x; };
+        const uint32_t r0 = tw[hi0], r1 = tw[wrap40(hi0 + 1)], r2 = tw[wrap40(hi0 + 2)];
+        const uint32_t r3 = tw[wrap40(hi0 + 3)], r4 = tw[wrap40(hi0 + 4)], r5 = tw[wrap40(hi0 + 5)];
+        const bool d1 = o0 >= 24, d2 = o0 >= 16, d3 = o0 >= 8;
+        own[0] = decode_pair<D>(__builtin_amdgcn_alignbit(r0, r1, w.sh0));
+        own[1] = decode_pair<D>(__builtin_amdgcn_alignbit(d1 ? r2 : r1, d1 ? r3 : r2, (w.sh0 - 8) & 31));
+        own[2] = decode_pair<D>(__builtin_amdgcn_alignbit(d2 ? r3 : r2, d2 ? r4 : r3, (w.sh0 - 16) & 31));
+        own[3] = decode_pair<D>(__builtin_amdgcn_alignbit(d3 ? r4 : r3, d3 ? r5 : r4, (w.sh0 - 24) & 31));
     } else if constexpr (K2 == 12) {
         const int hi0 = w.s0 >> 5;
         const bool hi_half = (w.s0 & 31) >= 16;

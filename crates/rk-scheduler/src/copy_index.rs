@@ -92,22 +92,37 @@ impl CopyIndex {
     /// Look up up to `max_width` continuation tokens after `anchor` using 4-gram then 2-gram match.
     #[inline]
     pub fn propose_copy(&self, anchor: u32, out: &mut [u32], max_width: usize) -> usize {
+        if self.len < 2 {
+            return 0;
+        }
+        let gram4 =
+            (self.len >= 3).then(|| [self.at_rev(2), self.at_rev(1), self.at_rev(0), anchor]);
+        let gram2 = Some([self.at_rev(0), anchor]);
+        self.propose_copy_context(gram4, gram2, out, max_width)
+    }
+
+    #[inline]
+    fn propose_copy_context(
+        &self,
+        gram4: Option<[u32; 4]>,
+        gram2: Option<[u32; 2]>,
+        out: &mut [u32],
+        max_width: usize,
+    ) -> usize {
         let cap = self.history.len();
         let limit = max_width.min(out.len());
         if limit == 0 || self.len < 2 {
             return 0;
         }
 
-        // Try 4-gram ending at `[rev(2), rev(1), rev(0), anchor]`.
         let mut match_end: Option<usize> = None;
-        if self.len >= 3 {
-            let t0 = self.at_rev(2);
-            let t1 = self.at_rev(1);
-            let t2 = self.at_rev(0);
-            let h4 = hash4(t0, t1, t2, anchor);
+        if self.len >= 4
+            && let Some([t0, t1, t2, t3]) = gram4
+        {
+            let h4 = hash4(t0, t1, t2, t3);
             if self.gen4[h4] == self.generation {
                 let end_idx = self.table4[h4] as usize;
-                if self.history[end_idx] == anchor
+                if self.history[end_idx] == t3
                     && self.history[(end_idx + cap - 1) % cap] == t2
                     && self.history[(end_idx + cap - 2) % cap] == t1
                     && self.history[(end_idx + cap - 3) % cap] == t0
@@ -117,14 +132,13 @@ impl CopyIndex {
             }
         }
 
-        // Fallback to 2-gram ending at `[rev(0), anchor]`.
-        if match_end.is_none() {
-            let t0 = self.at_rev(0);
-            let h2 = hash2(t0, anchor);
+        if match_end.is_none()
+            && let Some([t0, t1]) = gram2
+        {
+            let h2 = hash2(t0, t1);
             if self.gen2[h2] == self.generation {
                 let end_idx = self.table2[h2] as usize;
-                if self.history[end_idx] == anchor && self.history[(end_idx + cap - 1) % cap] == t0
-                {
+                if self.history[end_idx] == t1 && self.history[(end_idx + cap - 1) % cap] == t0 {
                     match_end = Some(end_idx);
                 }
             }
@@ -177,12 +191,25 @@ impl CopyIndex {
             return keep_len;
         }
 
-        let graft_anchor = if keep_len == 0 {
-            anchor
-        } else {
-            draft_buf[keep_len - 1]
+        let ctx_at = |offset: usize| -> Option<u32> {
+            if offset < keep_len {
+                Some(draft_buf[keep_len - 1 - offset])
+            } else if offset == keep_len {
+                Some(anchor)
+            } else {
+                let hist_back = offset - keep_len - 1;
+                (hist_back < self.len).then(|| self.at_rev(hist_back))
+            }
         };
-        let grafted = self.propose_copy(graft_anchor, &mut draft_buf[keep_len..limit], rem);
+        let gram4 = match (ctx_at(3), ctx_at(2), ctx_at(1), ctx_at(0)) {
+            (Some(t0), Some(t1), Some(t2), Some(t3)) => Some([t0, t1, t2, t3]),
+            _ => None,
+        };
+        let gram2 = match (ctx_at(1), ctx_at(0)) {
+            (Some(t0), Some(t1)) => Some([t0, t1]),
+            _ => None,
+        };
+        let grafted = self.propose_copy_context(gram4, gram2, &mut draft_buf[keep_len..limit], rem);
         if grafted > 0 {
             keep_len + grafted
         } else {

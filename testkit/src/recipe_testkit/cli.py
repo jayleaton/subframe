@@ -8,7 +8,6 @@ import json
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +30,9 @@ from . import (
 from .client import Client
 from .gates import GateResult, hashes, kl_eval, parity, quality, skipped, timed
 from .mock.server import FAULTS, SOAK_FAULTS, Mock
+from .selftest import FAULT as FAULT
+from .selftest import recorded, run_selftest, stand_in
+from .selftest import selftest as selftest
 from .sets import resolve
 
 ORDER = (
@@ -49,7 +51,6 @@ ORDER = (
     "kl_eval",
 )
 QUICK = ("hashes",)
-FAULT = {"grounded": "fabricate"}
 SAMPLE_MMLU = [
     {
         "question": "Which planet is closest to the Sun?",
@@ -98,8 +99,14 @@ class Inputs:
     grounded_min: float = 0.8
     grounded_max_fabricated: int = 0
     kl_cmd: str | None = None
+    kl_receipt: Path | None = None
+    release_candidate: bool = False
     max_mean_kl: float = kl_eval.DEFAULT_MAX_MEAN_KL
+    max_p99_kl: float = kl_eval.DEFAULT_MAX_P99_KL
     max_peak_kl: float = kl_eval.DEFAULT_MAX_PEAK_KL
+    min_top1: float = kl_eval.DEFAULT_MIN_TOP1
+    min_kl_tokens: int | None = None
+    required_regimes: tuple[str, ...] | None = None
     thinking_room: int = quality.ROOM
     cold_warm_max_tokens: int = 32
     mock: bool = False
@@ -124,6 +131,11 @@ def parser() -> argparse.ArgumentParser:
     gate.add_argument("--url", help="Running OpenAI-compatible server base URL")
     gate.add_argument("--model", help="Served model name")
     gate.add_argument("--quick", action="store_true", help="Greedy hashes only")
+    gate.add_argument(
+        "--release-candidate",
+        action="store_true",
+        help="Fail-closed RC mode: mandatory independent-ref multi-regime KL + precision matrix, zero skipped gates",
+    )
     gate.add_argument("--skip", default="", help=f"Comma-separated gates to skip: {', '.join(ORDER)}")
     gate.add_argument("--only", default="", help="Comma-separated gates to run, and nothing else")
     gate.add_argument("--mock", action="store_true", help="Run against the stand-in server")
@@ -220,8 +232,17 @@ def _inputs(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--grounded-min", type=float, default=0.8, help="Minimum grounded answerable accuracy share")
     sub.add_argument("--grounded-max-fabricated", type=int, default=0, help="Max fabricated unanswerable rows")
     sub.add_argument("--kl-cmd", help="Model-core KL eval command ({url}, {model}, {out} placeholders)")
+    sub.add_argument("--kl-receipt", type=Path, help="Pre-recorded KL JSON receipt to evaluate in kl_eval gate")
     sub.add_argument("--max-mean-kl", type=float, default=kl_eval.DEFAULT_MAX_MEAN_KL, help="Max allowed mean KL")
+    sub.add_argument("--max-p99-kl", type=float, default=kl_eval.DEFAULT_MAX_P99_KL, help="Max allowed p99 KL")
     sub.add_argument("--max-peak-kl", type=float, default=kl_eval.DEFAULT_MAX_PEAK_KL, help="Max allowed peak KL")
+    sub.add_argument("--min-top1", type=float, default=kl_eval.DEFAULT_MIN_TOP1, help="Min top-1 agreement rate")
+    sub.add_argument("--min-kl-tokens", type=int, help="Min scored positions per KL regime (default: 256 in RC mode)")
+    sub.add_argument(
+        "--required-regimes",
+        default="",
+        help="Comma-separated required KL regimes in RC mode (default: decode,prefill,batched_decode)",
+    )
     sub.add_argument(
         "--thinking-room",
         type=int,
@@ -246,7 +267,10 @@ def inputs(args, samples: bool = False) -> Inputs:
     tp, pp = getattr(args, "tp", 1), getattr(args, "pp", 1)
     raw_lc = getattr(args, "long_context", "") or ""
     long_ctx = tuple(int(p) for p in raw_lc.split(",") if p.strip()) if raw_lc else ((256,) if samples else ())
-    kl_cmd = getattr(args, "kl_cmd", None) or (kl_eval.mock_kl_command() if samples else None)
+    kl_receipt = getattr(args, "kl_receipt", None)
+    kl_cmd = getattr(args, "kl_cmd", None) or (kl_eval.mock_kl_command() if samples and not kl_receipt else None)
+    raw_regimes = getattr(args, "required_regimes", "") or ""
+    req_regimes = tuple(r.strip() for r in raw_regimes.split(",") if r.strip()) if raw_regimes else None
     return Inputs(
         table=table,
         profile=args.profile,
@@ -263,8 +287,14 @@ def inputs(args, samples: bool = False) -> Inputs:
         grounded_min=args.grounded_min,
         grounded_max_fabricated=args.grounded_max_fabricated,
         kl_cmd=kl_cmd,
+        kl_receipt=kl_receipt,
+        release_candidate=bool(getattr(args, "release_candidate", False)),
         max_mean_kl=getattr(args, "max_mean_kl", kl_eval.DEFAULT_MAX_MEAN_KL),
+        max_p99_kl=getattr(args, "max_p99_kl", kl_eval.DEFAULT_MAX_P99_KL),
         max_peak_kl=getattr(args, "max_peak_kl", kl_eval.DEFAULT_MAX_PEAK_KL),
+        min_top1=getattr(args, "min_top1", kl_eval.DEFAULT_MIN_TOP1),
+        min_kl_tokens=getattr(args, "min_kl_tokens", None),
+        required_regimes=req_regimes,
         thinking_room=getattr(args, "thinking_room", quality.ROOM),
         cold_warm_max_tokens=getattr(args, "cold_warm_max_tokens", 32),
         mock=samples or bool(getattr(args, "mock", False)),
@@ -335,8 +365,25 @@ def _gate(name: str, given: Inputs, client: Client) -> GateResult:
     if name == "coding_acceptance":
         return timed(coding_acceptance.gate, client.url, given.model, given.mock)
     if name == "kl_eval":
+        min_tok = (
+            given.min_kl_tokens
+            if given.min_kl_tokens is not None
+            else (kl_eval.DEFAULT_RC_MIN_TOKENS if given.release_candidate else 1)
+        )
+        if given.kl_receipt:
+            return timed(
+                kl_eval.kl_eval_receipt,
+                given.kl_receipt,
+                given.max_mean_kl,
+                given.max_peak_kl,
+                min_tok,
+                release_candidate=given.release_candidate,
+                max_p99_kl=given.max_p99_kl,
+                min_top1=given.min_top1,
+                required_regimes=given.required_regimes,
+            )
         if not given.kl_cmd:
-            return skipped(name, "needs --kl-cmd")
+            return kl_eval.rc_missing_gate_result() if given.release_candidate else skipped(name, "needs --kl-cmd")
         return timed(
             kl_eval.kl_eval,
             given.kl_cmd,
@@ -344,6 +391,11 @@ def _gate(name: str, given: Inputs, client: Client) -> GateResult:
             given.model,
             given.max_mean_kl,
             given.max_peak_kl,
+            min_tok,
+            release_candidate=given.release_candidate,
+            max_p99_kl=given.max_p99_kl,
+            min_top1=given.min_top1,
+            required_regimes=given.required_regimes,
         )
     raise ValueError(f"unknown gate {name}")
 
@@ -360,56 +412,27 @@ def hash_gate(client, table, profile, quick, tp: int = 1, pp: int = 1) -> GateRe
 
 
 def chosen(args) -> list[str]:
+    rc = bool(getattr(args, "release_candidate", False))
+    if rc and getattr(args, "quick", False):
+        raise ValueError("--release-candidate cannot be combined with --quick")
     names = [n for n in (args.only.split(",") if args.only else (QUICK if args.quick else ORDER)) if n]
     skip = [n for n in args.skip.split(",") if n]
     if unknown := [n for n in names + skip if n not in ORDER]:
         raise ValueError(f"unknown gates {unknown}: choose from {', '.join(ORDER)}")
+    if rc and "kl_eval" in skip:
+        raise ValueError("--release-candidate cannot skip kl_eval")
     selected = [n for n in names if n not in skip]
     if not selected:
         raise ValueError("no gates selected")
+    if rc and "kl_eval" not in selected:
+        raise ValueError("--release-candidate requires kl_eval in selected gates")
     return selected
-
-
-def recorded(table: dict | None, profile: str | None, tp: int = 1, pp: int = 1) -> list[dict]:
-    """Convert expected hashes in table into recorded replies for the stand-in server."""
-    out = []
-    for name, row in hashes.expected(table, profile, tp, pp).items() if table else ():
-        prompt, tokens = table["prompts"][name]["prompt"], table["tokens"]
-        out.append({"prompt": prompt, "temperature": 0, "max_tokens": tokens, "token_sha": row["greedy"]})
-        temperature = table["sampled"]["temperature"]
-        out += [
-            {"prompt": prompt, "temperature": temperature, "seed": seed, "max_tokens": tokens, "token_sha": sha}
-            for seed, sha in zip(table["seeds"], row.get("sampled", []), strict=False)
-        ]
-    for row in (table or {}).get("cold", {}).values():
-        ids = json.dumps(json.loads(row["path"].read_text()))
-        out.append({"prompt": ids, "temperature": 0, "max_tokens": row["tokens"], "token_sha": row["hash"]})
-    return out
-
-
-@contextlib.contextmanager
-def stand_in(given: Inputs, fault=None, replies=None):
-    """Launch a stand-in Mock server configured for all 13 gates."""
-    replies = recorded(given.table, given.profile, given.tp, given.pp) if replies is None else replies
-    with Mock(
-        name=given.model or "mock",
-        recorded=replies,
-        mmlu=given.mmlu or (),
-        chains=given.chains or (),
-        grounded=given.grounded or (),
-        fault=fault,
-        delay=0.002,
-        together_s=0.04,
-        chunk_delay=0.0002,
-        cache_words=4000,
-        prefill_tps=4000.0,
-    ) as server:
-        yield server
 
 
 def run_gate(args) -> int:
     names, given, start = chosen(args), inputs(args, samples=args.mock), time.perf_counter()
     explicit = bool(args.only or args.quick)
+    rc = bool(getattr(args, "release_candidate", False))
     if args.mock:
         with stand_in(given, args.fault) as server:
             gate_results = gates(given, server.url, names)
@@ -421,17 +444,23 @@ def run_gate(args) -> int:
     skipped_rows = [r for r in gate_results if r.skipped]
     ran = len(gate_results) - len(skipped_rows)
     passed = ran - len(failed)
-    skipped_required = skipped_rows if explicit else []
+    skipped_required = skipped_rows if (explicit or rc) else []
     problems: list[str] = []
     if ran == 0:
         problems.append("0 gates executed")
     if skipped_required:
         details = ", ".join(f"{r.gate} ({r.line})" for r in skipped_required)
-        problems.append(f"requested gate(s) skipped: {details}")
+        label = "release-candidate gate(s) skipped" if rc else "requested gate(s) skipped"
+        problems.append(f"{label}: {details}")
     ok = not failed and not problems
+    kl_verdict = next(
+        (r.metrics.get("verdict") for r in gate_results if r.gate == "kl_eval" and not r.skipped),
+        None,
+    )
     coverage = " (partial coverage)" if ok and skipped_rows else ""
+    verdict_note = f", kl_verdict={kl_verdict}" if kl_verdict else ""
     print(
-        f"gate: {passed} passed, {len(failed)} failed, {len(skipped_rows)} skipped{coverage} "
+        f"gate: {passed} passed, {len(failed)} failed, {len(skipped_rows)} skipped{coverage}{verdict_note} "
         f"in {time.perf_counter() - start:.2f} s"
     )
     for problem in problems:
@@ -442,52 +471,14 @@ def run_gate(args) -> int:
         rows = [{k: v for k, v in r.__dict__.items() if k != "rows"} for r in gate_results]
         body = {
             "mock": args.mock,
+            "release_candidate": rc,
             "results": rows,
             "passed": ok,
-            "requested": names if explicit else [],
+            "requested": names if (explicit or rc) else [],
+            **({"kl_verdict": kl_verdict} if kl_verdict else {}),
         }
         receipt.write(args.receipt, "gate", json.loads(args.head), body)
     return 0 if ok else 1
-
-
-def selftest(given: Inputs, replies=None):
-    """Run every gate on a clean stand-in and again with its own planted fault in parallel."""
-
-    def run(job):
-        kind, name = job
-        fault = FAULT.get(name, name) if kind == "fault" else None
-        with stand_in(given, fault, replies) as server:
-            return gates(given, server.url, [name], echo=False)[0]
-
-    jobs = [("clean", g) for g in ORDER] + [("fault", g) for g in ORDER]
-    with ThreadPoolExecutor(len(jobs)) as pool:
-        done = list(pool.map(run, jobs))
-    n = len(ORDER)
-    return done[:n], {r.gate: r for r in done[n : 2 * n]}
-
-
-def run_selftest(args, replies=None) -> int:
-    start = time.perf_counter()
-    clean, planted = selftest(inputs(args, samples=True), replies)
-    problems = []
-    for result in clean:
-        print(result)
-        if result.skipped:
-            problems.append(f"{result.gate} was skipped in selftest")
-            continue
-        print(f"  planted {result.gate}: {planted[result.gate]}")
-        if not result.passed:
-            problems.append(f"{result.gate} is red on the clean stand-in")
-        elif planted[result.gate].passed:
-            problems.append(f"{result.gate} stayed green with its fault planted")
-    for problem in problems:
-        print("FAIL selftest: " + problem)
-    ran = sum(not r.skipped for r in clean)
-    print(
-        f"selftest: {ran} gates, {len(problems)} problems, {len(clean) - ran} skipped, "
-        f"in {time.perf_counter() - start:.2f} s"
-    )
-    return 1 if problems else 0
 
 
 def _cell_key(directory: Path) -> tuple[int, str]:

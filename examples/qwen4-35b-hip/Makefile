@@ -25,7 +25,7 @@ COMMON_OBJS := \
 
 ifeq ($(BACKEND),hip)
 BACKEND_DEFS := -DQ4_BACKEND_HIP=1
-BACKEND_OBJ := build/q4_hip_backend.o build/q4_w10_hc.o build/q4_w10_moe.o build/q4_w10_w4a8.o build/q4_w10_ptw1.o build/q4_w10_head2b.o build/q4_w10_qsa.o build/q4_w10_dense.o build/q4_w10_gdn_wy.o
+BACKEND_OBJ := build/q4_hip_backend.o build/q4_w10_hc.o build/q4_w10_hc_f16.o build/q4_w10_moe.o build/q4_w10_w4a8.o build/q4_w10_ptw1.o build/q4_w10_head2b.o build/q4_w10_qsa.o build/q4_w10_dense.o build/q4_w10_gdn_wy.o
 HIPFLAGS := -std=c++17 -O3 --offload-arch=$(HIP_ARCH) -fPIC -Wall -Wextra $(INCLUDES) -Isrc/w10 $(BACKEND_DEFS)
 LDFLAGS := -lamdhip64 -lstdc++ -ldl -lm -lpthread
 else ifeq ($(BACKEND),cpu)
@@ -58,7 +58,7 @@ build/q4_ple_io.o: src/q4_ple_io.c src/q4_safetensors.h src/q4_types.h | build
 build/q4_cpu_smoke.o: src/q4_cpu_smoke.c src/q4_types.h | build
 	$(CC) $(CFLAGS) $(BACKEND_DEFS) $(INCLUDES) -c $< -o $@
 
-HIP_HDRS := $(wildcard src/*.h src/*.hpp src/w10/*.hpp src/w10/exl3/*.hpp)
+HIP_HDRS := $(wildcard src/*.h src/*.hpp src/w10/*.hpp src/w10/exl3/*.hpp src/w10/flashnext/*.hpp src/w10/recurrence/*.hpp)
 
 build/q4_hip_backend.o: src/q4_hip_backend.hip $(HIP_HDRS) | build
 	$(HIPCC) $(HIPFLAGS) -c $< -o $@

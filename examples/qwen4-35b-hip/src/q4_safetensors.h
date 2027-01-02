@@ -22,6 +22,8 @@ typedef struct Q4TensorView {
     uint32_t       dtype;        /* enum Q4Dtype */
     uint32_t       ndim;
     uint64_t       shape[Q4_ST_MAX_DIMS];
+    int            fd;
+    uint64_t       file_offset;
 } Q4TensorView;
 
 typedef struct Q4StEntry {
@@ -39,6 +41,10 @@ typedef struct Q4StEntry {
 typedef struct Q4StShard {
     SfMmapFile mmap;
     char      *filename;
+#ifndef Q4_ENABLE_TP2
+    int        fd;
+    char      *name_arena;
+#endif
 } Q4StShard;
 
 typedef struct Q4PleShardView {
@@ -76,6 +82,11 @@ void     q4_st_release_weight_shards(Q4StIndex *idx, const char *model_dir);
 void     q4_st_close(Q4StIndex *idx);
 SfStatus q4_ple_pool_init(Q4StIndex *idx);
 void     q4_ple_prefetch_start(Q4StIndex *idx);
+#ifndef Q4_ENABLE_TP2
+void     q4_ple_prefetch_pause(const Q4StIndex *idx, int pause);
+#else
+static inline void q4_ple_prefetch_pause(const Q4StIndex *idx, int pause) { (void)idx; (void)pause; }
+#endif
 void     q4_ple_pool_destroy(Q4StIndex *idx);
 
 int      q4_st_find(const Q4StIndex *idx, const char *name, Q4TensorView *out_view);

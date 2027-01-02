@@ -51,7 +51,7 @@ void q4_w10_gdn_wy_prefill(
     if (rows == 0u) return;
     constexpr uint32_t kBt = (uint32_t)tf::rocm::kWyBt;
     constexpr uint32_t kD  = (uint32_t)tf::rocm::kWyD;
-    constexpr uint32_t kSubMax = 768u; /* Fits inside R9700 64 MiB MALL */
+    constexpr uint32_t kSubMax = 1024u; /* 8 exact passes at 8K inside 64 MiB MALL */
 
     const uint32_t ch = (2u * key_heads + value_heads) * kD;
     const uint32_t n_conv = 3u * ch;

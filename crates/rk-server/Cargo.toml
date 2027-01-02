@@ -7,7 +7,9 @@ description = "Tokio + Axum OpenAI-compatible HTTP/SSE serving shell for SubFram
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
 futures-core = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rk-abi = { path = "../rk-abi" }
 rk-scheduler = { path = "../rk-scheduler" }
 rk-telemetry = { path = "../rk-telemetry" }

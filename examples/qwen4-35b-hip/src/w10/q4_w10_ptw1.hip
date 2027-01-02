@@ -8,6 +8,7 @@
 #include "../q4_w10_api.hpp"
 #include "exl3/exl3_w4a8_ptw1_kernels.hpp"
 #include "exl3/exl3_moe_router_bf16.hpp"
+#include "exl3/exl3_moe_router_f16.hpp"
 
 static inline size_t q4_ptw1_align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
@@ -132,7 +133,7 @@ void q4_w10_moe_router_prefill(
     a.M = (int)M; a.K = (int)K; a.experts = (int)experts;
     a.top_k = (int)top_k; a.wts_stride = (int)wts_stride;
     const dim3 grid(1u, (M + (uint32_t)tf::exl3::kRtBM - 1u) / (uint32_t)tf::exl3::kRtBM, 1u);
-    if (w_is_f16) tf_exl3_router16_f16<<<grid, 256u, 0, stream>>>(a);
+    if (w_is_f16) tf_exl3_router16_f16_1term<<<grid, 256u, 0, stream>>>(a);
     else          tf_exl3_router16_bf16<<<grid, 256u, 0, stream>>>(a);
 }
 

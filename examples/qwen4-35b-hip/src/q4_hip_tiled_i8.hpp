@@ -528,6 +528,10 @@ static inline void q4_project_tiled_bits_multi(
         }
         if constexpr (BITS == 40) {
             if (M > 32u) {
+                if (tot_nt <= 192u) {
+                    q4_a4_multi_m64_n16_kernel<OUT_F32><<<tot_nt, 128, 0, stream>>>(x_bf16, args, M, ps[0]->K);
+                    return;
+                }
                 bool all_n64 = true;
                 for (uint32_t i = 0u; i < count; ++i) if ((args.N[i] & 63u) != 0u) all_n64 = false;
                 if (all_n64) {

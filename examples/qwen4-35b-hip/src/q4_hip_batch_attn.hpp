@@ -29,7 +29,9 @@ __global__ void __launch_bounds__(256) q4_qsa_prep_meta_kernel(
     uint32_t              rotary,
     uint32_t              cap,
     float                 theta,
-    float                 eps
+    float                 eps,
+    int                  *__restrict__ prep_arena = nullptr,
+    int                   is_sparse = 0
 ) {
     __shared__ float s_v[256];
     __shared__ float smem[8];
@@ -67,18 +69,33 @@ __global__ void __launch_bounds__(256) q4_qsa_prep_meta_kernel(
         (meta->qsa_v[b] + kv_l)[((size_t)h * cap + p) * 256u + d] = v_in[((size_t)r * kv_heads + h) * 256u + d];
         return;
     }
+    if (d == 0u && prep_arena != nullptr) {
+        const int en = (int)(p + 1u), nb = en >> 2;
+        const int sp = (is_sparse && nb > 512) ? 1 : 0;
+        prep_arena[0 * 64 + r] = nb;
+        prep_arena[1 * 64 + r] = en;
+        if (!sp) prep_arena[2 * 64 + r] = en;
+        prep_arena[3 * 64 + r] = sp;
+    }
     uint16_t *raw_cache = meta->qsa_idx_raw[b] + idx_rl;
     const uint32_t width = (idx_heads + 1u) * 128u;
     if (d < 128u) raw_cache[(size_t)(p & (Q4_IDX_RAW_RING - 1u)) * 128u + d] = idx_qkv[(size_t)r * width + (size_t)idx_heads * 128u + d];
     if constexpr (!DO_POOL_INLINE) return;
     if ((p & 3u) != 3u) return;
-    __syncthreads();
     uint16_t *pool_cache = meta->qsa_idx_pool[b] + idx_pl;
     const uint32_t pb = p >> 2u;
+    const uint32_t lr = r - meta->row_off[b];
     float x = 0.0f;
     if (d < 128u) {
         float mean = 0.0f;
-        for (uint32_t k = 0u; k < 4u; ++k) mean += q4_bf16_to_f32(raw_cache[(size_t)((pb * 4u + k) & (Q4_IDX_RAW_RING - 1u)) * 128u + d]);
+#pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t kb = 3u - k;
+            const uint16_t raw = (kb <= lr && pos[r - kb] == p - kb)
+                ? idx_qkv[(size_t)(r - kb) * width + (size_t)idx_heads * 128u + d]
+                : raw_cache[(size_t)((pb * 4u + k) & (Q4_IDX_RAW_RING - 1u)) * 128u + d];
+            mean += q4_bf16_to_f32(raw);
+        }
         x = q4_round_bf16(mean * 0.25f);
     }
     float tot = q4_block_sum(x * x, smem);

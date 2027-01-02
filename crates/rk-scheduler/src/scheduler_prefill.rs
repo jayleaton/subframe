@@ -16,6 +16,7 @@ impl Scheduler {
             s.as_ref()
                 .is_some_and(|a| a.phase == SlotPhase::Decode && !a.sender.is_backpressured())
         });
+        let max_prefill_tokens = self.prefill_token_budget();
         let chunk_budget = self
             .policy
             .prefill_chunk_budget(
@@ -23,6 +24,7 @@ impl Scheduler {
                 self.config.prefill_chunk_cold,
                 self.config.prefill_chunk_mixed,
             )
+            .min(max_prefill_tokens)
             .max(1);
 
         self.scratch.clear_prefill_buckets();
@@ -46,9 +48,13 @@ impl Scheduler {
             }
         }
 
-        // When an external drafter requires immediate prefill tap absorption, prefill one slot
-        // at a time and absorb its hidden-state taps before the next slot overwrites tap scratch.
-        let serial = self.drafter_requires_prefill_absorb;
+        // When an external drafter requires immediate prefill tap absorption without batched
+        // prefill absorb support, prefill one slot at a time and absorb its hidden-state taps
+        // before the next slot overwrites tap scratch. When the drafter advertises
+        // `SF_DRAFTER_FLAG_BATCHED_PREFILL_ABSORB`, batched prefill pairs with one batched
+        // `draft_absorb` call immediately after each prefill step.
+        let serial =
+            self.drafter_requires_prefill_absorb && !self.drafter_supports_batched_prefill_absorb;
         let batched = self.core_supports_batched_prefill;
 
         // 1. Intermediate prefill chunks (SF_STEP_FLAG_PREFILL_NO_LOGITS — skips HC/LM-head).
@@ -97,11 +103,14 @@ impl Scheduler {
         self.scratch.clear_step_inputs();
         let mut vision_refs: Vec<&VisionSpanHandle> = Vec::new();
         let mut vision_ids: Vec<u64> = Vec::new();
-        let per_slot_cap = (self.scratch.max_step_tokens / count.max(1))
+        let max_prefill_tokens = self.prefill_token_budget();
+        let batch_count = count.min(max_prefill_tokens);
+        let batch_end = start_k + batch_count;
+        let per_slot_cap = (max_prefill_tokens / batch_count.max(1))
             .min(chunk_budget)
             .max(1);
 
-        for k in start_k..end_k {
+        for k in start_k..batch_end {
             let idx = self.scratch.prefill_nonfinal_idx[k];
             let slot = self.active[idx].as_ref().expect("active slot");
             let start = slot.prefill_cursor;
@@ -184,9 +193,9 @@ impl Scheduler {
         );
 
         // Absorb intermediate prefill chunk hidden-state taps for slots with synced drafter state.
-        self.absorb_synced_prefill_slots(0, start_k, count)?;
+        self.absorb_synced_prefill_slots(0, start_k, batch_count)?;
 
-        for k in 0..count {
+        for k in 0..batch_count {
             let idx = self.scratch.prefill_nonfinal_idx[start_k + k];
             let take = self.scratch.row_counts[k] as usize;
             let slot = self.active[idx].as_mut().expect("active slot");
@@ -209,7 +218,15 @@ impl Scheduler {
         let mut vision_refs: Vec<&VisionSpanHandle> = Vec::new();
         let mut vision_ids: Vec<u64> = Vec::new();
 
-        for k in start_k..end_k {
+        let max_prefill_tokens = self.prefill_token_budget();
+        let max_final_slots = self
+            .core_max_logit_rows
+            .map_or(end_k.saturating_sub(start_k), |lim| {
+                end_k.saturating_sub(start_k).min(lim.max(1))
+            });
+        let batch_end = start_k + max_final_slots;
+
+        for k in start_k..batch_end {
             let idx = if sampled {
                 self.scratch.prefill_final_sampled_idx[k]
             } else {
@@ -224,7 +241,7 @@ impl Scheduler {
                 "final prefill slot {} has zero remaining prompt tokens",
                 slot.core_slot_id
             );
-            if k > start_k && self.scratch.token_ids.len() + take > self.scratch.max_step_tokens {
+            if k > start_k && self.scratch.token_ids.len() + take > max_prefill_tokens {
                 break;
             }
 

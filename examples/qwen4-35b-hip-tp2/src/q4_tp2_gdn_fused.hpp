@@ -9,14 +9,12 @@
 
 #include "q4_hip_batch_verify.hpp"
 
-static __device__ __forceinline__ void q4_tp2_wave_sum4(float &a, float &b, float &c, float &d) {
+static __device__ __forceinline__ void q4_tp2_wave_sum2(float &a, float &b) {
 #if defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
     auto step = [&](auto xchg) {
         const float oa = __uint_as_float(xchg(__float_as_uint(a)));
         const float ob = __uint_as_float(xchg(__float_as_uint(b)));
-        const float oc = __uint_as_float(xchg(__float_as_uint(c)));
-        const float od = __uint_as_float(xchg(__float_as_uint(d)));
-        a += oa; b += ob; c += oc; d += od;
+        a += oa; b += ob;
     };
     step([](uint32_t u) { return (uint32_t)__builtin_amdgcn_mov_dpp(u, 0xb1, 0xf, 0xf, true); });
     step([](uint32_t u) { return (uint32_t)__builtin_amdgcn_mov_dpp(u, 0x4e, 0xf, 0xf, true); });
@@ -24,13 +22,13 @@ static __device__ __forceinline__ void q4_tp2_wave_sum4(float &a, float &b, floa
     step([](uint32_t u) { return (uint32_t)__builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, false); });
     step([](uint32_t u) { return (uint32_t)__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false); });
 #else
-    a = q4_wave_sum(a); b = q4_wave_sum(b); c = q4_wave_sum(c); d = q4_wave_sum(d);
+    a = q4_wave_sum(a); b = q4_wave_sum(b);
 #endif
 }
 
-/* Grid = (4, v_heads, num_slots), block = 256 (8 waves, 4 rows/wave = 32 rows/WG). */
+/* Grid = (4, v_heads, num_slots), block = 512 (16 waves, 2 rows/wave = 32 rows/WG, 2x occupancy + overlapped state load). */
 template <int IS_VERIFY, int IS_F16>
-__global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
+__global__ void __launch_bounds__(512) q4_tp2_gdn_fused_meta_kernel(
     const uint16_t       *__restrict__ qkv_in,
     const float          *__restrict__ conv_w,
     const uint16_t       *__restrict__ x_mixed,
@@ -53,10 +51,12 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
     const uint16_t       *__restrict__ z_in,
     uint16_t             *__restrict__ attn_out,
     float                *__restrict__ part_ss,
-    uint32_t              use_silu
+    uint32_t              use_silu,
+    int8_t               *__restrict__ attn_xq = nullptr,
+    float                *__restrict__ attn_xsc = nullptr
 ) {
-    constexpr int WAVES = 8;
-    constexpr int RPW = 4;
+    constexpr int WAVES = 16;
+    constexpr int RPW = 2;
     const uint32_t bx = blockIdx.x;
     const uint32_t vh = blockIdx.y;
     const uint32_t b = blockIdx.z;
@@ -82,51 +82,62 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
     uint16_t *conv_replay = IS_VERIFY ? (meta->gdn_conv_rep[b] + conv_l * max_verify) : nullptr;
     float *qkv_replay_layer = IS_VERIFY ? (meta->gdn_qkv_rep[b] + qkv_rep_l) : nullptr;
 
+    /* OVERLAP: Pre-issue 1.0 MiB HBM state loads (only 8 VGPRs!) before Phase 1 conv1d + in_a/in_b! */
+    using gdn_f32x4 = float __attribute__((ext_vector_type(4)));
+    const uint32_t d0_s = (uint32_t)lane * 4u;
+    gdn_f32x4 s[RPW];
+#pragma unroll
+    for (int p = 0; p < RPW; ++p) {
+        const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
+        s[p] = __builtin_nontemporal_load(reinterpret_cast<const gdn_f32x4 *>(state + sr + d0_s));
+    }
+
     __shared__ __attribute__((aligned(16))) float sk[8][128];
     __shared__ __attribute__((aligned(16))) float sq[8][128];
     __shared__ __attribute__((aligned(16))) float sv[8][32];
     __shared__ float sg[8];
     __shared__ float sb[8];
-    __shared__ float sab_a[4][8];
-    __shared__ float sab_b[4][8];
+    __shared__ float sab_a[8][8];
+    __shared__ float sab_b[8][8];
     __shared__ int s_qk_last;
     __shared__ int s_gn_last;
 
-    /* Phase 1 FIRST (zero state VGPRs live -> <=64 VGPRs / 2x occupancy!): W0=Q, W1=K, W2=V, W4..7=in_a+in_b (L2-cached!). */
+    /* Phase 1: W0=Q, W1=K, W2=V, W4..11 (8 waves, 1 iter for D=2048!)=in_a+in_b (overlapped with state HBM load!). */
     if (wave < 2) {
         const bool is_q = (wave == 0);
         const uint32_t base_ch = (is_q ? 0u : kw) + kh * 128u;
+        const uint32_t d0 = (uint32_t)lane * 4u;
+        const uint32_t c0 = base_ch + d0;
         const float inv_dk = is_q ? rsqrtf(128.0f) : 1.0f;
+        auto unpack4 = [](uint2 u, float (&out)[4]) {
+            out[0] = __uint_as_float((u.x & 0xFFFFu) << 16u);
+            out[1] = __uint_as_float(u.x & 0xFFFF0000u);
+            out[2] = __uint_as_float((u.y & 0xFFFFu) << 16u);
+            out[3] = __uint_as_float(u.y & 0xFFFF0000u);
+        };
         float h0[4], h1[4], h2[4];
         float4 tw[4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t c = base_ch + (uint32_t)(lane + j * 32);
-            tw[j] = *reinterpret_cast<const float4 *>(conv_w + (size_t)c * 4u);
-            h0[j] = q4_bf16_to_f32(conv_state[0u * ch + c]);
-            h1[j] = q4_bf16_to_f32(conv_state[1u * ch + c]);
-            h2[j] = q4_bf16_to_f32(conv_state[2u * ch + c]);
-        }
+        for (int j = 0; j < 4; ++j) tw[j] = *reinterpret_cast<const float4 *>(conv_w + (size_t)(c0 + (uint32_t)j) * 4u);
+        unpack4(*reinterpret_cast<const uint2 *>(conv_state + 0u * ch + c0), h0);
+        unpack4(*reinterpret_cast<const uint2 *>(conv_state + 1u * ch + c0), h1);
+        unpack4(*reinterpret_cast<const uint2 *>(conv_state + 2u * ch + c0), h2);
         for (uint32_t r = 0u; r < rc; ++r) {
             const uint32_t gr = ro + r;
-            float yv[4];
+            float xv[4], yv[4];
+            unpack4(*reinterpret_cast<const uint2 *>(qkv_in + (size_t)gr * ch + c0), xv);
             float ss = 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const uint32_t c = base_ch + (uint32_t)(lane + j * 32);
-                const float x = q4_bf16_to_f32(qkv_in[(size_t)gr * ch + c]);
-                const float y = q4_silu(h0[j] * tw[j].x + h1[j] * tw[j].y + h2[j] * tw[j].z + x * tw[j].w);
+                const float y = q4_silu(h0[j] * tw[j].x + h1[j] * tw[j].y + h2[j] * tw[j].z + xv[j] * tw[j].w);
                 yv[j] = y;
                 ss = fmaf(y, y, ss);
-                h0[j] = h1[j]; h1[j] = h2[j]; h2[j] = x;
+                h0[j] = h1[j]; h1[j] = h2[j]; h2[j] = xv[j];
             }
             const float inv = rsqrtf(q4_wave_sum(ss) + eps) * inv_dk;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int d = lane + j * 32;
-                if (is_q) sq[r][d] = yv[j] * inv;
-                else sk[r][d] = yv[j] * inv;
-            }
+            const float4 out4 = make_float4(yv[0] * inv, yv[1] * inv, yv[2] * inv, yv[3] * inv);
+            if (is_q) *reinterpret_cast<float4 *>(&sq[r][d0]) = out4;
+            else *reinterpret_cast<float4 *>(&sk[r][d0]) = out4;
         }
     } else if (wave == 2) {
         const uint32_t c_v = 2u * kw + vh * 128u + row_base + (uint32_t)lane;
@@ -155,7 +166,7 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
         conv_state[0u * ch + c_v] = u0;
         conv_state[1u * ch + c_v] = u1;
         conv_state[2u * ch + c_v] = u2;
-    } else if (wave >= 4) {
+    } else if (wave >= 4 && wave < 12) {
         const int lw = wave - 4;
         const uint32_t ltid = (uint32_t)(lw * 32 + lane);
         const uint16_t *wra = wa + (size_t)vh * D;
@@ -163,7 +174,7 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
         float aa[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         float ab[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         using q4_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
-        for (uint32_t k = ltid * 8u; k < D; k += 1024u) {
+        for (uint32_t k = ltid * 8u; k < D; k += 2048u) {
             const q4_u32x4 ra = *reinterpret_cast<const q4_u32x4 *>(wra + k);
             const q4_u32x4 rb = *reinterpret_cast<const q4_u32x4 *>(wrb + k);
             q4_dense_f16x8 wa8, wb8;
@@ -192,10 +203,12 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
     __syncthreads();
 
     if (tid < rc) {
-        const float ta = (sab_a[0][tid] + sab_a[1][tid]) + (sab_a[2][tid] + sab_a[3][tid]);
-        const float tb = (sab_b[0][tid] + sab_b[1][tid]) + (sab_b[2][tid] + sab_b[3][tid]);
-        const float bt = q4_sigmoid(q4_round_bf16(tb));
-        const float xa = q4_round_bf16(ta) + dt_bias[vh];
+        const float ta = ((sab_a[0][tid] + sab_a[1][tid]) + (sab_a[2][tid] + sab_a[3][tid]))
+                       + ((sab_a[4][tid] + sab_a[5][tid]) + (sab_a[6][tid] + sab_a[7][tid]));
+        const float tb = ((sab_b[0][tid] + sab_b[1][tid]) + (sab_b[2][tid] + sab_b[3][tid]))
+                       + ((sab_b[4][tid] + sab_b[5][tid]) + (sab_b[6][tid] + sab_b[7][tid]));
+        const float bt = q4_sigmoid(tb);
+        const float xa = ta + dt_bias[vh];
         const float sp = (xa > 20.0f) ? xa : log1pf(expf(xa));
         const float gv = expf(-expf(a_log[vh]) * sp);
         sg[tid] = gv;
@@ -217,16 +230,8 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
     }
     __syncthreads();
 
-    /* Phase 0 + 0b: Load 4 state rows/wave + fused lazy GDN commit directly from L1-cached prev_rp (0 extra barriers!). */
-    float s[RPW][4];
-#pragma unroll
-    for (int p = 0; p < RPW; ++p) {
-        const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            s[p][i] = __builtin_nontemporal_load(state + sr + (uint32_t)(lane + i * 32));
-        }
-    }
+    /* Phase 0b: Fused lazy GDN commit from prev_rp (immediate nontemporal HBM store -> <=64 VGPRs!). */
+    const uint32_t d0 = d0_s;
 
     if constexpr (IS_VERIFY) {
         const uint32_t prev_acc = meta->prev_gdn_acc[b];
@@ -236,9 +241,12 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
                 const float *rp = prev_rp_layer + (size_t)t * step_f;
                 const float g = rp[kw + vw + vh];
                 const float bt = rp[kw + vw + v_heads + vh];
-                float held[4], rem[RPW], pv[RPW];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) held[i] = rp[(size_t)kh * 128u + (uint32_t)(lane + i * 32)];
+                const float *rk = rp + (size_t)kh * 128u + d0;
+                const float4 h4 = ((step_f & 3u) == 0u)
+                    ? *reinterpret_cast<const float4 *>(rk)
+                    : make_float4(rk[0], rk[1], rk[2], rk[3]);
+                const float held[4] = { h4.x, h4.y, h4.z, h4.w };
+                float rem[RPW], pv[RPW];
 #pragma unroll
                 for (int p = 0; p < RPW; ++p) {
                     pv[p] = rp[kw + (size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)];
@@ -253,7 +261,7 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
                         rem[p] = fmaf(s[p][i], hi, rem[p]);
                     }
                 }
-                q4_tp2_wave_sum4(rem[0], rem[1], rem[2], rem[3]);
+                q4_tp2_wave_sum2(rem[0], rem[1]);
                 float dlt[RPW];
 #pragma unroll
                 for (int p = 0; p < RPW; ++p) dlt[p] = (pv[p] - rem[p]) * bt;
@@ -267,23 +275,19 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
 #pragma unroll
             for (int p = 0; p < RPW; ++p) {
                 const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    __builtin_nontemporal_store(s[p][i], state + sr + (uint32_t)(lane + i * 32));
-                }
+                __builtin_nontemporal_store(s[p], reinterpret_cast<gdn_f32x4 *>(state + sr + d0));
             }
         }
     }
 
-    /* Phase 2: 4-row/wave interleaved recurrence; stash outputs into sv[] for coalesced store. */
+    /* Phase 2: 2-row/wave interleaved recurrence with 128-bit LDS reads; stash outputs into sv[]. */
     for (uint32_t t = 0u; t < rc; ++t) {
         const float g = sg[t], bt = sb[t];
-        float kv[4], qv[4], rem[RPW];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            kv[i] = sk[t][lane + i * 32];
-            qv[i] = sq[t][lane + i * 32];
-        }
+        const float4 k4 = *reinterpret_cast<const float4 *>(&sk[t][d0]);
+        const float4 q4 = *reinterpret_cast<const float4 *>(&sq[t][d0]);
+        const float kv[4] = { k4.x, k4.y, k4.z, k4.w };
+        const float qv[4] = { q4.x, q4.y, q4.z, q4.w };
+        float rem[RPW];
 #pragma unroll
         for (int p = 0; p < RPW; ++p) rem[p] = 0.0f;
 #pragma unroll
@@ -295,7 +299,7 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
                 rem[p] = fmaf(s[p][i], hi, rem[p]);
             }
         }
-        q4_tp2_wave_sum4(rem[0], rem[1], rem[2], rem[3]);
+        q4_tp2_wave_sum2(rem[0], rem[1]);
         float dlt[RPW], ro_v[RPW];
 #pragma unroll
         for (int p = 0; p < RPW; ++p) {
@@ -311,7 +315,7 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
                 ro_v[p] = fmaf(s[p][i], qi, ro_v[p]);
             }
         }
-        q4_tp2_wave_sum4(ro_v[0], ro_v[1], ro_v[2], ro_v[3]);
+        q4_tp2_wave_sum2(ro_v[0], ro_v[1]);
         if (lane == 0) {
 #pragma unroll
             for (int p = 0; p < RPW; ++p) sv[t][p * WAVES + wave] = ro_v[p];
@@ -322,18 +326,15 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
 #pragma unroll
         for (int p = 0; p < RPW; ++p) {
             const size_t sr = ((size_t)vh * 128u + row_base + (uint32_t)(p * WAVES + wave)) * 128u;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                __builtin_nontemporal_store(s[p][i], state + sr + (uint32_t)(lane + i * 32));
-            }
+            __builtin_nontemporal_store(s[p], reinterpret_cast<gdn_f32x4 *>(state + sr + d0));
         }
     }
 
     __syncthreads();
     const uint32_t tot_y = rc * 32u;
-    for (uint32_t idx = tid; idx < tot_y; idx += 256u) {
-        const uint32_t t = idx >> 5u;
-        const uint32_t d_loc = idx & 31u;
+    if (tid < tot_y) {
+        const uint32_t t = tid >> 5u;
+        const uint32_t d_loc = tid & 31u;
         y_out[((size_t)(ro + t) * v_heads + vh) * 128u + row_base + d_loc] = sv[t][d_loc];
     }
 
@@ -357,9 +358,8 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
             __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
             if ((uint32_t)wave < rc) {
                 const uint32_t gr = ro + (uint32_t)wave;
-                const size_t pbase = ((size_t)(b * v_heads + vh) * 8u + (uint32_t)wave) * 4u;
-                const float ss = (part_ss[pbase + 0u] + part_ss[pbase + 1u])
-                               + (part_ss[pbase + 2u] + part_ss[pbase + 3u]);
+                const float4 p4 = *reinterpret_cast<const float4 *>(part_ss + ((size_t)(b * v_heads + vh) * 8u + (uint32_t)wave) * 4u);
+                const float ss = (p4.x + p4.y) + (p4.z + p4.w);
                 const float rinv = rsqrtf(ss * (1.0f / 128.0f) + eps);
                 const size_t base = ((size_t)gr * v_heads + vh) * 128u;
                 const uint32_t d0 = (uint32_t)lane * 4u;
@@ -383,12 +383,26 @@ __global__ void __launch_bounds__(256) q4_tp2_gdn_fused_meta_kernel(
                     (uint32_t)q4_f32_to_bf16(of[2]) | ((uint32_t)q4_f32_to_bf16(of[3]) << 16u)
                 );
                 *reinterpret_cast<uint2 *>(attn_out + base + d0) = ob;
+                if (attn_xq != nullptr && gr < 16u) {
+                    float amax = fmaxf(fmaxf(fabsf(of[0]), fabsf(of[1])), fmaxf(fabsf(of[2]), fabsf(of[3])));
+                    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+                    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                    const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+                    const uint32_t b0 = (uint32_t)(__float2int_rn(fminf(fmaxf(of[0] * inv, -127.0f), 127.0f)) & 0xFF);
+                    const uint32_t b1 = (uint32_t)(__float2int_rn(fminf(fmaxf(of[1] * inv, -127.0f), 127.0f)) & 0xFF);
+                    const uint32_t b2 = (uint32_t)(__float2int_rn(fminf(fmaxf(of[2] * inv, -127.0f), 127.0f)) & 0xFF);
+                    const uint32_t b3 = (uint32_t)(__float2int_rn(fminf(fmaxf(of[3] * inv, -127.0f), 127.0f)) & 0xFF);
+                    *reinterpret_cast<uint32_t *>(attn_xq + base + d0) = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+                    if ((lane & 15) == 0) attn_xsc[(size_t)(vh * 2u + (uint32_t)(lane >> 4)) * 16u + gr] = amax * (1.0f / 127.0f);
+                }
             }
         }
     }
 
     /* Phase 4: Zero-WAR commit of Q/K conv_state, base [r, 3, ch] conv_replay, and K replay. */
-    if (s_qk_last) {
+    if (s_qk_last && tid < 256u) {
         const bool is_q = (tid < 128u);
         const uint32_t d = tid & 127u;
         const uint32_t c = (is_q ? 0u : kw) + kh * 128u + d;
@@ -426,23 +440,23 @@ static inline void q4_tp2_launch_gdn_fused_meta(
     float *y_out, uint32_t *qk_flags, uint32_t num_slots,
     uint32_t D, uint32_t k_heads, uint32_t v_heads, float eps,
     const float *norm_w, const uint16_t *z_in, uint16_t *attn_out, float *part_ss, uint32_t use_silu,
-    int is_verify, hipStream_t stream
+    int is_verify, hipStream_t stream, int8_t *attn_xq = nullptr, float *attn_xsc = nullptr
 ) {
     dim3 g(4u, v_heads, num_slots);
     if (is_verify) {
-        if (is_f16) q4_tp2_gdn_fused_meta_kernel<1, 1><<<g, 256, 0, stream>>>(
+        if (is_f16) q4_tp2_gdn_fused_meta_kernel<1, 1><<<g, 512, 0, stream>>>(
             qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l,
-            max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
-        else q4_tp2_gdn_fused_meta_kernel<1, 0><<<g, 256, 0, stream>>>(
+            max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu, attn_xq, attn_xsc);
+        else q4_tp2_gdn_fused_meta_kernel<1, 0><<<g, 512, 0, stream>>>(
             qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l,
-            max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
+            max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu, attn_xq, attn_xsc);
     } else {
-        if (is_f16) q4_tp2_gdn_fused_meta_kernel<0, 1><<<g, 256, 0, stream>>>(
+        if (is_f16) q4_tp2_gdn_fused_meta_kernel<0, 1><<<g, 512, 0, stream>>>(
             qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l,
-            max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
-        else q4_tp2_gdn_fused_meta_kernel<0, 0><<<g, 256, 0, stream>>>(
+            max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu, attn_xq, attn_xsc);
+        else q4_tp2_gdn_fused_meta_kernel<0, 0><<<g, 512, 0, stream>>>(
             qkv_in, conv_w, x_mixed, wa, wb, a_log, dt_bias, meta, conv_l, ssm_l, qkv_rep_l,
-            max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu);
+            max_verify, y_out, qk_flags, D, k_heads, v_heads, eps, norm_w, z_in, attn_out, part_ss, use_silu, attn_xq, attn_xsc);
     }
 }
 

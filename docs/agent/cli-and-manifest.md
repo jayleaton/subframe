@@ -177,11 +177,11 @@ Exposed identically by `subframe serve` and Rust `subframe::Server`:
 | `GET /health` | Readiness JSON (`status`, `ready`, `model`, `backend`, `topology`); returns HTTP `200` (`ready: true`) when serving and HTTP `503` (`ready: false`) when the engine is unavailable/poisoned or a distributed rank is lost |
 | `GET /metrics` | Prometheus text exposition (`0.0.4`, `rk:` prefix; verified draft counters `rk:speculative_draft_{tokens,accepted,delivered}_total` kept separate from native MTP counters `rk:speculative_mtp_{capacity_tokens,bonus_emitted,bonus_delivered,steps}_total`) |
 | `GET /v1/load` | Active running/waiting scheduler & HTTP counts |
-| `GET /v1/models` | OpenAI model list (includes `topology` and `capabilities`: `thinking_switch`, `thinking_applicable`, `vision: false`) |
+| `GET /v1/models` | OpenAI model list (includes `topology` and `capabilities`: `thinking_switch`, `thinking_applicable`, `vision` reflecting the loaded core's `SF_CORE_CAP_VISION_ENCODE`) |
 | `GET /v1/capabilities` | Merged ISA, device, model, `topology`, and core capabilities JSON |
 | `POST /tokenize` | Tokenize `prompt`, `text`, or `messages` (Hugging Face `tokenizers` + `minijinja` Jinja chat template) |
 | `POST /v1/completions` | OpenAI text completions (JSON + SSE streaming, emitting token hashes under `"subframe"`) |
-| `POST /v1/chat/completions` | OpenAI text chat completions (JSON + SSE streaming, Hugging Face `tokenizers` + `minijinja` templates, tool calls, `"subframe"` token hashes; fails closed with HTTP `400` on unsupported multimodal parts such as `image_url`/`input_audio` or unsupported schema/sampling fields) |
+| `POST /v1/chat/completions` | OpenAI chat completions (JSON + SSE streaming, Hugging Face `tokenizers` + `minijinja` templates, tool calls, `"subframe"` token hashes; accepts `image_url` data URIs and bounded `http(s)` URLs when the core advertises `SF_CORE_CAP_VISION_ENCODE`, failing closed with HTTP `400` on text-only cores, unsupported parts such as `input_audio`/`video_url`, or unsupported schema/sampling fields) |
 | `POST /v1/internal/teacher_force` | Teacher-forced top-K logits + `row_lse` for `subframe kl-eval --url` |
 | `POST /v1/internal/reload` | Hot-reload core/weights/tokenizer (requires `--allow-reload`) |
 

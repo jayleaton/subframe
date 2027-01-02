@@ -127,12 +127,13 @@ q4_w10_sparse_vreg1_gate_meta_k(Q4W10VregMetaArgs ma) {
 #endif
 }
 
-void q4_w10_qsa_decode_meta(
+void q4_w10_qsa_decode_meta_v2(
     const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
     const void *slot_meta_ptr, size_t kv_l, size_t idx_pl,
     const uint32_t *pos, void *out_bf16,
     uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
-    int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream
+    int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream,
+    int skip_prep_pos
 ) {
     constexpr uint32_t kParts = 16u;
     constexpr long long kIdStride = 2052;
@@ -150,8 +151,10 @@ void q4_w10_qsa_decode_meta(
     off += q4_qsa_align256((size_t)M * heads * kParts * 256u * sizeof(float));
     float *parts_ms = (float *)(sc->arena + off);
 
-    q4_w10_qsa_prep_pos_k<<<(M + 255u) / 256u, 256u, 0, stream>>>(
-        pos, complete, ends, count, sparse, M, is_sparse);
+    if (!skip_prep_pos) {
+        q4_w10_qsa_prep_pos_k<<<(M + 255u) / 256u, 256u, 0, stream>>>(
+            pos, complete, ends, count, sparse, M, is_sparse);
+    }
 
     const Q4SlotExecMeta *meta = reinterpret_cast<const Q4SlotExecMeta *>(slot_meta_ptr);
     if (is_sparse && idx_q_f32 != nullptr) {
@@ -173,24 +176,25 @@ void q4_w10_qsa_decode_meta(
     }
 
     Q4W10VregMetaArgs ma{};
-    ma.base.q = q_f32;
-    ma.base.ids = is_sparse ? ids : nullptr;
-    ma.base.id_stride = kIdStride;
-    ma.base.count = count;
-    ma.base.sparse = is_sparse ? sparse : nullptr;
-    ma.base.parts_o = parts_o;
-    ma.base.parts_ms = parts_ms;
-    ma.base.qg = qg_bf16;
-    ma.base.out = out_bf16;
-    ma.base.flags = sc->exl3_flags;
-    ma.base.heads = (int)heads;
-    ma.base.kv_heads = (int)kv_heads;
-    ma.base.cap = (long long)max_seq;
-    ma.base.scale = scale;
-    ma.base.parts = (int)kParts;
-    ma.meta = meta;
-    ma.kv_l = kv_l;
+    ma.base.q = q_f32; ma.base.ids = is_sparse ? ids : nullptr; ma.base.id_stride = kIdStride;
+    ma.base.count = count; ma.base.sparse = is_sparse ? sparse : nullptr;
+    ma.base.parts_o = parts_o; ma.base.parts_ms = parts_ms; ma.base.qg = qg_bf16;
+    ma.base.out = out_bf16; ma.base.flags = sc->exl3_flags;
+    ma.base.heads = (int)heads; ma.base.kv_heads = (int)kv_heads;
+    ma.base.cap = (long long)max_seq; ma.base.scale = scale; ma.base.parts = (int)kParts;
+    ma.meta = meta; ma.kv_l = kv_l;
     q4_w10_sparse_vreg1_gate_meta_k<<<dim3(kv_heads, M, kParts), 256u, 0, stream>>>(ma);
+}
+
+void q4_w10_qsa_decode_meta(
+    const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
+    const void *slot_meta_ptr, size_t kv_l, size_t idx_pl,
+    const uint32_t *pos, void *out_bf16,
+    uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
+    int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream
+) {
+    q4_w10_qsa_decode_meta_v2(q_f32, qg_bf16, idx_q_f32, slot_meta_ptr, kv_l, idx_pl,
+        pos, out_bf16, M, heads, kv_heads, max_seq, is_sparse, scale, sc, stream, 0);
 }
 
 void q4_w10_qsa_prefill(
@@ -286,7 +290,10 @@ void q4_w10_qsa_prefill(
 
         /* 3. Zero-LDS paired-row (BQ=2) WMMA12 sparse QSA prefill (inline SALU merge, no clustering) */
         const uint32_t row_phase = chunk_pos0 & 1u;
-        tf_fn_sparse_pair_wmma12_bf16<<<dim3((rc + row_phase + 7u) / 8u, kv_heads, gz), 128u, 0, stream>>>(
+        const dim3 sp_grid = (gz == 2u)
+            ? dim3((rc + row_phase + 3u) / 4u, kv_heads, 1u)
+            : dim3((rc + row_phase + 7u) / 8u, kv_heads, gz);
+        tf_fn_sparse_pair_wmma12_bf16<<<sp_grid, 128u, 0, stream>>>(
             q16, k_bf16, v_bf16, ids, id_stride, count, sparse, qg_c, nullptr, out_c,
             (int)rc, (int)heads, (int)kv_heads, (long long)max_seq, scale,
             kTop, (int)row_phase, compact, nullptr, 0.0f, 0.0f, nullptr);
@@ -397,12 +404,14 @@ void q4_w10_qsa_prefill_v2(
     const uint32_t end_blk = (pos_start + rows) >> 2u;
     const uint32_t max_stride = (end_blk < 64u) ? 64u : ((end_blk + 63u) & ~63u);
 
-    const size_t fixed_per_row = (size_t)heads * 256u * 2u + (size_t)idx_heads * 128u * 2u
-                               + 520u * 4u + (size_t)max_stride * 2u + 256u;
+    const size_t q16_per_row = (!is_sparse || pos_start < 2051u) ? ((size_t)heads * 256u * 2u) : 0u;
+    const size_t sp_per_row = is_sparse
+        ? ((size_t)idx_heads * 128u * 2u + 520u * 4u + (size_t)max_stride * 2u) : 0u;
+    const size_t fixed_per_row = ((q16_per_row > sp_per_row) ? q16_per_row : sp_per_row) + 256u;
     const size_t avail = (sc->arena_bytes > 16u * 1024u * 1024u)
         ? (sc->arena_bytes - 16u * 1024u * 1024u) : sc->arena_bytes;
     uint32_t chunk_cap = (uint32_t)(avail / fixed_per_row);
-    if (chunk_cap > 4096u) chunk_cap = 4096u;
+    if (chunk_cap > 8192u) chunk_cap = 8192u;
     chunk_cap &= ~15u;
     if (chunk_cap < 16u) chunk_cap = 16u;
 
@@ -479,7 +488,10 @@ void q4_w10_qsa_prefill_v2(
             const uint16_t *qg_sp = qg_c + (size_t)dense_n * heads * 512u;
             uint16_t *out_sp = out_c + (size_t)dense_n * heads * 256u;
             const uint32_t row_phase = sp_pos0 & 1u;
-            tf_fn_sparse_pair_wmma12_bf16<<<dim3((sp_n + row_phase + 7u) / 8u, kv_heads, gz), 128u, 0, stream>>>(
+            const dim3 sp_grid = (gz == 2u)
+                ? dim3((sp_n + row_phase + 3u) / 4u, kv_heads, 1u)
+                : dim3((sp_n + row_phase + 7u) / 8u, kv_heads, gz);
+            tf_fn_sparse_pair_wmma12_bf16<<<sp_grid, 128u, 0, stream>>>(
                 qg_sp, k_cache_bf16, v_cache_bf16, ids, id_stride, count + dense_n, sparse + dense_n,
                 qg_sp, nullptr, out_sp, (int)sp_n, (int)heads, (int)kv_heads, (long long)max_seq, scale,
                 kTop, (int)row_phase, compact, q_norm, eps, theta,

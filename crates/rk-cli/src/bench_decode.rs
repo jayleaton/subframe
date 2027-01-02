@@ -2,7 +2,7 @@
 
 use crate::bench::{
     BenchArgs, BenchCtx, accumulate_phases, exec_slot_alloc, exec_slot_free, exec_step,
-    percentile_sorted, topology_json,
+    finalize_bench_receipt, percentile_sorted, topology_json,
 };
 use crate::bench_modes::prefill_slots_once;
 use rk_abi::{
@@ -159,8 +159,13 @@ pub(crate) fn run_decode_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result
         .map(|(k, &v)| (k.clone(), (v as f64) / (steps_f * 1000.0)))
         .collect();
 
-    if cfg.json_out {
-        let doc = json!({
+    let regime_kind = if cfg.batch_size > 1 {
+        "batched_decode"
+    } else {
+        "decode"
+    };
+    let doc = finalize_bench_receipt(
+        json!({
             "mode": "plain_decode",
             "backend": ctx.meta.backend_name(),
             "model_id": ctx.meta.model_id(),
@@ -183,12 +188,22 @@ pub(crate) fn run_decode_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result
             "launches_per_step": launches_per_step,
             "profile": cfg.profile,
             "phase_mean_us": phase_mean_us,
-        });
+        }),
+        ctx,
+        cfg,
+        regime_kind,
+        "SF_STEP_DECODE",
+        cfg.batch_size,
+        1,
+        None,
+        false,
+    )?;
+    if cfg.json_out {
         return serde_json::to_string_pretty(&doc).map_err(|e| e.to_string());
     }
 
     let mut out = format!(
-        "bench-decode mode=plain_decode backend={} model={} batch={} prompt={} steps={} total_toks={} tok/s={:.1} ms/tok={:.4} host_p50_us={:.2} host_p99_us={:.2} graphs/step={:.2} launches/step={:.2}",
+        "bench-decode benchmark_kind=in_process_microbenchmark mode=plain_decode backend={} model={} batch={} prompt={} steps={} total_toks={} tok/s={:.1} ms/tok={:.4} host_p50_us={:.2} host_p99_us={:.2} graphs/step={:.2} launches/step={:.2}",
         ctx.meta.backend_name(),
         ctx.meta.model_id(),
         cfg.batch_size,

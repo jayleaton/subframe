@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod channel_framing;
 pub mod codec;
+mod collect;
 pub mod dp_proxy;
 mod handlers;
 mod reload;
@@ -11,17 +12,20 @@ mod sse;
 mod sse_emit;
 mod stop;
 mod stream;
+mod teacher_force;
 pub mod tools;
 mod tools_scan;
 mod tools_stream;
 mod tools_xml;
 pub mod types;
 mod validate;
+mod vision;
+mod vision_image;
 
 pub use backend::{
     BackendError, BackendErrorKind, InferenceBackend, InferenceRequest, InferenceStream,
-    MockCoreBackend, ReloadRequest, SchedulerBackend, TeacherForceRequest, TeacherForceResponse,
-    TeacherForceRow, TokenEvent,
+    MockCoreBackend, ReloadRequest, SchedulerBackend, TeacherForceDispatch, TeacherForceRequest,
+    TeacherForceResponse, TeacherForceRow, TokenEvent, weight_format_name,
 };
 pub use codec::{
     DefaultOutputCodec, OutputCodec, OutputCodecStream, OutputParseConfig, OutputStreamDelta,

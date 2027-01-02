@@ -118,10 +118,13 @@ subframe bench --testkit-dir "$TESTKIT" --url "$URL" --model "$MODEL" --target c
 - Run top-K KL only when both cores support `SF_CORE_CAP_LOGITS_TOPK` and
   vocabulary size is at least 4096. For lossless changes compare greedy token
   hashes and seeded samples. For precision changes also check task quality.
-- Inspect skips across the 13 verification gates. Supply required fixtures and
-  select required gates with `--only` so a skip fails. The
-  [verification skill](../subframe-verify/SKILL.md) covers hashes, receipt
-  headers, concurrency, image prefix safety and cold versus warm runs.
+- Inspect skips across all 13 verification gates. For any release candidate or
+  published claim, follow the canonical workflow in
+  [`subframe-verify`](../subframe-verify/SKILL.md): run
+  `subframe gate --release-candidate` with an independent-reference multi-regime
+  KL + precision matrix receipt (`LOSSLESS` or `PRECISION_MATCHED`, zero skipped
+  gates), verify negative controls (`recipe_testkit selftest`), and run
+  `make publish-check-history` (`publish-check --history .`).
 - Use `subframe bench` with BetterBench for both builds. Alternate baseline
   and candidate in A/B/B/A order with distinct receipts, identical prompts,
   concurrency, cache state and power settings. Report median and spread for

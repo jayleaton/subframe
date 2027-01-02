@@ -84,6 +84,16 @@ __device__ __forceinline__ i32x2 decode_tile_b_u8(const uint32_t* tw, const Comp
         p[1] = decode_pair_s<D>(__builtin_amdgcn_alignbit(r1, r2, w.sh0));
         p[2] = decode_pair_s<D>(__builtin_amdgcn_alignbit(r2, r3, w.sh0));
         p[3] = decode_pair_s<D>(__builtin_amdgcn_alignbit(r3, r4, w.sh0));
+    } else if constexpr (K2 == 10) {
+        const int hi0 = w.s0 >> 5, o0 = w.s0 & 31;
+        auto wrap40 = [](int x) -> int { return x >= 40 ? x - 40 : x; };
+        const uint32_t r0 = tw[hi0], r1 = tw[wrap40(hi0 + 1)], r2 = tw[wrap40(hi0 + 2)],
+                       r3 = tw[wrap40(hi0 + 3)], r4 = tw[wrap40(hi0 + 4)], r5 = tw[wrap40(hi0 + 5)];
+        const bool d1 = o0 >= 24, d2 = o0 >= 16, d3 = o0 >= 8;
+        p[0] = decode_pair_s<D>(__builtin_amdgcn_alignbit(r0, r1, w.sh0));
+        p[1] = decode_pair_s<D>(__builtin_amdgcn_alignbit(d1 ? r2 : r1, d1 ? r3 : r2, (w.sh0 - 8) & 31));
+        p[2] = decode_pair_s<D>(__builtin_amdgcn_alignbit(d2 ? r3 : r2, d2 ? r4 : r3, (w.sh0 - 16) & 31));
+        p[3] = decode_pair_s<D>(__builtin_amdgcn_alignbit(d3 ? r4 : r3, d3 ? r5 : r4, (w.sh0 - 24) & 31));
     } else if constexpr (K2 == 12) {
         const uint32_t k_lo = static_cast<uint32_t>(uniform_i32(0x00DCD12D));
         const uint32_t k_hi = static_cast<uint32_t>(uniform_i32(0x83));
@@ -143,10 +153,9 @@ __device__ __forceinline__ uint32_t quant4_i8(const float (&s)[4], float inv, in
     const int q2 = __float2int_rn(s[2] * inv);
     const int q3 = __float2int_rn(s[3] * inv);
     qsum += (q0 + q1) + (q2 + q3);
-    return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0))) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    const uint32_t lo = __builtin_amdgcn_perm(static_cast<uint32_t>(q1), static_cast<uint32_t>(q0), 0x0c0c0400u);
+    const uint32_t hi = __builtin_amdgcn_perm(static_cast<uint32_t>(q3), static_cast<uint32_t>(q2), 0x0c0c0400u);
+    return __builtin_amdgcn_perm(hi, lo, 0x05040100u);
 }
 
 // Per-row 8-wave fwht128 + int8 quantize helper: single-pass register-cached for K<=4096, 2-pass for K>4096.

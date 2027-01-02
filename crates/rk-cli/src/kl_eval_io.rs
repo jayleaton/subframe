@@ -1,6 +1,10 @@
-//! Token-source loading and HTTP `/v1/internal/teacher_force` client for `subframe kl-eval`.
+//! Token loading, independent `--ref-logits` parsing, and HTTP `/v1/internal/teacher_force` I/O.
 
-use crate::kl_eval::{KlArgs, TeacherForceTrace, TopKRow};
+use crate::kl_eval::{DispatchTrace, KlArgs, TeacherForceTrace, TopKRow};
+use crate::provenance::{
+    ELIGIBILITY_SELF_ONLY, is_valid_sha256_hex, sha256_file_hex, sha256_tokens_hex,
+    strip_sha256_prefix,
+};
 use rk_tokenizer::{MockTokenizer, Tokenizer, load_from_dir, load_from_path_with_model_dir};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -8,8 +12,18 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
 
-pub(crate) fn canonical_prompt_tokens(count: usize) -> Vec<u32> {
-    let mut s: u64 = 0x524b_4b4c_4556_414cu64;
+pub(crate) const DEFAULT_CANONICAL_SEED: u64 = 0x524b_4b4c_4556_414c;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedInputTokens {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) corpus: String,
+    pub(crate) corpus_sha256: Option<String>,
+    pub(crate) seed: Option<u64>,
+}
+
+pub(crate) fn canonical_prompt_tokens(count: usize, seed: u64) -> Vec<u32> {
+    let mut s: u64 = seed;
     (0..count)
         .map(|_| {
             s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -20,13 +34,29 @@ pub(crate) fn canonical_prompt_tokens(count: usize) -> Vec<u32> {
         .collect()
 }
 
-pub(crate) fn resolve_input_tokens(cfg: &KlArgs, model_dir: &str) -> Result<Vec<u32>, String> {
-    let mut ids = if let Some(path) = cfg.tokens_file.as_deref() {
-        load_tokens_file(path)?
+pub(crate) fn resolve_input_tokens(
+    cfg: &KlArgs,
+    model_dir: &str,
+) -> Result<ResolvedInputTokens, String> {
+    let (mut ids, corpus, corpus_sha256, seed) = if let Some(path) = cfg.tokens_file.as_deref() {
+        let sha = sha256_file_hex(Path::new(path)).ok();
+        (load_tokens_file(path)?, "tokens_file".into(), sha, cfg.seed)
     } else if let Some(path) = cfg.prompt_file.as_deref() {
-        load_prompt_file_tokens(path, model_dir, cfg.tokenizer.as_deref())?
+        let sha = sha256_file_hex(Path::new(path)).ok();
+        (
+            load_prompt_file_tokens(path, model_dir, cfg.tokenizer.as_deref())?,
+            "prompt_file".into(),
+            sha,
+            cfg.seed,
+        )
     } else {
-        canonical_prompt_tokens(cfg.tokens)
+        let s = cfg.seed.unwrap_or(DEFAULT_CANONICAL_SEED);
+        (
+            canonical_prompt_tokens(cfg.tokens, s),
+            "canonical_prng".into(),
+            None,
+            Some(s),
+        )
     };
     if cfg.tokens_explicit && ids.len() > cfg.tokens {
         ids.truncate(cfg.tokens);
@@ -34,7 +64,12 @@ pub(crate) fn resolve_input_tokens(cfg: &KlArgs, model_dir: &str) -> Result<Vec<
     if ids.is_empty() {
         return Err("resolved kl-eval token sequence is empty".into());
     }
-    Ok(ids)
+    Ok(ResolvedInputTokens {
+        ids,
+        corpus,
+        corpus_sha256,
+        seed,
+    })
 }
 
 fn load_tokens_file(path: &str) -> Result<Vec<u32>, String> {
@@ -141,18 +176,7 @@ fn parse_f32_finite(v: &Value, ctx: &str) -> Result<f32, String> {
     Ok(f)
 }
 
-pub(crate) fn parse_http_trace(doc: &Value) -> Result<TeacherForceTrace, String> {
-    let vocab_size = match doc.get("vocab_size") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let n = v.as_u64().and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
-            if n == 0 {
-                return Err(format!("invalid vocab_size: {v}"));
-            }
-            Some(n)
-        }
-    };
-    let rows_arr = doc["rows"].as_array().ok_or("missing `rows`")?;
+fn parse_rows(rows_arr: &[Value]) -> Result<Vec<TopKRow>, String> {
     let mut rows = Vec::with_capacity(rows_arr.len());
     for (r, row) in rows_arr.iter().enumerate() {
         let ids_a = row["top_ids"].as_array().ok_or("missing top_ids")?;
@@ -173,45 +197,42 @@ pub(crate) fn parse_http_trace(doc: &Value) -> Result<TeacherForceTrace, String>
             row_lse,
         });
     }
-    Ok(TeacherForceTrace {
-        backend: doc["backend"].as_str().unwrap_or("unknown").into(),
-        model_id: doc["model_id"].as_str().unwrap_or("unknown").into(),
-        vocab_size,
-        rows,
-    })
+    Ok(rows)
 }
 
-pub(crate) fn trace_via_http(
-    url: &str,
-    mode: &str,
-    ids: &[u32],
-    k: u32,
-    chunk_size: Option<u32>,
-    eval_start: usize,
-) -> Result<TeacherForceTrace, String> {
-    let s = url.strip_prefix("http://").ok_or("only http://")?;
+pub(crate) fn normalize_http_url(url: &str) -> Result<(String, String, String), String> {
+    let s = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported URL `{url}` (only http:// is supported)"))?;
     let (hp, pfx) = s
         .find('/')
         .map_or((s, ""), |i| (&s[..i], s[i..].trim_end_matches('/')));
+    let (host, port) = if let Some(rest) = hp.strip_prefix('[') {
+        let (h, after) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("malformed IPv6 host in `{url}`"))?;
+        let p = after.strip_prefix(':').unwrap_or("80");
+        (h.to_ascii_lowercase(), p.to_string())
+    } else if let Some((h, p)) = hp.rsplit_once(':') {
+        (h.to_ascii_lowercase(), p.to_string())
+    } else {
+        (hp.to_ascii_lowercase(), "80".to_string())
+    };
+    let canon_host = match host.as_str() {
+        "localhost" | "::1" | "0.0.0.0" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    };
     let addr = if hp.contains(':') {
         hp.to_string()
     } else {
         format!("{hp}:80")
     };
-    let mut payload = json!({ "token_ids": ids, "top_k": k, "mode": mode });
-    if let Some(cs) = chunk_size {
-        payload["chunk_size"] = json!(cs);
-    }
-    if eval_start > 0 {
-        payload["eval_start"] = json!(eval_start as u32);
-    }
-    let body = payload.to_string();
-    let mut stream = TcpStream::connect(&addr).map_err(|e| format!("connect {addr}: {e}"))?;
-    let req = format!(
-        "POST {pfx}/v1/internal/teacher_force HTTP/1.1\r\nHost: {addr}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let canonical = format!("http://{canon_host}:{port}{pfx}");
+    Ok((addr, pfx.to_string(), canonical))
+}
+
+fn http_exchange(addr: &str, req: &str) -> Result<(u16, String), String> {
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     stream
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -236,8 +257,335 @@ pub(crate) fn trace_via_http(
         raw[sep + 4..].to_vec()
     };
     let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    Ok((status, text))
+}
+
+fn fetch_http_capabilities(addr: &str, pfx: &str) -> Option<Value> {
+    let req =
+        format!("GET {pfx}/v1/capabilities HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let (status, text) = http_exchange(addr, &req).ok()?;
+    (status == 200)
+        .then(|| serde_json::from_str::<Value>(&text).ok())
+        .flatten()
+}
+
+pub(crate) fn parse_http_trace(doc: &Value) -> Result<TeacherForceTrace, String> {
+    let vocab_size = match doc.get("vocab_size") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_u64().and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
+            if n == 0 {
+                return Err(format!("invalid vocab_size: {v}"));
+            }
+            Some(n)
+        }
+    };
+    let rows_arr = doc["rows"].as_array().ok_or("missing `rows`")?;
+    let rows = parse_rows(rows_arr)?;
+    let dispatch = doc.get("dispatch").and_then(DispatchTrace::from_json);
+    let opt_s = |k: &str| doc.get(k).and_then(Value::as_str).map(str::to_string);
+    Ok(TeacherForceTrace {
+        source: "http".into(),
+        backend: doc["backend"].as_str().unwrap_or("unknown").into(),
+        model_id: doc["model_id"].as_str().unwrap_or("unknown").into(),
+        vocab_size,
+        build_sha256: opt_s("build_sha256").or_else(|| opt_s("build_digest")),
+        weights_sha256: opt_s("weights_sha256").or_else(|| opt_s("weights_digest")),
+        tokenizer_sha256: opt_s("tokenizer_sha256").or_else(|| opt_s("tokenizer_digest")),
+        template_sha256: opt_s("template_sha256").or_else(|| opt_s("template_digest")),
+        config_digest: opt_s("config_digest"),
+        flags_digest: opt_s("flags_digest"),
+        server_instance_id: opt_s("server_instance_id").or_else(|| opt_s("endpoint_id")),
+        backend_identity: opt_s("backend_identity"),
+        hardware: doc.get("hardware").cloned().unwrap_or(Value::Null),
+        weight_format: opt_s("weight_format")
+            .or_else(|| dispatch.as_ref().map(|d| d.weight_format.clone())),
+        flags: doc
+            .get("flags")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        dispatch,
+        rows,
+    })
+}
+
+pub(crate) fn trace_via_http(
+    url: &str,
+    mode: &str,
+    ids: &[u32],
+    k: u32,
+    chunk_size: Option<u32>,
+    eval_start: usize,
+) -> Result<TeacherForceTrace, String> {
+    let (addr, pfx, _canon) = normalize_http_url(url)?;
+    let mut payload = json!({ "token_ids": ids, "top_k": k, "mode": mode });
+    if let Some(cs) = chunk_size {
+        payload["chunk_size"] = json!(cs);
+    }
+    if eval_start > 0 {
+        payload["eval_start"] = json!(eval_start as u32);
+    }
+    let body = payload.to_string();
+    let req = format!(
+        "POST {pfx}/v1/internal/teacher_force HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, text) = http_exchange(&addr, &req)?;
     if status != 200 {
         return Err(format!("teacher_force HTTP {status}: {text}"));
     }
-    parse_http_trace(&serde_json::from_str(&text).map_err(|e| e.to_string())?)
+    let doc: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut trace = parse_http_trace(&doc)?;
+    if (trace.build_sha256.is_none()
+        || trace.server_instance_id.is_none()
+        || trace.hardware.is_null())
+        && let Some(caps) = fetch_http_capabilities(&addr, &pfx)
+    {
+        if trace.build_sha256.is_none() {
+            trace.build_sha256 = caps
+                .get("build_sha256")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        if trace.server_instance_id.is_none() {
+            trace.server_instance_id = caps
+                .get("server_instance_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        if trace.backend_identity.is_none() {
+            trace.backend_identity = caps
+                .get("backend_identity")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        if trace.hardware.is_null() {
+            trace.hardware = json!({
+                "device": caps.get("device").cloned().unwrap_or(Value::Null),
+                "isa": caps.get("isa").cloned().unwrap_or(Value::Null),
+                "topology": caps.get("topology").cloned().unwrap_or(Value::Null),
+            });
+        }
+    }
+    Ok(trace)
+}
+
+/// Load and strictly validate an offline independent reference logits JSON file (`--ref-logits`).
+pub(crate) fn load_ref_logits_file(
+    path: &str,
+    expected_ids: &[u32],
+    expected_eval_start: usize,
+    regime_name: Option<&str>,
+    allow_self_ref: bool,
+) -> Result<TeacherForceTrace, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read --ref-logits `{path}`: {e}"))?;
+    let doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in --ref-logits `{path}`: {e}"))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| format!("--ref-logits `{path}` must be a JSON object"))?;
+
+    if !allow_self_ref {
+        let comp_kind = obj
+            .get("comparison_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let ref_obj = obj.get("reference").and_then(Value::as_object);
+        let has_derived = obj
+            .get("derived_from")
+            .or_else(|| ref_obj.and_then(|r| r.get("derived_from")))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if obj.get("eligibility").and_then(Value::as_str) == Some(ELIGIBILITY_SELF_ONLY)
+            || matches!(
+                comp_kind.as_str(),
+                "SELF_CONSISTENCY_ONLY" | "SELF" | "MOCK" | "MOCK_SELF" | "REPEATABILITY_ONLY"
+            )
+            || obj.get("self_reference").and_then(Value::as_bool) == Some(true)
+            || obj.get("self_consistency_only").and_then(Value::as_bool) == Some(true)
+            || obj.get("circular_reference").and_then(Value::as_bool) == Some(true)
+            || obj.get("source_role").and_then(Value::as_str) == Some("candidate")
+            || ref_obj
+                .and_then(|r| r.get("independent"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            || ref_obj
+                .and_then(|r| r.get("circular"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            || has_derived
+        {
+            return Err(format!(
+                "--ref-logits `{path}` is marked self-consistency/circular/candidate-only and cannot be used as an independent reference"
+            ));
+        }
+    }
+
+    let sub = regime_name
+        .and_then(|rn| obj.get("regimes").and_then(|r| r.get(rn)))
+        .and_then(Value::as_object);
+
+    let pick_str = |key: &str| -> Option<String> {
+        sub.and_then(|m| m.get(key))
+            .or_else(|| obj.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let backend = pick_str("backend")
+        .or_else(|| pick_str("engine"))
+        .ok_or_else(|| format!("--ref-logits `{path}` missing verifiable `backend`/`engine`"))?;
+    if backend.eq_ignore_ascii_case("unknown")
+        || (!allow_self_ref && backend.eq_ignore_ascii_case("cpu_mock"))
+    {
+        return Err(format!(
+            "--ref-logits `{path}` has invalid or mock backend `{backend}`"
+        ));
+    }
+    let model_id = pick_str("model_id")
+        .ok_or_else(|| format!("--ref-logits `{path}` missing verifiable `model_id`"))?;
+    if model_id.eq_ignore_ascii_case("unknown") {
+        return Err(format!("--ref-logits `{path}` has unverifiable `model_id`"));
+    }
+    let build_sha256 = pick_str("build_sha256")
+        .or_else(|| pick_str("build_digest"))
+        .or_else(|| pick_str("binary_sha256"))
+        .filter(|s| is_valid_sha256_hex(s))
+        .map(|s| strip_sha256_prefix(&s).to_ascii_lowercase())
+        .ok_or_else(|| {
+            format!(
+                "--ref-logits `{path}` missing valid 64-hex `build_sha256`/`build_digest` provenance"
+            )
+        })?;
+
+    // Verify exact input alignment (non-null token_ids array or valid 64-hex token_ids_sha256 + eval_start).
+    let expected_sha = sha256_tokens_hex(expected_ids);
+    let raw_ids = sub
+        .and_then(|m| m.get("token_ids"))
+        .or_else(|| obj.get("token_ids"));
+    let raw_sha = sub
+        .and_then(|m| m.get("token_ids_sha256"))
+        .or_else(|| obj.get("token_ids_sha256"));
+    let (mut verified_ids, mut verified_sha) = (false, false);
+    if let Some(val) = raw_ids {
+        let arr = val.as_array().ok_or_else(|| {
+            format!("--ref-logits `{path}` `token_ids` must be a JSON array, got {val}")
+        })?;
+        let file_ids: Result<Vec<u32>, _> = arr
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or_else(|| format!("--ref-logits `{path}` invalid token_id {v}"))
+            })
+            .collect();
+        let file_ids = file_ids?;
+        if file_ids != expected_ids {
+            return Err(format!(
+                "--ref-logits `{path}` token_ids do not match candidate inputs (len {} vs {})",
+                file_ids.len(),
+                expected_ids.len()
+            ));
+        }
+        verified_ids = true;
+    }
+    if let Some(val) = raw_sha {
+        let sha = val
+            .as_str()
+            .filter(|s| is_valid_sha256_hex(s))
+            .ok_or_else(|| {
+                format!(
+                    "--ref-logits `{path}` `token_ids_sha256` must be a valid 64-hex SHA-256 string"
+                )
+            })?;
+        if !strip_sha256_prefix(sha).eq_ignore_ascii_case(&expected_sha) {
+            return Err(format!(
+                "--ref-logits `{path}` token_ids_sha256 mismatch (file={sha}, expected={expected_sha})"
+            ));
+        }
+        verified_sha = true;
+    }
+    if !verified_ids && !verified_sha {
+        return Err(format!(
+            "--ref-logits `{path}` must include a valid `token_ids` array or 64-hex `token_ids_sha256` to prove identical inputs"
+        ));
+    }
+    let raw_es = sub
+        .and_then(|m| m.get("eval_start"))
+        .or_else(|| obj.get("eval_start"));
+    match raw_es {
+        Some(v) => {
+            let es = v.as_u64().ok_or_else(|| {
+                format!("--ref-logits `{path}` `eval_start` must be a non-negative integer")
+            })? as usize;
+            if es != expected_eval_start {
+                return Err(format!(
+                    "--ref-logits `{path}` eval_start={es} does not match candidate eval_start={expected_eval_start}"
+                ));
+            }
+        }
+        None if expected_eval_start > 0 => {
+            return Err(format!(
+                "--ref-logits `{path}` missing explicit `eval_start` (candidate eval_start={expected_eval_start})"
+            ));
+        }
+        None => {}
+    }
+
+    let rows_val = sub
+        .and_then(|m| m.get("rows"))
+        .or_else(|| obj.get("rows"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("--ref-logits `{path}` missing `rows` array"))?;
+    let rows = parse_rows(rows_val)?;
+    let vocab_size = sub
+        .and_then(|m| m.get("vocab_size"))
+        .or_else(|| obj.get("vocab_size"))
+        .and_then(Value::as_u64)
+        .and_then(|x| u32::try_from(x).ok());
+    let backend_identity = pick_str("backend_identity")
+        .unwrap_or_else(|| format!("{backend}:{model_id}:{}", &build_sha256[..16]));
+    let flags = sub
+        .and_then(|m| m.get("flags"))
+        .or_else(|| obj.get("flags"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(TeacherForceTrace {
+        source: "logits_file".into(),
+        backend,
+        model_id,
+        vocab_size,
+        build_sha256: Some(build_sha256),
+        weights_sha256: pick_str("weights_sha256").or_else(|| pick_str("weights_digest")),
+        tokenizer_sha256: pick_str("tokenizer_sha256").or_else(|| pick_str("tokenizer_digest")),
+        template_sha256: pick_str("template_sha256").or_else(|| pick_str("template_digest")),
+        config_digest: pick_str("config_digest"),
+        flags_digest: pick_str("flags_digest"),
+        server_instance_id: pick_str("server_instance_id").or_else(|| pick_str("endpoint_id")),
+        backend_identity: Some(backend_identity),
+        hardware: obj.get("hardware").cloned().unwrap_or(Value::Null),
+        weight_format: pick_str("weight_format").or_else(|| pick_str("precision")),
+        flags,
+        dispatch: None,
+        rows,
+    })
 }

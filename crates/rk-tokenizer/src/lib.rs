@@ -27,6 +27,14 @@ use std::sync::OnceLock;
 /// Minimal tokenizer contract implemented by HuggingFace `tokenizers` and mock adapters.
 pub trait Tokenizer: Send + Sync {
     fn encode(&self, text: &str) -> Vec<u32>;
+
+    /// Optional byte-offset token spans `(token_id, start_byte, end_byte)` for `text`.
+    /// Implementations that cannot report offsets return `None`; callers fall back to
+    /// prefix tokenization.
+    fn encode_with_offsets(&self, _text: &str) -> Option<Vec<(u32, usize, usize)>> {
+        None
+    }
+
     fn decode(&self, tokens: &[u32]) -> String;
     fn vocab_size(&self) -> usize;
     fn eos_token_id(&self) -> u32;
@@ -346,6 +354,33 @@ impl Tokenizer for MockTokenizer {
             }
         }
         out
+    }
+
+    fn encode_with_offsets(&self, text: &str) -> Option<Vec<(u32, usize, usize)>> {
+        let lookup = mock_word_lookup();
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() / 2 + 1);
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let word = &text[start..i];
+                if let Some(&id) = lookup.get(word) {
+                    out.push((id, start, i));
+                } else {
+                    for (offset, b) in word.bytes().enumerate() {
+                        out.push((u32::from(b), start + offset, start + offset + 1));
+                    }
+                }
+            } else {
+                out.push((u32::from(bytes[i]), i, i + 1));
+                i += 1;
+            }
+        }
+        Some(out)
     }
 
     fn decode(&self, tokens: &[u32]) -> String {

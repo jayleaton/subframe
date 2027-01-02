@@ -17,14 +17,18 @@
 #include <cstring>
 
 struct Q4W10HcWeights {
-    int8_t  *dn_q;    /* packed W12 [n_down, 8192] int8 */
-    float   *dn_sc;   /* [n_down, 64] f32 per-128 block scales */
-    int8_t  *up_q;    /* packed W12 [8192, 256] int8 */
-    float   *up_sc;   /* [8192, 2] f32 per-128 block scales */
-    uint32_t n_down;  /* 260 (with inject) or 256 (final mixer) */
+    uint8_t  *slab;    /* optional single contiguous slab backing weights */
+    int8_t   *dn_q;    /* packed W12 [n_down, 8192] int8 (TP=2 legacy) */
+    float    *dn_sc;   /* [n_down, 64] f32 per-128 block scales */
+    int8_t   *up_q;    /* packed W12 [8192, 256] int8 */
+    float    *up_sc;   /* [8192, 2] f32 per-128 block scales */
+    uint32_t  n_down;  /* 260 (with inject) or 256 (final mixer) */
+    uint16_t *dn_f16;  /* lossless native FP16 packed W12 [n_down, 8192] */
+    uint16_t *up_f16;  /* lossless native FP16 packed W12 [8192, 256] */
 };
 
 struct Q4W10MoeTable {
+    uint8_t  *slab;   /* optional single contiguous slab backing all 12 table arrays */
     uint64_t *tp_g;   /* [257] device pointers to gate trellis */
     uint64_t *tp_u;   /* [257] device pointers to up trellis */
     uint64_t *tp_d;   /* [257] device pointers to down trellis */
@@ -190,6 +194,16 @@ void q4_w10_hc_norm_gates_mix_iu8(
     uint32_t rows, float eps, hipStream_t stream
 );
 
+int q4_w10_hc_norm_gates_mix_iu8_ext(
+    void *h_cur, const void *branch, const void *inj_in, void *x_out,
+    int8_t *x_q, float *x_sc, const float *scale, const Q4W10HcWeights *w,
+    void *act, void *inj_out, void *mixed, void *hc_work,
+    uint32_t rows, float eps,
+    uint16_t *const *tap_slot_rings, const uint32_t *tap_pos,
+    int tap_slot, uint32_t tap_n_taps, uint32_t tap_ring_rows,
+    hipStream_t stream
+);
+
 struct Q4W10HcTp2Peer {
     const void     *local_recv;
     const uint32_t *dev_epoch;
@@ -221,6 +235,35 @@ void q4_w10_hc_gates_mix_planar(
     float eps, hipStream_t stream, uint32_t row_start = 0u
 );
 
+/* --- 1b. Lossless Native FP16 WMMA HC (`q4_w10_hc_f16.hip`) --- */
+void q4_w10_hc_norm_gates_mix_f16_m1(
+    const void *h_in, const void *branch, const void *inj_in, void *h_out, void *x_out,
+    const float *scale, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed,
+    void *hc_work, float eps, hipStream_t stream
+);
+
+int q4_w10_hc_norm_gates_mix_f16_ext(
+    void *h_cur, const void *branch, const void *inj_in, void *x_out,
+    void *x_f16, const float *scale, const Q4W10HcWeights *w,
+    void *act, void *inj_out, void *mixed, void *hc_work,
+    uint32_t rows, float eps,
+    uint16_t *const *tap_slot_rings, const uint32_t *tap_pos,
+    int tap_slot, uint32_t tap_n_taps, uint32_t tap_ring_rows,
+    hipStream_t stream
+);
+
+void q4_w10_hc_gates_mix_f16_wmma(
+    const void *x_norm, const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed,
+    uint32_t rows, hipStream_t stream
+);
+
+void q4_w10_hc_gates_mix_f16_planar(
+    const void *h_planar, const float *part_sq, float *rinv, const float *hc_norm,
+    const Q4W10HcWeights *w, void *act, void *inj_out, void *mixed,
+    uint32_t rows, uint32_t h_row_stride, uint32_t h_stream_stride,
+    float eps, hipStream_t stream, uint32_t row_start = 0u
+);
+
 /* --- 2. EXL3 MoE Decode & Verify (`q4_w10_moe.hip`) --- */
 void q4_w10_router257_wmma(
     const void *x_bf16, const void *w_272, int w_is_f16, float *out_257,
@@ -239,7 +282,20 @@ void q4_w10_moe_decode_verify(
     Q4W10Scratch *sc, hipStream_t stream
 );
 
+void q4_w10_moe_router_verify(
+    const void *router257_w, int router_is_f16, float *logits257,
+    const void *x_bf16, const Q4W10MoeTable *tbl,
+    void *out, int out_is_f32, uint32_t rows, uint32_t d, uint32_t experts, uint32_t top_k,
+    Q4W10Scratch *sc, hipStream_t stream
+);
+
 /* --- 3. EXL3 W4A8 INT8 WMMA Prefill (`q4_w10_w4a8.hip`) --- */
+typedef void (*Q4W10ShW128Fn)(
+    const void *x_bf16, const void *ctx, uint16_t *y_shared,
+    uint8_t *scratch, size_t scratch_bytes,
+    uint32_t M, uint32_t D, uint32_t inter_local, hipStream_t stream
+);
+
 void q4_w10_w4a8_moe_prefill(
     const void *x_bf16, const uint32_t *top_ids, const float *top_w, const float *sh_gate,
     uint32_t wts_stride,
@@ -256,7 +312,8 @@ void q4_w10_w4a8_moe_prefill(
     void *hc_h, const void *hc_inj, float *hc_part_sq,
     uint32_t h_row_stride, uint32_t h_stream_stride,
     uint32_t M, uint32_t D, uint32_t inter_local, uint32_t experts,
-    Q4W10Scratch *sc, hipStream_t stream
+    Q4W10Scratch *sc, hipStream_t stream,
+    Q4W10ShW128Fn sh_w128_fn = nullptr, const void *sh_w128_ctx = nullptr
 );
 
 int q4_w10_w4a8_dense_hc(
@@ -284,6 +341,15 @@ void q4_w10_qsa_decode_meta(
     int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream
 );
 
+void q4_w10_qsa_decode_meta_v2(
+    const float *q_f32, const void *qg_bf16, const float *idx_q_f32,
+    const void *slot_meta_ptr, size_t kv_l, size_t idx_pl,
+    const uint32_t *pos, void *out_bf16,
+    uint32_t M, uint32_t heads, uint32_t kv_heads, uint32_t max_seq,
+    int is_sparse, float scale, Q4W10Scratch *sc, hipStream_t stream,
+    int skip_prep_pos
+);
+
 void q4_w10_qsa_prefill(
     const void *q_in, int q_is_bf16, const void *qg_bf16, const float *idx_q_f32,
     const void *k_bf16, const void *v_bf16, const void *idx_pooled_bf16,
@@ -308,6 +374,30 @@ int q4_w10_mm16_dense(
     const void *const *t_ptrs, const void *const *suh_ptrs, const void *const *svh_ptrs,
     void *const *y_ptrs, const uint32_t *ns, int y_is_f32,
     uint32_t halves, uint32_t M, uint32_t K,
+    Q4W10Scratch *sc, hipStream_t stream
+);
+
+int q4_w10_mm_pr_logits(
+    const void *x_bf16, const void *t_ptr, const void *suh_ptr, const void *svh_ptr,
+    float *y_f32, float **out_bmax, uint32_t **out_bidx, double **out_bsum,
+    int want_lse, int skip_y_store,
+    uint32_t halves, uint32_t M, uint32_t K, uint32_t N,
+    Q4W10Scratch *sc, hipStream_t stream
+);
+
+int q4_w10_mm_pr_prefill_group(
+    const void *x_bf16, int count,
+    const void *const *t_ptrs, const void *const *suh_ptrs, const void *const *svh_ptrs,
+    void *const *y_ptrs, const uint32_t *ns, const int *y_is_f32,
+    uint32_t halves, uint32_t M, uint32_t K,
+    uint8_t *scratch_ptr, size_t scratch_bytes, hipStream_t stream
+);
+
+int q4_w10_mm_pr_prefill_hc(
+    const void *x_bf16, const void *t_ptr, const void *suh_ptr, const void *svh_ptr,
+    void *hc_h, const void *hc_inj, float *hc_part_sq,
+    uint32_t halves, uint32_t M, uint32_t K, uint32_t N,
+    uint32_t h_row_stride, uint32_t h_stream_stride,
     Q4W10Scratch *sc, hipStream_t stream
 );
 

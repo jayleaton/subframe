@@ -63,6 +63,10 @@ __device__ __forceinline__ void sparse_vreg1_gate_impl(FnSparseVreg1GateArgs a) 
     const int r = blockIdx.y;
     const int part = blockIdx.z;
 
+    __shared__ float sm_m[kW][kGqa];
+    __shared__ float sm_l[kW][kGqa];
+    __shared__ int is_last_s;
+
     const int n = a.count[r];
     if (n <= 0) {
         if (part == 0) {
@@ -83,9 +87,6 @@ __device__ __forceinline__ void sparse_vreg1_gate_impl(FnSparseVreg1GateArgs a) 
         uint32_t qf[kNks][4][32];     // 8 KiB shared across all 8 waves
         float o[kW][kGqa][kPassDim];  // 32 KiB
     } sm;
-    __shared__ float sm_m[kW][kGqa];
-    __shared__ float sm_l[kW][kGqa];
-    __shared__ int is_last_s;
 
     // 1. Cooperative 8-wave load of Q -> sm.qf
     {

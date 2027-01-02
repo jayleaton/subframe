@@ -199,6 +199,16 @@ pub trait SchedulerPolicy: Send + Sync {
         ctx.default_width
     }
 
+    /// Choose the maximum `CopyIndex` graft width for one slot (hot path — keep zero-allocation).
+    ///
+    /// Default returns `desired` so custom policies implementing [`Self::select_draft_width`] are
+    /// never bypassed by `CopyIndex` tail grafting (even when `ctx.default_width <= desired`).
+    /// [`DefaultSchedulerPolicy`] overrides this to uncap `CopyIndex` past `step1_width` up to
+    /// `min(ctx.max_draft_width, ctx.remaining_tokens.saturating_sub(1))` whenever `desired > 0`.
+    fn select_graft_width(&self, _ctx: &DraftWidthContext, desired: u32) -> u32 {
+        desired
+    }
+
     /// Optional zero-allocation observation callback fired after each verified speculative slot.
     fn on_verify_observation(&self, _drafted: u32, _accepted: u32, _verify_batch_size: usize) {}
 }
@@ -208,7 +218,16 @@ pub trait SchedulerPolicy: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultSchedulerPolicy;
 
-impl SchedulerPolicy for DefaultSchedulerPolicy {}
+impl SchedulerPolicy for DefaultSchedulerPolicy {
+    fn select_graft_width(&self, ctx: &DraftWidthContext, desired: u32) -> u32 {
+        if desired == 0 {
+            0
+        } else {
+            ctx.max_draft_width
+                .min(ctx.remaining_tokens.saturating_sub(1))
+        }
+    }
+}
 
 /// Enforce core capability, slot speculation eligibility, and sampling invariants on any
 /// policy-returned [`DecodeRoute`].

@@ -3,6 +3,7 @@
 //! and zero-allocation water-filling batch width allocation.
 
 pub use crate::copy_index::CopyIndex;
+pub use crate::verify_bucket::{VERIFY_BATCH_WIDTH_RUNGS, allocate_batch_widths_bucketed};
 pub use crate::verify_budget::{
     VERIFY_ROW_BUCKETS, VerifyLatencyCurve, allocate_batch_widths_marginal,
     allocate_batch_widths_with_draft,

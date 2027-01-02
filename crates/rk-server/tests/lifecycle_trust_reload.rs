@@ -113,6 +113,11 @@ impl InferenceBackend for ControllableBackend {
             backend: "mock".into(),
             model_id: "test".into(),
             top_k: req.top_k,
+            vocab_size: Some(128),
+            server_instance_id: Some("mock-controllable-instance".into()),
+            build_sha256: None,
+            backend_identity: Some("mock:test:mock-controllable-instance".into()),
+            dispatch: None,
             rows: vec![],
         }));
         rx
@@ -416,6 +421,7 @@ async fn t03_client_disconnect_mid_reload_still_publishes_tokenizer_and_generati
     // Stale expected_generation=0 must be rejected.
     let stale_err = backend.submit(InferenceRequest {
         prompt_tokens: vec![1, 2],
+        vision_inputs: Vec::new(),
         max_tokens: 4,
         temperature: 0.0,
         top_p: 1.0,

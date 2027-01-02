@@ -326,18 +326,18 @@ static SfStatus q4_tp2_fast_load_hc(
     Q4TensorView tv_dn{}, tv_up{}, tv_inj{};
     snprintf(key, sizeof(key), "%s.input_mix_weight_down.weight", prefix);
     if (!q4_st_find_lm(st, key, &tv_dn) || tv_dn.ndim != 2u || tv_dn.shape[0] != 256u || tv_dn.shape[1] != 8192u)
-        return q4_load_hc(st, prefix, has_inject, hc, bytes, err, err_cap);
+        return q4_load_hc(st, prefix, has_inject, hc, nullptr, stream, bytes, err, err_cap);
     snprintf(key, sizeof(key), "%s.input_mix_weight_up.weight", prefix);
     if (!q4_st_find_lm(st, key, &tv_up) || tv_up.ndim != 2u || tv_up.shape[0] != 8192u || tv_up.shape[1] != 256u)
-        return q4_load_hc(st, prefix, has_inject, hc, bytes, err, err_cap);
+        return q4_load_hc(st, prefix, has_inject, hc, nullptr, stream, bytes, err, err_cap);
     if (has_inject) {
         snprintf(key, sizeof(key), "%s.block_inject_weight.weight", prefix);
         if (!q4_st_find_lm(st, key, &tv_inj) || tv_inj.ndim != 2u || tv_inj.shape[0] != 4u || tv_inj.shape[1] != 8192u)
-            return q4_load_hc(st, prefix, has_inject, hc, bytes, err, err_cap);
+            return q4_load_hc(st, prefix, has_inject, hc, nullptr, stream, bytes, err, err_cap);
     }
     const bool ok_dt = (tv_dn.dtype == Q4_DTYPE_BF16 || tv_dn.dtype == Q4_DTYPE_F16)
                     && tv_up.dtype == tv_dn.dtype && (!has_inject || tv_inj.dtype == tv_dn.dtype);
-    if (!ok_dt) return q4_load_hc(st, prefix, has_inject, hc, bytes, err, err_cap);
+    if (!ok_dt) return q4_load_hc(st, prefix, has_inject, hc, nullptr, stream, bytes, err, err_cap);
 
     const uint32_t sl = hs->cur; hs->cur ^= 1u;
     if (hs->armed[sl]) { Q4_HIP_CK(hipEventSynchronize(hs->ev[sl]), err, err_cap); hs->armed[sl] = 0u; }

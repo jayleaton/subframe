@@ -494,7 +494,8 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
 #ifdef Q4_ENABLE_TP2
     Q4Tp2P4State *p4d = static_cast<Q4Tp2P4State *>(be->comm.p4_state);
     if (!is_r0 && p4d != nullptr) {
-        if (p4d->h_prop_r1_ring == nullptr) (void)hipHostMalloc(&p4d->h_prop_r1_ring, 4u * sizeof(Q4DfProposeArgs), 0);
+        if (p4d->h_prop_r1_ring == nullptr && hipHostMalloc(&p4d->h_prop_r1_ring, 4u * sizeof(Q4DfProposeArgs), 0) == hipSuccess)
+            memset(p4d->h_prop_r1_ring, 0, 4u * sizeof(Q4DfProposeArgs));
         if (p4d->h_prop_r1_ring != nullptr) {
             pa = static_cast<Q4DfProposeArgs *>(p4d->h_prop_r1_ring) + (p4d->r1_df_idx++ & 3u);
             r1_async_df = true;
@@ -510,6 +511,9 @@ extern "C" SfStatus q4_backend_draft_propose_sampled(
         if (dr->slots[sid].sl_widened) narrow = 0;
         pa->anchors[b] = in->anchor_tokens[b]; pa->slot_pos0[b] = in->pos_offsets[b];
         pa->slot_temp[b] = (slot_sampling != nullptr) ? slot_sampling[b].temperature : 0.0f;
+        pa->slot_top_p[b] = (slot_sampling != nullptr) ? slot_sampling[b].top_p : 1.0f;
+        pa->slot_min_p[b] = (slot_sampling != nullptr) ? slot_sampling[b].min_p : 0.0f;
+        pa->slot_top_k[b] = (slot_sampling != nullptr) ? slot_sampling[b].top_k : 0u;
         pa->slot_seed[b] = (slot_sampling != nullptr) ? slot_sampling[b].seed : 0ULL;
     }
     for (uint32_t lb = 0u; lb < my_slots; ++lb) {

@@ -8,6 +8,7 @@
  * walking tail-to-head so long-ngram shards are page-cache warm before prefill requests.
  */
 #define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "q4_safetensors.h"
@@ -139,7 +140,7 @@ static void *q4_ple_prefetch_main(void *arg) {
             uint64_t aligned_off = off & ~((uint64_t)pg - 1ull);
             size_t aligned_len = (size_t)((off + (uint64_t)len) - aligned_off);
             size_t npg = (aligned_len + (size_t)pg - 1u) / (size_t)pg;
-            if (npg <= max_pgs && mincore((void *)(p->pf_mmap + aligned_off), aligned_len, mc_vec) == 0) {
+            if (npg <= max_pgs && mincore((void *)(p->pf_mmap + aligned_off), aligned_len, (void *)mc_vec) == 0) {
                 int all_in = 1;
                 for (size_t k = 0u; k < npg; ++k) {
                     if ((mc_vec[k] & 1u) == 0u) { all_in = 0; break; }

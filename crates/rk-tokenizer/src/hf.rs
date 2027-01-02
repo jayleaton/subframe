@@ -146,6 +146,21 @@ impl Tokenizer for HfTokenizer {
             .unwrap_or_default()
     }
 
+    fn encode_with_offsets(&self, text: &str) -> Option<Vec<(u32, usize, usize)>> {
+        let encoding = self.inner.encode(text, false).ok()?;
+        let ids = encoding.get_ids();
+        let offsets = encoding.get_offsets();
+        if ids.len() != offsets.len() {
+            return None;
+        }
+        Some(
+            ids.iter()
+                .zip(offsets.iter())
+                .map(|(&id, &(start, end))| (id, start, end))
+                .collect(),
+        )
+    }
+
     fn decode(&self, tokens: &[u32]) -> String {
         self.inner.decode(tokens, false).unwrap_or_default()
     }

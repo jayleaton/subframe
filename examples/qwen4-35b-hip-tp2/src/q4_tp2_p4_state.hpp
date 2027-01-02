@@ -1,6 +1,6 @@
 /*
- * q4_tp2_p4_state.hpp — Pass-4 TP=2 shared runtime state (W128 shared-expert clones +
- * coalesced M<=64 step I/O and DFlash2 output buffers for minimal PCIe hipMemcpyAsync).
+ * q4_tp2_p4_state.hpp — Pass-4 TP=2 shared runtime state (coalesced M<=64 step I/O,
+ * packed FP16 router weights, and DFlash2 output buffers for minimal PCIe hipMemcpyAsync).
  */
 #ifndef Q4_TP2_P4_STATE_HPP
 #define Q4_TP2_P4_STATE_HPP
@@ -48,7 +48,6 @@ struct Q4Tp2DfR1Hi {
 struct Q4Tp2P4State {
     uint32_t        num_layers;
     uint32_t        pending_snap_mask;
-    const void     *sh_w128[64][6]; /* [layer][g_w, g_sc, u_w, u_sc, d_w, d_sc] */
     Q4Tp2StepIn64  *d_in64;
     Q4Tp2StepIn64  *h_in64;
     Q4Tp2StepIn64  *d_in64_map;
@@ -75,8 +74,6 @@ struct Q4Tp2P4State {
     uint32_t        r1_df_idx;
     uint32_t        r1_abs_idx;
     uint32_t        r1_async_pending;
-    int8_t         *w128_xq;      /* [16, 2048] L2-hot per-32/64 prequant activations */
-    float          *w128_xsc;     /* [64, 16] transposed scales [kg*16 + r] */
     float          *d_router_part;/* [16, 64, 16, 16] + [64, 16] L2-hot Phase-3 router partials */
     uint16_t       *router_w_packed[64]; /* [layer] 100% coalesced wave-tiled FP16 router257 weights */
     Q4Tp2DfR1Hi     df_r1_hi;
@@ -86,9 +83,6 @@ static inline void q4_tp2_p4_state_destroy(void *ptr) {
     if (ptr == nullptr) return;
     Q4Tp2P4State *st = static_cast<Q4Tp2P4State *>(ptr);
     for (uint32_t i = 0u; i < st->num_layers && i < 64u; ++i) {
-        for (int j = 0; j < 6; ++j) {
-            if (st->sh_w128[i][j] != nullptr) (void)hipFree(const_cast<void *>(st->sh_w128[i][j]));
-        }
         if (st->router_w_packed[i] != nullptr) (void)hipFree(st->router_w_packed[i]);
     }
     if (st->d_in64 != nullptr) (void)hipFree(st->d_in64);
@@ -103,8 +97,6 @@ static inline void q4_tp2_p4_state_destroy(void *ptr) {
     if (st->h_cm_r1_ring != nullptr) (void)hipHostFree(st->h_cm_r1_ring);
     if (st->h_prop_r1_ring != nullptr) (void)hipHostFree(st->h_prop_r1_ring);
     if (st->h_abs_r1_ring != nullptr) (void)hipHostFree(st->h_abs_r1_ring);
-    if (st->w128_xq != nullptr) (void)hipFree(st->w128_xq);
-    if (st->w128_xsc != nullptr) (void)hipFree(st->w128_xsc);
     if (st->d_router_part != nullptr) (void)hipFree(st->d_router_part);
     if (st->df_r1_hi.codes2b != nullptr) (void)hipFree(st->df_r1_hi.codes2b);
     if (st->df_r1_hi.scales2b != nullptr) (void)hipFree(st->df_r1_hi.scales2b);

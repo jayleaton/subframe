@@ -19,7 +19,7 @@ struct FusedMoeM8Args {
     const int *work_meta;
     float *z_gu;
     __half *xd;
-    __half *y_out;
+    float *y_out;
     void *out;
     const float *comb_wts;
     unsigned int *flags;
@@ -55,15 +55,30 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
     __shared__ __attribute__((aligned(16))) float sm_red[8][128];
     __shared__ __attribute__((aligned(16))) int sm_done_rows[32];
     __shared__ __attribute__((aligned(16))) uint32_t ws[2][8][64];
+    __shared__ __attribute__((aligned(16))) FusedMoeM8Args sh_a;
     __shared__ uint32_t sh_gen;
     __shared__ int sh_task;
     __shared__ int sh_flag;
 
+    if (tid < static_cast<int>(sizeof(FusedMoeM8Args) / sizeof(uint32_t))) {
+        reinterpret_cast<uint32_t *>(&sh_a)[tid] = reinterpret_cast<const uint32_t *>(&a)[tid];
+    }
     if (tid == 0) {
         sh_gen = __scoped_atomic_load_n(&a.flags[15620], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
     }
     lds_barrier();
     const uint32_t gen = sh_gen;
+    auto uptr = [](auto *p) {
+        const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+        const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
+        const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
+        return reinterpret_cast<decltype(p)>((static_cast<uintptr_t>(hi) << 32) | lo);
+    };
+    auto ui32 = [](int v) { return __builtin_amdgcn_readfirstlane(v); };
+    unsigned int *const g_flags = uptr(sh_a.flags);
+    const uint32_t *const g_work_items = uptr(sh_a.work_items);
+    const int *const g_members = uptr(sh_a.members);
+    const int g_P = ui32(sh_a.P);
 
     /* ==================== PHASE 1: Persistent Work-Stealing Gate/Up (SK splits x 2 mats x 2 nb) ==================== */
     constexpr int kGuPerExp = 4 * SK;
@@ -72,7 +87,7 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
     const int n_gu = n_items * kGuPerExp;
 
     while (true) {
-        if (tid == 0) sh_task = static_cast<int>(__scoped_atomic_fetch_add(&a.flags[15616], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
+        if (tid == 0) sh_task = static_cast<int>(__scoped_atomic_fetch_add(&g_flags[15616], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
         lds_barrier();
         const int t = sh_task;
         if (t >= n_gu) break;
@@ -83,19 +98,20 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
         const int mat = (rem >> 1) & 1;
         const int split = rem >> 2;
 
-        const WorkItem it = unpack_work_item(a.work_items[y]);
-        const int my_p = item_load_p(it, a.members, kSlots, kTopK, lane);
+        const WorkItem it = unpack_work_item(g_work_items[y]);
+        const int my_p = item_load_p(it, g_members, kSlots, kTopK, lane);
         const int col = nb * 128 + 4 * lane;
         const int k_start = split * kKSlice;
         const int kt0 = k_start >> 4;
         const int kc = pick_gu_kchunk(it.sub, kKSlice);
         const int ldx = kc + 8;
         const int chunk_kt = kc >> 4;
-        const uint32_t *T = reinterpret_cast<const uint32_t *>((mat ? a.tp_u : a.tp_g)[it.e]);
-        const __half *suh = (mat ? a.suh_u : a.suh_g) + (long long)it.e * kK;
+        const uint32_t *T = reinterpret_cast<const uint32_t *>(uptr(mat ? sh_a.tp_u : sh_a.tp_g)[it.e]);
+        const __half *suh = uptr(mat ? sh_a.suh_u : sh_a.suh_g) + (long long)it.e * kK;
+        const void *p_x = uptr(sh_a.x);
 
         auto stage_gu = [&](int c0) {
-            stage_x_rot_f16<8>(a.x, 2, suh, sm_xs, my_p, it.sub, kSlots, kK, k_start + (c0 << 4), kc, ldx, wave, lane);
+            stage_x_rot_f16<8>(p_x, 2, suh, sm_xs, my_p, it.sub, kSlots, kK, k_start + (c0 << 4), kc, ldx, wave, lane);
         };
         tf::exl3::f32x8 acc;
         if (it.is_shared) {
@@ -111,20 +127,21 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
             for (int i = 0; i < 8; ++i) sm_red[i][c] = acc[i];
         }
         lds_barrier();
+        float *p_zgu = uptr(sh_a.z_gu);
         if (wave < it.sub) {
             const float4 u0 = *reinterpret_cast<const float4 *>(&sm_red[wave][4 * lane]);
             const int pm = __shfl(my_p, wave, 32);
-            const long long dst = ((long long)(mat * SK + split) * a.P + pm) * kN + col;
-            *reinterpret_cast<float4 *>(a.z_gu + dst) = u0;
+            const long long dst = ((long long)(mat * SK + split) * g_P + pm) * kN + col;
+            *reinterpret_cast<float4 *>(p_zgu + dst) = u0;
         }
 
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         lds_barrier();
         if (tid == 0) {
             const int fidx = y * 2 + nb;
-            const unsigned int prev = __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+            const unsigned int prev = __scoped_atomic_fetch_add(&g_flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
             sh_flag = (static_cast<int>(prev) == 2 * SK - 1) ? 1 : 0;
-            if (sh_flag) __scoped_atomic_store_n(&a.flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            if (sh_flag) __scoped_atomic_store_n(&g_flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         }
         lds_barrier();
         if (sh_flag) {
@@ -135,36 +152,36 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
                 float gv[4] = { 0.f, 0.f, 0.f, 0.f }, uv[4] = { 0.f, 0.f, 0.f, 0.f };
 #pragma unroll 1
                 for (int s = 0; s < SK; ++s) {
-                    const float4 g4 = *gl(reinterpret_cast<const float4 *>(a.z_gu + ((long long)s * a.P + pm) * kN + col));
-                    const float4 u4 = *gl(reinterpret_cast<const float4 *>(a.z_gu + ((long long)(SK + s) * a.P + pm) * kN + col));
+                    const float4 g4 = *gl(reinterpret_cast<const float4 *>(p_zgu + ((long long)s * g_P + pm) * kN + col));
+                    const float4 u4 = *gl(reinterpret_cast<const float4 *>(p_zgu + ((long long)(SK + s) * g_P + pm) * kN + col));
                     gv[0] += g4.x; gv[1] += g4.y; gv[2] += g4.z; gv[3] += g4.w;
                     uv[0] += u4.x; uv[1] += u4.y; uv[2] += u4.z; uv[3] += u4.w;
                 }
                 fwht128(gv, lane);
                 fwht128(uv, lane);
                 float sg[4], su[4], sd[4], v[4];
-                load4_h(a.svh_g, eo, sg);
-                load4_h(a.svh_u, eo, su);
-                load4_h(a.suh_d, eo, sd);
+                load4_h(uptr(sh_a.svh_g), eo, sg);
+                load4_h(uptr(sh_a.svh_u), eo, su);
+                load4_h(uptr(sh_a.suh_d), eo, sd);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float g = gv[j] * kHadScale * sg[j], uu = uv[j] * kHadScale * su[j];
-                    const float act = __half2float(__float2half_rn((g / (1.f + expf(-g))) * uu));
+                    const float act = (g / (1.f + expf(-g))) * uu;
                     v[j] = act * sd[j];
                 }
                 fwht128(v, lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] *= kHadScale;
-                store4_h(a.xd, (long long)pm * kN + col, v);
+                store4_h(uptr(sh_a.xd), (long long)pm * kN + col, v);
             }
             __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             lds_barrier();
             if (tid == 0) {
-                const unsigned int prev = __scoped_atomic_fetch_add(&a.flags[512 + y], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+                const unsigned int prev = __scoped_atomic_fetch_add(&g_flags[512 + y], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                 if (prev == 1u) {
-                    __scoped_atomic_store_n(&a.flags[512 + y], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                    const uint32_t qpos = __scoped_atomic_fetch_add(&a.flags[15618], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-                    __scoped_atomic_store_n(&a.flags[15360 + qpos], (gen << 9u) | (static_cast<uint32_t>(y) & 0x1ffu),
+                    __scoped_atomic_store_n(&g_flags[512 + y], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                    const uint32_t qpos = __scoped_atomic_fetch_add(&g_flags[15618], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                    __scoped_atomic_store_n(&g_flags[15360 + qpos], (gen << 9u) | (static_cast<uint32_t>(y) & 0x1ffu),
                                             __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
                 }
             }
@@ -179,12 +196,12 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
 
     while (true) {
         if (tid == 0) {
-            const int dt = static_cast<int>(__scoped_atomic_fetch_add(&a.flags[15617], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
+            const int dt = static_cast<int>(__scoped_atomic_fetch_add(&g_flags[15617], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
             sh_task = dt;
             if (dt < n_dn) {
                 const int qi = dt >> 4;
                 uint32_t qv;
-                while (((qv = __scoped_atomic_load_n(&a.flags[15360 + qi], __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE)) >> 9u) != gen) {
+                while (((qv = __scoped_atomic_load_n(&g_flags[15360 + qi], __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE)) >> 9u) != gen) {
                     __builtin_amdgcn_s_sleep(1);
                 }
                 sh_flag = static_cast<int>(qv & 0x1ffu);
@@ -198,9 +215,10 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
         const int y = sh_flag;
         const int nb = dt & 15;
         const int col = nb * 128 + 4 * lane;
-        const WorkItem it = unpack_work_item(a.work_items[y]);
-        const int my_p = item_load_p(it, a.members, kSlots, kTopK, lane);
-        const uint32_t *T = reinterpret_cast<const uint32_t *>(a.tp_d[it.e]);
+        const WorkItem it = unpack_work_item(g_work_items[y]);
+        const int my_p = item_load_p(it, g_members, kSlots, kTopK, lane);
+        const uint32_t *T = reinterpret_cast<const uint32_t *>(uptr(sh_a.tp_d)[it.e]);
+        const __half *p_xd = uptr(sh_a.xd);
 
         auto stage_dn = [&](int /*c0*/) {
             for (int idx = wave; idx < it.sub * kNBlksDn; idx += 8) {
@@ -208,7 +226,7 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
                 const int off = (idx & 1) * 128 + 4 * lane;
                 const int pm = __shfl(my_p, r_i, 32);
                 *reinterpret_cast<uint2 *>(reinterpret_cast<__half *>(sm_xs) + (long long)r_i * kLdx + off) =
-                    *gl(reinterpret_cast<const uint2 *>(a.xd + (long long)pm * kN + off));
+                    *gl(reinterpret_cast<const uint2 *>(p_xd + (long long)pm * kN + off));
             }
         };
         tf::exl3::f32x8 acc;
@@ -224,19 +242,18 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
             for (int i = 0; i < 8; ++i) sm_red[i][c] = acc[i];
         }
         lds_barrier();
+        float *p_yout = uptr(sh_a.y_out);
         if (wave < it.sub) {
             const float4 u0 = *reinterpret_cast<const float4 *>(&sm_red[wave][4 * lane]);
             float v[4] = { u0.x, u0.y, u0.z, u0.w };
             fwht128(v, lane);
             float sv[4];
-            load4_h(a.svh_d + (long long)it.e * kK + col, 0, sv);
+            load4_h(uptr(sh_a.svh_d) + (long long)it.e * kK + col, 0, sv);
             const int pm = __shfl(my_p, wave, 32);
             const long long out_off = (long long)pm * kK + col;
-            float oy[4] = {
+            *reinterpret_cast<float4 *>(p_yout + out_off) = make_float4(
                 v[0] * kHadScale * sv[0], v[1] * kHadScale * sv[1],
-                v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]
-            };
-            store4_h(a.y_out, out_off, oy);
+                v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]);
         }
 
         __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
@@ -247,9 +264,9 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
             if (lane < it.sub) {
                 const int row = my_p / kSlots;
                 const int fidx = 768 + row * 16 + nb;
-                const unsigned int prev = __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+                const unsigned int prev = __scoped_atomic_fetch_add(&g_flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                 if (static_cast<int>(prev) == kSlots - 1) {
-                    __scoped_atomic_store_n(&a.flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                    __scoped_atomic_store_n(&g_flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                     done_row = row;
                 }
             }
@@ -264,21 +281,25 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
         const int n_done = sh_done_n;
         if (n_done > 0) {
             __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+            uint16_t *p_peer = uptr(sh_a.p2p_peer_recv);
+            const float *p_cw = uptr(sh_a.comb_wts);
+            void *p_out = uptr(sh_a.out);
             uint32_t p2p_ep = 0u;
-            size_t p2p_off = 0u;
-            if (a.p2p_peer_recv != nullptr) {
-                p2p_ep = __scoped_atomic_load_n(a.p2p_dev_epoch + 40u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
-                p2p_off = (size_t)(p2p_ep & 1u) * a.p2p_slot_u16 + (a.p2p_slot_u16 - 262144u);
+            size_t p2p_off_f32 = 0u;
+            if (p_peer != nullptr) {
+                const size_t p2p_slot_f32 = sh_a.p2p_slot_u16 >> 1u;
+                p2p_ep = __scoped_atomic_load_n(uptr(sh_a.p2p_dev_epoch) + 40u, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1u;
+                p2p_off_f32 = (size_t)(p2p_ep & 1u) * p2p_slot_f32 + (p2p_slot_f32 - 131072u);
             }
             if (n_done == 1) {
                 const int row = sm_done_rows[0];
                 lds_barrier();
-                const float w_w = a.comb_wts[(long long)row * kSlots + wave];
-                float q_w[4];
-                load4_h(a.y_out, ((long long)row * kSlots + wave) * kK + col, q_w);
+                const float w_w = p_cw[(long long)row * kSlots + wave];
+                const float4 q_w = *gl(reinterpret_cast<const float4 *>(
+                    p_yout + ((long long)row * kSlots + wave) * kK + col));
                 const float4 p4 = make_float4(
-                    __fmul_rn(q_w[0], w_w), __fmul_rn(q_w[1], w_w),
-                    __fmul_rn(q_w[2], w_w), __fmul_rn(q_w[3], w_w));
+                    opaque(__fmul_rn(q_w.x, w_w)), opaque(__fmul_rn(q_w.y, w_w)),
+                    opaque(__fmul_rn(q_w.z, w_w)), opaque(__fmul_rn(q_w.w, w_w)));
                 *reinterpret_cast<float4 *>(&sm_red[wave][4 * lane]) = p4;
                 lds_barrier();
                 if (wave == 0) {
@@ -291,55 +312,59 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
                         acc_y[2] = __fadd_rn(acc_y[2], v.z);
                         acc_y[3] = __fadd_rn(acc_y[3], v.w);
                     }
-                    const float w8 = a.comb_wts[(long long)row * kSlots + 8];
-                    float q8[4];
-                    load4_h(a.y_out, ((long long)row * kSlots + 8) * kK + col, q8);
-                    acc_y[0] = __fadd_rn(acc_y[0], __fmul_rn(q8[0], w8));
-                    acc_y[1] = __fadd_rn(acc_y[1], __fmul_rn(q8[1], w8));
-                    acc_y[2] = __fadd_rn(acc_y[2], __fmul_rn(q8[2], w8));
-                    acc_y[3] = __fadd_rn(acc_y[3], __fmul_rn(q8[3], w8));
-                    store4_y(a.out, 0, (long long)row * kK + col, acc_y);
-                    if (a.p2p_peer_recv != nullptr) {
-                        const __half2 h0 = __floats2half2_rn(acc_y[0], acc_y[1]);
-                        const __half2 h1 = __floats2half2_rn(acc_y[2], acc_y[3]);
-                        *reinterpret_cast<uint2 *>(a.p2p_peer_recv + p2p_off + (size_t)row * kK + (size_t)col) =
-                            make_uint2(*reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
+                    const float w8 = p_cw[(long long)row * kSlots + 8];
+                    const float4 q8 = *gl(reinterpret_cast<const float4 *>(
+                        p_yout + ((long long)row * kSlots + 8) * kK + col));
+                    acc_y[0] = __fadd_rn(acc_y[0], opaque(__fmul_rn(q8.x, w8)));
+                    acc_y[1] = __fadd_rn(acc_y[1], opaque(__fmul_rn(q8.y, w8)));
+                    acc_y[2] = __fadd_rn(acc_y[2], opaque(__fmul_rn(q8.z, w8)));
+                    acc_y[3] = __fadd_rn(acc_y[3], opaque(__fmul_rn(q8.w, w8)));
+                    store4_y(p_out, 0, (long long)row * kK + col, acc_y);
+                    if (p_peer != nullptr) {
+                        *reinterpret_cast<float4 *>(reinterpret_cast<float *>(p_peer) + p2p_off_f32 + (size_t)row * kK + (size_t)col) =
+                            make_float4(acc_y[0], acc_y[1], acc_y[2], acc_y[3]);
                     }
                 }
             } else {
                 for (int di = wave; di < n_done; di += 8) {
                     const int row = sm_done_rows[di];
-                    float acc_y[4] = { 0.f, 0.f, 0.f, 0.f };
-                    for (int sl = 0; sl < kSlots; ++sl) {
-                        const float w = a.comb_wts[(long long)row * kSlots + sl];
-                        float q[4];
-                        load4_h(a.y_out, ((long long)row * kSlots + sl) * kK + col, q);
-                        acc_y[0] = __fadd_rn(acc_y[0], __fmul_rn(q[0], w));
-                        acc_y[1] = __fadd_rn(acc_y[1], __fmul_rn(q[1], w));
-                        acc_y[2] = __fadd_rn(acc_y[2], __fmul_rn(q[2], w));
-                        acc_y[3] = __fadd_rn(acc_y[3], __fmul_rn(q[3], w));
+                    const float w0 = p_cw[(long long)row * kSlots];
+                    const float4 q0 = *gl(reinterpret_cast<const float4 *>(
+                        p_yout + ((long long)row * kSlots) * kK + col));
+                    float acc_y[4] = {
+                        opaque(__fmul_rn(q0.x, w0)), opaque(__fmul_rn(q0.y, w0)),
+                        opaque(__fmul_rn(q0.z, w0)), opaque(__fmul_rn(q0.w, w0))
+                    };
+                    for (int sl = 1; sl < kSlots; ++sl) {
+                        const float w = p_cw[(long long)row * kSlots + sl];
+                        const float4 q = *gl(reinterpret_cast<const float4 *>(
+                            p_yout + ((long long)row * kSlots + sl) * kK + col));
+                        acc_y[0] = __fadd_rn(acc_y[0], opaque(__fmul_rn(q.x, w)));
+                        acc_y[1] = __fadd_rn(acc_y[1], opaque(__fmul_rn(q.y, w)));
+                        acc_y[2] = __fadd_rn(acc_y[2], opaque(__fmul_rn(q.z, w)));
+                        acc_y[3] = __fadd_rn(acc_y[3], opaque(__fmul_rn(q.w, w)));
                     }
-                    store4_y(a.out, 0, (long long)row * kK + col, acc_y);
-                    if (a.p2p_peer_recv != nullptr) {
-                        const __half2 h0 = __floats2half2_rn(acc_y[0], acc_y[1]);
-                        const __half2 h1 = __floats2half2_rn(acc_y[2], acc_y[3]);
-                        *reinterpret_cast<uint2 *>(a.p2p_peer_recv + p2p_off + (size_t)row * kK + (size_t)col) =
-                            make_uint2(*reinterpret_cast<const uint32_t *>(&h0), *reinterpret_cast<const uint32_t *>(&h1));
+                    store4_y(p_out, 0, (long long)row * kK + col, acc_y);
+                    if (p_peer != nullptr) {
+                        *reinterpret_cast<float4 *>(reinterpret_cast<float *>(p_peer) + p2p_off_f32 + (size_t)row * kK + (size_t)col) =
+                            make_float4(acc_y[0], acc_y[1], acc_y[2], acc_y[3]);
                     }
                 }
             }
-            if (a.p2p_peer_recv != nullptr) {
-                __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            if (p_peer != nullptr) {
+                __threadfence_system();
                 lds_barrier();
                 if (tid == 0) {
-                    const int p2p_r = (a.d_p2p_rows != nullptr) ? (int)(*a.d_p2p_rows) : a.p2p_rows;
+                    const uint32_t *p_pr = uptr(sh_a.d_p2p_rows);
+                    const int p2p_r = (p_pr != nullptr) ? (int)(*p_pr) : ui32(sh_a.p2p_rows);
                     const uint32_t target = static_cast<uint32_t>(p2p_r * 16);
+                    uint32_t *p_bd = uptr(sh_a.p2p_block_done);
                     const uint32_t prev = __scoped_atomic_fetch_add(
-                        a.p2p_block_done + 4u, static_cast<uint32_t>(n_done), __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+                        p_bd + 4u, static_cast<uint32_t>(n_done), __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                     if (prev + static_cast<uint32_t>(n_done) == target) {
-                        __scoped_atomic_store_n(a.p2p_block_done + 4u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                        __scoped_atomic_store_n(p_bd + 4u, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                         __atomic_thread_fence(__ATOMIC_RELEASE);
-                        __atomic_store_n(a.p2p_peer_flag + 64u, p2p_ep, __ATOMIC_RELEASE);
+                        __atomic_store_n(uptr(sh_a.p2p_peer_flag) + 64u, p2p_ep, __ATOMIC_RELEASE);
                     }
                 }
             }
@@ -349,23 +374,23 @@ __device__ __forceinline__ void moe_fused_m8_body(const FusedMoeM8Args &a) {
 
     /* ==================== EPILOGUE: Last exiting WG self-clears cursors & advances gen ==================== */
     if (tid == 0) {
-        const uint32_t prev = __scoped_atomic_fetch_add(&a.flags[15619], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        const uint32_t prev = __scoped_atomic_fetch_add(&g_flags[15619], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
         sh_flag = (prev == gridDim.x - 1u) ? 1 : 0;
     }
     lds_barrier();
     if (sh_flag) {
         const bool wrap = (gen >= 0x7FFFFFu);
         if (wrap) {
-            a.flags[15360 + tid] = 0u;
+            g_flags[15360 + tid] = 0u;
             __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             lds_barrier();
         }
         if (tid == 0) {
-            __scoped_atomic_store_n(&a.flags[15616], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-            __scoped_atomic_store_n(&a.flags[15617], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-            __scoped_atomic_store_n(&a.flags[15618], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-            __scoped_atomic_store_n(&a.flags[15619], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-            __scoped_atomic_store_n(&a.flags[15620], wrap ? 0u : gen, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_store_n(&g_flags[15616], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_store_n(&g_flags[15617], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_store_n(&g_flags[15618], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_store_n(&g_flags[15619], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_store_n(&g_flags[15620], wrap ? 0u : gen, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         }
     }
 }

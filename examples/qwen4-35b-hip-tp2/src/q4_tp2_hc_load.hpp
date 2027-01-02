@@ -1,6 +1,6 @@
 #pragma once
 /*
- * q4_tp2_hc_load.hpp — GPU HC INT8 quant+W12-pack kernels and double-buffered pinned-DMA
+ * q4_tp2_hc_load.hpp — Lossless GPU HC FP16 WMMA-pack kernels and double-buffered pinned-DMA
  * async staging helpers for zero-stall TP=2 weight loading.
  */
 
@@ -86,84 +86,59 @@ struct Q4Tp2LoadPool {
     }
 };
 
-/* GPU 16-lane/K-block HC down [n_down, 8192] BF16/F16 -> INT8 + W12 pack (exact match to q4_w10_pack_down_w12). */
-__global__ void __launch_bounds__(256) q4_tp2_hc_quant_pack_down_k(
-    const uint16_t *__restrict__ src, int8_t *__restrict__ dn_q_pk,
-    float *__restrict__ dn_sc, uint32_t n_down, int is_f16
-) {
-    const uint32_t pair_idx = blockIdx.x * 16u + (threadIdx.x >> 4u);
-    const uint32_t l = threadIdx.x & 15u;
-    const uint32_t row = pair_idx >> 6u, kb = pair_idx & 63u;
-    if (row >= n_down) return;
-
-    const uint4 raw = *reinterpret_cast<const uint4 *>(src + (size_t)row * 8192u + (size_t)kb * 128u + (size_t)l * 8u);
-    const uint16_t *u = reinterpret_cast<const uint16_t *>(&raw);
-    float v[8], mx = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        v[j] = is_f16 ? q4_f16_to_f32(u[j]) : q4_bf16_to_f32(u[j]);
-        mx = fmaxf(mx, fabsf(v[j]));
-    }
-    mx = fmaxf(mx, __shfl_xor(mx, 8, 16));
-    mx = fmaxf(mx, __shfl_xor(mx, 4, 16));
-    mx = fmaxf(mx, __shfl_xor(mx, 2, 16));
-    mx = fmaxf(mx, __shfl_xor(mx, 1, 16));
-    const float sc = (mx > 0.0f) ? (mx / 127.0f) : 0.0f;
-    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    if (l == 0u) dn_sc[(size_t)row * 64u + kb] = sc;
-
-    const uint2 pk = make_uint2(
-        q4_tp2_pack_i8x4(v[0], v[1], v[2], v[3], inv),
-        q4_tp2_pack_i8x4(v[4], v[5], v[6], v[7], inv)
-    );
-    size_t off;
-    if (row < 256u) {
-        const uint32_t p = row >> 4u, wm_c = row & 15u;
-        const uint32_t k32 = kb * 4u + (l >> 2u);
-        const uint32_t lane_out = ((l & 1u) << 4u) | wm_c;
-        off = (size_t)p * (8192u * 16u) + ((size_t)k32 * 32u + lane_out) * 16u + (size_t)((l & 2u) << 2u);
-    } else {
-        off = (size_t)row * 8192u + (size_t)kb * 128u + (size_t)l * 8u;
-    }
-    *reinterpret_cast<uint2 *>(dn_q_pk + off) = pk;
+static __device__ __forceinline__ uint4 q4_tp2_bf16_u4_to_f16_u4(uint4 raw) {
+    auto cvt2 = [](uint32_t p) -> uint32_t {
+        const float f0 = __uint_as_float((p & 0xFFFFu) << 16u);
+        const float f1 = __uint_as_float(p & 0xFFFF0000u);
+        const __half2 h = __floats2half2_rn(f0, f1);
+        return *reinterpret_cast<const uint32_t *>(&h);
+    };
+    return make_uint4(cvt2(raw.x), cvt2(raw.y), cvt2(raw.z), cvt2(raw.w));
 }
 
-/* GPU 16-lane/K-block HC up [8192, 256] BF16/F16 -> INT8 + W12 pack (exact match to q4_w10_pack_up_w12). */
-__global__ void __launch_bounds__(256) q4_tp2_hc_quant_pack_up_k(
-    const uint16_t *__restrict__ src, int8_t *__restrict__ up_q_pk,
-    float *__restrict__ up_sc, int is_f16
+/*
+ * Lossless GPU HC down [n_down, 8192] BF16/F16 -> GFX12 FP16 WMMA 16x16x16 packed layout.
+ *   Rows 0..255: [p=0..15][k16=0..511][lane_out=0..31] x 8 FP16 (512B coalesced per k16 step).
+ *   Rows 256..n_down-1 (inject): flat row-major FP16 at row*8192*2B.
+ */
+__global__ void __launch_bounds__(256) q4_tp2_hc_pack_down_f16_k(
+    const uint16_t *__restrict__ src, uint16_t *__restrict__ dn_f16_pk,
+    uint32_t n_down, int is_f16
 ) {
-    const uint32_t pair_idx = blockIdx.x * 16u + (threadIdx.x >> 4u);
-    const uint32_t l = threadIdx.x & 15u;
-    const uint32_t row = pair_idx >> 1u, kb = pair_idx & 1u;
-    if (row >= 8192u) return;
-
-    const uint4 raw = *reinterpret_cast<const uint4 *>(src + (size_t)row * 256u + (size_t)kb * 128u + (size_t)l * 8u);
-    const uint16_t *u = reinterpret_cast<const uint16_t *>(&raw);
-    float v[8], mx = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        v[j] = is_f16 ? q4_f16_to_f32(u[j]) : q4_bf16_to_f32(u[j]);
-        mx = fmaxf(mx, fabsf(v[j]));
+    const uint32_t tid = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t row = tid >> 10u, k8 = tid & 1023u;
+    if (row >= n_down) return;
+    const uint4 raw = reinterpret_cast<const uint4 *>(src)[tid];
+    const uint4 out = is_f16 ? raw : q4_tp2_bf16_u4_to_f16_u4(raw);
+    uint4 *__restrict__ dst = reinterpret_cast<uint4 *>(dn_f16_pk);
+    if (row < 256u) {
+        const uint32_t p = row >> 4u, wm_c = row & 15u;
+        const uint32_t k16 = k8 >> 1u, khalf = k8 & 1u;
+        const uint32_t lane_out = (khalf << 4u) | wm_c;
+        dst[((size_t)p * 512u + k16) * 32u + lane_out] = out;
+    } else {
+        dst[tid] = out;
     }
-    mx = fmaxf(mx, __shfl_xor(mx, 8, 16));
-    mx = fmaxf(mx, __shfl_xor(mx, 4, 16));
-    mx = fmaxf(mx, __shfl_xor(mx, 2, 16));
-    mx = fmaxf(mx, __shfl_xor(mx, 1, 16));
-    const float sc = (mx > 0.0f) ? (mx / 127.0f) : 0.0f;
-    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    if (l == 0u) up_sc[(size_t)row * 2u + kb] = sc;
+}
 
-    const uint2 pk = make_uint2(
-        q4_tp2_pack_i8x4(v[0], v[1], v[2], v[3], inv),
-        q4_tp2_pack_i8x4(v[4], v[5], v[6], v[7], inv)
-    );
+/*
+ * Lossless GPU HC up [8192, 256] BF16/F16 -> GFX12 FP16 WMMA 16x16x16 packed layout.
+ *   [q*16 + p][s*32 + dp][b_half=0..1][lane_out=0..31] x 8 FP16 (1024B coalesced per (q,p,s,dp)).
+ */
+__global__ void __launch_bounds__(256) q4_tp2_hc_pack_up_f16_k(
+    const uint16_t *__restrict__ src, uint16_t *__restrict__ up_f16_pk, int is_f16
+) {
+    const uint32_t tid = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t row = tid >> 5u, k8 = tid & 31u;
+    if (row >= 8192u) return;
+    const uint4 raw = reinterpret_cast<const uint4 *>(src)[tid];
+    const uint4 out = is_f16 ? raw : q4_tp2_bf16_u4_to_f16_u4(raw);
     const uint32_t s = row >> 11u, dl = row & 2047u;
     const uint32_t q = dl >> 10u, dp = (dl >> 5u) & 31u, b_half = (dl >> 4u) & 1u, wm_c = dl & 15u;
-    const uint32_t p = (kb << 3u) | (l >> 1u), lane_out = ((l & 1u) << 4u) | wm_c;
-    const size_t off = (size_t)(q * 16u + p) * 65536u + (size_t)(s * 32u + dp) * 512u
-                     + (size_t)lane_out * 16u + (size_t)b_half * 8u;
-    *reinterpret_cast<uint2 *>(up_q_pk + off) = pk;
+    const uint32_t p = k8 >> 1u, khalf = k8 & 1u, lane_out = (khalf << 4u) | wm_c;
+    const size_t idx = ((size_t)(q * 16u + p) * 128u + (size_t)(s * 32u + dp)) * 64u
+                     + (size_t)b_half * 32u + lane_out;
+    reinterpret_cast<uint4 *>(up_f16_pk)[idx] = out;
 }
 
 struct Q4Tp2PinnedSlab {
@@ -325,19 +300,22 @@ static SfStatus q4_tp2_fast_load_hc(
 
     Q4TensorView tv_dn{}, tv_up{}, tv_inj{};
     snprintf(key, sizeof(key), "%s.input_mix_weight_down.weight", prefix);
-    if (!q4_st_find_lm(st, key, &tv_dn) || tv_dn.ndim != 2u || tv_dn.shape[0] != 256u || tv_dn.shape[1] != 8192u)
-        return q4_load_hc(st, prefix, has_inject, hc, nullptr, stream, bytes, err, err_cap);
+    if (!q4_st_find_lm(st, key, &tv_dn) || tv_dn.ndim != 2u || tv_dn.shape[0] != 256u || tv_dn.shape[1] != 8192u) {
+        snprintf(err, err_cap, "missing/invalid HC down tensor: %s", key); return SF_ERR_WEIGHTS;
+    }
     snprintf(key, sizeof(key), "%s.input_mix_weight_up.weight", prefix);
-    if (!q4_st_find_lm(st, key, &tv_up) || tv_up.ndim != 2u || tv_up.shape[0] != 8192u || tv_up.shape[1] != 256u)
-        return q4_load_hc(st, prefix, has_inject, hc, nullptr, stream, bytes, err, err_cap);
+    if (!q4_st_find_lm(st, key, &tv_up) || tv_up.ndim != 2u || tv_up.shape[0] != 8192u || tv_up.shape[1] != 256u) {
+        snprintf(err, err_cap, "missing/invalid HC up tensor: %s", key); return SF_ERR_WEIGHTS;
+    }
     if (has_inject) {
         snprintf(key, sizeof(key), "%s.block_inject_weight.weight", prefix);
-        if (!q4_st_find_lm(st, key, &tv_inj) || tv_inj.ndim != 2u || tv_inj.shape[0] != 4u || tv_inj.shape[1] != 8192u)
-            return q4_load_hc(st, prefix, has_inject, hc, nullptr, stream, bytes, err, err_cap);
+        if (!q4_st_find_lm(st, key, &tv_inj) || tv_inj.ndim != 2u || tv_inj.shape[0] != 4u || tv_inj.shape[1] != 8192u) {
+            snprintf(err, err_cap, "missing/invalid HC inject tensor: %s", key); return SF_ERR_WEIGHTS;
+        }
     }
     const bool ok_dt = (tv_dn.dtype == Q4_DTYPE_BF16 || tv_dn.dtype == Q4_DTYPE_F16)
                     && tv_up.dtype == tv_dn.dtype && (!has_inject || tv_inj.dtype == tv_dn.dtype);
-    if (!ok_dt) return q4_load_hc(st, prefix, has_inject, hc, nullptr, stream, bytes, err, err_cap);
+    if (!ok_dt) { snprintf(err, err_cap, "unsupported HC dtype for %s", prefix); return SF_ERR_WEIGHTS; }
 
     const uint32_t sl = hs->cur; hs->cur ^= 1u;
     if (hs->armed[sl]) { Q4_HIP_CK(hipEventSynchronize(hs->ev[sl]), err, err_cap); hs->armed[sl] = 0u; }
@@ -359,24 +337,22 @@ static SfStatus q4_tp2_fast_load_hc(
         }
     }, &cj);
 
-    void *p0 = nullptr, *p1 = nullptr, *p2 = nullptr, *p3 = nullptr;
-    Q4_HIP_CK(hipMalloc(&p0, (size_t)n_down * 8192u), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&p1, (size_t)n_down * 64u * 4u), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&p2, 8192u * 256u), err, err_cap);
-    Q4_HIP_CK(hipMalloc(&p3, 8192u * 2u * 4u), err, err_cap);
+    void *p0 = nullptr, *p2 = nullptr;
+    Q4_HIP_CK(hipMalloc(&p0, dn_b), err, err_cap);
+    Q4_HIP_CK(hipMalloc(&p2, up_b), err, err_cap);
     Q4_HIP_CK(hipMemcpyAsync(hs->d_bf16_tmp, hb, dn_b + up_b, hipMemcpyHostToDevice, stream), err, err_cap);
     Q4_HIP_CK(hipEventRecord(hs->ev[sl], stream), err, err_cap);
     hs->armed[sl] = 1u;
 
     const int is_f16 = (tv_dn.dtype == Q4_DTYPE_F16) ? 1 : 0;
-    q4_tp2_hc_quant_pack_down_k<<<(n_down * 64u + 15u) / 16u, 256u, 0, stream>>>(
-        hs->d_bf16_tmp, (int8_t *)p0, (float *)p1, n_down, is_f16);
-    q4_tp2_hc_quant_pack_up_k<<<(8192u * 2u) / 16u, 256u, 0, stream>>>(
-        hs->d_bf16_tmp + (size_t)n_down * 8192u, (int8_t *)p2, (float *)p3, is_f16);
+    q4_tp2_hc_pack_down_f16_k<<<n_down * 4u, 256u, 0, stream>>>(
+        hs->d_bf16_tmp, (uint16_t *)p0, n_down, is_f16);
+    q4_tp2_hc_pack_up_f16_k<<<1024u, 256u, 0, stream>>>(
+        hs->d_bf16_tmp + (size_t)n_down * 8192u, (uint16_t *)p2, is_f16);
 
-    if (bytes != nullptr) *bytes += (size_t)n_down * 8192u + (size_t)n_down * 64u * 4u + 8192u * 256u + 8192u * 2u * 4u;
-    hc->w10.dn_q = (int8_t *)p0; hc->w10.dn_sc = (float *)p1;
-    hc->w10.up_q = (int8_t *)p2; hc->w10.up_sc = (float *)p3;
+    if (bytes != nullptr) *bytes += dn_b + up_b;
+    hc->w10.dn_q = (int8_t *)p0; hc->w10.dn_sc = nullptr;
+    hc->w10.up_q = (int8_t *)p2; hc->w10.up_sc = nullptr;
     hc->w10.n_down = n_down;
     return SF_OK;
 }

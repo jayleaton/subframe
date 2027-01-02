@@ -228,90 +228,15 @@ static SfStatus q4_upload_proj(
     return q4_upload_raw(wb.data(), wb.size(), &out_p->w, total_bytes, err, err_cap);
 }
 
-static SfStatus q4_quantize_half_rows_to_i8(
-    const uint16_t *src, uint32_t N, uint32_t K, int is_f16,
-    Q4DevProj *out_p, size_t *total_bytes, char *err, size_t err_cap
+/* Legacy symbol required by shared TP=1 header; delegates directly to native F16/BF16 upload. */
+static inline SfStatus q4_upload_proj_hc_i8(
+    const Q4StIndex *st, const char *base_suffix, Q4DevProj *out_p,
+    size_t *total_bytes, char *err, size_t err_cap
 ) {
-    const uint32_t ng = K >> 5u;
-    std::vector<int8_t> q((size_t)N * K);
-    std::vector<uint16_t> sc((size_t)N * ng);
-    for (uint32_t r = 0u; r < N; ++r) {
-        const uint16_t *sr = src + (size_t)r * K;
-        int8_t *qr = q.data() + (size_t)r * K;
-        uint16_t *scr = sc.data() + (size_t)r * ng;
-        for (uint32_t g = 0u; g < ng; ++g) {
-            float amax = 0.0f;
-            float vals[32];
-            for (uint32_t j = 0u; j < 32u; ++j) {
-                uint16_t raw = sr[(size_t)g * 32u + j];
-                float fv = 0.0f;
-                if (is_f16) {
-                    __half hh;
-                    memcpy(&hh, &raw, 2u);
-                    fv = __half2float(hh);
-                } else {
-                    uint32_t bits = (uint32_t)raw << 16u;
-                    memcpy(&fv, &bits, 4u);
-                }
-                vals[j] = fv;
-                float af = fabsf(fv);
-                if (af > amax) amax = af;
-            }
-            float s = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
-            __half hs = __float2half(s);
-            uint16_t hbits = 0u;
-            memcpy(&hbits, &hs, 2u);
-            scr[g] = hbits;
-            float inv = (amax > 0.0f) ? (1.0f / __half2float(hs)) : 0.0f;
-            for (uint32_t j = 0u; j < 32u; ++j) {
-                int qi = (int)lrintf(vals[j] * inv);
-                if (qi > 127) qi = 127;
-                if (qi < -127) qi = -127;
-                qr[(size_t)g * 32u + j] = (int8_t)qi;
-            }
-        }
-    }
-    memset(out_p, 0, sizeof(*out_p));
-    out_p->kind = Q4_PROJ_INT8_W32;
-    out_p->K = K;
-    out_p->N = N;
-    SfStatus st1 = q4_upload_raw(q.data(), q.size(), &out_p->w, total_bytes, err, err_cap);
-    if (st1 != SF_OK) return st1;
-    return q4_upload_raw(sc.data(), sc.size() * 2u, &out_p->suh, total_bytes, err, err_cap);
+    return q4_upload_proj(st, base_suffix, 1, nullptr, 0u, 0u, 0u, out_p, total_bytes, err, err_cap);
 }
 
-/* Upload dense projection, quantizing BF16/F16 to INT8_W32 at load time (2x smaller & faster). */
-static SfStatus q4_upload_proj_hc_i8(
-    const Q4StIndex *st,
-    const char      *base_suffix,
-    Q4DevProj       *out_p,
-    size_t          *total_bytes,
-    char            *err,
-    size_t           err_cap
-) {
-    char key[256];
-    Q4TensorView tv_chk{};
-    snprintf(key, sizeof(key), "%s.int8_w32", base_suffix);
-    if (q4_st_find_lm(st, key, &tv_chk)) {
-        return q4_upload_proj(st, base_suffix, 1, nullptr, 0u, 0u, 0u, out_p, total_bytes, err, err_cap);
-    }
-    snprintf(key, sizeof(key), "%s.trellis", base_suffix);
-    if (q4_st_find_lm(st, key, &tv_chk)) {
-        return q4_upload_proj(st, base_suffix, 1, nullptr, 0u, 0u, 0u, out_p, total_bytes, err, err_cap);
-    }
-    snprintf(key, sizeof(key), "%s.weight", base_suffix);
-    Q4TensorView tv_w{};
-    if (!q4_st_find_lm(st, key, &tv_w) || tv_w.ndim != 2u || (tv_w.shape[1] & 31u) != 0u) {
-        return q4_upload_proj(st, base_suffix, 1, nullptr, 0u, 0u, 0u, out_p, total_bytes, err, err_cap);
-    }
-    return q4_quantize_half_rows_to_i8(
-        reinterpret_cast<const uint16_t *>(tv_w.data), (uint32_t)tv_w.shape[0],
-        (uint32_t)tv_w.shape[1], (tv_w.dtype == Q4_DTYPE_F16) ? 1 : 0,
-        out_p, total_bytes, err, err_cap
-    );
-}
-
-/* Stack two same-K dense F16/BF16 projections vertically and quantize to INT8_W32 if aligned. */
+/* Stack two same-K dense F16/BF16 projections vertically in native precision (zero quantization). */
 static SfStatus q4_upload_stacked_f16_proj(
     const Q4StIndex *st,
     const char      *suffix_a,
@@ -336,12 +261,6 @@ static SfStatus q4_upload_stacked_f16_proj(
     std::vector<uint8_t> buf(va.nbytes + vb.nbytes);
     memcpy(buf.data(), va.data, va.nbytes);
     memcpy(buf.data() + va.nbytes, vb.data, vb.nbytes);
-    if ((N & 15u) == 0u && (K & 31u) == 0u) {
-        return q4_quantize_half_rows_to_i8(
-            reinterpret_cast<const uint16_t *>(buf.data()), N, K,
-            (va.dtype == Q4_DTYPE_F16) ? 1 : 0, out_p, total_bytes, err, err_cap
-        );
-    }
     out_p->kind = (va.dtype == Q4_DTYPE_F16) ? Q4_PROJ_F16 : Q4_PROJ_BF16;
     out_p->K = K;
     out_p->N = N;

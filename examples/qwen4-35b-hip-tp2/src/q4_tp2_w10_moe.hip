@@ -195,7 +195,7 @@ static void q4_tp2_moe_decode_verify_impl(
     int *work_meta = (int *)(sc->arena + off); off += q4_w10_align256(sizeof(int));
     float *z_gu = (float *)(sc->arena + off); off += q4_w10_align256((size_t)2u * sk_gu * pairs * inter * sizeof(float));
     __half *xd = (__half *)(sc->arena + off); off += q4_w10_align256((size_t)pairs * inter * sizeof(__half));
-    __half *y_out = (__half *)(sc->arena + off);
+    float *y_out = (float *)(sc->arena + off);
 
     if (router_already_done) {
         /* Fused into preceding MoE HC kernel (wts, members, work_items, work_meta ready). */

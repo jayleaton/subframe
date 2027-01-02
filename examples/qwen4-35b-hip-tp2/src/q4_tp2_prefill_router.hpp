@@ -107,14 +107,13 @@ static __device__ __forceinline__ void q4_rt_select_epilogue(
             const float total = wave_sum_f32(my_ex);
             if (lane < a.top_k) {
                 a.pick[grow * a.top_k + lane] = static_cast<uint32_t>(my_i);
-                a.wts[grow * a.wts_stride + lane] = bf16r(my_ex / total);
+                a.wts[grow * a.wts_stride + lane] = my_ex / total;
             }
             if (lane == 0) {
                 const float raw = sh_log[rp + rloc];
                 if (a.sh_raw != nullptr) a.sh_raw[grow] = raw;
                 if (a.wts_stride > a.top_k) {
-                    const float g = bf16r(raw);
-                    a.wts[grow * a.wts_stride + a.top_k] = bf16r(1.f / (1.f + expf(-g)));
+                    a.wts[grow * a.wts_stride + a.top_k] = 1.f / (1.f + expf(-raw));
                 }
             }
         }
@@ -377,14 +376,13 @@ q4_tp2_router16_f16_wmma_512_k(const Q4Tp2RouterArgs a) {
             const float total = wave_sum_f32(my_ex);
             if (lane < a.top_k) {
                 a.pick[grow * a.top_k + lane] = static_cast<uint32_t>(my_i);
-                a.wts[grow * a.wts_stride + lane] = bf16r(my_ex / total);
+                a.wts[grow * a.wts_stride + lane] = my_ex / total;
             }
             if (lane == 0) {
                 const float raw = sm.e.sh_log[rp + rloc];
                 if (a.sh_raw != nullptr) a.sh_raw[grow] = raw;
                 if (a.wts_stride > a.top_k) {
-                    const float g = bf16r(raw);
-                    a.wts[grow * a.wts_stride + a.top_k] = bf16r(1.f / (1.f + expf(-g)));
+                    a.wts[grow * a.wts_stride + a.top_k] = 1.f / (1.f + expf(-raw));
                 }
             }
         }
@@ -545,14 +543,13 @@ q4_tp2_router16_f16_wmma_bm32_k(const Q4Tp2RouterArgs a) {
             const float total = wave_sum_f32(my_ex);
             if (lane < a.top_k) {
                 a.pick[grow * a.top_k + lane] = static_cast<uint32_t>(my_i);
-                a.wts[grow * a.wts_stride + lane] = bf16r(my_ex / total);
+                a.wts[grow * a.wts_stride + lane] = my_ex / total;
             }
             if (lane == 0) {
                 const float raw = sm.e.sh_log[rp + rloc];
                 if (a.sh_raw != nullptr) a.sh_raw[grow] = raw;
                 if (a.wts_stride > a.top_k) {
-                    const float g = bf16r(raw);
-                    a.wts[grow * a.wts_stride + a.top_k] = bf16r(1.f / (1.f + expf(-g)));
+                    a.wts[grow * a.wts_stride + a.top_k] = 1.f / (1.f + expf(-raw));
                 }
             }
         }

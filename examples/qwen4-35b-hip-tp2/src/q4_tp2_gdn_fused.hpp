@@ -207,8 +207,8 @@ __global__ void __launch_bounds__(512) q4_tp2_gdn_fused_meta_kernel(
                        + ((sab_a[4][tid] + sab_a[5][tid]) + (sab_a[6][tid] + sab_a[7][tid]));
         const float tb = ((sab_b[0][tid] + sab_b[1][tid]) + (sab_b[2][tid] + sab_b[3][tid]))
                        + ((sab_b[4][tid] + sab_b[5][tid]) + (sab_b[6][tid] + sab_b[7][tid]));
-        const float bt = q4_sigmoid(q4_round_bf16(tb));
-        const float xa = q4_round_bf16(ta) + dt_bias[vh];
+        const float bt = q4_sigmoid(tb);
+        const float xa = ta + dt_bias[vh];
         const float sp = (xa > 20.0f) ? xa : log1pf(expf(xa));
         const float gv = expf(-expf(a_log[vh]) * sp);
         sg[tid] = gv;

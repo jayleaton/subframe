@@ -19,24 +19,65 @@ use rk_abi::{
     decode_core_cap_flags, decode_dev_runtime_flags, decode_isa_feature_flags, decode_state_flags,
 };
 use rk_scheduler::EngineHealth;
-use rk_telemetry::MetricsRegistry;
+use rk_telemetry::{MetricsRegistry, Sha256, TokenHashDigest};
 use rk_tokenizer::{
     ChatFormatOptions, JinjaPromptFormatter, PromptFormatter, ThinkTags, Tokenizer, TokenizerConfig,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 
-/// Atomic bundle pairing the active model generation with its matching tokenizer and template config.
+static NEXT_APP_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static CURRENT_EXE_SHA256: OnceLock<Option<String>> = OnceLock::new();
+
+fn current_exe_sha256_cached() -> Option<String> {
+    CURRENT_EXE_SHA256
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| sha256_file_hex(&p))
+        })
+        .clone()
+}
+
+fn next_app_instance_id() -> String {
+    let seq = NEXT_APP_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seed = format!("sf-server:{pid}:{seq}:{nanos}");
+    TokenHashDigest(Sha256::digest(seed.as_bytes())).hex64()[..32].to_string()
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(TokenHashDigest(hasher.finalize_clone()).hex64())
+}
+
+/// Atomic bundle pairing the active model generation with its matching tokenizer, template config,
+/// and active core binary SHA-256 digest.
 #[derive(Clone)]
 pub struct RuntimeSnapshot {
     pub generation: u64,
     pub tokenizer: Arc<dyn Tokenizer>,
     pub tokenizer_config: Arc<TokenizerConfig>,
+    pub build_sha256: Option<String>,
 }
 
 /// Shared state mounted on the Axum router.
@@ -51,6 +92,7 @@ pub struct AppState {
     reload_lock: Arc<AsyncMutex<()>>,
     pub metrics: Arc<MetricsRegistry>,
     next_req_id: Arc<AtomicU64>,
+    server_instance_id: String,
 }
 
 impl AppState {
@@ -72,11 +114,21 @@ impl AppState {
         if let Some(p) = config.initial_core_path.as_ref() {
             loaded_cores.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
         }
+        let build_sha256 = config
+            .initial_core_path
+            .as_deref()
+            .and_then(sha256_file_hex)
+            .or_else(current_exe_sha256_cached);
+        let server_instance_id = backend
+            .instance_id()
+            .map(str::to_string)
+            .unwrap_or_else(next_app_instance_id);
         let generation = backend.generation();
         let snapshot = Arc::new(RuntimeSnapshot {
             generation,
             tokenizer,
             tokenizer_config: Arc::new(tokenizer_config),
+            build_sha256,
         });
         Self {
             config: Arc::new(config),
@@ -88,6 +140,7 @@ impl AppState {
             reload_lock: Arc::new(AsyncMutex::new(())),
             metrics,
             next_req_id: Arc::new(AtomicU64::new(1)),
+            server_instance_id,
         }
     }
 
@@ -149,10 +202,12 @@ impl AppState {
     pub fn replace_tokenizer(&self, tokenizer: Arc<dyn Tokenizer>, config: TokenizerConfig) {
         let mut guard = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
         let generation = guard.generation;
+        let build_sha256 = guard.build_sha256.clone();
         *guard = Arc::new(RuntimeSnapshot {
             generation,
             tokenizer,
             tokenizer_config: Arc::new(config),
+            build_sha256,
         });
     }
 
@@ -189,10 +244,15 @@ impl AppState {
                 Arc::clone(&guard.tokenizer_config),
             ),
         };
+        let build_sha256 = next_core_canonical
+            .as_deref()
+            .and_then(sha256_file_hex)
+            .or_else(|| guard.build_sha256.clone());
         *guard = Arc::new(RuntimeSnapshot {
             generation,
             tokenizer,
             tokenizer_config,
+            build_sha256,
         });
         drop(guard);
         if let Some(canonical) = next_core_canonical {
@@ -352,12 +412,24 @@ async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn capabilities_handler(State(state): State<AppState>) -> impl IntoResponse {
     let meta = state.backend.metadata();
+    let snap = state.snapshot();
     let core_caps: Value =
         serde_json::from_str(&meta.capabilities_json).unwrap_or_else(|_| json!({}));
+    let backend_identity = format!(
+        "{}:{}:{}",
+        meta.backend_name(),
+        meta.model_id(),
+        state.server_instance_id
+    );
     Json(json!({
         "abi_version": format!("{}.{}", meta.model.abi_version >> 16, meta.model.abi_version & 0xffff),
         "backend": meta.backend_name(),
         "model_id": meta.model_id(),
+        "server_instance_id": state.server_instance_id,
+        "endpoint_id": state.server_instance_id,
+        "build_sha256": snap.build_sha256,
+        "build_digest": snap.build_sha256,
+        "backend_identity": backend_identity,
         "topology": topology_json(&state.config.topology),
         "core_capabilities_json": meta.capabilities_json,
         "core_capabilities": core_caps,
@@ -482,12 +554,21 @@ async fn teacher_force_handler(
             Some("top_k"),
         ));
     }
-    let res = state
+    let mut res = state
         .backend
         .teacher_force(req)
         .await
         .map_err(|_| ApiError::internal("teacher_force task cancelled"))?
         .map_err(ApiError::from_backend)?;
+    let snap = state.snapshot();
+    res.server_instance_id = Some(state.server_instance_id.clone());
+    if res.build_sha256.is_none() {
+        res.build_sha256 = snap.build_sha256.clone();
+    }
+    res.backend_identity = Some(format!(
+        "{}:{}:{}",
+        res.backend, res.model_id, state.server_instance_id
+    ));
     Ok(Json(res))
 }
 

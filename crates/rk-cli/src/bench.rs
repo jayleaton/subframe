@@ -5,6 +5,8 @@ use crate::bench_decode::run_decode_mode;
 use crate::bench_modes::{run_mtp_mode, run_prefill_mode};
 use crate::bench_verify::run_verify_mode;
 use crate::manifest::Manifest;
+use crate::provenance::{ArtifactProvenance, attach_microbenchmark_envelope};
+use crate::receipt_validate::verify_speed_quality_join;
 use crate::topology::{
     TopologyCliArgs, WorkerProcessGroup, WorkerSpawnSpec, generate_ephemeral_rendezvous_token,
     initial_probe_device, resolve_topology, try_parse_topology_flag,
@@ -65,6 +67,7 @@ pub(crate) struct BenchArgs {
     pub(crate) device: Option<u32>,
     pub(crate) deterministic: Option<bool>,
     pub(crate) json_out: bool,
+    pub(crate) verify_kl_receipt: Option<String>,
     pub(crate) topology: TopologyCliArgs,
 }
 
@@ -90,6 +93,7 @@ impl Default for BenchArgs {
             device: None,
             deterministic: None,
             json_out: false,
+            verify_kl_receipt: None,
             topology: TopologyCliArgs::default(),
         }
     }
@@ -102,6 +106,7 @@ pub(crate) struct BenchCtx<'a> {
     pub(crate) meta: &'a CoreMetadata,
     pub(crate) active_topo: &'a TopologyConfig,
     pub(crate) det_flag: u32,
+    pub(crate) provenance: &'a ArtifactProvenance,
 }
 
 fn parse_csv_usize(raw: &str, flag: &str) -> Result<Vec<usize>, String> {
@@ -176,6 +181,10 @@ fn parse_args(args: &[String]) -> Result<Option<BenchArgs>, String> {
             }
             "--deterministic" => cfg.deterministic = Some(true),
             "--json" => cfg.json_out = true,
+            "--verify-kl-receipt" => {
+                cfg.verify_kl_receipt =
+                    Some(next_arg(args, &mut i, "--verify-kl-receipt")?.to_string());
+            }
             "--help" | "-h" => return Ok(None),
             other => {
                 if !try_parse_topology_flag(args, &mut i, &mut cfg.topology)? {
@@ -212,6 +221,41 @@ pub(crate) fn topology_json(active_topo: &TopologyConfig) -> Value {
         "world_size": active_topo.world_size,
         "comm_transport": active_topo.comm_transport_name(),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_bench_receipt(
+    mut doc: Value,
+    ctx: &BenchCtx<'_>,
+    cfg: &BenchArgs,
+    regime_kind: &str,
+    canonical_step_kind: &str,
+    slots: usize,
+    row_count: usize,
+    verify_width: Option<usize>,
+    mtp_enabled: bool,
+) -> Result<Value, String> {
+    attach_microbenchmark_envelope(
+        &mut doc,
+        ctx.provenance,
+        regime_kind,
+        canonical_step_kind,
+        slots,
+        row_count,
+        verify_width,
+        mtp_enabled,
+    );
+    if let Some(kl_path) = cfg.verify_kl_receipt.as_deref() {
+        let raw = std::fs::read_to_string(kl_path)
+            .map_err(|e| format!("failed to read --verify-kl-receipt `{kl_path}`: {e}"))?;
+        let kl_doc: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid JSON in --verify-kl-receipt `{kl_path}`: {e}"))?;
+        verify_speed_quality_join(&doc, &kl_doc)?;
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("quality_join_verified".into(), json!(true));
+        }
+    }
+    Ok(doc)
 }
 
 pub(crate) fn accumulate_phases(tel: &StepTelemetryView<'_>, totals: &mut BTreeMap<String, u64>) {
@@ -501,6 +545,17 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
     } else {
         0
     };
+    let provenance = ArtifactProvenance::from_loaded_core(
+        &core_spec,
+        &model_dir,
+        None,
+        launch.weights.aux_dir.as_deref(),
+        launch.create.core_options_json.as_deref(),
+        launch.create.flags,
+        det_flag != 0,
+        &active_topo,
+        &meta,
+    )?;
 
     let res = {
         let mut ctx = BenchCtx {
@@ -510,6 +565,7 @@ pub(crate) fn cmd_bench_decode(args: &[String]) -> Result<String, String> {
             meta: &meta,
             active_topo: &active_topo,
             det_flag,
+            provenance: &provenance,
         };
         match cfg.mode {
             BenchMode::Decode => run_decode_mode(&mut ctx, &cfg),

@@ -2,7 +2,7 @@
 
 use crate::bench::{
     BenchArgs, BenchCtx, accumulate_phases, exec_slot_alloc, exec_slot_free, exec_step,
-    percentile_sorted, topology_json,
+    finalize_bench_receipt, percentile_sorted, topology_json,
 };
 use rk_abi::{
     SF_STEP_DECODE, SF_STEP_FLAG_CAPTURE_PHASE, SF_STEP_FLAG_PREFILL_NO_LOGITS,
@@ -197,7 +197,7 @@ pub(crate) fn run_prefill_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Resul
             "phase_mean_us": phase_mean_us,
         }));
         let mut line = format!(
-            "bench-decode mode=prefill backend={} model={} batch={} prompt={} chunk={} iters={} tok/s={:.1} p50_ms={:.3} p99_ms={:.3}",
+            "bench-decode benchmark_kind=in_process_microbenchmark mode=prefill backend={} model={} batch={} prompt={} chunk={} iters={} tok/s={:.1} p50_ms={:.3} p99_ms={:.3}",
             ctx.meta.backend_name(),
             ctx.meta.model_id(),
             cfg.batch_size,
@@ -218,8 +218,13 @@ pub(crate) fn run_prefill_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Resul
         text_lines.push(line);
     }
 
-    if cfg.json_out {
-        let doc = json!({
+    let max_chunk_rows = lengths
+        .iter()
+        .map(|&l| l.min(cfg.prefill_chunk))
+        .max()
+        .unwrap_or(1);
+    let doc = finalize_bench_receipt(
+        json!({
             "mode": "prefill",
             "backend": ctx.meta.backend_name(),
             "model_id": ctx.meta.model_id(),
@@ -230,7 +235,17 @@ pub(crate) fn run_prefill_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Resul
             "warmup": warmups,
             "profile": cfg.profile,
             "results": results,
-        });
+        }),
+        ctx,
+        cfg,
+        "prefill",
+        "SF_STEP_PREFILL",
+        1,
+        max_chunk_rows,
+        None,
+        false,
+    )?;
+    if cfg.json_out {
         return serde_json::to_string_pretty(&doc).map_err(|e| e.to_string());
     }
     Ok(text_lines.join("\n"))
@@ -359,8 +374,8 @@ pub(crate) fn run_mtp_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result<St
         .map(|(k, &v)| (k.clone(), (v as f64) / (steps_f * 1000.0)))
         .collect();
 
-    if cfg.json_out {
-        let doc = json!({
+    let doc = finalize_bench_receipt(
+        json!({
             "mode": "in_model_mtp",
             "backend": ctx.meta.backend_name(),
             "model_id": ctx.meta.model_id(),
@@ -380,11 +395,21 @@ pub(crate) fn run_mtp_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result<St
             "launches_per_step": (launches_total as f64) / steps_f,
             "profile": cfg.profile,
             "phase_mean_us": phase_mean_us,
-        });
+        }),
+        ctx,
+        cfg,
+        "mtp",
+        "SF_STEP_DECODE_MTP",
+        cfg.batch_size,
+        1,
+        None,
+        true,
+    )?;
+    if cfg.json_out {
         return serde_json::to_string_pretty(&doc).map_err(|e| e.to_string());
     }
     let mut out = format!(
-        "bench-decode mode=in_model_mtp backend={} model={} batch={} steps={} total_toks={} tok/s={:.1} tok/slot_step={:.2} wall_p50_us={:.2}",
+        "bench-decode benchmark_kind=in_process_microbenchmark mode=in_model_mtp backend={} model={} batch={} steps={} total_toks={} tok/s={:.1} tok/slot_step={:.2} wall_p50_us={:.2}",
         ctx.meta.backend_name(),
         ctx.meta.model_id(),
         cfg.batch_size,

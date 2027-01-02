@@ -2,7 +2,7 @@
 
 use crate::bench::{
     BenchArgs, BenchCtx, accumulate_phases, exec_slot_alloc, exec_slot_free, exec_step,
-    percentile_sorted, topology_json,
+    finalize_bench_receipt, percentile_sorted, topology_json,
 };
 use crate::bench_modes::prefill_slots_once;
 use rk_abi::{
@@ -357,8 +357,8 @@ pub(crate) fn run_verify_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result
         .map(|(k, &v)| (k.clone(), (v as f64) / (steps_f * 1000.0)))
         .collect();
 
-    if cfg.json_out {
-        let doc = json!({
+    let doc = finalize_bench_receipt(
+        json!({
             "mode": "verify_replay",
             "backend": ctx.meta.backend_name(),
             "model_id": ctx.meta.model_id(),
@@ -384,11 +384,21 @@ pub(crate) fn run_verify_mode(ctx: &mut BenchCtx<'_>, cfg: &BenchArgs) -> Result
             "launches_per_step": (launches_total as f64) / steps_f,
             "profile": cfg.profile,
             "phase_mean_us": phase_mean_us,
-        });
+        }),
+        ctx,
+        cfg,
+        "verify",
+        "SF_STEP_VERIFY_REPLAY",
+        cfg.batch_size,
+        width + 1,
+        Some(width + 1),
+        false,
+    )?;
+    if cfg.json_out {
         return serde_json::to_string_pretty(&doc).map_err(|e| e.to_string());
     }
     let mut out = format!(
-        "bench-decode mode=verify_replay backend={} model={} batch={} width={} drafter={} steps={} tok/s={:.1} verify_tok/s={:.1} acc_per_step={:.2} acc_rate={:.2} wall_p50_us={:.2}",
+        "bench-decode benchmark_kind=in_process_microbenchmark mode=verify_replay backend={} model={} batch={} width={} drafter={} steps={} tok/s={:.1} verify_tok/s={:.1} acc_per_step={:.2} acc_rate={:.2} wall_p50_us={:.2}",
         ctx.meta.backend_name(),
         ctx.meta.model_id(),
         cfg.batch_size,
@@ -509,6 +519,18 @@ mod tests {
             json_out: true,
             ..Default::default()
         };
+        let prov = crate::provenance::ArtifactProvenance::from_loaded_core(
+            "mock",
+            "mock/weights",
+            None,
+            None,
+            None,
+            0,
+            false,
+            &topo,
+            &meta,
+        )
+        .unwrap();
         let mut ctx = BenchCtx {
             core: &mut core,
             drafter: Some(&mut drafter),
@@ -516,6 +538,7 @@ mod tests {
             meta: &meta,
             active_topo: &topo,
             det_flag: 0,
+            provenance: &prov,
         };
         let out = run_verify_mode(&mut ctx, &cfg).expect("verify mode succeeds");
         assert!(out.contains("\"verify_replay\""), "{out}");

@@ -1,0 +1,101 @@
+SubFrame Example Core: examples/qwen4-35b-hip
+Copyright 2026 Jay Leaton
+
+Licensed under the Apache License, Version 2.0 (see repository root LICENSE).
+
+================================================================================
+Component Third-Party Notices
+================================================================================
+
+1. TensorFold (src/w10/ HIP helper headers)
+--------------------------------------------------------------------------------
+The following 5 headers under `src/w10/` originate from TensorFold
+(https://github.com/ashhart/TensorFold) at commit
+`c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0`:
+
+- `src/w10/common/dot2.hpp`
+  Verbatim copy of `zig/kernels/hip/common/dot2.hpp` (provenance header added).
+- `src/w10/common/vec.hpp`
+  Verbatim copy of `zig/kernels/hip/common/vec.hpp` (provenance header added).
+- `src/w10/flashnext/sparse.hpp`
+  Verbatim copy of `zig/kernels/hip/flashnext/sparse.hpp` (provenance header added).
+- `src/w10/ops/common.hpp`
+  Verbatim copy of `zig/kernels/hip/ops/common.hpp` (provenance header added).
+- `src/w10/common/arch.hpp`
+  Derived from `zig/kernels/hip/common/arch.hpp`; modified for SubFrame to
+  update the RDNA1 (`gfx101x`) `static_assert` target message from
+  `"TensorFold target"` to `"SubFrame target"` (Apache-2.0 Section 4(b) notice
+  included in file header).
+
+Upstream NOTICE reproduced verbatim:
+
+    TensorFold
+    Copyright 2026 TensorFold contributors
+    https://github.com/ashhart/TensorFold
+
+    TensorFold is licensed under the Apache License, Version 2.0 (LICENSE) from 0.6.0.
+    Releases up to 0.5.0 were MIT-licensed, and code written before 0.6.0 keeps its
+    MIT notice in LICENSES/MIT.txt. Third-party code and its licenses are listed in
+    THIRD_PARTY_NOTICES.md.
+
+Upstream pre-0.6.0 MIT notice (from TensorFold LICENSES/MIT.txt):
+
+    MIT License
+
+    Copyright (c) 2026 TensorFold contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+2. ExLlamaV3 (src/q4_hip_exl3.hpp)
+--------------------------------------------------------------------------------
+`src/q4_hip_exl3.hpp` implements EXL3 quantized projections referencing the
+EXL3 trellis format and `mul1` codebook from ExLlamaV3:
+
+    ExLlamaV3
+    https://github.com/turboderp-org/exllamav3
+    MIT License
+
+    Copyright (c) 2025 Turboderp
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+3. Qwen / HuggingFace (src/q4_config.c)
+--------------------------------------------------------------------------------
+`src/q4_config.c` references the Qwen4 Per-Layer Embedding (PLE) n-gram hashing
+algorithm from HuggingFace `transformers`
+(`models/qwen4_exp/modeling_qwen4_exp.py`):
+
+    Copyright 2026 The Qwen Team and The HuggingFace Inc. team
+    Licensed under the Apache License, Version 2.0 (see repository root LICENSE).

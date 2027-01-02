@@ -20,6 +20,26 @@ static int q4_launch_hc_step(Q4Backend *be, const Q4DevHc &hc, const uint16_t *b
     const float *part_sq = nullptr, void *mixed_xh = nullptr, int tap_slot = -1) {
     (void)mixed_xh;
     const uint32_t D = be->cfg.hidden_size;
+    if (hc.w10.dn_f16 != nullptr && be->w10.hc_work != nullptr && be->cfg.hc_count == 4u && D == 2048u) {
+        uint16_t *inj_out = hc.has_inject ? *inj_alt : nullptr;
+        int ret_flags = 0;
+        if (!skip_norm_inject && M == 1u) {
+            uint16_t *h_out = (branch != nullptr) ? *h_alt : *h_cur;
+            q4_w10_hc_norm_gates_mix_f16_m1(*h_cur, branch, branch ? *inj_cur : nullptr, h_out, be->d_x_norm,
+                hc.hc_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, be->w10.hc_work, be->cfg.rms_norm_eps, stream);
+            if (branch != nullptr) { uint16_t *t = *h_cur; *h_cur = *h_alt; *h_alt = t; }
+        } else if (!skip_norm_inject && M <= 64u) {
+            ret_flags = q4_w10_hc_norm_gates_mix_f16_ext(*h_cur, branch, branch ? *inj_cur : nullptr, be->d_x_norm,
+                be->d_xh, hc.hc_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, be->w10.hc_work, M, be->cfg.rms_norm_eps,
+                (tap_slot >= 0) ? be->d_slot_rings : nullptr, be->d_pos, tap_slot, Q4_DFLASH_TAPS, Q4_TAP_RING_ROWS, stream);
+        } else {
+            uint16_t *xn = (M > 128u && be->w10.arena != nullptr) ? (uint16_t *)be->w10.arena : be->d_x_norm;
+            if (!skip_norm_inject) q4_hc_norm_inject_kernel<0><<<dim3(be->cfg.hc_count, M), 256, 0, stream>>>(*h_cur, branch, branch ? *inj_cur : nullptr, xn, hc.hc_norm, be->cfg.hc_count, D, be->cfg.rms_norm_eps);
+            q4_w10_hc_gates_mix_f16_wmma(xn, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, M, stream);
+        }
+        if (hc.has_inject) { uint16_t *t = *inj_cur; *inj_cur = *inj_alt; *inj_alt = t; }
+        return ret_flags;
+    }
     if (hc.w10.dn_q != nullptr && be->w10.hc_work != nullptr && be->cfg.hc_count == 4u && D == 2048u) {
         uint16_t *inj_out = hc.has_inject ? *inj_alt : nullptr;
         if (!skip_norm_inject && M == 1u) {
@@ -106,27 +126,33 @@ static int q4_launch_hc_step(Q4Backend *be, const Q4DevHc &hc, const uint16_t *b
     return 0;
 }
 
+static inline void q4_launch_hc_planar(Q4Backend *be, const Q4DevHc &hc, const void *h_cur,
+    void *inj_out, uint32_t rows, uint32_t h_rs, uint32_t h_ss, hipStream_t stream, uint32_t row_start = 0u) {
+    if (hc.w10.dn_f16 != nullptr) q4_w10_hc_gates_mix_f16_planar(h_cur, be->d_part_sq, be->d_hc_rinv, hc.hc_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, rows, h_rs, h_ss, be->cfg.rms_norm_eps, stream, row_start);
+    else q4_w10_hc_gates_mix_planar(h_cur, be->d_part_sq, be->d_hc_rinv, hc.hc_norm, &hc.w10, be->d_hc_act, inj_out, be->d_mixed, rows, h_rs, h_ss, be->cfg.rms_norm_eps, stream, row_start);
+}
+
 static inline void q4_launch_attn_out(
     Q4Backend *be, const Q4DevProj *op, uint16_t *h_cur, const uint16_t *inj_cur,
     uint32_t M, bool use_planar, uint32_t h_rs, uint32_t h_ss, int tp2_f32, hipStream_t stream, int pre_quant = 0
 ) {
     if (use_planar) {
         if (op->kind == Q4_PROJ_EXL3) {
-            (void)q4_w10_w4a8_dense_hc(be->d_attn_out, op->w, op->suh, op->svh, h_cur, inj_cur, be->d_part_sq,
-                op->k_bits * 2u, M, op->K, op->N, h_rs, h_ss, &be->w10, stream);
+#ifdef Q4_ENABLE_TP2
+            (void)q4_w10_w4a8_dense_hc(be->d_attn_out, op->w, op->suh, op->svh, h_cur, inj_cur, be->d_part_sq, op->k_bits * 2u, M, op->K, op->N, h_rs, h_ss, &be->w10, stream);
+#else
+            (void)q4_w10_mm_pr_prefill_hc(be->d_attn_out, op->w, op->suh, op->svh, h_cur, inj_cur, be->d_part_sq, op->k_bits * 2u, M, op->K, op->N, h_rs, h_ss, &be->w10, stream);
+#endif
             return;
         }
-        if (op->kind == Q4_PROJ_INT8_W128_TILED
-            && q4_project_tiled_i8_w128_hc(be->d_attn_out, op, h_cur, inj_cur, be->d_part_sq, M, h_rs, h_ss, &be->w10, stream)) return;
+        if (op->kind == Q4_PROJ_INT8_W128_TILED && q4_project_tiled_i8_w128_hc(be->d_attn_out, op, h_cur, inj_cur, be->d_part_sq, M, h_rs, h_ss, &be->w10, stream)) return;
     }
+    void *oo = tp2_f32 ? (void *)be->d_branch_f32 : (void *)be->d_branch_bf16;
     if (tp2_f32) {
-        void *oo = be->d_branch_f32;
         if (!q4_w10_try_dense_exl3<1>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream))
             q4_project_exl3_multi<1>(be->d_attn_out, &op, &oo, 1u, be->d_xh, M, stream, be->d_moe_down_tmp, pre_quant);
-    } else {
-        void *oo = be->d_branch_bf16;
-        if (!q4_w10_try_dense_exl3<0>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream))
-            q4_project_exl3_multi<0>(be->d_attn_out, &op, &oo, 1u, be->d_xh, M, stream, be->d_moe_down_tmp, pre_quant);
+    } else if (!q4_w10_try_dense_exl3<0>(be->d_attn_out, &op, &oo, 1u, M, &be->w10, stream)) {
+        q4_project_exl3_multi<0>(be->d_attn_out, &op, &oo, 1u, be->d_xh, M, stream, be->d_moe_down_tmp, pre_quant);
     }
 }
 
@@ -174,9 +200,9 @@ static void q4_launch_forward_chunk(
     const int is_tp2 = (be->comm.enabled != 0u), tp2_f32 = (is_tp2 && M <= 64u) ? 1 : 0;
     const bool use_meta = (M <= 64u && num_slots <= 8u && (is_verify || M == num_slots));
     const bool use_planar = (!use_meta && !is_tp2 && !is_verify && M > 64u
-        && (M >= 128u || be->layers[be->layer_start].gdn.out_proj.kind == Q4_PROJ_INT8_W128_TILED)
+        && (M >= 128u || be->layers[be->layer_start].ahc.w10.dn_f16 != nullptr || be->layers[be->layer_start].gdn.out_proj.kind == Q4_PROJ_INT8_W128_TILED)
         && be->cfg.hc_count == 4u && D == 2048u && be->w10.arena != nullptr
-        && be->layers[be->layer_start].ahc.w10.dn_q != nullptr
+        && (be->layers[be->layer_start].ahc.w10.dn_f16 != nullptr || be->layers[be->layer_start].ahc.w10.dn_q != nullptr)
         && be->layers[be->layer_start].moe.w10.ready != 0u);
     const uint32_t h_rs = Q4_H_ROW_STRIDE;
     const uint32_t h_ss = M * h_rs + Q4_H_STREAM_PAD;
@@ -221,9 +247,7 @@ static void q4_launch_forward_chunk(
         int ahc_flags = 0;
         const int tap_slot = (be->tap_layer_map[li] > 0u) ? ((int)be->tap_layer_map[li] - 1) : -1;
         if (use_planar) {
-            q4_w10_hc_gates_mix_planar(
-                h_cur, be->d_part_sq, be->d_hc_rinv, L.ahc.hc_norm, &L.ahc.w10,
-                be->d_hc_act, inj_cur, be->d_mixed, M, h_rs, h_ss, be->cfg.rms_norm_eps, stream);
+            q4_launch_hc_planar(be, L.ahc, h_cur, inj_cur, M, h_rs, h_ss, stream);
         } else {
             int skip_norm = have_fused_norm, fuse_peer = 0;
             have_fused_norm = 0;
@@ -414,8 +438,7 @@ static void q4_launch_forward_chunk(
 
         /* 2c. MoE Hyper-Connection + MoE */
         if (use_planar) {
-            q4_w10_hc_gates_mix_planar(h_cur, be->d_part_sq, be->d_hc_rinv, L.mhc.hc_norm, &L.mhc.w10,
-                be->d_hc_act, inj_cur, be->d_mixed, M, h_rs, h_ss, be->cfg.rms_norm_eps, stream);
+            q4_launch_hc_planar(be, L.mhc, h_cur, inj_cur, M, h_rs, h_ss, stream);
             ep.mark(Q4_PH_HC, stream);
             q4_launch_moe_layer(L.moe, be->moe_pb, &be->w10, be->d_mixed, be->d_router_logits, be->d_top_ids, be->d_top_w,
                 be->d_moe_mid_xh, be->d_xh, be->d_sh_g, be->d_sh_u, be->d_sh_gate, be->d_sh_out, be->d_moe_down_tmp, nullptr,
@@ -470,10 +493,7 @@ static void q4_launch_forward_chunk(
     const bool planar_last_only = (use_planar && !is_verify && !all_row_logits && num_slots == 1u);
     const bool last_row_only = (!use_planar && !is_verify && !all_row_logits && num_slots == 1u && M > 1u && !have_fused_norm);
     if (use_planar) {
-        q4_w10_hc_gates_mix_planar(
-            h_cur, be->d_part_sq, be->d_hc_rinv, be->final_hc.hc_norm, &be->final_hc.w10,
-            be->d_hc_act, nullptr, be->d_mixed, planar_last_only ? 1u : M, h_rs, h_ss,
-            be->cfg.rms_norm_eps, stream, planar_last_only ? (M - 1u) : 0u);
+        q4_launch_hc_planar(be, be->final_hc, h_cur, nullptr, planar_last_only ? 1u : M, h_rs, h_ss, stream, planar_last_only ? (M - 1u) : 0u);
     } else if (last_row_only) {
         const size_t lr = (size_t)(M - 1u);
         uint16_t *hl = h_cur + lr * 4u * D, *hal = h_alt;

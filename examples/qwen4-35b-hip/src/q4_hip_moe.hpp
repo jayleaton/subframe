@@ -6,6 +6,7 @@
 #define Q4_HIP_MOE_HPP
 
 #include "q4_hip_moe_prefill.hpp"
+#include "q4_hip_moe_prefill_lossless.hpp"
 #include "q4_hip_sh_w128.hpp"
 
 template <int K_BITS, int NT, int WAVES_K>
@@ -265,7 +266,9 @@ static inline void q4_launch_moe_layer(
         uint32_t wts_stride = 8u;
         if (moe.router257.w != nullptr
             && (moe.router257.kind == Q4_PROJ_BF16 || moe.router257.kind == Q4_PROJ_F16)) {
+#ifdef Q4_ENABLE_TP2
             wts_stride = (hc_h != nullptr) ? 9u : 8u;
+#endif
             q4_w10_moe_router_prefill(
                 x_bf16, moe.router257.w, (moe.router257.kind == Q4_PROJ_F16) ? 1 : 0,
                 top_ids, top_w, (wts_stride > 8u) ? nullptr : sh_gate_f32,
@@ -279,6 +282,14 @@ static inline void q4_launch_moe_layer(
             q4_project<1>(x_bf16, moe.sh_gate, sh_gate_f32, xh_scratch, M, stream);
             q4_router_topk8_kernel<0><<<M, 32, 0, stream>>>(router_logits, top_ids, top_w, M, num_experts);
         }
+#ifndef Q4_ENABLE_TP2
+        q4_launch_moe_prefill_lossless(
+            moe, w10, x_bf16, top_ids, top_w, sh_gate_f32,
+            y_out, is_tp2, hc_h, hc_inj, hc_part_sq, h_rs, h_ss,
+            M, D, inter, stream
+        );
+        return;
+#else
         const bool use_sh_w128 = (moe.sh_gate_w128.kind == Q4_PROJ_INT8_W128_TILED
             && moe.sh_up_w128.kind == Q4_PROJ_INT8_W128_TILED
             && moe.sh_down_w128.kind == Q4_PROJ_INT8_W128_TILED
@@ -299,6 +310,7 @@ static inline void q4_launch_moe_layer(
             use_sh_w128 ? (const void *)&moe : nullptr
         );
         return;
+#endif
     }
 
     /* M >= 2: Bucket-sorted Grouped FP16 WMMA MoE + Coalesced TILED shared expert! */

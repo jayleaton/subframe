@@ -217,20 +217,20 @@ __global__ void __launch_bounds__(256) q4_ple_gate_kernel(
     for (int j = 0; j < 8; ++j) {
         uint32_t d = threadIdx.x + (uint32_t)j * 256u;
         if (d < D) {
-            float kn = q4_round_bf16((k[j] * rk) * key_scale[(size_t)s * D + d]);
-            float qn = q4_round_bf16((q[j] * rq) * query_scale[(size_t)s * D + d]);
-            dot += q4_round_bf16(kn * qn);
+            float kn = (k[j] * rk) * key_scale[(size_t)s * D + d];
+            float qn = (q[j] * rq) * query_scale[(size_t)s * D + d];
+            dot = fmaf(kn, qn, dot);
         }
     }
     dot = q4_block_sum(dot, smem);
-    const float g1 = q4_round_bf16(q4_round_bf16(dot) / q4_round_bf16(sqrtf((float)D)));
-    const float root = q4_round_bf16(sqrtf(fmaxf(fabsf(g1), 1e-6f)));
-    const float g2 = q4_round_bf16((g1 < 0.0f) ? -root : ((g1 > 0.0f) ? root : 0.0f));
-    const float gate = q4_round_bf16(q4_sigmoid(g2));
+    const float g1 = dot / sqrtf((float)D);
+    const float root = sqrtf(fmaxf(fabsf(g1), 1e-6f));
+    const float g2 = (g1 < 0.0f) ? -root : ((g1 > 0.0f) ? root : 0.0f);
+    const float gate = q4_sigmoid(g2);
     float sc = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        v[j] = q4_round_bf16(gate * v[j]);
+        v[j] = gate * v[j];
         sc += v[j] * v[j];
     }
     const float rc = rsqrtf(q4_block_sum(sc, smem) / (float)D + eps);
@@ -267,8 +267,8 @@ __global__ void __launch_bounds__(256) q4_ple_conv_kernel(
         acc += q4_bf16_to_f32(cin[(size_t)src_r * wide + c]) * weight[(size_t)c * taps + t];
     }
     (void)tail;
-    float res = q4_bf16_to_f32(gated[i]) + q4_round_bf16(q4_silu(q4_round_bf16(acc)));
-    h[i] = q4_f32_to_bf16(q4_bf16_to_f32(h[i]) + q4_round_bf16(res));
+    float res = q4_bf16_to_f32(gated[i]) + q4_silu(acc);
+    h[i] = q4_f32_to_bf16(q4_bf16_to_f32(h[i]) + res);
 }
 
 /* ---- Capture DFlash2 target layer tap [rows, D] BF16 into per-slot tap rings ---- */

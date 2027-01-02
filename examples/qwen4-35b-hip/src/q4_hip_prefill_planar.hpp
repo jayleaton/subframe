@@ -169,21 +169,21 @@ __global__ void __launch_bounds__(256) q4_ple_gate_planar_kernel(
         const float qs[8] = { qs0.x, qs0.y, qs0.z, qs0.w, qs1.x, qs1.y, qs1.z, qs1.w };
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const float kn = q4_round_bf16((k[j] * rk) * ks[j]);
-            const float qn = q4_round_bf16((q[j] * rq) * qs[j]);
-            dot += q4_round_bf16(kn * qn);
+            const float kn = (k[j] * rk) * ks[j];
+            const float qn = (q[j] * rq) * qs[j];
+            dot = fmaf(kn, qn, dot);
         }
     }
     dot = q4_block_sum(dot, smem);
-    const float g1 = q4_round_bf16(q4_round_bf16(dot) / q4_round_bf16(sqrtf((float)D)));
-    const float root = q4_round_bf16(sqrtf(fmaxf(fabsf(g1), 1e-6f)));
-    const float g2 = q4_round_bf16((g1 < 0.0f) ? -root : ((g1 > 0.0f) ? root : 0.0f));
-    const float gate = q4_round_bf16(q4_sigmoid(g2));
+    const float g1 = dot / sqrtf((float)D);
+    const float root = sqrtf(fmaxf(fabsf(g1), 1e-6f));
+    const float g2 = (g1 < 0.0f) ? -root : ((g1 > 0.0f) ? root : 0.0f);
+    const float gate = q4_sigmoid(g2);
 
     float sc = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        v[j] = q4_round_bf16(gate * v[j]);
+        v[j] = gate * v[j];
         sc = fmaf(v[j], v[j], sc);
     }
     const float rc = rsqrtf(q4_block_sum(sc, smem) / (float)D + eps);
@@ -232,10 +232,9 @@ __global__ void __launch_bounds__(128) q4_ple_conv_planar_sq_kernel(
             : normed[(size_t)(idx - 9u) * wide + c];
         acc = fmaf(q4_bf16_to_f32(cv), wf[t], acc);
     }
-    const float res = q4_bf16_to_f32(gated[(size_t)r * wide + c])
-                    + q4_round_bf16(q4_silu(q4_round_bf16(acc)));
+    const float res = q4_bf16_to_f32(gated[(size_t)r * wide + c]) + q4_silu(acc);
     const size_t h_idx = (size_t)s * h_stream_stride + (size_t)(row_off + r) * h_row_stride + d;
-    const uint16_t h_new = q4_f32_to_bf16(q4_bf16_to_f32(h_planar[h_idx]) + q4_round_bf16(res));
+    const uint16_t h_new = q4_f32_to_bf16(q4_bf16_to_f32(h_planar[h_idx]) + res);
     h_planar[h_idx] = h_new;
 
     const float vf = q4_bf16_to_f32(h_new);

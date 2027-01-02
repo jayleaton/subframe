@@ -295,7 +295,7 @@ __global__ void __launch_bounds__(128) q4_w10_hc_quant_pack_up_kernel(
     dst_q_u32[out_b >> 2u] = pk;
 }
 
-static SfStatus q4_w10_load_hc_weights_gpu(
+[[maybe_unused]] static SfStatus q4_w10_load_hc_weights_gpu(
     const Q4StIndex *st, const char *prefix, int has_inject,
     Q4W10HcWeights *w, Q4FastLoadCtx *ctx, hipStream_t stream,
     size_t *bytes, char *err, size_t err_cap

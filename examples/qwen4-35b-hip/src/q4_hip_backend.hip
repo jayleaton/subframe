@@ -381,7 +381,7 @@ extern "C" SfStatus q4_backend_step(
 #else
     const bool can_planar_be = (be->comm.enabled == 0u && !is_verify && be->cfg.hc_count == 4u
         && be->cfg.hidden_size == 2048u && be->w10.arena != nullptr
-        && be->layers[be->layer_start].ahc.w10.dn_q != nullptr
+        && (be->layers[be->layer_start].ahc.w10.dn_f16 != nullptr || be->layers[be->layer_start].ahc.w10.dn_q != nullptr)
         && be->layers[be->layer_start].moe.w10.ready != 0u), allow_split_ple = true;
 #endif
     be->ple_async_inflight = 0; be->ple_next.active = 0;

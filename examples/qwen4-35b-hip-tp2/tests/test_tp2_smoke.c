@@ -60,6 +60,46 @@ static void run_rank_smoke(uint32_t tp_rank) {
     assert(vt->core_describe(core, &desc) == SF_OK);
     assert(desc.max_batch_slots == 16u);
 
+    /* Verify v1.x extensions: warmup, core_limits, and sampled_draft */
+    assert(sf_core_query_extension_v1(NULL) == NULL);
+    assert(sf_core_query_extension_v1("subframe.nonexistent.v1") == NULL);
+    assert(sf_core_query_extension_v1(SF_EXT_SAMPLED_DRAFT_V1) != NULL);
+
+    const SfWarmupExtV1 *wext = (const SfWarmupExtV1 *)sf_core_query_extension_v1(SF_EXT_WARMUP_V1);
+    assert(wext != NULL && wext->core_warmup != NULL);
+    SfWarmupParamsV1 wp;
+    memset(&wp, 0, sizeof(wp));
+    wp.struct_size = (uint32_t)sizeof(wp);
+    wp.abi_version = SF_ABI_VERSION;
+    wp.max_batch_slots = 16u;
+    wp.max_seq_len = 2048u;
+    wp.max_draft_width = 7u;
+    assert(wext->core_warmup(core, NULL, &wp) == SF_OK);
+
+    SfSlotStats wstats;
+    memset(&wstats, 0, sizeof(wstats));
+    wstats.struct_size = (uint32_t)sizeof(wstats);
+    wstats.abi_version = SF_ABI_VERSION;
+    assert(vt->slot_stats(core, &wstats) == SF_OK);
+    assert(wstats.active_slots == 0u);
+
+    const SfCoreLimitsExtV1 *lext = (const SfCoreLimitsExtV1 *)sf_core_query_extension_v1(SF_EXT_CORE_LIMITS_V1);
+    assert(lext != NULL && lext->core_query_limits != NULL);
+    SfCoreLimitsV1 lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.struct_size = 4u;
+    lim.abi_version = SF_ABI_VERSION;
+    assert(lext->core_query_limits(core, &lim) == SF_ERR_INVALID_ARG);
+    lim.struct_size = (uint32_t)sizeof(lim);
+    lim.abi_version = 0u;
+    assert(lext->core_query_limits(core, &lim) == SF_ERR_ABI_MISMATCH);
+    lim.abi_version = SF_ABI_VERSION;
+    assert(lext->core_query_limits(core, &lim) == SF_OK);
+    assert(lim.max_verify_tokens == 64u);
+    assert(lim.max_logit_rows == 64u);
+    assert(lim.max_prefill_tokens == 0u);
+    assert(lim.flags == 0u);
+
     char caps[512];
     size_t clen = 0u;
     assert(vt->core_capabilities_json(core, caps, sizeof(caps), &clen) == SF_OK);

@@ -48,6 +48,7 @@ static inline void q4_tp2_clear_all_graphs(Q4Backend *be) { q4_hip_clear_graphs(
 #define q4_backend_slot_rollback q4_hip_backend_slot_rollback_orig
 #define q4_backend_slot_commit_batch q4_hip_backend_slot_commit_batch_orig
 #define q4_backend_step q4_hip_backend_step_orig
+#define Q4_HIP_WARMUP_HPP
 #endif
 
 #include "../../qwen4-35b-hip/src/q4_hip_backend.hip"
